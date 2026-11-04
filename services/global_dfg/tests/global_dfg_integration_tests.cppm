@@ -1972,7 +1972,7 @@ TEST(GlobalDfgReturnRelaySummaries, ReturnRelayHonorsBudgetsAndDoesNotCacheParti
                value.storage == rax;
     });
     ASSERT_NE(call_effect, (*caller_graph)->values.end());
-    const std::array traversal_origins{GlobalDfgSliceOrigin{
+    const std::vector traversal_origins{GlobalDfgSliceOrigin{
         caller_input.function.key, call_effect->id, false, (*caller_graph)->graph_version}};
     std::vector<report::GlobalDfgReportFunction> report_functions;
     report_functions.push_back(report::GlobalDfgReportFunction{
@@ -8165,6 +8165,859 @@ void recursive_memory_caller(void) {
         false, {}, {}, {memory_origin});
 }
 
+/// Verifies pointer-relative recursive field summaries require one exact, unchanged ABI pointer input.
+/// The positive fixture ABI places the object in callee-preserved RDI, so the recursive call preserves its identity.
+/// The negative function reassigns RDI from another formal, so its post-call register spelling proves no such link.
+TEST(GlobalDfgLowPcodeReports, RecursiveSymbolicFieldSummaryRequiresStablePointerArgument) {
+    constexpr std::uint64_t stable_entry = 0x13b00U;
+    constexpr std::uint64_t changed_entry = 0x13b80U;
+    constexpr std::uint64_t stable_value = 0x99U;
+    constexpr std::uint64_t changed_value = 0xe1U;
+    const auto rdi = storage("register", 0x38U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+
+    LowPcodeFixture stable{"recursive_symbolic_field_stable_pointer", stable_entry};
+    const auto stable_condition = storage("unique", stable_entry + 0x20U, 1U);
+    const auto stable_field_address = storage("unique", stable_entry + 0x28U, 8U);
+    stable.emit(operation(PcodeOpcode::int_equal, stable_condition, {rdi, storage("const", 0U, 8U)}));
+    stable.cbranch("base_case", stable_condition);
+    stable.call(stable_entry);
+    stable.emit(operation(PcodeOpcode::int_add, stable_field_address, {rdi, storage("const", 8U, 8U)}));
+    stable.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), stable_field_address,
+                           storage("const", stable_value, 4U)}, memory_space("ram")));
+    stable.return_from_function();
+    stable.label("base_case");
+    stable.return_from_function();
+    auto stable_input = stable.finish();
+
+    LowPcodeFixture changed{"recursive_symbolic_field_changed_pointer", changed_entry};
+    const auto changed_condition = storage("unique", changed_entry + 0x20U, 1U);
+    const auto changed_field_address = storage("unique", changed_entry + 0x30U, 8U);
+    changed.emit(operation(PcodeOpcode::int_equal, changed_condition, {rdx, storage("const", 0U, 8U)}));
+    changed.cbranch("base_case", changed_condition);
+    // The same RDI storage name now denotes an RDX-derived pointer, so entry-object identity is no longer proven.
+    changed.emit(operation(PcodeOpcode::copy, rdi, {rdx}));
+    changed.call(changed_entry);
+    changed.emit(operation(PcodeOpcode::int_add, changed_field_address, {rdi, storage("const", 8U, 8U)}));
+    changed.emit(operation(PcodeOpcode::store, std::nullopt,
+                           {storage("const", 1U, 8U), changed_field_address,
+                            storage("const", changed_value, 4U)}, memory_space("ram")));
+    changed.return_from_function();
+    changed.label("base_case");
+    changed.return_from_function();
+    auto changed_input = changed.finish();
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    auto test_profile = **profile_result;
+    const auto first_integer_argument = std::ranges::find_if(
+        test_profile.argument_register_slots, [](const auto& slot) {
+            return slot.ordinal == 0U && slot.value_class == AbiValueClass::integer_or_pointer;
+        });
+    ASSERT_NE(first_integer_argument, test_profile.argument_register_slots.end());
+    // Use a fixture-specific ABI whose first object pointer lives in callee-preserved RDI. This makes the post-call
+    // field STORE provably refer to the same object without relying on volatile RCX surviving recursion.
+    first_integer_argument->storage = rdi;
+    test_profile.id = "test-x64-rdi-preserved-object.v1";
+    test_profile.compiler_spec_id = "test-x64-rdi-preserved-object";
+    const auto valid_test_profile = validate_abi_calling_convention_profile(test_profile);
+    ASSERT_TRUE(valid_test_profile) << valid_test_profile.error().message;
+    stable_input.calling_convention_profile = test_profile;
+    changed_input.calling_convention_profile = test_profile;
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{stable_input, changed_input};
+    const auto graph_batch = service.build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), 2U);
+    const auto stable_graph = service.get_local_graph(stable_input.function.key);
+    const auto changed_graph = service.get_local_graph(changed_input.function.key);
+    ASSERT_TRUE(stable_graph);
+    ASSERT_TRUE(changed_graph);
+
+    const auto find_self_call = [](const GlobalDfgLocalGraph& graph, const std::uint64_t entry) {
+        return std::ranges::find_if(graph.call_boundaries, [&](const auto& call) {
+            return call.kind == GlobalDfgCallKind::direct && call.direct_target == entry;
+        });
+    };
+    const auto stable_call = find_self_call(**stable_graph, stable_entry);
+    const auto changed_call = find_self_call(**changed_graph, changed_entry);
+    ASSERT_NE(stable_call, (*stable_graph)->call_boundaries.end());
+    ASSERT_NE(changed_call, (*changed_graph)->call_boundaries.end());
+    const auto stable_store = std::ranges::find_if((*stable_graph)->memory_accesses, [&](const auto& access) {
+        return access.is_write && access.normalized_base == rdi && access.normalized_offset == 8;
+    });
+    ASSERT_NE(stable_store, (*stable_graph)->memory_accesses.end())
+        << "The positive fixture must normalize RDI+8 as one exact symbolic memory range.";
+
+    GlobalDfgLocation stable_field{storage("unique", stable_entry + 0x100U, 4U), true, memory_space("ram")};
+    stable_field.memory_base = rdi;
+    stable_field.memory_offset = 8;
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto stable_result = service.resolve_call_output(stable_call->id, stable_field, shallow_policy);
+    ASSERT_TRUE(stable_result) << stable_result.error().message;
+    EXPECT_TRUE(stable_result->has_unresolved_remainder)
+        << "The solver must preserve an Unknown frontier for recursion without a termination proof.";
+    const auto stable_constant = std::ranges::find_if(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == stable_value;
+    });
+    ASSERT_NE(stable_constant, stable_result->alternatives.end())
+        << "The exact pointer-relative STORE is a grounded concrete recursive alternative.";
+    EXPECT_EQ(stable_constant->certainty, GlobalDfgProofState::may);
+    EXPECT_TRUE(std::ranges::any_of(stable_constant->provenance, [&](const auto& reference) {
+        return reference.function == stable_input.function.key && reference.is_operation &&
+               reference.id == stable_call->operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(stable_constant->provenance, [&](const auto& reference) {
+        return reference.function == stable_input.function.key && reference.is_operation &&
+               reference.id == stable_store->operation;
+    })) << "The summary must retain the exact pointer-relative STORE provenance.";
+
+    GlobalDfgLocation changed_field{storage("unique", changed_entry + 0x100U, 4U), true, memory_space("ram")};
+    changed_field.memory_base = rdi;
+    changed_field.memory_offset = 8;
+    const auto changed_result = service.resolve_call_output(changed_call->id, changed_field, shallow_policy);
+    ASSERT_TRUE(changed_result) << changed_result.error().message;
+    EXPECT_TRUE(changed_result->has_unresolved_remainder)
+        << "A reassigned pointer must keep the recursive memory path incomplete.";
+    const auto changed_constant = std::ranges::find_if(changed_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == changed_value;
+    });
+    ASSERT_NE(changed_constant, changed_result->alternatives.end());
+    EXPECT_EQ(changed_constant->certainty, GlobalDfgProofState::must)
+        << "The write is exact only on its explicit nonzero-RDX branch; it does not close the result's Unknown route.";
+    EXPECT_NE(changed_constant->guard.find("register:16:8 != const:0:8"), std::string::npos)
+        << "The concrete write remains confined to the branch where the alternate pointer is nonzero.";
+
+    const auto captured_spans = spans.snapshot_spans();
+    const auto symbolic_summary = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_memory_component" || span.outcome != "partial")
+            return false;
+        const auto has_string_attribute = [&](std::string_view key, std::string_view expected) {
+            return std::ranges::any_of(span.attributes, [&](const auto& attribute) {
+                return attribute.key == key && std::holds_alternative<std::string>(attribute.value) &&
+                       std::get<std::string>(attribute.value) == expected;
+            });
+        };
+        return has_string_attribute("recode.global_dfg.recursive_memory.query_address_kind",
+                                    "symbolic_argument_base_range") &&
+               has_string_attribute("recode.global_dfg.recursive_memory.outcome", "partial_frontier");
+    });
+    ASSERT_NE(symbolic_summary, captured_spans.end())
+        << "The stable pointer-relative query should use the symbolic recursive-memory summary.";
+    const auto rejected_changed_base = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_summary_preflight" || span.outcome != "rejected")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.preflight_rejection" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "base_is_not_unchanged_entry_value";
+        });
+    });
+    ASSERT_NE(rejected_changed_base, captured_spans.end())
+        << "The reassigned RDI must be rejected as a stable recursive entry base.";
+    const auto span_attribute = [&](std::string_view key) {
+        return std::ranges::find(symbolic_summary->attributes, key, &telemetry::Field::key);
+    };
+    const auto fixed_point_iterations = span_attribute(
+        "recode.global_dfg.recursive_memory.fixed_point_iteration_count");
+    ASSERT_NE(fixed_point_iterations, symbolic_summary->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(fixed_point_iterations->value));
+    EXPECT_EQ(std::get<std::int64_t>(fixed_point_iterations->value), 2);
+    const auto cycle_reason = span_attribute("recode.global_dfg.recursive_memory.incomplete_reason");
+    ASSERT_NE(cycle_reason, symbolic_summary->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(cycle_reason->value));
+    EXPECT_EQ(std::get<std::string>(cycle_reason->value), "recursive_memory_cycle_frontier");
+    EXPECT_EQ(std::ranges::count_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_memory_component" &&
+               span.outcome == "partial" &&
+               std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                   return attribute.key == "recode.global_dfg.recursive_memory.query_address_kind" &&
+                          std::holds_alternative<std::string>(attribute.value) &&
+                          std::get<std::string>(attribute.value) == "symbolic_argument_base_range";
+               });
+    }), 1U) << "The reassigned-pointer query must not qualify for the stable-base summary.";
+    const auto constant_value = std::ranges::find_if((*stable_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.constant_value == stable_value;
+    });
+    ASSERT_NE(constant_value, (*stable_graph)->values.end());
+    const auto field_address_value = std::ranges::find_if((*stable_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{stable_field_address};
+    });
+    ASSERT_NE(field_address_value, (*stable_graph)->values.end());
+    ASSERT_TRUE(field_address_value->defining_operation);
+    const GlobalDfgSliceOrigin field_address_origin{
+        stable_input.function.key, field_address_value->id, false, (*stable_graph)->graph_version};
+    const auto field_address_inputs = service.backward_slice(field_address_origin);
+    EXPECT_TRUE(std::ranges::any_of(field_address_inputs.nodes, [&](const auto& node) {
+        return node.function == stable_input.function.key && node.is_operation &&
+               node.id == *field_address_value->defining_operation;
+    })) << "The backward address traversal must expose RDI+8 computation.";
+    const auto stable_pointer_entry = std::ranges::find_if((*stable_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rdi;
+    });
+    ASSERT_NE(stable_pointer_entry, (*stable_graph)->values.end());
+    EXPECT_TRUE(std::ranges::any_of(field_address_inputs.nodes, [&](const auto& node) {
+        return node.function == stable_input.function.key && !node.is_operation &&
+               node.id == stable_pointer_entry->id;
+    })) << "The preserved RDI call effect must reconnect to the materialized function-entry value.";
+    const auto stable_pointer_call_effect = std::ranges::find_if((*stable_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == stable_call->id &&
+               value.storage == rdi;
+    });
+    ASSERT_NE(stable_pointer_call_effect, (*stable_graph)->values.end());
+    EXPECT_TRUE(std::ranges::any_of(field_address_inputs.edges, [&](const auto& edge) {
+        return edge.dependency == GlobalDfgNodeRef{stable_input.function.key, (*stable_graph)->graph_version,
+                                                   stable_pointer_entry->id, false} &&
+               edge.dependent == GlobalDfgNodeRef{stable_input.function.key, (*stable_graph)->graph_version,
+                                                   stable_pointer_call_effect->id, false} &&
+               edge.kind == GlobalDfgEdgeKind::call_effect && edge.certainty == GlobalDfgProofState::may;
+    })) << "The traversal must retain the guarded preserved-register relation with its MAY route certainty.";
+    EXPECT_FALSE(std::ranges::any_of(field_address_inputs.frontiers, [](const auto& frontier) {
+        return frontier.reason == "preserved_input_lookup_incomplete";
+    })) << "A materialized local entry must not be reported as an unresolved preserved-input lookup.";
+    EXPECT_TRUE(field_address_inputs.incomplete);
+    EXPECT_EQ(field_address_inputs.incomplete_reason, "call_depth_budget")
+        << "The recursive caller route must stop at the configured depth instead of appearing fully closed.";
+    const auto field_address_consumers = service.forward_slice(field_address_origin);
+    const auto stable_store_operation = std::ranges::find_if((*stable_graph)->memory_accesses, [&](const auto& access) {
+        return access.operation == stable_store->operation;
+    });
+    ASSERT_NE(stable_store_operation, (*stable_graph)->memory_accesses.end());
+    EXPECT_TRUE(std::ranges::any_of(field_address_consumers.nodes, [&](const auto& node) {
+        return node.function == stable_input.function.key && node.is_operation &&
+               node.id == stable_store_operation->operation;
+    })) << "The forward address traversal must reach the exact field STORE.";
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{stable_input.function.key, constant_value->id, false, (*stable_graph)->graph_version},
+        field_address_origin};
+    report::verify_function_report(
+        service, "RecursiveSymbolicFieldSummaryRequiresStablePointerArgument",
+        "Two self-recursive helpers write a four-byte field through an object pointer. The first uses a fixture ABI "
+        "with its object in callee-preserved RDI, so the exact entry pointer remains valid across recursion and "
+        "Global DFG derives a grounded pointer-relative write alternative while retaining the unbounded frontier. "
+        "The second rewrites RDI from RDX before its recursive call; "
+        "its same-register field spelling must not qualify for that summary.",
+        {{stable_input, *stable_graph,
+          {{"register:0x38:8", "stable object pointer"}, {"unique:0x20:1", "base-case predicate"}},
+          R"c(uint32_t recursive_field_stable(uint32_t *object) {
+    if (object == nullptr) return 0;
+    // No pointer arithmetic changes the recursive ABI input.
+    recursive_field_stable(object);
+    *(uint32_t *)((char *)object + 8) = 0x99;
+    return 0;
+})c"},
+         {changed_input, *changed_graph,
+          {{"register:0x38:8", "reassigned object pointer"}, {"register:0x10:8", "alternate pointer"}},
+          R"c(uint32_t recursive_field_changed(uint32_t *object, uint32_t *other) {
+    if (other == nullptr) return 0;
+    object = other;
+    recursive_field_changed(object);
+    *(uint32_t *)((char *)object + 8) = 0xe1;
+    return 0;
+})c"}},
+        {"The stable function's memory summary is keyed by the exact argument base and +8 byte displacement.",
+         "The stable recursive write remains MAY because the activation cycle is unbounded.",
+         "The changed-base helper fails the unchanged-entry proof. Its 0xe1 write remains guarded by nonzero RDX, while an Unknown remainder keeps the whole query incomplete.",
+         "The report shows both Low P-code graphs, follows the stored constant to its STORE, and traces the computed RDI+8 address backward to its inputs and forward to the STORE."},
+        false, {}, {}, traversal_origins);
+}
+
+/// Verifies one exact object pointer can be carried through a multi-function recursive memory cycle only when every
+/// member's ABI and preserved-register route proves the same entry pointer; an in-cycle pointer reassignment must
+/// keep the field summary conservative.
+TEST(GlobalDfgLowPcodeReports, MutualRecursiveSymbolicFieldSummaryRequiresStableArgumentAcrossEveryMember) {
+    constexpr std::uint64_t stable_a_entry = 0x13ba0U;
+    constexpr std::uint64_t stable_b_entry = 0x13c20U;
+    constexpr std::uint64_t changed_a_entry = 0x13ca0U;
+    constexpr std::uint64_t changed_b_entry = 0x13d20U;
+    constexpr std::uint64_t stable_caller_entry = 0x13da0U;
+    constexpr std::uint64_t changed_caller_entry = 0x13e20U;
+    constexpr std::uint64_t stable_a_value = 0xa1U;
+    constexpr std::uint64_t stable_b_value = 0xb2U;
+    constexpr std::uint64_t changed_b_value = 0xe1U;
+    const auto object_pointer = storage("register", 0x38U, 8U);
+    const auto alternate_pointer = storage("register", 0x10U, 8U);
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    auto test_profile = **profile_result;
+    const auto first_integer_argument = std::ranges::find_if(
+        test_profile.argument_register_slots, [](const auto& slot) {
+            return slot.ordinal == 0U && slot.value_class == AbiValueClass::integer_or_pointer;
+        });
+    ASSERT_NE(first_integer_argument, test_profile.argument_register_slots.end());
+    first_integer_argument->storage = object_pointer;
+    test_profile.id = "test-x64-rdi-preserved-recursive-object.v1";
+    test_profile.compiler_spec_id = "test-x64-rdi-preserved-recursive-object";
+    const auto valid_test_profile = validate_abi_calling_convention_profile(test_profile);
+    ASSERT_TRUE(valid_test_profile) << valid_test_profile.error().message;
+
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t target,
+                                 std::uint64_t store_value, bool replace_pointer) {
+        LowPcodeFixture member{std::move(name), entry};
+        const auto condition = storage("unique", entry + 0x20U, 1U);
+        const auto adjacent_field_address = storage("unique", entry + 0x24U, 8U);
+        const auto field_address = storage("unique", entry + 0x28U, 8U);
+        const auto split_low_address = storage("unique", entry + 0x30U, 8U);
+        const auto split_high_address = storage("unique", entry + 0x38U, 8U);
+        const auto split_high_input = storage("unique", entry + 0x18U, 4U);
+        const auto split_high_source = storage("unique", entry + 0x1cU, 4U);
+        member.emit(operation(PcodeOpcode::subpiece, split_high_input,
+                             {alternate_pointer, storage("const", 0U, 4U)}));
+        member.emit(operation(PcodeOpcode::int_add, split_high_source,
+                              {split_high_input, storage("const", 1U, 4U)}));
+        member.emit(operation(PcodeOpcode::int_equal, condition,
+                             {alternate_pointer, storage("const", 0U, 8U)}));
+        member.cbranch("base_case", condition);
+        if (replace_pointer)
+            member.emit(operation(PcodeOpcode::copy, object_pointer, {alternate_pointer}));
+        member.call(target);
+        member.emit(operation(PcodeOpcode::int_add, adjacent_field_address,
+                             {object_pointer, storage("const", 0U, 8U)}));
+        member.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), adjacent_field_address,
+                              storage("const", 0x5cU, 4U)}, memory_space("ram")));
+        member.emit(operation(PcodeOpcode::int_add, field_address,
+                             {object_pointer, storage("const", 8U, 8U)}));
+        member.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), field_address,
+                              storage("const", store_value, 4U)}, memory_space("ram")));
+        member.emit(operation(PcodeOpcode::int_add, split_low_address,
+                             {object_pointer, storage("const", 0x10U, 8U)}));
+        member.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), split_low_address,
+                              storage("const", 0x11223344U, 4U)}, memory_space("ram")));
+        member.emit(operation(PcodeOpcode::int_add, split_high_address,
+                             {object_pointer, storage("const", 0x14U, 8U)}));
+        member.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), split_high_address,
+                              split_high_source}, memory_space("ram")));
+        member.return_from_function();
+        member.label("base_case");
+        member.return_from_function();
+        auto input = member.finish();
+        input.calling_convention_profile = test_profile;
+        return input;
+    };
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint64_t target) {
+        LowPcodeFixture caller{std::move(name), entry};
+        const auto field_address = storage("unique", entry + 0x20U, 8U);
+        caller.emit(operation(PcodeOpcode::int_add, field_address,
+                             {object_pointer, storage("const", 8U, 8U)}));
+        caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), field_address,
+                              storage("const", 0x77U, 4U)}, memory_space("ram")));
+        caller.call(target);
+        caller.return_from_function();
+        auto input = caller.finish();
+        input.calling_convention_profile = test_profile;
+        return input;
+    };
+
+    const auto stable_a_input =
+        make_member("mutual_symbolic_memory_A", stable_a_entry, stable_b_entry, stable_a_value, false);
+    const auto stable_b_input =
+        make_member("mutual_symbolic_memory_B", stable_b_entry, stable_a_entry, stable_b_value, false);
+    const auto changed_a_input =
+        make_member("mutual_symbolic_memory_changed_A", changed_a_entry, changed_b_entry, stable_a_value, false);
+    const auto changed_b_input = make_member("mutual_symbolic_memory_changed_B", changed_b_entry, changed_a_entry,
+                                             changed_b_value, true);
+    const auto stable_caller_input = make_caller("mutual_symbolic_memory_caller", stable_caller_entry,
+                                                 stable_b_entry);
+    const auto changed_caller_input = make_caller("mutual_symbolic_memory_changed_caller", changed_caller_entry,
+                                                  changed_b_entry);
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{stable_a_input, stable_b_input, changed_a_input, changed_b_input,
+                            stable_caller_input, changed_caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << published.error().message;
+    ASSERT_EQ(published->size(), inputs.size());
+    const auto stable_a_graph = service.get_local_graph(stable_a_input.function.key);
+    const auto stable_b_graph = service.get_local_graph(stable_b_input.function.key);
+    const auto changed_a_graph = service.get_local_graph(changed_a_input.function.key);
+    const auto changed_b_graph = service.get_local_graph(changed_b_input.function.key);
+    const auto stable_caller_graph = service.get_local_graph(stable_caller_input.function.key);
+    const auto changed_caller_graph = service.get_local_graph(changed_caller_input.function.key);
+    ASSERT_TRUE(stable_a_graph);
+    ASSERT_TRUE(stable_b_graph);
+    ASSERT_TRUE(changed_a_graph);
+    ASSERT_TRUE(changed_b_graph);
+    ASSERT_TRUE(stable_caller_graph);
+    ASSERT_TRUE(changed_caller_graph);
+    const auto* stable_a_call = find_direct_call(**stable_a_graph, stable_b_entry);
+    const auto* stable_b_call = find_direct_call(**stable_b_graph, stable_a_entry);
+    const auto* changed_a_call = find_direct_call(**changed_a_graph, changed_b_entry);
+    const auto* changed_b_call = find_direct_call(**changed_b_graph, changed_a_entry);
+    const auto* stable_caller_call = find_direct_call(**stable_caller_graph, stable_b_entry);
+    const auto* changed_caller_call = find_direct_call(**changed_caller_graph, changed_b_entry);
+    ASSERT_NE(stable_a_call, nullptr);
+    ASSERT_NE(stable_b_call, nullptr);
+    ASSERT_NE(changed_a_call, nullptr);
+    ASSERT_NE(changed_b_call, nullptr);
+    ASSERT_NE(stable_caller_call, nullptr);
+    ASSERT_NE(changed_caller_call, nullptr);
+    GlobalDfgLocation field{storage("unique", 0x13f00U, 4U), true, memory_space("ram")};
+    field.memory_base = object_pointer;
+    field.memory_offset = 8;
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto stable_result = service.resolve_call_output(stable_caller_call->id, field, shallow_policy);
+    ASSERT_TRUE(stable_result) << stable_result.error().message;
+    EXPECT_TRUE(stable_result->has_unresolved_remainder)
+        << "Even a grounded finite write does not prove termination of the recursive activation chain.";
+    EXPECT_EQ(stable_result->incomplete_reason, "recursive_memory_cycle_frontier");
+    const auto stable_root_write = std::ranges::find_if(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == stable_b_value;
+    });
+    ASSERT_NE(stable_root_write, stable_result->alternatives.end())
+        << "The queried root is B, so its final post-call field STORE is the concrete recursive alternative.";
+    EXPECT_EQ(stable_root_write->certainty, GlobalDfgProofState::may);
+    EXPECT_TRUE(std::ranges::any_of(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x77U;
+    })) << "The SCC's grounded entry-memory route must resolve to the caller's exact field STORE.";
+    EXPECT_FALSE(std::ranges::any_of(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == stable_a_value;
+    })) << "A's nested write is overwritten by B's exact root continuation.";
+    EXPECT_TRUE(std::ranges::any_of(stable_root_write->provenance, [&](const auto& reference) {
+        return reference.function == stable_b_input.function.key && reference.id == stable_b_call->operation;
+    }));
+    const auto stable_store = std::ranges::find_if((*stable_b_graph)->memory_accesses, [&](const auto& access) {
+        return access.is_write && access.normalized_base == object_pointer && access.normalized_offset == 8;
+    });
+    ASSERT_NE(stable_store, (*stable_b_graph)->memory_accesses.end());
+    EXPECT_TRUE(std::ranges::any_of(stable_root_write->provenance, [&](const auto& reference) {
+        return reference.function == stable_b_input.function.key && reference.id == stable_store->operation;
+    }));
+    GlobalDfgLocation wider_partial_query{storage("unique", 0x13f08U, 8U), true, memory_space("ram")};
+    wider_partial_query.memory_base = object_pointer;
+    wider_partial_query.memory_offset = 4;
+    const auto wider_partial_result = service.resolve_call_output(
+        stable_caller_call->id, wider_partial_query, shallow_policy);
+    ASSERT_TRUE(wider_partial_result) << wider_partial_result.error().message;
+    EXPECT_TRUE(wider_partial_result->has_unresolved_remainder)
+        << "A four-byte store that overlaps only half of an eight-byte query cannot become a whole-value fact.";
+    EXPECT_TRUE(std::ranges::any_of(wider_partial_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The uncovered bytes in the wider query must retain an Unknown entry-memory alternative.";
+    EXPECT_FALSE(std::ranges::any_of(wider_partial_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.storage == std::optional<StorageLocation>{wider_partial_query.storage} &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "A partial overlap must not be represented as an exact eight-byte constant copy.";
+    const auto stable_frontier = std::ranges::find_if(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               alternative.value.detail.find("recursive memory SCC") != std::string::npos;
+    });
+    ASSERT_NE(stable_frontier, stable_result->alternatives.end());
+    EXPECT_TRUE(std::ranges::any_of(stable_frontier->provenance, [&](const auto& reference) {
+        return reference.function == stable_a_input.function.key && reference.id == stable_a_call->operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(stable_frontier->provenance, [&](const auto& reference) {
+        return reference.function == stable_b_input.function.key && reference.id == stable_b_call->operation;
+    }));
+
+    const auto changed_result = service.resolve_call_output(changed_caller_call->id, field, shallow_policy);
+    ASSERT_TRUE(changed_result) << changed_result.error().message;
+    EXPECT_TRUE(changed_result->has_unresolved_remainder)
+        << "Changing RDI to a different formal in one SCC member must not prove object identity around the cycle.";
+    EXPECT_TRUE(std::ranges::any_of(changed_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The changed pointer route must retain an explicit Unknown for possible aliasing.";
+    const auto changed_write = std::ranges::find_if(changed_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == changed_b_value;
+    });
+    if (changed_write != changed_result->alternatives.end())
+        EXPECT_EQ(changed_write->certainty, GlobalDfgProofState::may)
+            << "The alternate pointer can alias the queried object but is not proven identical to it.";
+    const auto changed_store = std::ranges::find_if((*changed_b_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.normalized_offset == 8;
+    });
+    ASSERT_NE(changed_store, (*changed_b_graph)->memory_accesses.end());
+    const GlobalDfgProgramPoint after_changed_store{
+        changed_store->operation, GlobalDfgPointPosition::after, (*changed_b_graph)->graph_version};
+    GlobalDfgLocation current_pointer_field{field.storage, true, memory_space("ram")};
+    current_pointer_field.memory_base = object_pointer;
+    current_pointer_field.memory_offset = 8;
+    const auto current_pointer_value = service.resolve_value_at(
+        changed_b_input.function.key, after_changed_store, current_pointer_field);
+    ASSERT_TRUE(current_pointer_value);
+    EXPECT_TRUE(std::ranges::any_of(current_pointer_value->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == changed_b_value &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "At this point RDI denotes its reassigned current value, so its own field write is exact.";
+    auto original_entry_pointer_field = current_pointer_field;
+    original_entry_pointer_field.memory_base_is_entry_value = true;
+    const auto original_entry_value = service.resolve_value_at(
+        changed_b_input.function.key, after_changed_store, original_entry_pointer_field);
+    ASSERT_TRUE(original_entry_value);
+    EXPECT_TRUE(original_entry_value->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(original_entry_value->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The original entry object remains distinct from the reassigned RDI value.";
+    EXPECT_FALSE(std::ranges::any_of(original_entry_value->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == changed_b_value &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "An entry-relative query cannot reuse the exact current-RDI result from the query cache.";
+    auto captured_spans = spans.snapshot_spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.memory_entry_base_proof")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.memory_entry_base.proof_status" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "entry_pointer_root_mismatch";
+        });
+    })) << "The reassigned store must expose the different entry-pointer root that blocked an exact alias.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.memory_entry_base_call_effect_proof")
+            return false;
+        const bool accepted_preserved_call = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.memory_entry_base.call_effect_rejection" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "none";
+        });
+        const bool resolved_alternate_root = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.memory_entry_base.call_effect_root" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "register:16:8";
+        });
+        return accepted_preserved_call && resolved_alternate_root;
+    })) << "The call-effect proof must follow the preserved RDI result back to the RDX copy source.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_memory_component")
+            return false;
+        const bool symbolic_range = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.query_address_kind" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "symbolic_argument_base_range";
+        });
+        const bool both_members_proven = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.stable_symbolic_base_member_count" &&
+                   std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == 2;
+        });
+        return symbolic_range && both_members_proven;
+    })) << "The stable two-member cycle should use the symbolic summary after proving both member bases.";
+    const auto stable_symbolic_summary = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_memory_component")
+            return false;
+        const bool symbolic_range = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.query_address_kind" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "symbolic_argument_base_range";
+        });
+        const bool two_member_component = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.component_member_count" &&
+                   std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == 2;
+        });
+        return symbolic_range && two_member_component;
+    });
+    ASSERT_NE(stable_symbolic_summary, captured_spans.end());
+    const auto disjoint_stores = std::ranges::find(
+        stable_symbolic_summary->attributes, "recode.global_dfg.recursive_memory.disjoint_store_count",
+        &telemetry::Field::key);
+    ASSERT_NE(disjoint_stores, stable_symbolic_summary->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(disjoint_stores->value));
+    EXPECT_EQ(std::get<std::int64_t>(disjoint_stores->value), 6)
+        << "Each SCC member's writes to object+0, object+0x10, and object+0x14 must be proven disjoint from the queried object+8 field.";
+    EXPECT_GE(std::ranges::count_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_symbolic_base_proof")
+            return false;
+        const bool proven_reason = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.pointer_proof_rejection" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "none";
+        });
+        const bool entry_match = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.pointer_proof_local_entry_matches" &&
+                   std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+        });
+        return proven_reason && entry_match;
+    }), 2) << "Both member-level symbolic-base proofs must be visible and successful.";
+    GlobalDfgLocation split_field_query{storage("unique", 0x13f10U, 8U), true, memory_space("ram")};
+    split_field_query.memory_base = object_pointer;
+    split_field_query.memory_offset = 0x10;
+    const auto split_field_result = service.resolve_call_output(
+        stable_caller_call->id, split_field_query, shallow_policy);
+    ASSERT_TRUE(split_field_result) << split_field_result.error().message;
+    captured_spans = spans.snapshot_spans();
+    EXPECT_TRUE(split_field_result->has_unresolved_remainder)
+        << "The recursive activation frontier remains open even when the finite write fully covers these bytes.";
+    const auto split_field = std::ranges::find_if(
+        split_field_result->alternatives, [](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                   alternative.value.memory_components.size() == 2U;
+        });
+    ASSERT_NE(split_field, split_field_result->alternatives.end())
+        << "Two adjacent four-byte stores must expose one complete ordered eight-byte source mapping.";
+    EXPECT_EQ(split_field->certainty, GlobalDfgProofState::may);
+    EXPECT_EQ(split_field->value.storage, std::optional<StorageLocation>{split_field_query.storage});
+    EXPECT_EQ(split_field->value.memory_components[0].destination_byte_offset, 0U);
+    EXPECT_EQ(split_field->value.memory_components[0].source_byte_offset, 0U);
+    EXPECT_EQ(split_field->value.memory_components[0].size_bytes, 4U);
+    EXPECT_EQ(split_field->value.memory_components[1].destination_byte_offset, 4U);
+    EXPECT_EQ(split_field->value.memory_components[1].source_byte_offset, 0U);
+    EXPECT_EQ(split_field->value.memory_components[1].size_bytes, 4U);
+    const auto split_low_value = std::ranges::find_if((*stable_b_graph)->values, [&](const auto& value) {
+        return value.id == split_field->value.memory_components[0].source_value.id;
+    });
+    const auto split_high_value = std::ranges::find_if((*stable_b_graph)->values, [&](const auto& value) {
+        return value.id == split_field->value.memory_components[1].source_value.id;
+    });
+    ASSERT_NE(split_low_value, (*stable_b_graph)->values.end());
+    ASSERT_NE(split_high_value, (*stable_b_graph)->values.end());
+    EXPECT_EQ(split_low_value->constant_value, 0x11223344U);
+    EXPECT_EQ(split_high_value->kind, GlobalDfgValueKind::operation_output);
+    ASSERT_TRUE(split_high_value->defining_operation);
+    const auto split_high_operation = std::ranges::find_if((*stable_b_graph)->operations, [&](const auto& operation) {
+        return operation.id == *split_high_value->defining_operation;
+    });
+    ASSERT_NE(split_high_operation, (*stable_b_graph)->operations.end());
+    EXPECT_EQ(split_high_operation->low_pcode.opcode, PcodeOpcode::int_add);
+    ASSERT_EQ(split_high_operation->low_pcode.inputs.size(), 2U);
+    EXPECT_EQ(split_high_operation->low_pcode.inputs[0], storage("unique", stable_b_entry + 0x18U, 4U));
+    EXPECT_EQ(split_high_operation->low_pcode.inputs[1], storage("const", 1U, 4U));
+    ASSERT_EQ(split_high_operation->inputs.size(), 2U);
+    const auto split_high_input_value = std::ranges::find_if(
+        (*stable_b_graph)->values, [&](const auto& value) {
+            return value.id == split_high_operation->inputs[0];
+        });
+    ASSERT_NE(split_high_input_value, (*stable_b_graph)->values.end());
+    ASSERT_TRUE(split_high_input_value->defining_operation);
+    const auto split_high_input_operation = std::ranges::find_if(
+        (*stable_b_graph)->operations, [&](const auto& operation) {
+            return operation.id == *split_high_input_value->defining_operation;
+        });
+    ASSERT_NE(split_high_input_operation, (*stable_b_graph)->operations.end());
+    EXPECT_EQ(split_high_input_operation->low_pcode.opcode, PcodeOpcode::subpiece);
+    ASSERT_EQ(split_high_input_operation->low_pcode.inputs.size(), 2U);
+    EXPECT_EQ(split_high_input_operation->low_pcode.inputs[0], storage("register", 0x10U, 8U));
+    EXPECT_EQ(split_high_input_operation->low_pcode.inputs[1], storage("const", 0U, 4U));
+    EXPECT_TRUE(std::ranges::all_of(split_field->value.memory_components, [&](const auto& component) {
+        return component.source_value.function == stable_b_input.function.key &&
+               component.source_store && component.source_store->function == stable_b_input.function.key;
+    })) << "The composed sources and STORE provenance must stay rooted in the queried member's activation route.";
+    EXPECT_FALSE(std::ranges::any_of(split_field_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.storage == std::optional<StorageLocation>{split_field_query.storage} &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "A composed byte map must not be reinterpreted as an exact scalar constant.";
+    const auto split_summary = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_memory_component")
+            return false;
+        const auto offset = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.query_byte_offset", &telemetry::Field::key);
+        const auto width = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.range_size_bytes", &telemetry::Field::key);
+        return offset != span.attributes.end() && width != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(offset->value) &&
+               std::holds_alternative<std::int64_t>(width->value) &&
+               std::get<std::int64_t>(offset->value) == 0x10 &&
+               std::get<std::int64_t>(width->value) == 8;
+    });
+    ASSERT_NE(split_summary, captured_spans.end());
+    const auto accepted_fragments = std::ranges::find(
+        split_summary->attributes, "recode.global_dfg.recursive_memory.fragment_store_accepted_count",
+        &telemetry::Field::key);
+    ASSERT_NE(accepted_fragments, split_summary->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(accepted_fragments->value));
+    EXPECT_EQ(std::get<std::int64_t>(accepted_fragments->value), 4)
+        << "Both four-byte fragments in each recursive member should be retained in the composed byte map.";
+    EXPECT_EQ(std::ranges::count_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_store_source_proof")
+            return false;
+        const bool proven = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.result" && std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "proven";
+        });
+        const bool no_rejection = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.source_rejection" &&
+                   std::holds_alternative<std::string>(attribute.value) && std::get<std::string>(attribute.value) == "none";
+        });
+        return proven && no_rejection;
+    }), 2) << "Each recursive member must expose an accepted pure pre-call source proof for its computed fragment.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_symbolic_base_proof")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_memory.pointer_proof_rejection" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "base_is_not_unchanged_member_entry";
+        });
+    })) << "The altered member must emit an explicit reason for rejecting the symbolic field proof.";
+
+    const auto address_value = std::ranges::find_if((*stable_b_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{storage("unique", stable_b_entry + 0x28U, 8U)};
+    });
+    ASSERT_NE(address_value, (*stable_b_graph)->values.end());
+    ASSERT_TRUE(address_value->defining_operation);
+    const GlobalDfgSliceOrigin address_origin{stable_b_input.function.key, address_value->id, false,
+                                              (*stable_b_graph)->graph_version};
+    const auto address_inputs = service.backward_slice(address_origin);
+    EXPECT_TRUE(std::ranges::any_of(address_inputs.nodes, [&](const auto& node) {
+        return node.function == stable_caller_input.function.key && !node.is_operation &&
+               std::ranges::any_of((*stable_caller_graph)->values, [&](const auto& value) {
+                   return value.id == node.id && value.kind == GlobalDfgValueKind::local_entry &&
+                          value.storage == object_pointer;
+               });
+    })) << "Backward traversal must reach the caller's exact object-pointer entry through the SCC route.";
+    EXPECT_TRUE(std::ranges::all_of(
+        std::array{std::pair{stable_a_input.function.key, stable_a_call->operation},
+                   std::pair{stable_b_input.function.key, stable_b_call->operation}},
+        [&](const auto& expected) {
+            return std::ranges::any_of(address_inputs.nodes, [&](const auto& node) {
+                return node.function == expected.first && node.is_operation && node.id == expected.second;
+            });
+        })) << "Backward traversal must retain both call edges of the mutual recursion cycle.";
+    EXPECT_TRUE(address_inputs.incomplete);
+    EXPECT_EQ(address_inputs.incomplete_reason, "call_depth_budget")
+        << "The report must expose the traversal bound at the recursive cycle instead of suggesting complete flow.";
+    const auto address_consumers = service.forward_slice(address_origin);
+    EXPECT_TRUE(std::ranges::any_of(address_consumers.nodes, [&](const auto& node) {
+        return node.function == stable_b_input.function.key && node.is_operation &&
+               node.id == stable_store->operation;
+    })) << "The field address must traverse forward to B's exact STORE.";
+    EXPECT_TRUE(address_consumers.incomplete);
+    EXPECT_EQ(address_consumers.incomplete_reason, "unknown_store_aliases")
+        << "A field address is not a complete alias proof for every possible store in the program.";
+    const auto changed_address_value = std::ranges::find_if((*changed_b_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{storage("unique", changed_b_entry + 0x28U, 8U)};
+    });
+    ASSERT_NE(changed_address_value, (*changed_b_graph)->values.end());
+    const GlobalDfgSliceOrigin changed_address_origin{changed_b_input.function.key, changed_address_value->id, false,
+                                                      (*changed_b_graph)->graph_version};
+    const auto changed_address_inputs = service.backward_slice(changed_address_origin);
+    EXPECT_TRUE(std::ranges::any_of(changed_address_inputs.nodes, [&](const auto& node) {
+        return node.function == changed_b_input.function.key && !node.is_operation &&
+               std::ranges::any_of((*changed_b_graph)->values, [&](const auto& value) {
+                   return value.id == node.id && value.kind == GlobalDfgValueKind::local_entry &&
+                          value.storage == alternate_pointer;
+               });
+    })) << "Backward traversal of the reassigned field address must reveal the alternate-pointer entry.";
+    const auto changed_address_consumers = service.forward_slice(changed_address_origin);
+    EXPECT_TRUE(std::ranges::any_of(changed_address_consumers.nodes, [&](const auto& node) {
+        return node.function == changed_b_input.function.key && node.is_operation &&
+               node.id == changed_store->operation;
+    })) << "Forward traversal of the reassigned field address must reach its STORE.";
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        address_origin, changed_address_origin,
+        GlobalDfgSliceOrigin{stable_b_input.function.key, split_low_value->id, false,
+                             (*stable_b_graph)->graph_version},
+        GlobalDfgSliceOrigin{stable_b_input.function.key, split_high_value->id, false,
+                             (*stable_b_graph)->graph_version}};
+
+    report::verify_function_report(
+        service, "MutualRecursiveSymbolicFieldSummaryRequiresStableArgumentAcrossEveryMember",
+        "Two disjoint two-function recursive cycles update a four-byte field at object+8 and write an eight-byte "
+        "region at object+0x10 as two adjacent four-byte STOREs. The solver must prove unrelated ranges disjoint "
+        "without confusing their shared pointer base, and must compose the two exact source fragments for an "
+         "eight-byte query without inventing a scalar copy. The low fragment is constant and the high fragment is a "
+         "pre-call computed SSA value, which is grounded only if its pure dependency chain is proven. Each caller seeds "
+        "that exact field with 0x77. An additional eight-byte query at object+4 overlaps only half of the field "
+        "write and must remain partial. In the positive cycle, "
+        "both members use the exact same ABI profile: RDI is an integer/pointer argument and is preserved across "
+         "the recursive CALL. Each function computes the high fragment as low32(RDX)+1 before branching, has an "
+         "RDX == 0 base exit, and writes a distinct constant after its "
+        "recursive call. The negative cycle rewrites RDI from RDX in one member. The analyzer may summarize the "
+        "positive symbolic field route, but must reject object-identity propagation through the changed member and "
+        "retain an explicit Unknown frontier for unbounded recursion.",
+        {{stable_a_input, *stable_a_graph,
+          {{"register:0x38:8", "stable object pointer"}, {"register:0x10:8", "base-case selector"}},
+          R"c(void mutual_symbolic_A(Node *object, unsigned depth) {
+    uint32_t computed_fragment = (uint32_t)depth + 1U;
+    if (depth == 0) return;
+    mutual_symbolic_B(object, depth);
+    object->field_0x0 = 0x5c;
+    object->field_0x8 = 0xA1;
+    *(uint32_t *)((char *)object + 0x10) = 0x11223344;
+    *(uint32_t *)((char *)object + 0x14) = computed_fragment;
+})c"},
+         {stable_b_input, *stable_b_graph,
+          {{"register:0x38:8", "stable object pointer"}, {"register:0x10:8", "base-case selector"}},
+          R"c(void mutual_symbolic_B(Node *object, unsigned depth) {
+    uint32_t computed_fragment = (uint32_t)depth + 1U;
+    if (depth == 0) return;
+    mutual_symbolic_A(object, depth);
+    object->field_0x0 = 0x5c;
+    object->field_0x8 = 0xB2;
+    *(uint32_t *)((char *)object + 0x10) = 0x11223344;
+    *(uint32_t *)((char *)object + 0x14) = computed_fragment;
+})c"},
+         {changed_a_input, *changed_a_graph,
+          {{"register:0x38:8", "object pointer"}, {"register:0x10:8", "alternate pointer"}},
+          R"c(void mutual_symbolic_changed_A(Node *object, Node *other) {
+    uint32_t computed_fragment = (uint32_t)(uintptr_t)other + 1U;
+    if (other == 0) return;
+    mutual_symbolic_changed_B(object, other);
+    object->field_0x0 = 0x5c;
+    object->field_0x8 = 0xA1;
+    *(uint32_t *)((char *)object + 0x10) = 0x11223344;
+    *(uint32_t *)((char *)object + 0x14) = computed_fragment;
+})c"},
+         {changed_b_input, *changed_b_graph,
+          {{"register:0x38:8", "reassigned object pointer"}, {"register:0x10:8", "alternate pointer"}},
+          R"c(void mutual_symbolic_changed_B(Node *object, Node *other) {
+    uint32_t computed_fragment = (uint32_t)(uintptr_t)other + 1U;
+    if (other == 0) return;
+    object = other;
+    mutual_symbolic_changed_A(object, other);
+    object->field_0x0 = 0x5c;
+    object->field_0x8 = 0xE1;
+    *(uint32_t *)((char *)object + 0x10) = 0x11223344;
+    *(uint32_t *)((char *)object + 0x14) = computed_fragment;
+})c"},
+         {stable_caller_input, *stable_caller_graph,
+          {{"register:0x38:8", "caller object pointer"}, {"register:0x10:8", "forwarded selector"}},
+          R"c(void mutual_symbolic_memory_caller(Node *object, unsigned selector) {
+    object->field_0x8 = 0x77;
+    mutual_symbolic_B(object, selector);
+})c"},
+         {changed_caller_input, *changed_caller_graph,
+          {{"register:0x38:8", "caller object pointer"}, {"register:0x10:8", "alternate pointer"}},
+          R"c(void mutual_symbolic_memory_changed_caller(Node *object, Node *other) {
+    object->field_0x8 = 0x77;
+    mutual_symbolic_changed_B(object, other);
+})c"}},
+        {"The positive cycle proves one identical argument profile and unchanged entry pointer in both members. Two object+0 stores are proven disjoint from the queried object+8 range.",
+         "An eight-byte query at object+0x10 returns one MAY memory_result with two ordered source fragments: [0,4) from 0x11223344 and [4,8) from the pre-call INT_ADD(SUBPIECE(RDX, 0), 1), each linked to its exact STORE.",
+         "A wider query that overlaps only half of the object+8 write remains Unknown and incomplete instead of being presented as a full-width exact value.",
+         "The result rooted at B retains the caller seed 0x77 and B's final 0xB2 STORE, while excluding A's overwritten 0xA1 value.",
+         "The call-cycle frontier remains Unknown because the fixture provides no ranking proof that recursion returns.",
+         "The negative cycle changes RDI from another formal; a symbolic register spelling and matching +8 address do not prove that it is the same object.",
+         "Traversal 4 starts at B's computed object+0x14 source. Backward traversal follows INT_ADD then SUBPIECE to the RDX entry value; forward traversal reaches the exact four-byte STORE.",
+         std::format("The changed-pointer caller query remains incomplete ({}; {} Unknown alternative(s)); its 0x{:x} STORE is {} evidence, never a must-write to the original object.",
+                     changed_result->incomplete_reason,
+                     std::ranges::count_if(changed_result->alternatives, [](const auto& alternative) {
+                         return alternative.value.kind == GlobalDfgValueKind::unknown;
+                     }), changed_b_value,
+                     changed_write == changed_result->alternatives.end()
+                         ? "not independently enumerated as exact value"
+                         : changed_write->certainty == GlobalDfgProofState::may ? "may-alias" : "non-may"),
+         "At the local post-store point, a current-RDI query proves 0xE1, while the entry-RDI query remains Unknown; the two queries use distinct cache identities.",
+         "Backward traversal reaches the caller's RDI entry through call-input and call-effect edges, then marks the recursive preserved-input frontier. Forward traversal reaches B's exact STORE and keeps an unknown-store-alias frontier."},
+        false, {}, {}, traversal_origins);
+}
+
 /// Verifies a two-function recursive memory SCC composes exact post-call stores while retaining the caller seed and
 /// an explicit frontier for the unbounded activation chain.
 TEST(GlobalDfgLowPcodeReports, MutualRecursiveMemoryWritesComposeAtTheRootContinuation) {
@@ -8567,6 +9420,466 @@ void cycle_memory_caller(void) {
          "Every return from B or C reaches A's exact 0xA1 overwrite before the root query completes.",
          "The exact root result includes caller entry memory 0x55 and A's 0xA1, but excludes 0xB2 and 0xC3.",
          "The unbounded activation chain remains an explicit Unknown with all three CALL operations in provenance."},
+        false, {}, {}, {memory_origin});
+}
+
+/// Covers one post-call branch whose mutually exclusive leaves store distinct exact values before returning.
+/// The recursive summary must retain both guarded root writes and differential parity with bounded raw resolution.
+TEST(GlobalDfgLowPcodeReports, BranchingRecursiveMemoryCycleKeepsGuardedOverwriteAlternatives) {
+    constexpr std::uint64_t first_entry = 0x14300U;
+    constexpr std::uint64_t second_entry = 0x14400U;
+    constexpr std::uint64_t caller_entry = 0x14500U;
+    constexpr std::uint64_t shared_slot = 0x78c0U;
+    constexpr std::uint64_t initial_value = 0x66U;
+    constexpr std::uint64_t first_value = 0xa1U;
+    constexpr std::uint64_t second_value = 0xa2U;
+    constexpr std::uint64_t intermediate_value = 0xb2U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto selector = storage("register", 0x40U, 8U);
+    const auto loaded = storage("unique", caller_entry + 0x28U, 4U);
+    const GlobalDfgLocation memory_location{storage("const", shared_slot, 4U), true,
+                                            AddressSpaceId{"ram"}};
+
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t next_entry,
+                                 std::span<const std::uint64_t> recursive_values) {
+        LowPcodeFixture member{std::move(name), entry};
+        const auto base_condition = storage("unique", entry + 0x20U, 1U);
+        member.emit(operation(PcodeOpcode::int_equal, base_condition,
+                             {rcx, storage("const", 0U, 8U)}));
+        member.cbranch("base_case", base_condition);
+        member.call(next_entry);
+        if (recursive_values.size() == 1U) {
+            member.emit(operation(PcodeOpcode::store, std::nullopt,
+                                 {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                                  storage("const", recursive_values.front(), 4U)}, memory_space("ram")));
+            member.return_from_function();
+        } else {
+            const auto branch_condition = storage("unique", entry + 0x28U, 1U);
+            member.emit(operation(PcodeOpcode::int_equal, branch_condition,
+                                 {selector, storage("const", 0U, 8U)}));
+            member.cbranch("alternate_write", branch_condition);
+            member.emit(operation(PcodeOpcode::store, std::nullopt,
+                                 {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                                  storage("const", recursive_values[0], 4U)}, memory_space("ram")));
+            member.return_from_function();
+            member.label("alternate_write");
+            member.emit(operation(PcodeOpcode::store, std::nullopt,
+                                 {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                                  storage("const", recursive_values[1], 4U)}, memory_space("ram")));
+            member.return_from_function();
+        }
+        member.label("base_case");
+        member.return_from_function();
+        return member.finish();
+    };
+    const std::array root_writes{first_value, second_value};
+    const std::array child_writes{intermediate_value};
+    const auto first_input = make_member("branch_memory_A", first_entry, second_entry, root_writes);
+    const auto second_input = make_member("branch_memory_B", second_entry, first_entry, child_writes);
+
+    LowPcodeFixture caller{"branch_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", initial_value, 4U)}, memory_space("ram")));
+    caller.call(first_entry);
+    caller.emit(operation(PcodeOpcode::load, loaded,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{first_input, second_input, caller_input};
+    ASSERT_TRUE(service.build_functions(inputs));
+    const auto first_graph = service.get_local_graph(first_input.function.key);
+    const auto second_graph = service.get_local_graph(second_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(first_graph);
+    ASSERT_TRUE(second_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto* recursive_call = find_direct_call(**first_graph, second_entry);
+    const auto* caller_call = find_direct_call(**caller_graph, first_entry);
+    ASSERT_NE(recursive_call, nullptr);
+    ASSERT_NE(caller_call, nullptr);
+
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto summarized = service.resolve_call_output(caller_call->id, memory_location, shallow_policy);
+    ASSERT_TRUE(summarized);
+    EXPECT_TRUE(summarized->has_unresolved_remainder);
+    EXPECT_EQ(summarized->incomplete_reason, "recursive_memory_cycle_frontier");
+    const auto contains_constant = [](const auto& result, std::uint64_t expected) {
+        return std::ranges::any_of(result.alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    EXPECT_TRUE(contains_constant(*summarized, initial_value));
+    EXPECT_TRUE(contains_constant(*summarized, first_value));
+    EXPECT_TRUE(contains_constant(*summarized, second_value));
+    EXPECT_FALSE(contains_constant(*summarized, intermediate_value))
+        << "The root A stores overwrite B's intermediate write on both returning branch routes.";
+
+    const auto value_alternative = [&](std::uint64_t expected) {
+        return std::ranges::find_if(summarized->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    const auto first_alternative = value_alternative(first_value);
+    const auto second_alternative = value_alternative(second_value);
+    ASSERT_NE(first_alternative, summarized->alternatives.end());
+    ASSERT_NE(second_alternative, summarized->alternatives.end());
+    EXPECT_EQ(first_alternative->certainty, GlobalDfgProofState::may);
+    EXPECT_EQ(second_alternative->certainty, GlobalDfgProofState::may);
+    EXPECT_FALSE(first_alternative->guard.empty());
+    EXPECT_FALSE(second_alternative->guard.empty());
+    EXPECT_NE(first_alternative->guard, second_alternative->guard)
+        << "The two values must keep the two exclusive post-call branch predicates separate.";
+
+    const auto first_store = std::ranges::find_if((*first_graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+               candidate.low_pcode.inputs[2].space.name() == "const" &&
+               candidate.low_pcode.inputs[2].offset == first_value;
+    });
+    const auto second_store = std::ranges::find_if((*first_graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+               candidate.low_pcode.inputs[2].space.name() == "const" &&
+               candidate.low_pcode.inputs[2].offset == second_value;
+    });
+    ASSERT_NE(first_store, (*first_graph)->operations.end());
+    ASSERT_NE(second_store, (*first_graph)->operations.end());
+    const auto call_block = std::ranges::find((*first_graph)->blocks, recursive_call->block,
+                                              &GlobalDfgBlock::id);
+    ASSERT_NE(call_block, (*first_graph)->blocks.end());
+    ASSERT_EQ(call_block->successors.size(), 1U);
+    const auto continuation_edge_id = call_block->successors.front();
+    ASSERT_GT(continuation_edge_id, 0U);
+    ASSERT_LE(continuation_edge_id, (*first_graph)->cfg_edges.size());
+    const auto& call_continuation_edge = (*first_graph)->cfg_edges[continuation_edge_id - 1U];
+    ASSERT_TRUE(call_continuation_edge.destination);
+    const auto branch_block = std::ranges::find((*first_graph)->blocks, *call_continuation_edge.destination,
+                                                &GlobalDfgBlock::id);
+    ASSERT_NE(branch_block, (*first_graph)->blocks.end());
+    ASSERT_FALSE(branch_block->operations.empty());
+    const auto branch_operation_id = branch_block->operations.back();
+    const auto branch_operation = std::ranges::find((*first_graph)->operations, branch_operation_id,
+                                                    &GlobalDfgOperation::id);
+    ASSERT_NE(branch_operation, (*first_graph)->operations.end());
+    ASSERT_EQ(branch_operation->low_pcode.opcode, PcodeOpcode::cbranch);
+    const auto reference_for = [&](GlobalDfgId operation_id) {
+        return GlobalDfgNodeRef{first_input.function.key, (*first_graph)->graph_version, operation_id, true};
+    };
+    for (const auto& [alternative, store] : {std::pair{&*first_alternative, &*first_store},
+                                             std::pair{&*second_alternative, &*second_store}}) {
+        EXPECT_NE(std::ranges::find(alternative->provenance, reference_for(recursive_call->operation)),
+                  alternative->provenance.end());
+        EXPECT_NE(std::ranges::find(alternative->provenance, reference_for(branch_operation_id)),
+                  alternative->provenance.end());
+        EXPECT_NE(std::ranges::find(alternative->provenance, reference_for(store->id)),
+                  alternative->provenance.end());
+        EXPECT_TRUE(std::ranges::any_of(alternative->call_context_guards, [&](const auto& context) {
+            return context.call_site == recursive_call->id;
+        }));
+    }
+
+    // A tiny peer-body allowance forces the ordinary recursive resolver; finite values and guards must agree.
+    GlobalDfgServiceOptions raw_options;
+    raw_options.maximum_recursive_memory_component_peer_body_bytes = 1U;
+    GlobalDataFlowService raw_service{std::move(raw_options)};
+    ASSERT_TRUE(raw_service.build_functions(inputs));
+    const auto raw_caller_graph = raw_service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(raw_caller_graph);
+    const auto* raw_caller_call = find_direct_call(**raw_caller_graph, first_entry);
+    ASSERT_NE(raw_caller_call, nullptr);
+    const auto raw = raw_service.resolve_call_output(raw_caller_call->id, memory_location, shallow_policy);
+    ASSERT_TRUE(raw);
+    for (const auto expected : {initial_value, first_value, second_value})
+        EXPECT_TRUE(contains_constant(*raw, expected))
+            << "The bounded raw resolver must retain each concrete root alternative.";
+    EXPECT_FALSE(contains_constant(*raw, intermediate_value));
+    // Ignore only conjunction formatting: the raw resolver adds a redundant `true` route and extra parentheses.
+    // This fixture intentionally contains conjunctions only; all branch, call-target, and base-case atoms must match.
+    // The raw path proves each exact leaf store as MUST under its full path guard; the recursive summary deliberately
+    // weakens each finite alternative to MAY because the whole component still has an unbounded activation frontier.
+    const auto canonical_conjuncts = [](std::string_view expression) {
+        std::string flattened;
+        flattened.reserve(expression.size());
+        for (const auto character : expression) {
+            if (character != '(' && character != ')' && character != ' ' && character != '\t' &&
+                character != '\r' && character != '\n')
+                flattened.push_back(character);
+        }
+        std::vector<std::string> atoms;
+        std::size_t start{};
+        while (start <= flattened.size()) {
+            const auto separator = flattened.find("&&", start);
+            const auto end = separator == std::string::npos ? flattened.size() : separator;
+            const auto atom = flattened.substr(start, end - start);
+            if (!atom.empty() && atom != "true")
+                atoms.push_back(atom);
+            if (separator == std::string::npos)
+                break;
+            start = separator + 2U;
+        }
+        std::ranges::sort(atoms);
+        return atoms;
+    };
+    for (const auto* summarized_alternative : {&*first_alternative, &*second_alternative}) {
+        std::string raw_guards;
+        bool matching_raw_route{};
+        for (const auto& raw_alternative : raw->alternatives) {
+            if (raw_alternative.value.kind == GlobalDfgValueKind::constant &&
+                raw_alternative.value.constant_value == summarized_alternative->value.constant_value) {
+                if (!raw_guards.empty())
+                    raw_guards.append(" || ");
+                raw_guards.append(raw_alternative.guard)
+                    .append(" [certainty=")
+                    .append(std::to_string(static_cast<unsigned int>(raw_alternative.certainty)))
+                    .append("]");
+                matching_raw_route = matching_raw_route ||
+                                     canonical_conjuncts(raw_alternative.guard) ==
+                                         canonical_conjuncts(summarized_alternative->guard) &&
+                                     raw_alternative.certainty == GlobalDfgProofState::must;
+            }
+        }
+        EXPECT_TRUE(matching_raw_route)
+            << "Each summarized branch value and its logical path atoms must match the raw resolver. summary='"
+             << summarized_alternative->guard << "' [certainty="
+             << static_cast<unsigned int>(summarized_alternative->certainty) << "], raw='" << raw_guards << "'.";
+    }
+
+    const auto captured_spans = spans.snapshot_spans();
+    const auto raw_fallback_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_component_peer_body_preflight")
+            return false;
+        const auto outcome = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.preflight_outcome", &telemetry::Field::key);
+        return outcome != span.attributes.end() && std::get_if<std::string>(&outcome->value) &&
+               *std::get_if<std::string>(&outcome->value) == "body_budget";
+    });
+    ASSERT_NE(raw_fallback_span, captured_spans.end())
+        << "The differential result must come from the raw path after the SCC body-budget preflight rejects the solver.";
+    const auto equation_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_memory_component")
+            return false;
+        const auto branch_count = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.post_call_branch_member_count",
+            &telemetry::Field::key);
+        return branch_count != span.attributes.end() && std::holds_alternative<std::int64_t>(branch_count->value) &&
+               std::get<std::int64_t>(branch_count->value) == 1;
+    });
+    ASSERT_NE(equation_span, captured_spans.end());
+    const auto overwrite_count = std::ranges::find(
+        equation_span->attributes, "recode.global_dfg.recursive_memory.recursive_overwrite_count",
+        &telemetry::Field::key);
+    ASSERT_NE(overwrite_count, equation_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(overwrite_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(overwrite_count->value), 3);
+
+    GlobalDfgSliceOrigin memory_origin{};
+    memory_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", shared_slot, 4U};
+    report::verify_function_report(
+        service, "BranchingRecursiveMemoryCycleKeepsGuardedOverwriteAlternatives",
+        "The caller seeds a shared RAM slot and enters A -> B -> A. A's recursive continuation branches after B "
+        "returns and writes either 0xA1 or 0xA2; both leaves return immediately. The report shows that both guarded "
+        "root alternatives and their branch provenance survive, while B's intermediate 0xB2 write remains hidden "
+        "by A's final overwrite and an unbounded recursion frontier remains explicit.",
+        {{first_input, *first_graph, {{"register:0x8:8", "RCX"}, {"register:0x40:8", "R8"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned long long R8;
+extern unsigned int shared_slot;
+void branch_memory_B(void);
+void branch_memory_A(void) {
+    if (RCX == 0U) return;
+    branch_memory_B();
+    if (R8 == 0U) shared_slot = 0xA1U;
+    else shared_slot = 0xA2U;
+})c"},
+         {second_input, *second_graph, {{"register:0x8:8", "RCX"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned int shared_slot;
+void branch_memory_A(void);
+void branch_memory_B(void) {
+    if (RCX == 0U) return;
+    branch_memory_A();
+    shared_slot = 0xB2U;
+})c"},
+         {caller_input, *caller_graph, {{"unique:0x14528:4", "post-call memory read"}},
+          R"c(extern unsigned int shared_slot;
+void branch_memory_A(void);
+void branch_memory_caller(void) {
+    shared_slot = 0x66U;
+    branch_memory_A();
+    volatile unsigned int observed = shared_slot;
+    (void)observed;
+})c"}},
+        {"The exact recursive component is a closed A -> B -> A cycle with independent base returns.",
+         "A's post-call selector branches to two distinct exact overwrites; both remain MAY alternatives with separate guards.",
+         "B's 0xB2 store is intermediate and is overwritten by either root-A value before the query returns.",
+         "The forced raw fallback returns the same finite constants and logical guard atoms, with MUST certainty "
+         "for each exact leaf under its guard; the recursive summary conservatively reports MAY and keeps the "
+         "unbounded-cycle Unknown frontier."},
+        false, {}, {}, {memory_origin});
+}
+
+/// Ensures one memory-preserving branch prevents the exact-overwrite SCC summary from dropping child stores.
+/// The general resolver must retain that finite route and the unresolved recursive frontier.
+TEST(GlobalDfgLowPcodeReports, BranchingRecursiveMemoryCyclePreservesMemoryOnOneLeaf) {
+    constexpr std::uint64_t first_entry = 0x14600U;
+    constexpr std::uint64_t second_entry = 0x14700U;
+    constexpr std::uint64_t caller_entry = 0x14800U;
+    constexpr std::uint64_t shared_slot = 0x78e0U;
+    constexpr std::uint64_t initial_value = 0x66U;
+    constexpr std::uint64_t root_value = 0xa1U;
+    constexpr std::uint64_t child_value = 0xb2U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto selector = storage("register", 0x40U, 8U);
+    const auto loaded = storage("unique", caller_entry + 0x28U, 4U);
+    const GlobalDfgLocation memory_location{storage("const", shared_slot, 4U), true,
+                                            AddressSpaceId{"ram"}};
+
+    LowPcodeFixture first{"preserving_branch_memory_A", first_entry};
+    const auto first_base_condition = storage("unique", first_entry + 0x20U, 1U);
+    first.emit(operation(PcodeOpcode::int_equal, first_base_condition,
+                         {rcx, storage("const", 0U, 8U)}));
+    first.cbranch("base_case", first_base_condition);
+    first.call(second_entry);
+    const auto preserve_condition = storage("unique", first_entry + 0x28U, 1U);
+    first.emit(operation(PcodeOpcode::int_equal, preserve_condition,
+                        {selector, storage("const", 0U, 8U)}));
+    first.cbranch("preserve_child_memory", preserve_condition);
+    first.emit(operation(PcodeOpcode::store, std::nullopt,
+                         {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                          storage("const", root_value, 4U)}, memory_space("ram")));
+    first.return_from_function();
+    first.label("preserve_child_memory");
+    first.return_from_function();
+    first.label("base_case");
+    first.return_from_function();
+    const auto first_input = first.finish();
+
+    LowPcodeFixture second{"preserving_branch_memory_B", second_entry};
+    const auto second_base_condition = storage("unique", second_entry + 0x20U, 1U);
+    second.emit(operation(PcodeOpcode::int_equal, second_base_condition,
+                         {rcx, storage("const", 0U, 8U)}));
+    second.cbranch("base_case", second_base_condition);
+    second.call(first_entry);
+    second.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", child_value, 4U)}, memory_space("ram")));
+    second.return_from_function();
+    second.label("base_case");
+    second.return_from_function();
+    const auto second_input = second.finish();
+
+    LowPcodeFixture caller{"preserving_branch_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", initial_value, 4U)}, memory_space("ram")));
+    caller.call(first_entry);
+    caller.emit(operation(PcodeOpcode::load, loaded,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{first_input, second_input, caller_input};
+    ASSERT_TRUE(service.build_functions(inputs));
+    const auto first_graph = service.get_local_graph(first_input.function.key);
+    const auto second_graph = service.get_local_graph(second_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(first_graph);
+    ASSERT_TRUE(second_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto child_store = std::ranges::find_if((*second_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+               candidate.low_pcode.inputs[2].space.name() == "const" &&
+               candidate.low_pcode.inputs[2].offset == child_value;
+    });
+    ASSERT_NE(child_store, (*second_graph)->operations.end());
+    const auto* caller_call = find_direct_call(**caller_graph, first_entry);
+    ASSERT_NE(caller_call, nullptr);
+
+    GlobalDfgQueryPolicy policy;
+    policy.maximum_call_depth = 4U;
+    const auto resolved = service.resolve_call_output(caller_call->id, memory_location, policy);
+    ASSERT_TRUE(resolved);
+    EXPECT_TRUE(resolved->has_unresolved_remainder);
+    const auto contains_constant = [&](std::uint64_t expected) {
+        return std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    EXPECT_TRUE(contains_constant(initial_value)) << "The independent base route preserves the caller seed.";
+    EXPECT_TRUE(contains_constant(root_value)) << "The writing A leaf remains a concrete route.";
+    EXPECT_TRUE(contains_constant(child_value))
+        << "The preserving A leaf must expose B's exact write instead of being summarized as A's overwrite.";
+    const auto preserved_child_route = std::ranges::find_if(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == child_value;
+    });
+    ASSERT_NE(preserved_child_route, resolved->alternatives.end());
+    const GlobalDfgNodeRef child_store_reference{second_input.function.key, (*second_graph)->graph_version,
+                                                 child_store->id, true};
+    EXPECT_NE(std::ranges::find(preserved_child_route->provenance, child_store_reference),
+              preserved_child_route->provenance.end());
+
+    const auto captured_spans = spans.snapshot_spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_component_peer_body_preflight")
+            return false;
+        const auto outcome = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.preflight_outcome", &telemetry::Field::key);
+        return outcome != span.attributes.end() && std::get_if<std::string>(&outcome->value) &&
+               *std::get_if<std::string>(&outcome->value) == "preflight_passed";
+    })) << "The exact closed SCC is eligible for proof inspection before the leaf shape rejects acceleration.";
+    EXPECT_FALSE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_memory_component";
+    })) << "A memory-preserving branch must leave this unsupported SCC on the ordinary resolver path.";
+
+    GlobalDfgSliceOrigin memory_origin{};
+    memory_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", shared_slot, 4U};
+    report::verify_function_report(
+        service, "BranchingRecursiveMemoryCyclePreservesMemoryOnOneLeaf",
+        "The caller seeds a shared RAM slot and enters A -> B -> A. After B returns, A either stores 0xA1 or returns "
+        "without writing the queried range. The summary must decline this shape so B's 0xB2 write can flow through "
+        "the preserving branch; the report keeps that route beside A's overwrite and the recursive frontier.",
+        {{first_input, *first_graph, {{"register:0x8:8", "RCX"}, {"register:0x40:8", "R8"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned long long R8;
+extern unsigned int shared_slot;
+void preserving_branch_memory_B(void);
+void preserving_branch_memory_A(void) {
+    if (RCX == 0U) return;
+    preserving_branch_memory_B();
+    if (R8 == 0U) return; // Preserve the value written by B.
+    shared_slot = 0xA1U;
+})c"},
+         {second_input, *second_graph, {{"register:0x8:8", "RCX"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned int shared_slot;
+void preserving_branch_memory_A(void);
+void preserving_branch_memory_B(void) {
+    if (RCX == 0U) return;
+    preserving_branch_memory_A();
+    shared_slot = 0xB2U;
+})c"},
+         {caller_input, *caller_graph, {{"unique:0x14828:4", "post-call memory read"}},
+          R"c(extern unsigned int shared_slot;
+void preserving_branch_memory_A(void);
+void preserving_branch_memory_caller(void) {
+    shared_slot = 0x66U;
+    preserving_branch_memory_A();
+    volatile unsigned int observed = shared_slot;
+    (void)observed;
+})c"}},
+        {"The exact two-member call SCC has independent RCX == 0 base exits, but one post-call branch leaf preserves memory.",
+         "The branch-aware exact-overwrite proof is rejected before a component equation is published.",
+         "The raw resolver retains caller seed 0x66, root-A write 0xA1, and child-B write 0xB2 through A's no-write leaf.",
+         "The finite routes remain partial because the mutual-recursion frontier is not a termination proof."},
         false, {}, {}, {memory_origin});
 }
 

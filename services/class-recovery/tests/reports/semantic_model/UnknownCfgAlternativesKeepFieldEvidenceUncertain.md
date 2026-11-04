@@ -7,8 +7,6 @@ An unresolved indirect branch reaches either a field reader or a return path. Th
 | Item | Value |
 |---|---|
 | Program identity | `unknown-cfg-field-evidence-v1` |
-| Model identity | `psm-model-sha256-v24-219f3ac19407f0c771dfc6d17aa5572aa0a358f78be29c7c98afc392431d27c3` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -150,6 +148,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C0 | 0 | partial | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

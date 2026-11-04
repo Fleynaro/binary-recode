@@ -20,7 +20,7 @@ class CALL_F1 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v24-3cc4a06277f85525e26391f80f5968b346b844e8a7beedf3cf3e1ad515a1f740` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -454,7 +454,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `preserved_input_lookup_incomplete`; traversed states: **23**; nodes: **20**; edges: **22**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **23**; nodes: **20**; edges: **23**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -493,6 +493,7 @@ F0_O4 -->|value / def-use / must| F0_V2
 F0_O3 -->|address / must| F0_V3
 F0_O5 -->|value / def-use / must| F0_V4
 F0_O7 -->|address / must| F0_V5
+F0_V1 -.->|call effect / return state / may| F0_V8
 F0_O1 -->|value / def-use / must| F0_V8
 F0_O2 -->|value / def-use / must| F0_V8
 F0_O1 -->|value / def-use / must| F0_V9
@@ -514,7 +515,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: preserved_input_lookup_incomplete<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -586,7 +587,7 @@ The service keeps every P-code operation in the canonical graph, then returns th
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `preserved_input_lookup_incomplete`; visited states: **6**; transitions: **5**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **6**; transitions: **5**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -600,7 +601,6 @@ VF0_B_N2(["branching_partial_memory_reader / V6 SSA output<br/>u_82b110:4<br/>de
 VF0_B_N4(["branching_partial_memory_reader / V6 SSA output<br/>u_82b110:4<br/>def O7<br/>selected bits [8,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
 VF0_B_N7(["branching_partial_memory_writer / V10 constant<br/>0x88:1<br/>0x88<br/>selected bits [0,8&#41;"])
 VF0_B_N9(["branching_partial_memory_writer / V13 constant<br/>0x99:1<br/>0x99<br/>selected bits [0,8&#41;"])
-VF0_B_STOP0(["Traversal frontier<br/>reason: preserved_input_lookup_incomplete<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF0_B_N0 -.->|extract/compose / source bits &#91;0,16&#41; to destination bits &#91;0,16&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 != 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O7 LOAD<br/>ram:0x82b002<br/>writes u_82b110:4<br/>inputs 0x1:8, u_82b108:8, branching_partial_memory_reader / O3 STORE<br/>ram:0x82b000<br/>inputs 0x1:8, u_82b100:8, 0x11223344:4, branching_partial_memory_reader / O5 CALL<br/>ram:0x82b001<br/>inputs 0x82b800:8, RCX, RDX| VF0_B_N1
 VF0_B_N2 -.->|extract/compose / source bits &#91;24,32&#41; to destination bits &#91;24,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 != 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O7 LOAD<br/>ram:0x82b002<br/>writes u_82b110:4<br/>inputs 0x1:8, u_82b108:8, branching_partial_memory_reader / O3 STORE<br/>ram:0x82b000<br/>inputs 0x1:8, u_82b100:8, 0x11223344:4, branching_partial_memory_reader / O5 CALL<br/>ram:0x82b001<br/>inputs 0x82b800:8, RCX, RDX| VF0_B_N3
 VF0_B_N4 -.->|extract/compose / source bits &#91;8,32&#41; to destination bits &#91;8,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 == 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O7 LOAD<br/>ram:0x82b002<br/>writes u_82b110:4<br/>inputs 0x1:8, u_82b108:8, branching_partial_memory_reader / O3 STORE<br/>ram:0x82b000<br/>inputs 0x1:8, u_82b100:8, 0x11223344:4, branching_partial_memory_reader / O5 CALL<br/>ram:0x82b001<br/>inputs 0x82b800:8, RCX, RDX| VF0_B_N5
@@ -619,7 +619,6 @@ class VF0_B_N9 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal

@@ -7,8 +7,6 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Item | Value |
 |---|---|
 | Program identity | `packed-endian-projection-v1` |
-| Model identity | `psm-model-sha256-v24-04fdfecb80f705cf83cd3c5a55acc7740f9749aaf6ad72462a4a03f33453b699` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -250,6 +248,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

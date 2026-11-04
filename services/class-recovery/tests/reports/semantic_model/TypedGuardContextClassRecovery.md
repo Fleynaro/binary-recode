@@ -7,8 +7,6 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-1a1b470e822511d228b39f06b2bc288ed0e834d774366548ebf24541be96cb03` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -282,6 +280,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C11 | 0 | yes | F1 | - | B1 | e2 | `==` | O32 (32) | O40 (32) | O24 | may |
 | C12 | 0 | yes | F0 | O15 | B1 | e2 | `==` | O10 (32) | O18 (32) | O2 | may |
 | C13 | 0 | yes | F1 | O37 | B1 | e2 | `==` | O32 (32) | O40 (32) | O24 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v24-5249c8ce0f8047719c7a1e8aea3af3a9f85a7624a68cdf0559a40a097a0b6eea` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -245,6 +243,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C2 | 0 | yes | F0 | - | B1 | e3 | `==` | O34 (64) | O35 (64) | O0 | may |
 | C2 | 1 | yes | F0 | - | B1 | e2 | `!=` | O34 (64) | O35 (64) | O0 | may |
 
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
+
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
@@ -392,7 +398,7 @@ flowchart LR
 ### MUST
 
 - The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.
-- The packed state fact selects container bits [3,6) and survives schema-v53 round-trip.
+- The packed state fact selects container bits [3,6) and survives schema-v54 round-trip.
 - Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits.
 
 ### MAY

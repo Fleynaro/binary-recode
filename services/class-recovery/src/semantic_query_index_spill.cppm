@@ -1230,6 +1230,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.authoritative_context_predicate_text_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.authoritative_context_caller_alternative_count",
                    std::int64_t{0});
+    span.attribute("class_recovery.query_index_spill.authoritative_context_conjunctive_reference_count",
+                   std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.authoritative_context_typed_predicate_count", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.authoritative_context_guard_route_count", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.authoritative_context_route_predicate_count",
@@ -1338,7 +1340,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::size_t memory_state_rows_page_file_offset{};
     std::size_t memory_state_payload_page_file_offset{};
     std::size_t context_rows_page_file_offset{};
-    std::array<std::size_t, 5U> context_payload_page_file_offsets{};
+    std::array<std::size_t, 6U> context_payload_page_file_offsets{};
     std::size_t machine_data_read_rows_page_file_offset{};
     std::size_t machine_data_read_text_page_file_offset{};
     std::array<std::size_t, 2U> frontier_page_file_offsets{};
@@ -1836,12 +1838,15 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         if (context_payloads_use_page_file) {
             include_page_backed_fact_metrics(contexts->predicate_text_segment(), context_payload_page_file_offsets[0U]);
             include_page_backed_fact_metrics(contexts->alternative_context_segment(), context_payload_page_file_offsets[1U]);
-            include_page_backed_fact_metrics(contexts->typed_predicate_segment(), context_payload_page_file_offsets[2U]);
-            include_page_backed_fact_metrics(contexts->guard_alternative_segment(), context_payload_page_file_offsets[3U]);
-            include_page_backed_fact_metrics(contexts->guard_predicate_segment(), context_payload_page_file_offsets[4U]);
+            include_page_backed_fact_metrics(contexts->conjunctive_context_segment(),
+                                             context_payload_page_file_offsets[2U]);
+            include_page_backed_fact_metrics(contexts->typed_predicate_segment(), context_payload_page_file_offsets[3U]);
+            include_page_backed_fact_metrics(contexts->guard_alternative_segment(), context_payload_page_file_offsets[4U]);
+            include_page_backed_fact_metrics(contexts->guard_predicate_segment(), context_payload_page_file_offsets[5U]);
         } else {
             include_table(40U, contexts->predicate_text_segment());
             include_table(41U, contexts->alternative_context_segment());
+            include_table(107U, contexts->conjunctive_context_segment());
             include_table(42U, contexts->typed_predicate_segment());
             include_table(43U, contexts->guard_alternative_segment());
             include_table(44U, contexts->guard_predicate_segment());
@@ -2353,7 +2358,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(virtual_table_metadata ? virtual_table_metadata->size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_virtual_table_metadata_payload_bytes",
                    detail::telemetry_count(virtual_table_metadata ? virtual_table_metadata->payload_bytes() : 0U));
-    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{94});
+    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{95});
     span.attribute("class_recovery.query_index_spill.authoritative_type_evidence_row_count",
                    detail::telemetry_count(type_evidence.size()));
     span.attribute("class_recovery.query_index_spill.authoritative_use_observation_row_count",
@@ -2404,6 +2409,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(contexts ? contexts->predicate_text_segment().size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_context_caller_alternative_count",
                    detail::telemetry_count(contexts ? contexts->alternative_context_segment().size() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_context_conjunctive_reference_count",
+                   detail::telemetry_count(contexts ? contexts->conjunctive_context_segment().size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_context_typed_predicate_count",
                    detail::telemetry_count(contexts ? contexts->typed_predicate_segment().size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_context_guard_route_count",
@@ -2430,6 +2437,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(contexts
                        ? contexts->predicate_text_segment().size() * sizeof(char) +
                          contexts->alternative_context_segment().size() * sizeof(std::uint32_t) +
+                         contexts->conjunctive_context_segment().size() * sizeof(std::uint32_t) +
                          contexts->typed_predicate_segment().size() * sizeof(SemanticGuardPredicate) +
                          contexts->guard_alternative_segment().size() * sizeof(SemanticGuardAlternativeRow) +
                          contexts->guard_predicate_segment().size() * sizeof(SemanticGuardPredicate)
@@ -2742,6 +2750,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!contexts_need_backing || context_payloads_use_page_file ||
          (copy_table(40U, contexts->predicate_text_segment()) &&
           copy_table(41U, contexts->alternative_context_segment()) &&
+          copy_table(107U, contexts->conjunctive_context_segment()) &&
           copy_table(42U, contexts->typed_predicate_segment()) &&
           copy_table(43U, contexts->guard_alternative_segment()) &&
           copy_table(44U, contexts->guard_predicate_segment()))) &&
@@ -2922,6 +2931,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<SemanticContextFactRow>> paged_context_rows_view;
     std::optional<SemanticPagedRowView<char>> paged_context_predicate_text_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_context_alternative_contexts_view;
+    std::optional<SemanticPagedRowView<std::uint32_t>> paged_context_conjunctive_contexts_view;
     std::optional<SemanticPagedRowView<SemanticGuardPredicate>> paged_context_typed_predicates_view;
     std::optional<SemanticPagedRowView<SemanticGuardAlternativeRow>> paged_context_guard_alternatives_view;
     std::optional<SemanticPagedRowView<SemanticGuardPredicate>> paged_context_guard_predicates_view;
@@ -3274,15 +3284,19 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                      "copy_context_caller_alternative_pages");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_context_alternative_page_copy");
-            copied = copy_paged_fact(contexts->typed_predicate_segment(), context_payload_page_file_offsets[2U],
+            copied = copy_paged_fact(contexts->conjunctive_context_segment(), context_payload_page_file_offsets[2U],
+                                     "copy_context_conjunctive_reference_pages");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_context_conjunction_page_copy");
+            copied = copy_paged_fact(contexts->typed_predicate_segment(), context_payload_page_file_offsets[3U],
                                      "copy_context_typed_predicate_pages");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_context_typed_predicate_page_copy");
-            copied = copy_paged_fact(contexts->guard_alternative_segment(), context_payload_page_file_offsets[3U],
+            copied = copy_paged_fact(contexts->guard_alternative_segment(), context_payload_page_file_offsets[4U],
                                      "copy_context_guard_route_pages");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_context_guard_route_page_copy");
-            copied = copy_paged_fact(contexts->guard_predicate_segment(), context_payload_page_file_offsets[4U],
+            copied = copy_paged_fact(contexts->guard_predicate_segment(), context_payload_page_file_offsets[5U],
                                      "copy_context_guard_predicate_pages");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_context_guard_predicate_page_copy");
@@ -4064,18 +4078,23 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!alternatives_view)
                 return fail(alternatives_view.error(), "context_alternative_page_view_create");
             paged_context_alternative_contexts_view = std::move(*alternatives_view);
+            auto conjunctions_view = SemanticPagedRowView<std::uint32_t>::create(
+                page_store, context_payload_page_file_offsets[2U], contexts->conjunctive_context_segment().size());
+            if (!conjunctions_view)
+                return fail(conjunctions_view.error(), "context_conjunctive_reference_page_view_create");
+            paged_context_conjunctive_contexts_view = std::move(*conjunctions_view);
             auto typed_predicates_view = SemanticPagedRowView<SemanticGuardPredicate>::create(
-                page_store, context_payload_page_file_offsets[2U], contexts->typed_predicate_segment().size());
+                page_store, context_payload_page_file_offsets[3U], contexts->typed_predicate_segment().size());
             if (!typed_predicates_view)
                 return fail(typed_predicates_view.error(), "context_typed_predicate_page_view_create");
             paged_context_typed_predicates_view = std::move(*typed_predicates_view);
             auto guard_routes_view = SemanticPagedRowView<SemanticGuardAlternativeRow>::create(
-                page_store, context_payload_page_file_offsets[3U], contexts->guard_alternative_segment().size());
+                page_store, context_payload_page_file_offsets[4U], contexts->guard_alternative_segment().size());
             if (!guard_routes_view)
                 return fail(guard_routes_view.error(), "context_guard_route_page_view_create");
             paged_context_guard_alternatives_view = std::move(*guard_routes_view);
             auto guard_predicates_view = SemanticPagedRowView<SemanticGuardPredicate>::create(
-                page_store, context_payload_page_file_offsets[4U], contexts->guard_predicate_segment().size());
+                page_store, context_payload_page_file_offsets[5U], contexts->guard_predicate_segment().size());
             if (!guard_predicates_view)
                 return fail(guard_predicates_view.error(), "context_guard_predicate_page_view_create");
             paged_context_guard_predicates_view = std::move(*guard_predicates_view);
@@ -4746,11 +4765,14 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         else
             contexts->row_segment().release_empty_resident_capacity();
         if (context_payloads_use_page_file && paged_context_predicate_text_view &&
-            paged_context_alternative_contexts_view && paged_context_typed_predicates_view &&
+            paged_context_alternative_contexts_view && paged_context_conjunctive_contexts_view &&
+            paged_context_typed_predicates_view &&
             paged_context_guard_alternatives_view && paged_context_guard_predicates_view) {
             contexts->predicate_text_segment().attach_paged_backing(std::move(*paged_context_predicate_text_view));
             contexts->alternative_context_segment().attach_paged_backing(
                 std::move(*paged_context_alternative_contexts_view));
+            contexts->conjunctive_context_segment().attach_paged_backing(
+                std::move(*paged_context_conjunctive_contexts_view));
             contexts->typed_predicate_segment().attach_paged_backing(std::move(*paged_context_typed_predicates_view));
             contexts->guard_alternative_segment().attach_paged_backing(
                 std::move(*paged_context_guard_alternatives_view));
@@ -4759,12 +4781,14 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         } else if (!context_payloads_use_page_file) {
             bind_table(40U, contexts->predicate_text_segment());
             bind_table(41U, contexts->alternative_context_segment());
+            bind_table(107U, contexts->conjunctive_context_segment());
             bind_table(42U, contexts->typed_predicate_segment());
             bind_table(43U, contexts->guard_alternative_segment());
             bind_table(44U, contexts->guard_predicate_segment());
         } else {
             contexts->predicate_text_segment().release_empty_resident_capacity();
             contexts->alternative_context_segment().release_empty_resident_capacity();
+            contexts->conjunctive_context_segment().release_empty_resident_capacity();
             contexts->typed_predicate_segment().release_empty_resident_capacity();
             contexts->guard_alternative_segment().release_empty_resident_capacity();
             contexts->guard_predicate_segment().release_empty_resident_capacity();
@@ -5279,6 +5303,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (contexts->predicate_text_segment().empty() || contexts->predicate_text_segment().is_paged_backed()) &&
         (contexts->alternative_context_segment().empty() ||
          contexts->alternative_context_segment().is_paged_backed()) &&
+        (contexts->conjunctive_context_segment().empty() ||
+         contexts->conjunctive_context_segment().is_paged_backed()) &&
         (contexts->typed_predicate_segment().empty() || contexts->typed_predicate_segment().is_paged_backed()) &&
         (contexts->guard_alternative_segment().empty() ||
          contexts->guard_alternative_segment().is_paged_backed()) &&
@@ -5286,6 +5312,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const auto context_payload_page_bytes = context_payloads_page_backed
         ? contexts->predicate_text_segment().backed_bytes() +
           contexts->alternative_context_segment().backed_bytes() +
+          contexts->conjunctive_context_segment().backed_bytes() +
           contexts->typed_predicate_segment().backed_bytes() +
           contexts->guard_alternative_segment().backed_bytes() +
           contexts->guard_predicate_segment().backed_bytes()

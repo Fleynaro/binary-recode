@@ -7,8 +7,6 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Item | Value |
 |---|---|
 | Program identity | `masked-guard-operand-v1` |
-| Model identity | `psm-model-sha256-v24-e693db69a76c290a47d105b6f695861ab1a4ab555b500adec94248c7a0cf1c58` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -179,6 +177,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C3 | 0 | yes | F0 | - | B1 | e2 | `==` | O12 (32) & 0xc | O24 (32) | O4 | may |
 | C4 | 0 | yes | F0 | - | B1 | e2 | `==` | O12 (32) & 0xc | O24 (32) | O4 | may |
 | C5 | 0 | yes | F0 | - | B1 | e2 | `==` | O12 (32) & 0xc | O24 (32) | O4 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

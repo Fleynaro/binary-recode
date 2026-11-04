@@ -7,8 +7,6 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-37ed8b432135f7e8a41dbf530cb43543db30556a0b7e1a16c4351d20002babcd` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -347,11 +345,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / constructor_dispatch_method / G0 +0x20 / 4 bytes / operation constructor_dispatch_method O2 / constant address / original guard C0 `true` | field #5 / constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
+| field #0 / local observation / constructor_dispatch_method / G0 +0x20 / 4 bytes / operation constructor_dispatch_method O2 / constant address / original guard C0 `true` | field #5 / constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may; constant address; context C8: true) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
 
 ## Typed guard atoms
 
@@ -360,6 +358,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F2 | O5 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C8 | C0 | constructor_dispatch_method / F0 | `true` |
+| C8 | C3 | constructor_dispatch_caller / F2 | `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
 
 ## Context-qualified relation graph
 

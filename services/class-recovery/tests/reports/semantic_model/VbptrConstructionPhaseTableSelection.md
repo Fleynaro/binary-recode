@@ -7,8 +7,6 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v24-3c803fe9798e51dc87b4c693598b2d6d7458f764d324e364d770504ae461460c` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -554,12 +552,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / vbase_base_constructor_query / G0 +0x8 / 4 bytes / operation vbase_base_constructor_query O2 / constant address / original guard C0 `true` | field #14 / vbptr_construction_phase_dispatch / G4 +0x8 / 4 bytes (delta +0x0, may; constant address) | vbptr_construction_phase_dispatch O12 -> vbase_base_constructor_query O3 | C3 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` |
-| field #13 / local observation / vbase_derived_constructor_query / G11 +0x8 / 4 bytes / operation vbase_derived_constructor_query O2 / constant address / original guard C2 `true` | field #15 / vbptr_construction_phase_dispatch / G9 +0x8 / 4 bytes (delta +0x0, may; constant address) | vbptr_construction_phase_dispatch O21 -> vbase_derived_constructor_query O3 | C4 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` |
+| field #0 / local observation / vbase_base_constructor_query / G0 +0x8 / 4 bytes / operation vbase_base_constructor_query O2 / constant address / original guard C0 `true` | field #14 / vbptr_construction_phase_dispatch / G4 +0x8 / 4 bytes (delta +0x0, may; constant address; context C11: true) | vbptr_construction_phase_dispatch O12 -> vbase_base_constructor_query O3 | C3 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` |
+| field #13 / local observation / vbase_derived_constructor_query / G11 +0x8 / 4 bytes / operation vbase_derived_constructor_query O2 / constant address / original guard C2 `true` | field #15 / vbptr_construction_phase_dispatch / G9 +0x8 / 4 bytes (delta +0x0, may; constant address; context C12: true) | vbptr_construction_phase_dispatch O21 -> vbase_derived_constructor_query O3 | C4 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` |
 
 ## Typed guard atoms
 
@@ -569,6 +567,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F1 | O5 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F1 | O72 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C11 | C0 | vbase_base_constructor_query / F0 | `true` |
+| C11 | C3 | vbptr_construction_phase_dispatch / F1 | `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` |
+| C12 | C2 | vbase_derived_constructor_query / F2 | `true` |
+| C12 | C4 | vbptr_construction_phase_dispatch / F1 | `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` |
 
 ## Context-qualified relation graph
 

@@ -6637,8 +6637,8 @@ struct SemanticMemoryInvocationRoute final {
     /// Caller-local field operands in this call's typed guard that are proven to belong to the passed memory object.
     /// These links preserve caller and callee scopes separately rather than rewriting caller SSA identities.
     std::vector<SemanticMemoryGuardFieldBinding> caller_guard_field_bindings;
-    /// True when an exact full-width base-and-offset substitution exists, or when a direct leaf callee is proven to
-    /// perform no writes.
+    /// True when an exact full-width base-and-offset substitution exists, or when the route selects a proven
+    /// write-free direct/indirect leaf target whose memory effect does not depend on an object-base binding.
     bool binding_complete{};
 
     /// Compares the call identity, typed caller guard context, binding rows, and their completeness as one route hop.
@@ -7555,6 +7555,9 @@ struct SemanticContextFact final {
     /// Full local path formula: predicates within each row are conjunctive; rows are disjunctive alternatives.
     /// This is authoritative when present. `typed_predicates` remains a flattened index for legacy clients.
     std::vector<SemanticGuardAlternative> guard_alternatives;
+    /// Context facts that must all hold together, while retaining each child's function-local SSA/CFG namespace.
+    /// This is distinct from `alternative_contexts`, whose entries describe disjunctive caller alternatives.
+    std::vector<std::uint32_t> conjunctive_contexts;
 };
 
 /// Fixed descriptor for an interned context and its ranges in flat predicate and caller-context arenas.
@@ -7577,6 +7580,9 @@ export struct SemanticContextFactRow final {
     /// Disjunctive guard-route descriptor range.
     std::uint32_t guard_alternative_offset{};
     std::uint32_t guard_alternative_count{};
+    /// Conjunctive context-ID range; children are earlier rows and therefore form an acyclic context DAG.
+    std::uint32_t conjunctive_context_offset{};
+    std::uint32_t conjunctive_context_count{};
     /// Certainty of the entire contextual interpretation.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
 };
@@ -7600,6 +7606,8 @@ export struct SemanticContextFactViewPayload final {
     std::string predicate;
     /// Caller-context alternatives selected for one context row.
     std::vector<std::uint32_t> alternative_contexts;
+    /// Conjunctive context references selected for one context row.
+    std::vector<std::uint32_t> conjunctive_contexts;
     /// Typed compatibility predicates selected for one context row.
     std::vector<SemanticGuardPredicate> typed_predicates;
     /// DNF route descriptors rebased into the selected route-predicate payload.
@@ -7631,6 +7639,8 @@ public:
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
     /// Disjunctive caller-context identities, separate from local guard routes.
     std::span<const std::uint32_t> alternative_contexts;
+    /// Contexts that must all hold together; each child retains its own function-local typed guard namespace.
+    std::span<const std::uint32_t> conjunctive_contexts;
     /// Function-local namespace for every SSA and CFG identity in the guard atoms.
     std::uint32_t function_index{std::numeric_limits<std::uint32_t>::max()};
     /// Flattened compatibility projection of all typed predicate atoms.
@@ -7659,7 +7669,7 @@ public:
     }
 };
 
-/// Stores interned contexts in fixed rows with flat caller, predicate, route, and string arenas.
+/// Stores interned contexts in fixed rows with flat caller, conjunction, predicate, route, and string arenas.
 /// The public owning context remains a compatibility value; immutable model storage avoids one heap allocation per
 /// nested caller list or guard route and can share the service's bounded spill mapping.
 export class SemanticContextFactTable final {
@@ -7752,7 +7762,8 @@ public:
     /// @return Exact externally backed row and arena bytes.
     [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
         return static_cast<std::uint64_t>(rows_.backed_bytes()) + predicate_text_.backed_bytes() +
-               alternative_contexts_.backed_bytes() + typed_predicates_.backed_bytes() +
+               alternative_contexts_.backed_bytes() + conjunctive_contexts_.backed_bytes() +
+               typed_predicates_.backed_bytes() +
                guard_alternatives_.backed_bytes() + guard_predicates_.backed_bytes();
     }
 
@@ -7763,6 +7774,7 @@ public:
         add_capacity(total, rows_);
         add_capacity(total, predicate_text_);
         add_capacity(total, alternative_contexts_);
+        add_capacity(total, conjunctive_contexts_);
         add_capacity(total, typed_predicates_);
         add_capacity(total, guard_alternatives_);
         add_capacity(total, guard_predicates_);
@@ -7782,6 +7794,8 @@ public:
         context.strength = fact_view.strength;
         context.alternative_contexts.assign(fact_view.alternative_contexts.begin(),
                                             fact_view.alternative_contexts.end());
+        context.conjunctive_contexts.assign(fact_view.conjunctive_contexts.begin(),
+                                             fact_view.conjunctive_contexts.end());
         context.function_index = fact_view.function_index;
         context.typed_predicates.assign(fact_view.typed_predicates.begin(), fact_view.typed_predicates.end());
         context.guard_alternatives.reserve(fact_view.guard_routes.size());
@@ -7814,7 +7828,8 @@ public:
         context.strength = row.strength;
         context.function_index = row.function_index;
         const bool payload_is_paged = predicate_text_.is_paged_backed() || alternative_contexts_.is_paged_backed() ||
-            typed_predicates_.is_paged_backed() || guard_alternatives_.is_paged_backed() ||
+            conjunctive_contexts_.is_paged_backed() || typed_predicates_.is_paged_backed() ||
+            guard_alternatives_.is_paged_backed() ||
             guard_predicates_.is_paged_backed();
         if (!payload_is_paged) {
             const auto predicate = range(predicate_text_, row.predicate_text_offset, row.predicate_text_size);
@@ -7822,6 +7837,8 @@ public:
                                                   : std::string_view{predicate.data(), predicate.size()};
             context.alternative_contexts = range(alternative_contexts_, row.alternative_context_offset,
                                                  row.alternative_context_count);
+            context.conjunctive_contexts = range(conjunctive_contexts_, row.conjunctive_context_offset,
+                                                  row.conjunctive_context_count);
             context.typed_predicates = range(typed_predicates_, row.typed_predicate_offset,
                                              row.typed_predicate_count);
             context.guard_routes = range(guard_alternatives_, row.guard_alternative_offset,
@@ -7848,6 +7865,8 @@ public:
             payload->predicate.assign(predicate.data(), predicate.size());
         payload->alternative_contexts = read_range(alternative_contexts_, row.alternative_context_offset,
                                                     row.alternative_context_count, "caller alternatives");
+        payload->conjunctive_contexts = read_range(conjunctive_contexts_, row.conjunctive_context_offset,
+                                                    row.conjunctive_context_count, "conjunctive contexts");
         payload->typed_predicates = read_range(typed_predicates_, row.typed_predicate_offset,
                                                 row.typed_predicate_count, "typed predicates");
         payload->guard_routes = read_range(guard_alternatives_, row.guard_alternative_offset,
@@ -7884,6 +7903,7 @@ public:
         context.payload_owner = payload;
         context.predicate = payload->predicate;
         context.alternative_contexts = payload->alternative_contexts;
+        context.conjunctive_contexts = payload->conjunctive_contexts;
         context.typed_predicates = payload->typed_predicates;
         context.guard_routes = payload->guard_routes;
         context.guard_predicate_arena = payload->guard_predicates;
@@ -7935,23 +7955,27 @@ public:
         ensure_range(checked_count(rows_.size()), source.rows_.size());
         const auto text_base = checked_count(predicate_text_.size());
         const auto caller_base = checked_count(alternative_contexts_.size());
+        const auto conjunction_base = checked_count(conjunctive_contexts_.size());
         const auto typed_base = checked_count(typed_predicates_.size());
         const auto route_base = checked_count(guard_alternatives_.size());
         const auto route_predicate_base = checked_count(guard_predicates_.size());
         ensure_range(text_base, source.predicate_text_.size());
         ensure_range(caller_base, source.alternative_contexts_.size());
+        ensure_range(conjunction_base, source.conjunctive_contexts_.size());
         ensure_range(typed_base, source.typed_predicates_.size());
         ensure_range(route_base, source.guard_alternatives_.size());
         ensure_range(route_predicate_base, source.guard_predicates_.size());
         rows_.reserve_for_append(source.rows_.size());
         predicate_text_.reserve_for_append(source.predicate_text_.size());
         alternative_contexts_.reserve_for_append(source.alternative_contexts_.size());
+        conjunctive_contexts_.reserve_for_append(source.conjunctive_contexts_.size());
         typed_predicates_.reserve_for_append(source.typed_predicates_.size());
         guard_alternatives_.reserve_for_append(source.guard_alternatives_.size());
         guard_predicates_.reserve_for_append(source.guard_predicates_.size());
         for (auto row : source.rows_) {
             row.predicate_text_offset += text_base;
             row.alternative_context_offset += caller_base;
+            row.conjunctive_context_offset += conjunction_base;
             row.typed_predicate_offset += typed_base;
             row.guard_alternative_offset += route_base;
             rows_.push_back(row);
@@ -7963,6 +7987,8 @@ public:
         predicate_text_.append_range(source.predicate_text_.begin(), source.predicate_text_.end());
         alternative_contexts_.append_range(source.alternative_contexts_.begin(),
                                            source.alternative_contexts_.end());
+        conjunctive_contexts_.append_range(source.conjunctive_contexts_.begin(),
+                                           source.conjunctive_contexts_.end());
         typed_predicates_.append_range(source.typed_predicates_.begin(), source.typed_predicates_.end());
         guard_alternatives_.append_range(source.guard_alternatives_.begin(), source.guard_alternatives_.end());
         guard_predicates_.append_range(source.guard_predicates_.begin(), source.guard_predicates_.end());
@@ -8022,6 +8048,7 @@ public:
         rows_.clear();
         predicate_text_.clear();
         alternative_contexts_.clear();
+        conjunctive_contexts_.clear();
         typed_predicates_.clear();
         guard_alternatives_.clear();
         guard_predicates_.clear();
@@ -8033,6 +8060,7 @@ public:
         rows_.release_empty_resident_capacity();
         predicate_text_.release_empty_resident_capacity();
         alternative_contexts_.release_empty_resident_capacity();
+        conjunctive_contexts_.release_empty_resident_capacity();
         typed_predicates_.release_empty_resident_capacity();
         guard_alternatives_.release_empty_resident_capacity();
         guard_predicates_.release_empty_resident_capacity();
@@ -8049,6 +8077,10 @@ public:
     /// Exposes caller-context IDs to the bounded spill writer.
     /// @return Flat disjunctive context-ID segment.
     [[nodiscard]] auto& alternative_context_segment() noexcept { return alternative_contexts_; }
+
+    /// Exposes conjunctive child context IDs to the bounded spill writer.
+    /// @return Flat conjunction context-ID segment.
+    [[nodiscard]] auto& conjunctive_context_segment() noexcept { return conjunctive_contexts_; }
 
     /// Exposes flattened typed guard atoms to the bounded spill writer.
     /// @return Fixed typed-predicate segment.
@@ -8097,6 +8129,8 @@ private:
         row.predicate_text_size = checked_count(context.predicate.size());
         row.alternative_context_offset = checked_count(alternative_contexts_.size());
         row.alternative_context_count = checked_count(context.alternative_contexts.size());
+        row.conjunctive_context_offset = checked_count(conjunctive_contexts_.size());
+        row.conjunctive_context_count = checked_count(context.conjunctive_contexts.size());
         row.function_index = context.function_index;
         row.typed_predicate_offset = checked_count(typed_predicates_.size());
         row.typed_predicate_count = checked_count(context.typed_predicates.size());
@@ -8105,6 +8139,7 @@ private:
         row.strength = context.strength;
         ensure_range(row.predicate_text_offset, context.predicate.size());
         ensure_range(row.alternative_context_offset, context.alternative_contexts.size());
+        ensure_range(row.conjunctive_context_offset, context.conjunctive_contexts.size());
         ensure_range(row.typed_predicate_offset, context.typed_predicates.size());
         ensure_range(row.guard_alternative_offset, context.guard_alternatives.size());
         std::size_t route_predicate_count{};
@@ -8117,11 +8152,14 @@ private:
         ensure_range(route_predicate_offset, route_predicate_count);
         predicate_text_.reserve_for_append(context.predicate.size());
         alternative_contexts_.reserve_for_append(context.alternative_contexts.size());
+        conjunctive_contexts_.reserve_for_append(context.conjunctive_contexts.size());
         typed_predicates_.reserve_for_append(context.typed_predicates.size());
         guard_alternatives_.reserve_for_append(context.guard_alternatives.size());
         guard_predicates_.reserve_for_append(route_predicate_count);
         predicate_text_.append_range(context.predicate.begin(), context.predicate.end());
         alternative_contexts_.append_range(context.alternative_contexts.begin(), context.alternative_contexts.end());
+        conjunctive_contexts_.append_range(context.conjunctive_contexts.begin(),
+                                           context.conjunctive_contexts.end());
         typed_predicates_.append_range(context.typed_predicates.begin(), context.typed_predicates.end());
         for (const auto& route : context.guard_alternatives) {
             const auto predicate_count = checked_count(route.predicates.size());
@@ -8150,6 +8188,7 @@ private:
         rows_.reserve(rows_.size());
         predicate_text_.reserve(predicate_text_.size());
         alternative_contexts_.reserve(alternative_contexts_.size());
+        conjunctive_contexts_.reserve(conjunctive_contexts_.size());
         typed_predicates_.reserve(typed_predicates_.size());
         guard_alternatives_.reserve(guard_alternatives_.size());
         guard_predicates_.reserve(guard_predicates_.size());
@@ -8202,7 +8241,8 @@ private:
     /// Reports whether all nested arenas are empty for a direct generation transfer.
     /// @return True when no text, caller IDs, predicates, or route descriptors exist.
     [[nodiscard]] bool all_arenas_empty() const noexcept {
-        return predicate_text_.empty() && alternative_contexts_.empty() && typed_predicates_.empty() &&
+        return predicate_text_.empty() && alternative_contexts_.empty() && conjunctive_contexts_.empty() &&
+               typed_predicates_.empty() &&
                guard_alternatives_.empty() && guard_predicates_.empty();
     }
 
@@ -8212,6 +8252,8 @@ private:
     SemanticRowTable<char> predicate_text_;
     /// Flat disjunctive caller-context identities.
     SemanticRowTable<std::uint32_t> alternative_contexts_;
+    /// Flat conjunctive references preserving independent function scopes across projected facts.
+    SemanticRowTable<std::uint32_t> conjunctive_contexts_;
     /// Flat legacy-compatible typed guard atoms.
     SemanticRowTable<SemanticGuardPredicate> typed_predicates_;
     /// Flat disjunctive route descriptors.
@@ -11543,7 +11585,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v47"};
+    std::string rule_set_version{"program-semantic-model.rules.v48"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     SemanticExternalEffectContractTable<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.
@@ -12957,13 +12999,17 @@ public:
         const ProgramSemanticModel& model, std::uint32_t left_field_index,
         std::uint32_t right_field_index) const = 0;
 
-    /// Materializes a session-local Global DFG overlay from exact process-global/TLS fields and trusted no-write facts.
+    /// Materializes a session-local Global DFG overlay from exact process-global/TLS fields, bounded local-frame
+    /// fields, and trusted no-write facts.
     /// @param model Immutable semantic generation supplying stable region identities and field coordinates.
     /// @param global_dfg Current graph service whose matching body revisions will own the returned access handles.
     /// @param session_identity Nonempty analysis-session identifier used to isolate query caches and telemetry.
-    /// @return Immutable overlay bound to the model's target snapshot. Ambiguous, dynamic, stack-frame, or open field
-    ///         addresses are omitted; exact external memory no-write contracts are included as direct-call facts.
-    ///         TLS coordinates name a per-thread template, not one concrete thread's runtime instance.
+    /// @return Immutable overlay bound to the model's target snapshot. Ambiguous, dynamic, cross-function, or open
+    ///         stack-field bindings are omitted. An exact stack field, including one in a recursive function, is
+    ///         scoped to its owning function and root query; Global DFG refuses to carry it into another activation
+    ///         without an exact pointer-argument rebasing. Stack bindings are capped and omitted rows are counted.
+    ///         Exact external memory no-write contracts are included as direct-call facts. TLS coordinates name a
+    ///         per-thread template, not one runtime thread.
     /// @errors Returns invalid_argument for a stale/malformed model or empty session identity, conflict when the
     ///         model and graph service revisions differ, and propagates graph-lease acquisition failures.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>

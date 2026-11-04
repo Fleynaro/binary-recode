@@ -7,8 +7,6 @@ This parser reads a 16-bit opcode at +0x02, then reads the same payload start at
 | Item | Value |
 |---|---|
 | Program identity | `s1-8-packet-overlay-layouts-v1` |
-| Model identity | `psm-model-sha256-v24-f02be1090f444e20dcb9898e3356094f1a88855489a18f1849ac7eb8e372833e` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -230,6 +228,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C12 | 0 | yes | F0 | O25 | B1 | e2 | `==` | O16 (16) | O28 (16) | O2 | may |
 | C13 | 0 | yes | F0 | O25 | B1 | e3 | `!=` | O16 (16) | O28 (16) | O2 | may |
 | C13 | 0 | yes | F0 | O25 | B2 | e4 | `==` | O16 (16) | O30 (16) | O4 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

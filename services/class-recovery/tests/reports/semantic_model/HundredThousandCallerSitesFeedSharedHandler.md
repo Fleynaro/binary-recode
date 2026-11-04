@@ -7,8 +7,6 @@ One static handler forwards its RCX input unchanged to RAX. One thousand distinc
 | Item | Value |
 |---|---|
 | Program identity | `scale-hundred-thousand-callsite-fanin-v1` |
-| Model identity | `psm-model-sha256-v24-69f52e536dfa9694bf3e689e6c45316e2642c8363eec96e3927fe492e12a4a39` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -916,6 +914,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C99999 | 0 | yes | F1000 | O25409 | - | - | No typed atoms | - | - | - | - |
 
 _Showing 128 evenly sampled rows out of 100000; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ The caller selects an element using `base + index * 0x20`, copies that computed 
 | Item | Value |
 |---|---|
 | Program identity | `affine-call-receiver-v1` |
-| Model identity | `psm-model-sha256-v24-a358607acde2a9e7f40ad93f0e6a9354b0fb3a8421fdc62a9e5701845b438343` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -207,11 +205,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / affine_receiver_field_reader / G1 +0x8 / 4 bytes / operation affine_receiver_field_reader O2 / constant address / original guard C1 `true` | field #2 / affine_receiver_indexed_caller / G0 +0x8 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O13 (affine_receiver_indexed_caller / V8)) * +0x20 bytes) | affine_receiver_indexed_caller O4 -> affine_receiver_field_reader O3 | C2 / affine_receiver_indexed_caller / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` |
+| field #1 / local observation / affine_receiver_field_reader / G1 +0x8 / 4 bytes / operation affine_receiver_field_reader O2 / constant address / original guard C1 `true` | field #2 / affine_receiver_indexed_caller / G0 +0x8 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O13 (affine_receiver_indexed_caller / V8)) * +0x20 bytes; context C5: true) | affine_receiver_indexed_caller O4 -> affine_receiver_field_reader O3 | C2 / affine_receiver_indexed_caller / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -220,6 +218,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O22 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C5 | C1 | affine_receiver_field_reader / F1 | `true` |
+| C5 | C2 | affine_receiver_indexed_caller / F0 | `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` |
 
 ## Context-qualified relation graph
 
@@ -323,8 +330,8 @@ Graph status: **complete evidence slice**; nodes: 1; field routes: 1; type-use f
 
 ```mermaid
 graph TD
-  G0["candidate object view G0<br/>context C2"]
-  F0["field +8 B / 4 B access<br/>READ / occurrence O18 / function F1 / local O2<br/>context C2 / may<br/>affine indexes RDX slice at byte +0 (register offset 0x10, 4 bytes) (occurrence O13 / function F0 / local V8) * +32 B<br/>callee source context C1"]
+  G0["candidate object view G0<br/>context C5"]
+  F0["field +8 B / 4 B access<br/>READ / occurrence O18 / function F1 / local O2<br/>context C5 / may<br/>affine indexes RDX slice at byte +0 (register offset 0x10, 4 bytes) (occurrence O13 / function F0 / local V8) * +32 B<br/>callee source context C1"]
   G0 -->|owns| F0
   V21["contents occurrence O21 / function F1 / local V2"]
   F0 -->|contents| V21

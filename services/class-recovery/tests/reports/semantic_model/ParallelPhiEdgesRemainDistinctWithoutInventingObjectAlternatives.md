@@ -7,8 +7,6 @@ A conditional branch has taken and fallthrough edges to the same join. The SSA v
 | Item | Value |
 |---|---|
 | Program identity | `stress-parallel-phi-edges-v1` |
-| Model identity | `psm-model-sha256-v24-e2fb524404eddb5267b3e25be7a3e69ab0f955f6938c88c7c4b3fa7327aa0080` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -172,6 +170,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C4 | 2 | yes | F0 | - | B1 | e3 | `!=` | O11 (64) | O12 (64) | O1 | may |
 | C4 | 2 | yes | F0 | - | B1 | e2 | `==` | O11 (64) | O12 (64) | O1 | may |
 | C4 | 3 | yes | F0 | - | B1 | e3 | `!=` | O11 (64) | O12 (64) | O1 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

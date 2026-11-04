@@ -7,8 +7,6 @@ The same local callee body is invoked twice with distinct RCX inputs; each call'
 | Item | Value |
 |---|---|
 | Program identity | `two-callsite-identity-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-483af58a0d9b0cb790b252a9e511e2ed0396e55a146a4adf8efcc65848822a14` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -192,6 +190,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C1 | 0 | yes | F0 | O6 | - | - | No typed atoms | - | - | - | - |
 | C2 | 0 | yes | F0 | O17 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F0 | O8 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

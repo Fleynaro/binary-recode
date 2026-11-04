@@ -7,8 +7,6 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-7d43b1b33db0bbb36d20d6bdd966775837838eae870f02be264fcc04ecaf288a` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
@@ -445,12 +443,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / relocation_virtual_method_B / G0 +0x20 / 4 bytes / operation relocation_virtual_method_B O2 / constant address / original guard C0 `true` | field #6 / relocation_virtual_dispatch_caller / G10 +0x20 / 4 bytes (delta +0x0, may; constant address) | relocation_virtual_dispatch_caller O9223372036854775854 -> relocation_virtual_method_B O3 | C4 / relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` |
-| field #0 / local observation / relocation_virtual_method_B / G0 +0x20 / 4 bytes / operation relocation_virtual_method_B O2 / constant address / original guard C0 `true` | field #7 / relative_relocation_virtual_dispatch_caller / G11 +0x20 / 4 bytes (delta +0x0, may; constant address) | relative_relocation_virtual_dispatch_caller O9223372036854775855 -> relocation_virtual_method_B O3 | C5 / relative_relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` |
+| field #0 / local observation / relocation_virtual_method_B / G0 +0x20 / 4 bytes / operation relocation_virtual_method_B O2 / constant address / original guard C0 `true` | field #6 / relocation_virtual_dispatch_caller / G10 +0x20 / 4 bytes (delta +0x0, may; constant address; context C10: true) | relocation_virtual_dispatch_caller O9223372036854775854 -> relocation_virtual_method_B O3 | C4 / relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` |
+| field #0 / local observation / relocation_virtual_method_B / G0 +0x20 / 4 bytes / operation relocation_virtual_method_B O2 / constant address / original guard C0 `true` | field #7 / relative_relocation_virtual_dispatch_caller / G11 +0x20 / 4 bytes (delta +0x0, may; constant address; context C11: true) | relative_relocation_virtual_dispatch_caller O9223372036854775855 -> relocation_virtual_method_B O3 | C5 / relative_relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` |
 
 ## Typed guard atoms
 
@@ -460,6 +458,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C4 | 0 | yes | F2 | O5 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F3 | O5 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C10 | C0 | relocation_virtual_method_B / F0 | `true` |
+| C10 | C4 | relocation_virtual_dispatch_caller / F2 | `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` |
+| C11 | C0 | relocation_virtual_method_B / F0 | `true` |
+| C11 | C5 | relative_relocation_virtual_dispatch_caller / F3 | `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Item | Value |
 |---|---|
 | Program identity | `stress-loop-carried-pointer-v1` |
-| Model identity | `psm-model-sha256-v24-b3ed5233cc298e77692d550c4c413ebd94dd4e478474a86d64c51a0c3bb72c20` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -178,6 +176,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C2 | 0 | partial | F0 | O17 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | partial | F0 | O21 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | partial | F0 | O21 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A reader calls a forwarding helper, which calls a leaf writer. The reader then l
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-transitive-call-field-v1` |
-| Model identity | `psm-model-sha256-v24-f8dc13b8fe3257e52fa25c7b520a41102e374db7e774ea96f26fe540a85d7eb9` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -232,8 +230,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C6 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R12: `O11 (ordinary_transitive_memory_reader / V2)` &rarr; `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` / may | yes | yes |
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C7 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | - | memory base `register:0x8:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R10: `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` &rarr; `O24 (ordinary_transitive_memory_writer / V2)` / may | yes | yes |
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C8 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | - | memory base `register:0x38:8` +0x10 &rarr; `register:0x8:8` +0x10 (same exact address)<br>R12: `O11 (ordinary_transitive_memory_reader / V2)` &rarr; `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` / may | yes | yes |
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C9 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | - | memory base `register:0x8:8` +0x10 &rarr; `register:0x8:8` +0x10 (same exact address)<br>R10: `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` &rarr; `O24 (ordinary_transitive_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -264,12 +262,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / ordinary_transitive_memory_writer / G1 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #2 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes (delta +0x0, may; constant address) | ordinary_transitive_memory_relay O9223372036854775837 -> ordinary_transitive_memory_writer O2 | C2 / ordinary_transitive_memory_relay / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` |
-| field #2 / immediate parent #1 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #3 / ordinary_transitive_memory_reader / G4 +0x10 / 4 bytes (delta +0x0, may; constant address) | ordinary_transitive_memory_reader O2 -> ordinary_transitive_memory_relay O9223372036854775837 | C3 / ordinary_transitive_memory_reader / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` |
+| field #1 / local observation / ordinary_transitive_memory_writer / G1 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #2 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes (delta +0x0, may; constant address; context C6: true) | ordinary_transitive_memory_relay O9223372036854775837 -> ordinary_transitive_memory_writer O2 | C2 / ordinary_transitive_memory_relay / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` |
+| field #2 / immediate parent #1 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #3 / ordinary_transitive_memory_reader / G4 +0x10 / 4 bytes (delta +0x0, may; constant address; context C7: true) | ordinary_transitive_memory_reader O2 -> ordinary_transitive_memory_relay O9223372036854775837 | C3 / ordinary_transitive_memory_reader / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -279,8 +277,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O24 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F1 | O29 | - | - | No typed atoms | - | - | - | - |
-| C6 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
-| C7 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C8 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+| C9 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C1 | ordinary_transitive_memory_writer / F2 | `true` |
+| C6 | C2 | ordinary_transitive_memory_relay / F0 | `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` |
+| C7 | C3 | ordinary_transitive_memory_reader / F1 | `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` |
+| C7 | C6 | function-neutral | `projected F0 AND(context#2, context#1)` |
 
 ## Context-qualified relation graph
 

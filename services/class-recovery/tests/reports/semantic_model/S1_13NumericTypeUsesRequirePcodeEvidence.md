@@ -7,8 +7,6 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Item | Value |
 |---|---|
 | Program identity | `S1.13_scalar_type_uses_v1` |
-| Model identity | `psm-model-sha256-v24-3215d9e59195e8f8c3238206c19d5ed7bfb1f908103a051d68c54b071a9496b8` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -382,15 +380,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #6 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #11 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| field #7 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #12 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| field #8 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #13 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| field #9 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #14 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| field #10 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #15 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| field #6 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #11 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address; context C14: true) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| field #7 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #12 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address; context C14: true) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| field #8 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #13 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address; context C14: true) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| field #9 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #14 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address; context C14: true) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| field #10 / local observation / fx_vector_source / G3 +0x20 / 16 bytes / operation fx_vector_source O2 / constant address / original guard C3 `true` | field #15 / fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may; constant address; context C14: true) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -403,6 +401,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C5 | 0 | yes | F1 | O58 | - | - | No typed atoms | - | - | - | - |
 | C10 | 0 | yes | F0 | - | B1 | e2 | `!=` | O27 (64) | O38 (64) | O13 | may |
 | C11 | 0 | yes | F0 | - | B1 | e2 | `!=` | O27 (64) | O38 (64) | O13 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C14 | C3 | fx_vector_source / F2 | `true` |
+| C14 | C4 | fx_numeric_simd / F1 | `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
 
 ## Context-qualified relation graph
 

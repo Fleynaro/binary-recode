@@ -7,8 +7,6 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v24-33fcc3e84006d8c3b295f955423b6c76e0ee90368416e9a9fbc512b143f0bee1` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -223,6 +221,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

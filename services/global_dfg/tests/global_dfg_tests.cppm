@@ -9212,6 +9212,176 @@ TEST(GlobalDfgMemory, SemanticRegionOverlayComposesDistinctPointerBasesConservat
         << "A memory-query span must expose the bounded overlay epoch used for this resolution.";
 }
 
+/// Verifies the query cache distinguishes root-local stack facts from the same range owned by another activation.
+/// The region's byte shape is identical in both queries, but only the query whose activation owner matches the root
+/// function may resolve its local STORE. Reusing the first result would leak a boundary Unknown into the valid query.
+TEST(GlobalDfgMemory, SemanticRegionCacheIncludesStackActivationOwner) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4a15U;
+    const auto stack_base = storage("register", 0x08U, 8U);
+    const auto store_address = storage("unique", 0x150U, 8U);
+    const auto load_address = storage("unique", 0x158U, 8U);
+    const auto loaded_value = storage("unique", 0x160U, 4U);
+    auto input = function_input(
+        "semantic_region_cache_activation_owner", "ram", entry,
+        {one_operation_instruction("semantic_region_cache_activation_owner", "ram", entry,
+                                   operation(PcodeOpcode::int_add, store_address,
+                                             {stack_base, storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_cache_activation_owner", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), store_address,
+                                              storage("const", 0x5aU, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_cache_activation_owner", "ram", entry + 2U,
+                                   operation(PcodeOpcode::int_add, load_address,
+                                             {stack_base, storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_cache_activation_owner", "ram", entry + 3U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), load_address}, memory_space("ram"))),
+         one_operation_instruction("semantic_region_cache_activation_owner", "ram", entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {loaded_value}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    const auto store_operation = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto load_operation = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(store_operation, (*graph)->operations.end());
+    ASSERT_NE(load_operation, (*graph)->operations.end());
+    const auto store_access = std::ranges::find((*graph)->memory_accesses, store_operation->id,
+                                               &GlobalDfgMemoryAccess::operation);
+    const auto load_access = std::ranges::find((*graph)->memory_accesses, load_operation->id,
+                                              &GlobalDfgMemoryAccess::operation);
+    ASSERT_NE(store_access, (*graph)->memory_accesses.end());
+    ASSERT_NE(load_access, (*graph)->memory_accesses.end());
+
+    const auto snapshot = service.get_function_inventory_snapshot();
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-cache-activation-owner-test";
+    overlay->source_target_snapshot_version = snapshot.target_snapshot_version;
+    overlay->epoch = 1U;
+    GlobalDfgMemoryRegionCoordinate root_range{
+        "stack-object:cache-owner", 0x10, 4U, true, GlobalDfgProofState::must, (*graph)->function};
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{(*graph)->function, (*graph)->graph_version, store_access->id}, root_range);
+
+    GlobalDfgLocation query{loaded_value, true, memory_space("ram")};
+    query.memory_base = load_access->normalized_base;
+    query.memory_offset = load_access->normalized_offset;
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+    policy.memory_region_overlay = overlay;
+    const GlobalDfgProgramPoint point{
+        load_operation->id, GlobalDfgPointPosition::before, (*graph)->graph_version};
+
+    auto foreign_range = root_range;
+    foreign_range.activation_owner->entry.offset += 0x10000U;
+    query.semantic_memory_range = foreign_range;
+    const auto foreign_activation = service.resolve_value_at(input.function.key, point, query, policy);
+    ASSERT_TRUE(foreign_activation) << (foreign_activation ? std::string{} : foreign_activation.error().message);
+    EXPECT_TRUE(foreign_activation->has_unresolved_remainder);
+    EXPECT_EQ(foreign_activation->incomplete_reason, "stack_frame_activation_context_unavailable");
+    EXPECT_FALSE(std::ranges::any_of(foreign_activation->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result;
+    })) << "A foreign activation must not borrow this function's local stack STORE.";
+
+    query.semantic_memory_range = root_range;
+    const auto root_activation = service.resolve_value_at(input.function.key, point, query, policy);
+    ASSERT_TRUE(root_activation) << (root_activation ? std::string{} : root_activation.error().message);
+    EXPECT_FALSE(root_activation->has_unresolved_remainder) << root_activation->incomplete_reason;
+    ASSERT_EQ(root_activation->alternatives.size(), 1U);
+    EXPECT_EQ(root_activation->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(root_activation->alternatives.front().value.constant_value, 0x5aU);
+    EXPECT_TRUE(std::ranges::any_of(root_activation->alternatives.front().provenance, [&](const auto& node) {
+        return node.id == store_operation->id;
+    })) << "The root-local result must retain the exact source STORE.";
+
+    std::vector<bool> cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_value_at")
+            continue;
+        const auto hit = std::ranges::find(span.attributes, "recode.global_dfg.query_cache_hit",
+                                           &telemetry::Field::key);
+        ASSERT_NE(hit, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(hit->value));
+        cache_hits.push_back(std::get<bool>(hit->value));
+    }
+    ASSERT_EQ(cache_hits.size(), 2U);
+    EXPECT_FALSE(cache_hits[0]);
+    EXPECT_FALSE(cache_hits[1]) << "Activation ownership changes query semantics and must partition the result cache.";
+}
+
+/// Verifies an omitted symbolic-memory offset cannot collide with the exact zero-offset query in the result cache.
+/// Without the optional-presence bit in the key, the conservative missing-offset result can mask an exact STORE.
+TEST(GlobalDfgMemory, QueryCacheDistinguishesMissingMemoryOffsetFromZero) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4a17U;
+    const auto base = storage("register", 0x08U, 8U);
+    const auto loaded_value = storage("unique", 0x178U, 4U);
+    auto input = function_input(
+        "query_cache_memory_offset_presence", "ram", entry,
+        {one_operation_instruction("query_cache_memory_offset_presence", "ram", entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), base, storage("const", 0x6bU, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("query_cache_memory_offset_presence", "ram", entry + 1U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), base}, memory_space("ram"))),
+         one_operation_instruction("query_cache_memory_offset_presence", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {loaded_value}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    const auto load_operation = std::ranges::find_if((*graph)->operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load_operation, (*graph)->operations.end());
+    const auto snapshot = service.get_function_inventory_snapshot();
+    const GlobalDfgProgramPoint point{
+        load_operation->id, GlobalDfgPointPosition::before, (*graph)->graph_version};
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+
+    GlobalDfgLocation incomplete_query{storage("unique", 0x178U, 4U), true, memory_space("ram")};
+    incomplete_query.memory_base = base;
+    const auto missing_offset = service.resolve_value_at(input.function.key, point, incomplete_query, policy);
+    ASSERT_TRUE(missing_offset) << (missing_offset ? std::string{} : missing_offset.error().message);
+    EXPECT_TRUE(missing_offset->has_unresolved_remainder)
+        << "A symbolic base without a byte offset must not be treated as an exact address.";
+
+    auto exact_query = incomplete_query;
+    exact_query.memory_offset = 0;
+    const auto zero_offset = service.resolve_value_at(input.function.key, point, exact_query, policy);
+    ASSERT_TRUE(zero_offset) << (zero_offset ? std::string{} : zero_offset.error().message);
+    EXPECT_FALSE(zero_offset->has_unresolved_remainder) << zero_offset->incomplete_reason;
+    ASSERT_EQ(zero_offset->alternatives.size(), 1U);
+    EXPECT_EQ(zero_offset->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(zero_offset->alternatives.front().value.constant_value, 0x6bU);
+
+    std::vector<bool> cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_value_at")
+            continue;
+        const auto hit = std::ranges::find(span.attributes, "recode.global_dfg.query_cache_hit",
+                                           &telemetry::Field::key);
+        ASSERT_NE(hit, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(hit->value));
+        cache_hits.push_back(std::get<bool>(hit->value));
+    }
+    ASSERT_EQ(cache_hits.size(), 2U);
+    EXPECT_FALSE(cache_hits[0]);
+    EXPECT_FALSE(cache_hits[1]) << "Offset presence changes memory matching semantics and must partition the cache.";
+}
+
 /// Verifies exact region coordinates implement byte-precise strong updates over an earlier wider STORE.
 /// The newer one-byte writes replace only their own lanes; untouched bytes retain the older source operation.
 TEST(GlobalDfgMemory, SemanticRegionOverlayAppliesStrongPartialByteUpdates) {

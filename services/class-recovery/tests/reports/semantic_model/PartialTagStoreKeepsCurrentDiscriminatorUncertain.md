@@ -7,8 +7,6 @@ An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a 
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-store-v1` |
-| Model identity | `psm-model-sha256-v24-c5d49fea00bbf221e198553157dddc2aee7d05605ad576411adbb59c247b71ce` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -260,6 +258,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C16 | 0 | yes | F0 | O26 | B1 | e2 | `==` | O17 (32) | O29 (32) | O2 | may |
 | C17 | 0 | yes | F0 | O26 | B1 | e2 | `==` | O17 (32) | O29 (32) | O2 | may |
 | C17 | 0 | yes | F0 | O26 | B3 | e4 | `==` | O22 (32) | O33 (32) | O10 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

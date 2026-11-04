@@ -7,8 +7,6 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Item | Value |
 |---|---|
 | Program identity | `covariant-null-preserving-return-v1` |
-| Model identity | `psm-model-sha256-v24-0d0c476d3482bd132fde3a7a397944bd2b3a02268ff85c1a3ffefa89607cfc65` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -280,7 +278,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
@@ -299,7 +297,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C4 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
-| C7 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C7 | C4 | covariant_secondary_base_return_caller / F1 | `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` |
+| C7 | C6 | covariant_secondary_base_return_thunk / F0 | `(true && value:v1[register:0:8] != const:0:8)` |
 
 ## Context-qualified relation graph
 

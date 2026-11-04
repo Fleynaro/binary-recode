@@ -7,8 +7,6 @@ One indirect callsite receives six successive producer-owned candidate-set repla
 | Item | Value |
 |---|---|
 | Program identity | `l10-hot-callsite-target-mutation-v1` |
-| Model identity | `psm-model-sha256-v24-29d54f31bdb54dfb79e5469990d40d9addf01783e31a0a83ddd45438c7fa5ec3` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -468,11 +466,11 @@ _Showing 16 evenly sampled rows out of 21; model counts and test assertions cove
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / l10_target_A / G2 +0x10 / 8 bytes / operation l10_target_A O2 / constant address / original guard C2 `true` | field #3 / l10_hot_indirect_dispatcher / G4 +0x10 / 8 bytes (delta +0x0, may; constant address) | l10_hot_indirect_dispatcher O2 -> l10_target_A O3 | C3 / l10_hot_indirect_dispatcher / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` |
+| field #2 / local observation / l10_target_A / G2 +0x10 / 8 bytes / operation l10_target_A O2 / constant address / original guard C2 `true` | field #3 / l10_hot_indirect_dispatcher / G4 +0x10 / 8 bytes (delta +0x0, may; constant address; context C7: true) | l10_hot_indirect_dispatcher O2 -> l10_target_A O3 | C3 / l10_hot_indirect_dispatcher / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -481,6 +479,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F18 | O295 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C7 | C2 | l10_target_A / F56 | `true` |
+| C7 | C3 | l10_hot_indirect_dispatcher / F18 | `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A function stores 0x5a6b7c8d to receiver field +0x10, calls an unavailable exact
 | Item | Value |
 |---|---|
 | Program identity | `external-memory-no-write-model-v1` |
-| Model identity | `psm-model-sha256-v24-ba2eb8716cf1a50e06e735f92bf0927e49c0003a30e7c1d100b6941cb1450122` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -172,6 +170,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

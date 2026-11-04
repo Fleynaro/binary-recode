@@ -7,8 +7,6 @@ The report contrasts a same-object `kind != 1` payload guard with a payload read
 | Item | Value |
 |---|---|
 | Program identity | `s1-7-guard-subjects-v1` |
-| Model identity | `psm-model-sha256-v24-393a327a612acce91159210db085ea863ed868a0c18008385c4f1a10519161e5` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -257,6 +255,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 0 | yes | F1 | - | B1 | e2 | `!=` | O31 (32) | O39 (32) | O23 | may |
 | C9 | 0 | yes | F1 | - | B1 | e2 | `!=` | O31 (32) | O39 (32) | O23 | may |
 | C10 | 0 | yes | F1 | - | B1 | e2 | `!=` | O31 (32) | O39 (32) | O23 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

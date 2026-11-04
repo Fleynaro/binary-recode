@@ -87,12 +87,23 @@ not themselves the semantic evidence or the authority for a recovered type.
   call-argument facts and uses binary-searched per-callsite ranges. This avoids rescanning the whole semantic relation
   table for every reaching-memory route. The dedicated span and structured log report indexed rows, route lookups,
   candidate rows visited, retained index payload, and the lookup strategy; the temporary index is released when the
-  binding stage returns.
+  binding stage returns. A direct or exact guard-selected indirect call may also preserve memory when its installed
+  body is a complete write-free leaf. Indirect target guards are parsed as full function keys and checked against the
+  CALLIND candidate set; the temporary occurrence-to-target-row directory uses two 32-bit indexes per row, is sorted
+  only when needed, and supports logarithmic fact lookup without materializing all spilled candidate rows. Target
+  residuals and unselected candidates remain independent alternatives.
   `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` supplies versioned, exact-address provider facts for
   absent direct callees. The build composes them into its private Global DFG query environment, stores them in the
   immutable model identity and schema-v52 snapshot, and `create_memory_region_overlay` exports them to later queries.
   The claim affects only memory writes: installed bodies override it, and register, return, exception, lifetime,
   indirect-call, and residual-target effects remain independent and conservative.
+  The query overlay exports exact owner-bound stack-frame field coordinates only when the access, owner function, and
+  static frame epoch are exact; this includes recursive functions, with the 65,536-row cap applying to these
+  bindings. An incomplete semantic group may still contribute such a coordinate when the incompleteness concerns
+  value/call effects rather than address or owner identity. Global DFG permits the coordinate in a root query for its
+  owner, keeps residual CALLIND paths Unknown, and preserves known candidate routes. Cross-frame and nested-call
+  queries require exact owner discharge at every supported call hop; a recursive static coordinate never identifies
+  a deeper activation. Escaped lifetimes and dynamic alignment remain unresolved without activation-qualified state.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
   INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed
   in that lane. Computed arithmetic remains a dependency boundary and never becomes an exact copy. Structured
@@ -126,8 +137,14 @@ not themselves the semantic evidence or the authority for a recovered type.
   span attributes and explicit frontiers. The temporary exact-copy and address-expression predecessor indexes use
   sorted `(destination occurrence, relation row)` ranges; the original relation ordinal keeps each incoming bucket's
   order stable, and both compact indexes are released after the last receiver walk. Formal pointer widths are indexed
-  by sorted `(formal occurrence, type-evidence row)` handles; the earliest evidence ordinal remains authoritative,
-  matching the former first-inserted map value even if later widths conflict. Eligible field and call-binding groups
+  by sorted `(formal occurrence, evidence ordinal, bit width)` rows; the earliest evidence ordinal remains
+  authoritative, matching the former first-inserted map value even if later widths conflict. Once this lookup owns
+  the needed widths and final type-constraint production/solver reads have completed, finalized canonical
+  type-evidence rows spill to the configured bounded backing before whole-model query-index construction. This
+  keeps the table resident while field projection and type constraints need indexed access, then releases its payload
+  for final indexing. The authoritative rows remain queryable for query-index construction and clients; the lifecycle
+  span/log reports released resident bytes and backing. Relation facts are canonicalized separately after field
+  projection and type-constraint producers have completed. Eligible field and call-binding groups
   also use sorted formal/item row ranges; the seed-only eligible-field index is released after initial scheduling, and
   the call-binding index remains through transitive worklist expansion.
   Rule set v43 also canonicalizes a computed scalar array index only when one source value, coefficient, and
@@ -144,12 +161,13 @@ not themselves the semantic evidence or the authority for a recovered type.
   chain is interpreted modulo its exact P-code width; each computed operation and source occurrence is retained as
   MAY-relation provenance, and arithmetic results never join an exact-value group. Rule set v47 adds a sufficient
   no-wrap subset for unsigned ordered guards: `x + d <[=] c` rebases to `x <[=] c - d`, while `x - d >[=] c`
-  rebases to `x >[=] c + d`, only when the adjusted bound is representable. Ordinary unsigned scalar literals use
-  width-qualified numeric keys, so a rebased bound matches the same literal in the caller's guard. The opposite
-  directions and wrapped alternatives stay opaque. Operand masks, signed ordering, width-changing conversions,
-  mapped-address constants, ambiguous inputs, cycles, and over-budget chains remain unsupported. Snapshots from v46
-  and older retain their historical compatibility interpretation; new models and reports identify the v47 guard
-  semantics.
+  rebases to `x >[=] c + d`, only when the adjusted bound is representable. Rule set v48 also proves caller-to-callee
+  implication for unsigned intervals over the same normalized value and width when both predicates have the same
+  explicit must or may strength. It supports cross-operator cases such as `x <= 4` implying `x < 6` and `x > 6`
+  implying `x >= 6`, without upgrading MAY evidence. Empty intervals, mismatched or uncertain predicates, masks, signed ordering,
+  width-changing conversions, mapped-address constants, ambiguous inputs, cycles, and over-budget chains remain
+  unsupported. Snapshot compatibility retains prior rule semantics; new models and reports identify the v48 guard
+  implication behavior.
   `find_node_views` uses the same separation when reconstructing a caller-to-callee invocation route: when the route
   reaches an already indexed caller object root, incoming `address_expression` and `computed_dependency` relations
   tagged as address calculations explain how the pointer was formed, but are not competing pointer aliases. The route
@@ -480,8 +498,11 @@ not themselves the semantic evidence or the authority for a recovered type.
   batch reuses the existing schema row decoder with dense cross-table validation deferred until
   all batches are assembled. Duplicate known root properties are rejected, while unknown extension properties are
   skipped as the decoder did not consume them before. Decode spans report table/row/batch counts, parser passes,
-  split tables, and largest row/batch estimates. The extra syntax scan and repeated per-batch header conversion trade
-  CPU for a bounded JSON staging set; the returned whole-program model and caller's encoded byte string stay resident.
+  split tables, and largest row/batch estimates. The decoder transfers its single mutable model owner directly to the
+  service, which rebuilds derived postings and applies configured spilling in place before returning an immutable
+  model; this avoids a whole-model clone at reload. The service decode span records the transfer strategy and owner
+  count. The extra syntax scan and repeated per-batch header conversion trade CPU for a bounded JSON staging set; the
+  returned whole-program model and caller's encoded byte string stay resident.
   The diagnostic `encode_snapshot` path remains deterministic JSON. The separate `encode_compact_snapshot` path emits
   a versioned CBOR table container with checksummed row-array ranges; its bytes round-trip through the same decoder
   and can be atomically published by `FileSemanticSnapshotStore`. Row records remain schema-shaped maps, but their
@@ -640,6 +661,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   points-to derivation and drops its environment/target/memory overlay references. This does not mutate caller-owned
   overlays. The release span/log report target and memory row counts, overlay ownership flags, and zero remaining
   build-local handles; the relocation test supplies caller-owned empty overlays and checks they remain unchanged.
+- Exported memory overlays derive their cache identity from the caller session label, semantic model generation, and
+  pinned target/image revisions. Global DFG's `(identity, epoch)` cache key therefore cannot alias different PSM
+  generations that reused a session label; the external lifetime-effect integration covers distinct and repeat builds.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
@@ -829,6 +853,17 @@ implementation keeps optional RAII span owners and resets them after the complet
 recorded; otherwise a span could remain active until the whole model-build function returns and report an inflated
 duration. The representative-density regression sums selected sequential stage durations and checks that they remain
 below the enclosing model-build duration.
+
+The same lifetime rule now covers discriminator-context projection, nested-view root indexing, inventory-revision guard
+release, the pre-query-index type-evidence spill, and memory-state invocation-route binding. The sparse 200,000-function
+regression asserts that each of these stage spans remains under 60 seconds, so a future missing scope boundary cannot
+silently present the rest of model construction as the stage's own cost.
+
+The graph handoff also reuses one build-local per-block operation-membership cursor instead of allocating a tiny vector
+for each leased function. Retained cursor capacity is capped at 64 KiB; a larger cursor is released after validating
+that graph, and all scratch is released when handoff completes. The handoff span and lifecycle log report capacity
+growth, peak size, oversized releases, and post-stage capacity. The sparse 200k fixture checks that fixed-shape graph
+inventories reuse this storage and that it does not escape the stage.
 
 During semantic-model construction, `SemanticNodeIndexTable` also interns byte-identical canonical node descriptors
 across function owners. The open-addressed builder index has a 4 MiB slot cap, verifies full text on hash matches, and

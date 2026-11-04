@@ -7,8 +7,6 @@
 | Item | Value |
 |---|---|
 | Program identity | `same-shape-independent-one-hundred-thousand-v1` |
-| Model identity | `psm-model-sha256-v24-54689566a540cf56c5f73054bab91086722ab472cfb09579b43fd963c4ea5e79` |
-| Rule set | `program-semantic-model.rules.v44` |
 | Global DFG target epoch | 391 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

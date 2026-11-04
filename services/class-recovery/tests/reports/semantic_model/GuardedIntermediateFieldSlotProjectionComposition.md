@@ -7,8 +7,6 @@ A type==1 writer calls a type==1 guarded relay and may constrain the leaf reader
 | Item | Value |
 |---|---|
 | Program identity | `guarded-intermediate-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-2dcca87b5683037e7ebd2d0f1a40b104587f7cc95e73e53eb03d0fc2439fdb83` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -283,13 +281,13 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `value:v2[unique:10424584:4] == const:1:4` | may | prior row #4 / original machine field #4 / source guard context C3 `true` via call O6 / actual O4 / delta 0 |
 | G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `value:v2[unique:10428680:4] == const:1:4` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O11 / actual O8 / delta 0 |
 | G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G1 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `value:v2[unique:10428680:4] == const:1:4` | may | prior row #10 / original machine field #4 / source guard context C3 `true` via call O11 / actual O8 / delta 0 |
+| G1 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `(value:v2[unique:10428680:4] == const:1:4) && (value:v2[unique:10424584:4] == const:1:4)` | may | prior row #10 / original machine field #4 / source guard context C3 `true` via call O11 / actual O8 / delta 0 |
 | G1 | 16 | 4 bytes | whole access |  | write | floating point (32 bits, must) | `(true && value:v2[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G1 | 24 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v2[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G2 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | must | machine observation |
 | G3 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `value:v2[unique:10432776:4] == const:2:4` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O11 / actual O8 / delta 0 |
 | G3 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G3 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `value:v2[unique:10432776:4] == const:2:4` | may | prior row #10 / original machine field #4 / source guard context C3 `true` via call O11 / actual O8 / delta 0 |
+| G3 | 16 | 4 bytes | whole access |  | read | floating point (32 bits, may, C29: (true && value:v2[unique:slot1:4] == const:1:4)) | `(value:v2[unique:10432776:4] == const:2:4) && (value:v2[unique:10424584:4] == const:1:4)` | may | prior row #10 / original machine field #4 / source guard context C3 `true` via call O11 / actual O8 / delta 0 |
 | G3 | 16 | 4 bytes | whole access |  | write | floating point (32 bits, must) | `(true && value:v2[unique:slot1:4] == const:2:4)` | must | machine observation |
 | G3 | 24 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v2[unique:slot1:4] == const:2:4)` | must | machine observation |
 
@@ -465,15 +463,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / guarded_field_slot_relay / G0 +0x8 / 4 bytes / operation guarded_field_slot_relay O2 / constant address / original guard C0 `true` | field #8 / guarded_field_slot_writer / G1 +0x8 / 4 bytes (delta +0x0, may; constant address) | guarded_field_slot_writer O8 -> guarded_field_slot_relay O4 | C7 / guarded_field_slot_writer / `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
-| field #0 / local observation / guarded_field_slot_relay / G0 +0x8 / 4 bytes / operation guarded_field_slot_relay O2 / constant address / original guard C0 `true` | field #9 / mismatched_guard_field_slot_writer / G3 +0x8 / 4 bytes (delta +0x0, may; constant address) | mismatched_guard_field_slot_writer O8 -> guarded_field_slot_relay O4 | C8 / mismatched_guard_field_slot_writer / `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
-| field #4 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #10 / guarded_field_slot_relay / G0 +0x10 / 4 bytes (delta +0x0, may; constant address) | guarded_field_slot_relay O4 -> shared_guard_projection_callee O3 | C6 / guarded_field_slot_relay / `callsite(psm-function-sha256-v1-0224fa777c66bf504f8337485f857cdaf5c896cc1478a786ee202e674055b17d,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
-| field #10 / immediate parent #4 / guarded_field_slot_relay / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #11 / guarded_field_slot_writer / G1 +0x10 / 4 bytes (delta +0x0, may; constant address) | guarded_field_slot_writer O8 -> guarded_field_slot_relay O4 | C7 / guarded_field_slot_writer / `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
-| field #10 / immediate parent #4 / guarded_field_slot_relay / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #12 / mismatched_guard_field_slot_writer / G3 +0x10 / 4 bytes (delta +0x0, may; constant address) | mismatched_guard_field_slot_writer O8 -> guarded_field_slot_relay O4 | C8 / mismatched_guard_field_slot_writer / `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
+| field #0 / local observation / guarded_field_slot_relay / G0 +0x8 / 4 bytes / operation guarded_field_slot_relay O2 / constant address / original guard C0 `true` | field #8 / guarded_field_slot_writer / G1 +0x8 / 4 bytes (delta +0x0, may; constant address; context C31: value:v2[unique:10428680:4] == const:1:4) | guarded_field_slot_writer O8 -> guarded_field_slot_relay O4 | C7 / guarded_field_slot_writer / `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
+| field #0 / local observation / guarded_field_slot_relay / G0 +0x8 / 4 bytes / operation guarded_field_slot_relay O2 / constant address / original guard C0 `true` | field #9 / mismatched_guard_field_slot_writer / G3 +0x8 / 4 bytes (delta +0x0, may; constant address; context C32: value:v2[unique:10432776:4] == const:2:4) | mismatched_guard_field_slot_writer O8 -> guarded_field_slot_relay O4 | C8 / mismatched_guard_field_slot_writer / `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
+| field #4 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #10 / guarded_field_slot_relay / G0 +0x10 / 4 bytes (delta +0x0, may; constant address; context C33: value:v2[unique:10424584:4] == const:1:4) | guarded_field_slot_relay O4 -> shared_guard_projection_callee O3 | C6 / guarded_field_slot_relay / `callsite(psm-function-sha256-v1-0224fa777c66bf504f8337485f857cdaf5c896cc1478a786ee202e674055b17d,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
+| field #10 / immediate parent #4 / guarded_field_slot_relay / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #11 / guarded_field_slot_writer / G1 +0x10 / 4 bytes (delta +0x0, may; constant address; context C34: (value:v2[unique:10428680:4] == const:1:4) && (value:v2[unique:10424584:4] == const:1:4)) | guarded_field_slot_writer O8 -> guarded_field_slot_relay O4 | C7 / guarded_field_slot_writer / `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
+| field #10 / immediate parent #4 / guarded_field_slot_relay / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C3 `true` | field #12 / mismatched_guard_field_slot_writer / G3 +0x10 / 4 bytes (delta +0x0, may; constant address; context C35: (value:v2[unique:10432776:4] == const:2:4) && (value:v2[unique:10424584:4] == const:1:4)) | mismatched_guard_field_slot_writer O8 -> guarded_field_slot_relay O4 | C8 / mismatched_guard_field_slot_writer / `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
 
 ## Typed guard atoms
 
@@ -504,6 +502,23 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C28 | 0 | yes | F3 | - | B1 | e2 | `==` | O67 (32) | O76 (32) | O56 | may |
 | C29 | 0 | yes | F1 | O36 | B1 | e2 | `==` | O30 (32) | O39 (32) | O19 | may |
 | C30 | 0 | yes | F3 | O73 | B1 | e2 | `==` | O67 (32) | O76 (32) | O56 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C31 | C0 | guarded_field_slot_relay / F0 | `true` |
+| C31 | C7 | guarded_field_slot_writer / F1 | `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
+| C32 | C0 | guarded_field_slot_relay / F0 | `true` |
+| C32 | C8 | mismatched_guard_field_slot_writer / F3 | `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
+| C33 | C3 | shared_guard_projection_callee / F2 | `true` |
+| C33 | C6 | guarded_field_slot_relay / F0 | `callsite(psm-function-sha256-v1-0224fa777c66bf504f8337485f857cdaf5c896cc1478a786ee202e674055b17d,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
+| C34 | C7 | guarded_field_slot_writer / F1 | `callsite(psm-function-sha256-v1-05ec8aeb4b3d6be3777fac889498b1e0505b6af80466426cd2350d92232e6e18,op=11) && (value:v2[unique:slot1:4] == const:1:4)` |
+| C34 | C33 | function-neutral | `projected F0 AND(context#6, context#3)` |
+| C35 | C8 | mismatched_guard_field_slot_writer / F3 | `callsite(psm-function-sha256-v1-d5bbf03e5d096aed71e3d62e69b7d847ae18f76126297b399623ebc985fc03f5,op=11) && (value:v2[unique:slot1:4] == const:2:4)` |
+| C35 | C33 | function-neutral | `projected F0 AND(context#6, context#3)` |
 
 ## Context-qualified relation graph
 
@@ -805,7 +820,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `shared_guard_projection_callee/V2` / G3: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `shared_guard_projection_callee/V2` / G3: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld. Guard normalization detail: caller context does not imply a required source guard.
 
 ## Matching discriminator guards compose across the relay
 

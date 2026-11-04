@@ -7,8 +7,6 @@ Two mutually exclusive branches store different computed dwords to the same ordi
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-current-memory-source-v1` |
-| Model identity | `psm-model-sha256-v24-04c8dfb3898ff2670fda633202d9749aebe52b7e13ea331bdc9c772924d027cf` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -194,6 +192,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C1 | 0 | yes | F0 | - | B1 | e2 | `!=` | O18 (32) | O19 (32) | O1 | may |
 | C2 | 0 | yes | F0 | - | B1 | e3 | `==` | O18 (32) | O19 (32) | O1 | may |
 | C2 | 1 | yes | F0 | - | B1 | e2 | `!=` | O18 (32) | O19 (32) | O1 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Item | Value |
 |---|---|
 | Program identity | `S1.12_packed_wire_and_overlap_views_v1` |
-| Model identity | `psm-model-sha256-v24-58859bfb31b3411507ae281cc50427f850c591def5d5baea4c72dfda3964d234` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -374,6 +372,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C15 | 0 | yes | F1 | - | B1 | e3 | `==` | O77 (64) | O78 (64) | O50 | may |
 | C15 | 0 | yes | F1 | - | B1 | e2 | `!=` | O77 (64) | O78 (64) | O50 | may |
 | C16 | 0 | yes | F1 | - | B1 | e2 | `!=` | O77 (64) | O78 (64) | O50 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

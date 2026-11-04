@@ -7,8 +7,6 @@ One outside caller grounds a receiver at the head of a 2,000-function recursive 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l5-recursive-support-v1` |
-| Model identity | `psm-model-sha256-v24-037ce63541a047d8f8f4bfdc24f47435a76c75e7d38b9b494d71c4967329425e` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -367,6 +365,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C2000 | 0 | yes | F2000 | O2036 | - | - | No typed atoms | - | - | - | - |
 
 _Showing 16 evenly sampled rows out of 2001; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

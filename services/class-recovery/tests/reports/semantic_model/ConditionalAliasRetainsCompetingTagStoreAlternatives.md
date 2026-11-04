@@ -7,8 +7,6 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v24-8f0b3a7f7ba71772d2e6922165173d5bb7accf9dd809d8837e5aa6078ee81ee0` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -249,6 +247,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C11 | 0 | yes | F0 | O33 | B3 | e5 | `== 0` | O28 (8) | - | - | may |
 | C11 | 1 | yes | F0 | O33 | B1 | e2 | `==` | O16 (32) | O25 (32) | O3 | may |
 | C11 | 1 | yes | F0 | O33 | B3 | e4 | `!= 0` | O28 (8) | - | - | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

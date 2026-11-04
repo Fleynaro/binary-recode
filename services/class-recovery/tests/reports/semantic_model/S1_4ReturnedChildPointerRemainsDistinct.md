@@ -7,8 +7,6 @@ The unconditional getter returns the pointer loaded from the parent's +0 slot, w
 | Item | Value |
 |---|---|
 | Program identity | `returned-child-pointer-distinct-object-v1` |
-| Model identity | `psm-model-sha256-v24-cb61ca380da01810b987bbb62270b40834b8be85f7e343e010ea8bf7fc251fec` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -345,12 +343,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / child_pointer_return_callee / G0 +0x0 / 8 bytes / operation child_pointer_return_callee O2 / constant address / original guard C0 `true` | field #4 / child_pointer_return_caller / G13 +0x0 / 8 bytes (delta +0x0, may; constant address) | child_pointer_return_caller O9223372036854775858 -> child_pointer_return_callee O4 | C4 / child_pointer_return_caller / `callsite(psm-function-sha256-v1-513ad04563d7839ddf47204bf33b1daa6d5042d7279569297a0434a2bfc0db13,op=1) && (true)` |
-| field #1 / local observation / conditional_child_pointer_return_callee / G1 +0x0 / 8 bytes / operation conditional_child_pointer_return_callee O2 / constant address / original guard C1 `true` | field #5 / conditional_child_pointer_return_caller / G14 +0x0 / 8 bytes (delta +0x0, may; constant address) | conditional_child_pointer_return_caller O9223372036854775859 -> conditional_child_pointer_return_callee O6 | C6 / conditional_child_pointer_return_caller / `callsite(psm-function-sha256-v1-bb293f3c77840a513d60458468702f1c30b4b50fd5e259289de34b1994f485ab,op=1) && (true)` |
+| field #0 / local observation / child_pointer_return_callee / G0 +0x0 / 8 bytes / operation child_pointer_return_callee O2 / constant address / original guard C0 `true` | field #4 / child_pointer_return_caller / G13 +0x0 / 8 bytes (delta +0x0, may; constant address; context C13: true) | child_pointer_return_caller O9223372036854775858 -> child_pointer_return_callee O4 | C4 / child_pointer_return_caller / `callsite(psm-function-sha256-v1-513ad04563d7839ddf47204bf33b1daa6d5042d7279569297a0434a2bfc0db13,op=1) && (true)` |
+| field #1 / local observation / conditional_child_pointer_return_callee / G1 +0x0 / 8 bytes / operation conditional_child_pointer_return_callee O2 / constant address / original guard C1 `true` | field #5 / conditional_child_pointer_return_caller / G14 +0x0 / 8 bytes (delta +0x0, may; constant address; context C14: true) | conditional_child_pointer_return_caller O9223372036854775859 -> conditional_child_pointer_return_callee O6 | C6 / conditional_child_pointer_return_caller / `callsite(psm-function-sha256-v1-bb293f3c77840a513d60458468702f1c30b4b50fd5e259289de34b1994f485ab,op=1) && (true)` |
 | field #2 / local observation / child_pointer_return_caller / G2 +0x8 / 8 bytes / operation child_pointer_return_caller O3 / constant address / original guard C2 `true` | вЂ” | child_pointer_return_callee O3 -> child_pointer_return_caller O1 | C5 / child_pointer_return_caller / `callsite(psm-function-sha256-v1-513ad04563d7839ddf47204bf33b1daa6d5042d7279569297a0434a2bfc0db13,op=1) && (target(child_pointer_return_callee@ram:8597760))` |
 | field #3 / local observation / conditional_child_pointer_return_caller / G3 +0x8 / 8 bytes / operation conditional_child_pointer_return_caller O3 / constant address / original guard C3 `true` | вЂ” | conditional_child_pointer_return_callee O4 -> conditional_child_pointer_return_caller O1 | C7 / conditional_child_pointer_return_caller / `callsite(psm-function-sha256-v1-bb293f3c77840a513d60458468702f1c30b4b50fd5e259289de34b1994f485ab,op=1) && ((target(conditional_child_pointer_return_callee@ram:8598272) && (true && register:16:8 == const:0:8)))` |
 | field #3 / local observation / conditional_child_pointer_return_caller / G3 +0x8 / 8 bytes / operation conditional_child_pointer_return_caller O3 / constant address / original guard C3 `true` | вЂ” | conditional_child_pointer_return_callee O5 -> conditional_child_pointer_return_caller O1 | C8 / conditional_child_pointer_return_caller / `callsite(psm-function-sha256-v1-bb293f3c77840a513d60458468702f1c30b4b50fd5e259289de34b1994f485ab,op=1) && ((target(conditional_child_pointer_return_callee@ram:8598272) && (true && register:16:8 != const:0:8)))` |
@@ -366,6 +364,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C6 | 0 | yes | F3 | O23 | - | - | No typed atoms | - | - | - | - |
 | C7 | 0 | yes | F3 | O43 | - | - | No typed atoms | - | - | - | - |
 | C8 | 0 | yes | F3 | O43 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C13 | C0 | child_pointer_return_callee / F0 | `true` |
+| C13 | C4 | child_pointer_return_caller / F2 | `callsite(psm-function-sha256-v1-513ad04563d7839ddf47204bf33b1daa6d5042d7279569297a0434a2bfc0db13,op=1) && (true)` |
+| C14 | C1 | conditional_child_pointer_return_callee / F1 | `true` |
+| C14 | C6 | conditional_child_pointer_return_caller / F3 | `callsite(psm-function-sha256-v1-bb293f3c77840a513d60458468702f1c30b4b50fd5e259289de34b1994f485ab,op=1) && (true)` |
 
 ## Context-qualified relation graph
 

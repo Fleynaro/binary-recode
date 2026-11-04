@@ -7,8 +7,6 @@ A branch-selected pointer from two distinct register arguments reaches one commo
 | Item | Value |
 |---|---|
 | Program identity | `stress-phi-owner-v1` |
-| Model identity | `psm-model-sha256-v24-37294a4ea2a79434983db5865355b0989bb298f6ead1b9bdc7d7fcb1388922fd` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -182,6 +180,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C4 | 2 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O15 (32) | O0 | may |
 | C4 | 2 | yes | F0 | - | B1 | e3 | `!=` | O14 (32) | O15 (32) | O0 | may |
 | C4 | 3 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O15 (32) | O0 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

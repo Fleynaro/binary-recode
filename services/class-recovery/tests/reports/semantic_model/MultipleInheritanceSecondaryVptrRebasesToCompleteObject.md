@@ -7,8 +7,6 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v24-1fc724fe782ea67f0aac8072c88c8169f3bfacabd511d9f8229d3304f11d24a8` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -525,13 +523,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / mi_get_id / G0 +0x8 / 8 bytes / operation mi_get_id O2 / constant address / original guard C0 `true` | field #6 / mi_primary_virtual_call / G1 +0x8 / 8 bytes (delta +0x0, may; constant address) | mi_primary_virtual_call O1 -> mi_get_id O4 | C5 / mi_primary_virtual_call / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` |
-| field #5 / local observation / mi_get_health / G5 +0x20 / 8 bytes / operation mi_get_health O2 / constant address / original guard C3 `true` | field #7 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes (delta -0x10, may; constant address) | mi_secondary_get_health_thunk O2 -> mi_get_health O4 | C4 / mi_secondary_get_health_thunk / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` |
-| field #7 / immediate parent #5 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes / operation mi_get_health O2 / constant address / original guard C3 `true` | field #8 / mi_secondary_virtual_call / G3 +0x10 / 8 bytes (delta +0x0, may; constant address) | mi_secondary_virtual_call O1 -> mi_secondary_get_health_thunk O3 | C6 / mi_secondary_virtual_call / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` |
+| field #0 / local observation / mi_get_id / G0 +0x8 / 8 bytes / operation mi_get_id O2 / constant address / original guard C0 `true` | field #6 / mi_primary_virtual_call / G1 +0x8 / 8 bytes (delta +0x0, may; constant address; context C12: true) | mi_primary_virtual_call O1 -> mi_get_id O4 | C5 / mi_primary_virtual_call / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` |
+| field #5 / local observation / mi_get_health / G5 +0x20 / 8 bytes / operation mi_get_health O2 / constant address / original guard C3 `true` | field #7 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes (delta -0x10, may; constant address; context C13: true) | mi_secondary_get_health_thunk O2 -> mi_get_health O4 | C4 / mi_secondary_get_health_thunk / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` |
+| field #7 / immediate parent #5 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes / operation mi_get_health O2 / constant address / original guard C3 `true` | field #8 / mi_secondary_virtual_call / G3 +0x10 / 8 bytes (delta +0x0, may; constant address; context C14: true) | mi_secondary_virtual_call O1 -> mi_secondary_get_health_thunk O3 | C6 / mi_secondary_virtual_call / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -542,6 +540,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C4 | 0 | yes | F0 | O54 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F2 | O17 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F3 | O6 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C12 | C0 | mi_get_id / F1 | `true` |
+| C12 | C5 | mi_primary_virtual_call / F2 | `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` |
+| C13 | C3 | mi_get_health / F4 | `true` |
+| C13 | C4 | mi_secondary_get_health_thunk / F0 | `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` |
+| C14 | C6 | mi_secondary_virtual_call / F3 | `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` |
+| C14 | C13 | function-neutral | `projected F0 AND(context#4, context#3)` |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v24-c870781ef8add48bb921c6c67580c75f3c0f94d253ada4b67d330e8e5a58c7ca` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -245,8 +243,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | C10 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (true)` | A0.P0 left: G0 +0x4/4B via object root O19 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R17: `O12 (guarded_memory_state_caller / V2)` &rarr; `O40 (guarded_memory_state_relay / V9223372036854775848)` / may | yes | yes |
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | C11 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R19: `O40 (guarded_memory_state_relay / V9223372036854775848)` &rarr; `O31 (guarded_memory_state_writer / V2)` / may | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | C12 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (true)` | A0.P0 left: G0 +0x4/4B via object root O19 | memory base `register:0x38:8` +0x4 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R17: `O12 (guarded_memory_state_caller / V2)` &rarr; `O40 (guarded_memory_state_relay / V9223372036854775848)` / may | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | C13 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | - | memory base `register:0x8:8` +0x4 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R19: `O40 (guarded_memory_state_relay / V9223372036854775848)` &rarr; `O31 (guarded_memory_state_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -298,12 +296,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / guarded_memory_state_writer / G2 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #3 / guarded_memory_state_relay / G7 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_memory_state_relay O9223372036854775848 -> guarded_memory_state_writer O2 | C4 / guarded_memory_state_relay / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` |
-| field #3 / immediate parent #2 / guarded_memory_state_relay / G7 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #4 / guarded_memory_state_caller / G0 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_memory_state_caller O2 -> guarded_memory_state_relay O9223372036854775848 | C3 / guarded_memory_state_caller / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` |
+| field #2 / local observation / guarded_memory_state_writer / G2 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #3 / guarded_memory_state_relay / G7 +0x4 / 4 bytes (delta +0x0, may; constant address; context C10: true) | guarded_memory_state_relay O9223372036854775848 -> guarded_memory_state_writer O2 | C4 / guarded_memory_state_relay / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` |
+| field #3 / immediate parent #2 / guarded_memory_state_relay / G7 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #4 / guarded_memory_state_caller / G0 +0x4 / 4 bytes (delta +0x0, may; constant address; context C11: value:v4[unique:8505608:4] == const:1:4) | guarded_memory_state_caller O2 -> guarded_memory_state_relay O9223372036854775848 | C3 / guarded_memory_state_caller / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` |
 
 ## Typed guard atoms
 
@@ -317,8 +315,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C6 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
 | C7 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
 | C9 | 0 | yes | F0 | O11 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C10 | 0 | yes | F0 | O14 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C11 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
+| C12 | 0 | yes | F0 | O14 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C13 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C10 | C2 | guarded_memory_state_writer / F1 | `true` |
+| C10 | C4 | guarded_memory_state_relay / F2 | `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` |
+| C11 | C3 | guarded_memory_state_caller / F0 | `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` |
+| C11 | C10 | function-neutral | `projected F2 AND(context#4, context#2)` |
 
 ## Context-qualified relation graph
 

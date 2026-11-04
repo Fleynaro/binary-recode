@@ -643,7 +643,7 @@ inline constexpr std::size_t compact_snapshot_header_size{48U};
 /// Container encoding version; semantic table schema version remains an independent field.
 inline constexpr std::uint32_t compact_snapshot_format_version{2U};
 /// Current semantic table schema carried by compact binary snapshots.
-inline constexpr std::uint32_t compact_snapshot_schema_version{53U};
+inline constexpr std::uint32_t compact_snapshot_schema_version{54U};
 
 /// Extends one IEEE CRC-32 state with a contiguous encoded byte range.
 /// @param crc Unfinalized checksum state initialized to all one bits.
@@ -2233,6 +2233,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"predicate", context.predicate},
                                     {"strength", std::to_underlying(context.strength)},
                                     {"alternatives", context.alternative_contexts},
+                                    {"conjunctive_contexts", context.conjunctive_contexts},
                                     {"function_index", context.function_index},
                                     {"typed_predicates", std::move(typed_predicates)},
                                     {"guard_alternatives", std::move(guard_alternatives)}});
@@ -2558,7 +2559,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Semantic node index is not strictly sorted"));
         }
     }
-    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v47" ||
+    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v48" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v47" ||
                                           model.rule_set_version == "program-semantic-model.rules.v46" ||
                                           model.rule_set_version == "program-semantic-model.rules.v45" ||
                                           model.rule_set_version == "program-semantic-model.rules.v44" ||
@@ -3203,10 +3205,21 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             const auto caller_function = model.occurrences[*field.projection_call_occurrence].function_index;
             const auto& caller_roots = model.object_groups[field.owner_group].root_occurrences;
             const auto& source_roots = model.object_groups[source.owner_group].root_occurrences;
+            const auto projected_context_includes = [&](std::uint32_t actual_context,
+                                                        std::uint32_t required_context) {
+                constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+                if (required_context == no_context || actual_context == required_context)
+                    return true;
+                if (actual_context >= model.contexts.size() || required_context >= model.contexts.size())
+                    return false;
+                const auto actual_fact = model.contexts.view(actual_context);
+                return std::ranges::find(actual_fact.conjunctive_contexts, required_context) !=
+                       actual_fact.conjunctive_contexts.end();
+            };
             const auto matching_binding = std::ranges::find_if(model.relations, [&](const auto& relation) {
                 return relation.kind == SemanticRelationKind::call_argument &&
                        relation.boundary_occurrence == field.projection_call_occurrence &&
-                       relation.context_id == field.context_id &&
+                       projected_context_includes(field.context_id, relation.context_id) &&
                        relation.source_occurrence == *field.projection_actual_occurrence &&
                        relation.source_occurrence < model.occurrences.size() &&
                        relation.destination_occurrence < model.occurrences.size() &&
@@ -3225,6 +3238,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 field.bit_mappings != source.bit_mappings ||
                 field.is_write != source.is_write || overflows ||
                 field.byte_offset != source.byte_offset + displacement || matching_binding == model.relations.end() ||
+                !projected_context_includes(field.context_id, source.context_id) ||
                 field.strength != static_cast<SemanticEvidenceStrength>(std::max(
                     std::to_underlying(source.strength), std::to_underlying(matching_binding->strength))))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -3439,7 +3453,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v47" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v48" ||
+                        model.rule_set_version == "program-semantic-model.rules.v47" ||
                         model.rule_set_version == "program-semantic-model.rules.v46" ||
                         model.rule_set_version == "program-semantic-model.rules.v45" ||
                         model.rule_set_version == "program-semantic-model.rules.v44" ||
@@ -3995,7 +4010,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         for (const auto& predicate : cancellable_rows(context.typed_predicates, cancellation)) {
             if (!valid_guard_atom(predicate))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Context contains an invalid or mis-scoped typed guard atom"));
+                    std::format("Context {} scoped to function {} contains an invalid or mis-scoped typed guard atom",
+                                context.id, context.function_index)));
         }
         for (const auto route_index : cancellable_indexes(context.guard_routes.size(), cancellation)) {
             const auto alternative = context.guard_alternative(route_index);
@@ -4010,6 +4026,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (alternative >= model.contexts.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Context references a missing alternative"));
+        }
+        for (const auto child : cancellable_rows(context.conjunctive_contexts, cancellation)) {
+            if (child >= context.id)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Conjunctive context references must point to an earlier context row"));
         }
     }
     for (const auto tag_index : cancellable_indexes(model.tag_assignments.size(), cancellation)) {
@@ -4263,6 +4285,7 @@ template <std::unsigned_integral Integer>
     if (!format_version || !schema_version || !payload_offset || !payload_length || !directory_offset ||
         !table_count || !directory_checksum || *format_version != compact_snapshot_format_version ||
         (*schema_version != 49U && *schema_version != 50U && *schema_version != 51U && *schema_version != 52U &&
+         *schema_version != 53U &&
          *schema_version != compact_snapshot_schema_version) ||
         *payload_offset != compact_snapshot_header_size ||
         *payload_length == 0U || *table_count > 256U ||
@@ -4519,6 +4542,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   root.value("schema", 0U) != 48U && root.value("schema", 0U) != 49U &&
                                   root.value("schema", 0U) != 50U && root.value("schema", 0U) != 51U &&
                                   root.value("schema", 0U) != 52U &&
+                                  root.value("schema", 0U) != 53U &&
                                   root.value("schema", 0U) != compact_snapshot_schema_version))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
@@ -5748,6 +5772,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             context.predicate = row.at("predicate").get<std::string>();
             context.strength = static_cast<SemanticEvidenceStrength>(strength);
             context.alternative_contexts = row.at("alternatives").get<std::vector<std::uint32_t>>();
+            if (schema >= 54U)
+                context.conjunctive_contexts =
+                    row.value("conjunctive_contexts", std::vector<std::uint32_t>{});
             if (row.contains("function_index"))
                 context.function_index = row.at("function_index").get<std::uint32_t>();
             if (row.contains("typed_predicates")) {
@@ -6688,10 +6715,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// Deserializes one supported semantic-model schema and validates every dense query handle.
 /// @param encoded_snapshot Versioned JSON bytes or a compact CBOR table container emitted by this codec.
 /// @param is_cancelled Optional nonblocking callback polled before parsing and at bounded parser and model rows.
-/// @return Immutable-by-convention model value with all table references checked.
+/// @return Mutable model value with all table references checked. The owning service consumes this single-owner
+///         result to rebuild query indexes and apply row spilling before exposing it as immutable.
 /// @errors Returns cancelled for a requested stop, invalid_argument for malformed content or a throwing callback,
 ///         and resource_unavailable when the input is empty or exceeds the configured decoding limit.
-[[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> decode_semantic_snapshot(
+[[nodiscard]] Result<std::shared_ptr<ProgramSemanticModel>> decode_semantic_snapshot(
     std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) {
     telemetry::Span span{"class_recovery.snapshot_codec.decode", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
@@ -6734,7 +6762,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                        std::int64_t{4 * 1024 * 1024});
     };
     const auto fail = [&](const Error& error, std::string_view stage)
-        -> Result<std::shared_ptr<const ProgramSemanticModel>> {
+        -> Result<std::shared_ptr<ProgramSemanticModel>> {
         record_progress();
         span.fail(error, stage);
         telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
@@ -6776,7 +6804,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             return fail(model.error(), cancellation.stage());
         cancellation.set_stage("decode_complete");
         cancellation.checkpoint();
-        auto result = std::make_shared<const ProgramSemanticModel>(std::move(*model));
+        // Keep the decoder's canonical tables mutable until the service has rebuilt derived indexes and applied its
+        // configured spill policy. The service transfers this sole owner instead of cloning every decoded row.
+        auto result = std::make_shared<ProgramSemanticModel>(std::move(*model));
         span.attribute("class_recovery.snapshot_codec.function_count",
                        static_cast<std::int64_t>(result->functions.size()));
         span.attribute("class_recovery.snapshot_codec.field_count",

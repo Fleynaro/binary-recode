@@ -7,8 +7,6 @@ One thousand independent two-way guarded reads retain one context per function; 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l9-guard-alternative-interning-v1` |
-| Model identity | `psm-model-sha256-v24-0d35fc803ed19b24a0df9635770920e37198d2035140f411ffe3d346dcf17df6` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -3408,6 +3406,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8134 | 1 | yes | F1001 | O27546 | B2 | e4 | `==` | O27534 (32) | O27544 (32) | O27527 | may |
 
 _Showing 32 evenly sampled rows out of 8135; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

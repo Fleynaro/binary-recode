@@ -20,7 +20,7 @@ class CALL_OUTSIDE_F0_C0 externalTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v24-1a853da6084b4fc15d9ec51aa0e4cf53ca7ec59e40b18ce8b131397e0616da29` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -43,6 +43,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 ## Query observations
 
 - The external lifetime summary is preserved in the durable model manifest and changes its content identity.
+- Reusing one caller session label still yields a distinct Global DFG memory-overlay identity for this model generation.
 
 ## Function external_lifetime_contract_reader
 

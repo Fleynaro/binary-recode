@@ -7,8 +7,6 @@ A caller reads a field after a call with one known writer and one unresolved tar
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-residual-v1` |
-| Model identity | `psm-model-sha256-v24-4275fc76e4fa18e31e80d2e78b013c50100997c5a3bfa100d6d84dd93dcf38af` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -188,7 +186,7 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O3 (ordinary_memory_route_caller / op4)` | `O17 (ordinary_memory_route_writer / op2)` | `O1 (ordinary_memory_route_caller / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R10: `O7 (ordinary_memory_route_caller / V2)` &rarr; `O20 (ordinary_memory_route_writer / V2)` / may | yes | yes |
+| `O3 (ordinary_memory_route_caller / op4)` | `O17 (ordinary_memory_route_writer / op2)` | `O1 (ordinary_memory_route_caller / op2)` | `true` | C6 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | - | memory base `register:0x38:8` +0x10 &rarr; `register:0x8:8` +0x10 (same exact address)<br>R10: `O7 (ordinary_memory_route_caller / V2)` &rarr; `O20 (ordinary_memory_route_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -216,11 +214,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / ordinary_memory_route_writer / G1 +0x10 / 4 bytes / operation ordinary_memory_route_writer O2 / constant address / original guard C1 `true` | field #2 / ordinary_memory_route_caller / G4 +0x10 / 4 bytes (delta +0x0, may; constant address) | ordinary_memory_route_caller O2 -> ordinary_memory_route_writer O2 | C2 / ordinary_memory_route_caller / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` |
+| field #1 / local observation / ordinary_memory_route_writer / G1 +0x10 / 4 bytes / operation ordinary_memory_route_writer O2 / constant address / original guard C1 `true` | field #2 / ordinary_memory_route_caller / G4 +0x10 / 4 bytes (delta +0x0, may; constant address; context C5: true) | ordinary_memory_route_caller O2 -> ordinary_memory_route_writer O2 | C2 / ordinary_memory_route_caller / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -229,7 +227,16 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O20 | - | - | No typed atoms | - | - | - | - |
-| C5 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C5 | C1 | ordinary_memory_route_writer / F1 | `true` |
+| C5 | C2 | ordinary_memory_route_caller / F0 | `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` |
 
 ## Context-qualified relation graph
 

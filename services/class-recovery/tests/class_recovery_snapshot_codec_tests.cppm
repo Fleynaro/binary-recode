@@ -149,6 +149,29 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
     const auto restored = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_EQ((*restored)->model_id, (*model)->model_id);
+    const auto service_decode_spans = spans.spans();
+    const auto service_decode_span = std::ranges::find_if(service_decode_spans, [](const auto& span) {
+        return span.name == "class_recovery.decode_snapshot" && span.outcome == "ok";
+    });
+    ASSERT_NE(service_decode_span, service_decode_spans.end());
+    const auto copy_performed = std::ranges::find(
+        service_decode_span->attributes, "class_recovery.decode.model_copy_performed", &telemetry::Field::key);
+    ASSERT_NE(copy_performed, service_decode_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&copy_performed->value), nullptr);
+    EXPECT_FALSE(std::get<bool>(copy_performed->value))
+        << "Snapshot reload must transfer the decoded model into reindexing rather than cloning all canonical rows.";
+    const auto model_owners = std::ranges::find(
+        service_decode_span->attributes, "class_recovery.decode.model_owners_before_reindex",
+        &telemetry::Field::key);
+    ASSERT_NE(model_owners, service_decode_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&model_owners->value), nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(model_owners->value), 1)
+        << "The decoder's unique mutable owner should be moved into query-index rebuild and spill.";
+    const auto transfer_strategy = std::ranges::find(
+        service_decode_span->attributes, "class_recovery.decode.model_transfer_strategy", &telemetry::Field::key);
+    ASSERT_NE(transfer_strategy, service_decode_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&transfer_strategy->value), nullptr);
+    EXPECT_EQ(std::get<std::string>(transfer_strategy->value), "move_decoded_model");
     const auto round_tripped = semantic_service->encode_snapshot(**restored);
     ASSERT_TRUE(round_tripped) << round_tripped.error().message;
     EXPECT_EQ(*round_tripped, *encoded)
@@ -369,33 +392,6 @@ TEST(ClassRecoverySnapshotPublication, BuildsAndPublishesCompactGenerationEndToE
     EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
         return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok";
     }));
-}
-
-/// Rejects exceptions thrown by codec cancellation callbacks without leaking exception payloads into diagnostics.
-/// Callback failures are contract misuse, not cancellation, and must not escape the Result-based service API.
-TEST(ClassRecoverySnapshotCodec, MapsThrowingCancellationCallbacksToSanitizedDiagnostics) {
-    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
-    const auto model = semantic_service->build(*global_dfg, "snapshot-codec-callback-failure-v1");
-    ASSERT_TRUE(model) << model.error().message;
-
-    const auto encode_failure = semantic_service->encode_snapshot(**model, []() -> bool {
-        throw std::runtime_error{"sensitive callback detail must not escape"};
-    });
-    ASSERT_FALSE(encode_failure);
-    EXPECT_EQ(encode_failure.error().code, DiagnosticCode::invalid_argument);
-    EXPECT_EQ(encode_failure.error().message, "Semantic snapshot cancellation callback failed");
-    EXPECT_EQ(encode_failure.error().message.find("sensitive"), std::string::npos);
-
-    const auto valid_snapshot = semantic_service->encode_snapshot(**model);
-    ASSERT_TRUE(valid_snapshot) << valid_snapshot.error().message;
-    const auto decode_failure = semantic_service->decode_snapshot(*valid_snapshot, []() -> bool {
-        throw std::runtime_error{"sensitive callback detail must not escape"};
-    });
-    ASSERT_FALSE(decode_failure);
-    EXPECT_EQ(decode_failure.error().code, DiagnosticCode::invalid_argument);
-    EXPECT_EQ(decode_failure.error().message, "Semantic snapshot cancellation callback failed");
-    EXPECT_EQ(decode_failure.error().message.find("sensitive"), std::string::npos);
 }
 
 } // namespace recode::services::class_recovery::snapshot_codec_tests

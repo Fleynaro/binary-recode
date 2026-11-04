@@ -7,8 +7,6 @@ S3.1 stage T2_ActionAAndB: T2 adds action_B while preserving action_A support an
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-fc688c42a16e3090976010a02bd570c06cedec1c7f97979712b243d798abdcfb` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -321,8 +319,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | no exact call-argument binding | no | no |
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | no exact call-argument binding | no | no |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C20 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | no exact call-argument binding | no | no |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C20 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | no exact call-argument binding | no | no |
 
 ## Type-use evidence
 
@@ -422,14 +420,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / fx_action_A / G0 +0x10 / 8 bytes / operation fx_action_A O2 / constant address / original guard C0 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
+| field #0 / local observation / fx_action_A / G0 +0x10 / 8 bytes / operation fx_action_A O2 / constant address / original guard C0 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may; constant address; context C18: value:v4[unique:14881056:4] == const:3:4) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 | field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C17 `(true && value:v4[unique:slot1:4] == const:3:4)` | вЂ” | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` |
 | field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C17 `(true && value:v4[unique:slot1:4] == const:3:4)` | вЂ” | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C7 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))` |
-| field #6 / local observation / fx_action_B / G4 +0x18 / 8 bytes / operation fx_action_B O2 / constant address / original guard C4 `true` | field #8 / fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
+| field #6 / local observation / fx_action_B / G4 +0x18 / 8 bytes / operation fx_action_B O2 / constant address / original guard C4 `true` | field #8 / fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may; constant address; context C19: value:v4[unique:14881056:4] == const:3:4) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 
 ## Typed guard atoms
 
@@ -446,7 +444,18 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C14 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C15 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C17 | 0 | yes | F2 | O34 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
-| C18 | 0 | yes | F2 | O37 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
+| C20 | 0 | yes | F2 | O37 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C18 | C0 | fx_action_A / F0 | `true` |
+| C18 | C5 | fx_dynamic_action_dispatch / F2 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
+| C19 | C4 | fx_action_B / F3 | `true` |
+| C19 | C5 | fx_dynamic_action_dispatch / F2 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v24-1a30a7abe5b20b1d680e79fc6e906d5c2a51a2be7c478f0db26d028a2cd0ee78` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -391,12 +389,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / constant address / original guard C1 `true` | field #5 / dispatch_view_b / G0 +0x8 / 8 bytes (delta +0x0, may; constant address) | dispatch_view_b O4 -> shared_table_update O6 | C3 / dispatch_view_b / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` |
-| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / constant address / original guard C1 `true` | field #6 / dispatch_view_a / G3 +0x8 / 8 bytes (delta +0x0, may; constant address) | dispatch_view_a O4 -> shared_table_update O6 | C4 / dispatch_view_a / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` |
+| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / constant address / original guard C1 `true` | field #5 / dispatch_view_b / G0 +0x8 / 8 bytes (delta +0x0, may; constant address; context C8: true) | dispatch_view_b O4 -> shared_table_update O6 | C3 / dispatch_view_b / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` |
+| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / constant address / original guard C1 `true` | field #6 / dispatch_view_a / G3 +0x8 / 8 bytes (delta +0x0, may; constant address; context C9: true) | dispatch_view_a O4 -> shared_table_update O6 | C4 / dispatch_view_a / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -406,6 +404,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F0 | O25 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F2 | O25 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C8 | C1 | shared_table_update / F1 | `true` |
+| C8 | C3 | dispatch_view_b / F0 | `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` |
+| C9 | C1 | shared_table_update / F1 | `true` |
+| C9 | C4 | dispatch_view_a / F2 | `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` |
 
 ## Context-qualified relation graph
 

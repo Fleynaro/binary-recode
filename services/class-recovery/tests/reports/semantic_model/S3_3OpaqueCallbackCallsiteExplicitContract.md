@@ -7,8 +7,6 @@ A provider installs one explicit relation between the first registry call and on
 | Item | Value |
 |---|---|
 | Program identity | `S3.3_opaque_callback_registry` |
-| Model identity | `psm-model-sha256-v24-ea6388223949627813a86f9b775809e0dc8ad385bb4d1e3dd1ddd6f585415795` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -302,6 +300,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C0 | 0 | yes | F2 | - | B1 | e2 | `==` | O36 (32) | O37 (32) | O27 | may |
 | C1 | 0 | yes | F2 | - | B1 | e2 | `==` | O36 (32) | O37 (32) | O27 | may |
 | C2 | 0 | yes | F2 | - | B1 | e2 | `==` | O36 (32) | O37 (32) | O27 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-f53736c7d9886d7d5359f0c47048d90addda4fceb32f20dc6c4062366c6163ce` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -245,6 +243,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C12 | 0 | yes | F0 | O24 | B1 | e2 | `==` | O16 (32) | O27 (32) | O2 | may |
 | C13 | 0 | yes | F0 | O24 | B1 | e2 | `==` | O16 (32) | O27 (32) | O2 | may |
 | C13 | 0 | yes | F0 | O24 | B3 | e4 | `==` | O20 (32) | O29 (32) | O9 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -11,6 +11,15 @@ for build-tree outputs, so a failed snapshot comparison maps directly to its rev
 - [`performance/`](performance/) contains the non-golden million-node timing artifact when produced by the test run.
 - [`simd/`](simd/) contains vector-lane and wide-to-narrow memory projection cases.
 
+The [guarded recursive-memory branch report](memory/BranchingRecursiveMemoryCycleKeepsGuardedOverwriteAlternatives.md)
+shows the bounded A -> B -> A summary when the root's post-call conditional has two exact terminal stores. It keeps
+the two branch guards and store provenance distinct, excludes the child's overwritten intermediate value, and
+retains the unbounded-cycle frontier. The raw resolver marks each exact guarded leaf MUST; the recursive component
+summary keeps the finite values MAY because it separately reports an unbounded activation frontier.
+The [memory-preserving sibling](memory/BranchingRecursiveMemoryCyclePreservesMemoryOnOneLeaf.md) shows the paired
+fallback: one root branch does not write, so the resolver retains the child's 0xB2 value and does not publish an
+exact-overwrite SCC equation.
+
 The [full-width temporary-copy return relay](interprocedural/ReturnRelaySummaryAcceptsFullWidthCopyAliases.md)
 shows a transit function reading RAX into unique space while preserving the call result. Its query section compares the
 iterative summary with the recursive reference and documents the accepted-copy count emitted by summary telemetry.

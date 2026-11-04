@@ -7,8 +7,6 @@ A direct writer stores 42 through its RCX pointer at +0x20. Its caller initializ
 | Item | Value |
 |---|---|
 | Program identity | `p4-interprocedural-may-alias-memory-state-v1` |
-| Model identity | `psm-model-sha256-v24-46a6278cd4ab64d0b7700cbd38b0bd89f379ca01bf09051e44011bca4477b308` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -196,7 +194,7 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O6 (interprocedural_unknown_alias_caller / op7)` | `O2 (interprocedural_unknown_alias_caller / op3)` | `O4 (interprocedural_unknown_alias_caller / op5)` | `true` | C6 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | - | no exact call-argument binding | no | no |
+| `O6 (interprocedural_unknown_alias_caller / op7)` | `O2 (interprocedural_unknown_alias_caller / op3)` | `O4 (interprocedural_unknown_alias_caller / op5)` | `true` | C7 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | - | no exact call-argument binding | no | no |
 
 ## Type-use evidence
 
@@ -234,11 +232,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / interprocedural_may_alias_writer / G1 +0x20 / 4 bytes / operation interprocedural_may_alias_writer O2 / constant address / original guard C1 `true` | field #3 / interprocedural_unknown_alias_caller / G6 +0x20 / 4 bytes (delta +0x0, may; constant address) | interprocedural_unknown_alias_caller O3 -> interprocedural_may_alias_writer O2 | C2 / interprocedural_unknown_alias_caller / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` |
+| field #2 / local observation / interprocedural_may_alias_writer / G1 +0x20 / 4 bytes / operation interprocedural_may_alias_writer O2 / constant address / original guard C1 `true` | field #3 / interprocedural_unknown_alias_caller / G6 +0x20 / 4 bytes (delta +0x0, may; constant address; context C6: true) | interprocedural_unknown_alias_caller O3 -> interprocedural_may_alias_writer O2 | C2 / interprocedural_unknown_alias_caller / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -247,7 +245,16 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O26 | - | - | No typed atoms | - | - | - | - |
-| C6 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C7 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C1 | interprocedural_may_alias_writer / F1 | `true` |
+| C6 | C2 | interprocedural_unknown_alias_caller / F0 | `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` |
 
 ## Context-qualified relation graph
 

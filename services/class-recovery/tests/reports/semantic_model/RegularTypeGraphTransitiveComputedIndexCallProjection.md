@@ -7,8 +7,6 @@ A relay widens its 16-bit index and computes `index + 1` before calling a leaf t
 | Item | Value |
 |---|---|
 | Program identity | `transitive-computed-index-call-projection-v1` |
-| Model identity | `psm-model-sha256-v24-eadb4e47bb6dbb820602deafdd34235543f09e04fe47568b403ab8684296a8f0` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -270,12 +268,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / affine_scalar_index_field_reader / G0 +0x8 / 4 bytes / operation affine_scalar_index_field_reader O3 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O20 (affine_scalar_index_field_reader / V5)) * +0x20 bytes / original guard C0 `true` | field #2 / transitive_affine_index_relay / G5 +0x8 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O7 (transitive_affine_index_relay / V3)) * +0x20 bytes) | transitive_affine_index_relay O9223372036854775848 -> affine_scalar_index_field_reader O4 | C2 / transitive_affine_index_relay / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` |
-| field #2 / immediate parent #0 / transitive_affine_index_relay / G5 +0x8 / 4 bytes / operation affine_scalar_index_field_reader O3 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O7 (transitive_affine_index_relay / V3)) * +0x20 bytes / original guard C0 `true` | field #3 / transitive_affine_index_caller / G1 +0x28 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 2 bytes) (O33 (transitive_affine_index_caller / V4)) * +0x20 bytes) | transitive_affine_index_caller O5 -> transitive_affine_index_relay O9223372036854775848 | C3 / transitive_affine_index_caller / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` |
+| field #0 / local observation / affine_scalar_index_field_reader / G0 +0x8 / 4 bytes / operation affine_scalar_index_field_reader O3 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O20 (affine_scalar_index_field_reader / V5)) * +0x20 bytes / original guard C0 `true` | field #2 / transitive_affine_index_relay / G5 +0x8 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O7 (transitive_affine_index_relay / V3)) * +0x20 bytes; context C6: true) | transitive_affine_index_relay O9223372036854775848 -> affine_scalar_index_field_reader O4 | C2 / transitive_affine_index_relay / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` |
+| field #2 / immediate parent #0 / transitive_affine_index_relay / G5 +0x8 / 4 bytes / operation affine_scalar_index_field_reader O3 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O7 (transitive_affine_index_relay / V3)) * +0x20 bytes / original guard C0 `true` | field #3 / transitive_affine_index_caller / G1 +0x28 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 2 bytes) (O33 (transitive_affine_index_caller / V4)) * +0x20 bytes; context C7: true) | transitive_affine_index_caller O5 -> transitive_affine_index_relay O9223372036854775848 | C3 / transitive_affine_index_caller / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -285,6 +283,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O19 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F2 | O40 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C0 | affine_scalar_index_field_reader / F1 | `true` |
+| C6 | C2 | transitive_affine_index_relay / F0 | `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` |
+| C7 | C3 | transitive_affine_index_caller / F2 | `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` |
+| C7 | C6 | function-neutral | `projected F0 AND(context#2, context#0)` |
 
 ## Context-qualified relation graph
 

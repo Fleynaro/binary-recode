@@ -7,8 +7,6 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v24-62db950ec97e5cc8e4d47c250d907e2edf4dc54e94536bd5ad138b09b2fc222b` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -612,6 +610,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C52 | 0 | yes | F2 | O98 | B1 | e2 | `==` | O89 (32) | O101 (32) | O74 | may |
 | C53 | 0 | yes | F2 | O98 | B1 | e2 | `==` | O89 (32) | O101 (32) | O74 | may |
 | C53 | 0 | yes | F2 | O98 | B3 | e4 | `==` | O94 (32) | O105 (32) | O82 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

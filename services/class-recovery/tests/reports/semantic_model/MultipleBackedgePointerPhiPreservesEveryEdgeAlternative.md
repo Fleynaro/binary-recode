@@ -7,8 +7,6 @@ The receiver PHI has one entry input and two guarded loop back edges. The paths 
 | Item | Value |
 |---|---|
 | Program identity | `stress-multiple-backedge-phi-v1` |
-| Model identity | `psm-model-sha256-v24-9dc5201634130845a32272ac12fb0f7955f3f5c81ef80a141102f74a86c5513c` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -207,6 +205,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 0 | partial | F0 | O35 | - | - | No typed atoms | - | - | - | - |
 | C9 | 0 | partial | F0 | O35 | - | - | No typed atoms | - | - | - | - |
 | C10 | 0 | partial | F0 | O37 | B2 | e4 | `!=` | O27 (64) | O29 (64) | O1 | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

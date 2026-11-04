@@ -40,6 +40,37 @@ using recode::services::global_dfg::tests::operation;
 using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::storage;
 
+/// Checks whether one durable context contains another context through its explicit AND-composition edges.
+/// @param model Semantic model that owns both context rows.
+/// @param composed_context Root context assigned to a projected fact.
+/// @param required_context Caller or source context whose namespace must remain represented.
+/// @return True when the required context is the root or a reachable conjunctive child.
+[[nodiscard]] bool context_contains_conjunctive_child(const ProgramSemanticModel& model,
+                                                       std::uint32_t composed_context,
+                                                       std::uint32_t required_context) {
+    if (composed_context == required_context)
+        return true;
+    if (composed_context >= model.contexts.size() || required_context >= model.contexts.size())
+        return false;
+    std::vector<std::uint32_t> pending{composed_context};
+    std::vector<std::uint8_t> visited(model.contexts.size());
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (current >= model.contexts.size() || visited[current] != 0U)
+            continue;
+        visited[current] = 1U;
+        const auto context = model.contexts.view(current);
+        for (const auto child : context.conjunctive_contexts) {
+            if (child == required_context)
+                return true;
+            if (child < model.contexts.size())
+                pending.push_back(child);
+        }
+    }
+    return false;
+}
+
 /// Reads one type-use row through the checked contract used by page-backed semantic models.
 /// @param model Immutable semantic model whose type-evidence table owns the requested row.
 /// @param row_index Stable table-local ordinal of the requested type-use fact.
@@ -2101,10 +2132,16 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
     });
     ASSERT_NE(first_call_binding, model.relations.end());
     ASSERT_NE(second_call_binding, model.relations.end());
-    EXPECT_EQ(first_projected->context_id, first_call_binding->context_id);
-    EXPECT_EQ(second_projected->context_id, second_call_binding->context_id);
-    EXPECT_EQ(first_projected->guard, "true")
-        << "The projected row's guard string belongs to the caller scope; the callee guard stays on its source row.";
+    EXPECT_TRUE(context_contains_conjunctive_child(model, first_projected->context_id,
+                                                   first_call_binding->context_id));
+    EXPECT_TRUE(context_contains_conjunctive_child(model, second_projected->context_id,
+                                                   second_call_binding->context_id));
+    EXPECT_TRUE(context_contains_conjunctive_child(model, first_projected->context_id, source_field->context_id));
+    EXPECT_TRUE(context_contains_conjunctive_child(model, second_projected->context_id, source_field->context_id));
+    EXPECT_NE(first_projected->guard.find("const:1:4"), std::string::npos)
+        << "The first caller's discriminator remains visible in its caller-relative view.";
+    EXPECT_NE(second_projected->guard.find("const:1:4"), std::string::npos)
+        << "The second caller view retains the shared helper's own discriminator as well.";
     EXPECT_NE(source_field->context_id, first_projected->context_id)
         << "A caller invocation context is never substituted for the callee's guarded source context.";
     EXPECT_EQ(first_projected->projection_source_field, std::optional<std::uint32_t>{source_field_index});
@@ -2460,8 +2497,14 @@ TEST(ClassRecoveryRegularTypeGraph, ImportsDistinctCallerGuardsIntoOneSharedCall
         EXPECT_NE(caller_field_view->guard.find(std::format("const:{}:4", *expected_value)), std::string::npos)
             << "The caller-relative field view must retain this callsite's own discriminator value.";
         ASSERT_LT(caller_field_view->context_id, model.contexts.size());
-        EXPECT_EQ(model.contexts[caller_field_view->context_id].function_index, caller_function_index)
-            << "Invocation guards belong to the caller context, never X's local operation context.";
+        EXPECT_EQ(model.contexts[caller_field_view->context_id].function_index,
+                  std::numeric_limits<std::uint32_t>::max())
+            << "A caller-relative view owns a function-neutral composition, not one function's SSA namespace.";
+        EXPECT_TRUE(context_contains_conjunctive_child(model, caller_field_view->context_id, binding.context_id))
+            << "The composition must retain this exact caller invocation context.";
+        EXPECT_TRUE(context_contains_conjunctive_child(
+            model, caller_field_view->context_id, model.fields[shared_field_index].context_id))
+            << "The composition must also retain the shared callee field's local context.";
         caller_object_roots.insert(binding.source_occurrence);
         caller_object_groups.insert(caller_field->owner_group);
 
@@ -3190,6 +3233,7 @@ TEST(ClassRecoveryRegularTypeGraph, PropagatesGuardedFieldConstraintsThroughASha
 TEST(ClassRecoveryRegularTypeGraph, PropagatesGuardedFieldConstraintsThroughTwoCallProjectionHops) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
     constexpr std::uint64_t reader_entry = 0x9ea000U;
     constexpr std::uint64_t relay_entry = 0x9eb000U;
     constexpr std::uint64_t writer_entry = 0x9ec000U;
@@ -3222,7 +3266,6 @@ TEST(ClassRecoveryRegularTypeGraph, PropagatesGuardedFieldConstraintsThroughTwoC
     const auto model_result = semantic_service->build(*global_dfg, "guarded-two-hop-field-slot-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-
     const auto function_index = [&](const GlobalDfgFunctionInput& input) -> std::optional<std::uint32_t> {
         const auto function = std::ranges::find_if(model.functions, [&](const auto& candidate) {
             return candidate.function == input.function.key;
@@ -3323,8 +3366,6 @@ TEST(ClassRecoveryRegularTypeGraph, PropagatesGuardedFieldConstraintsThroughTwoC
         << projection_trace << "writer call=" << *writer_call << ", relay call=" << *relay_call
         << ", writer group=" << local_store->owner_group << ", relay field=" << relay_field_index;
     ASSERT_TRUE(writer_projection->projection_actual_occurrence);
-    ASSERT_LT(local_store->context_id, model.contexts.size());
-
     const auto constraint = std::ranges::find_if(model.relations, [&](const auto& relation) {
         return relation.kind == SemanticRelationKind::type_assignability &&
                relation.source_occurrence == *local_store->content_occurrence &&
@@ -3460,7 +3501,6 @@ TEST(ClassRecoveryRegularTypeGraph, ComposesGuardedFieldSlotContextAcrossInterme
     const auto model_result = semantic_service->build(*global_dfg, "guarded-intermediate-field-slot-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-
     const auto function_index = [&](const GlobalDfgFunctionInput& input) -> std::optional<std::uint32_t> {
         const auto found = std::ranges::find_if(model.functions, [&](const auto& candidate) {
             return candidate.function == input.function.key;
@@ -4067,7 +4107,7 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
     /// @return Matching relation iterator, or model.relations.end() for incomplete provenance.
     const auto supporting_binding = [&](const SemanticFieldObservation& projected) {
         return std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
-            return relation.kind == SemanticRelationKind::call_argument &&
+        return relation.kind == SemanticRelationKind::call_argument &&
                    relation.boundary_occurrence == projected.projection_call_occurrence &&
                    relation.source_occurrence == projected.projection_actual_occurrence &&
                    projected.projection_source_field &&
@@ -4075,8 +4115,7 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
                    std::ranges::find(
                        model.object_groups[model.fields[*projected.projection_source_field].owner_group].root_occurrences,
                        relation.destination_occurrence) !=
-                       model.object_groups[model.fields[*projected.projection_source_field].owner_group].root_occurrences.end() &&
-                   relation.context_id == projected.context_id;
+                   model.object_groups[model.fields[*projected.projection_source_field].owner_group].root_occurrences.end();
         });
     };
     /// Counts provenance links while rejecting a non-decreasing or cyclic field-row chain.
@@ -4127,6 +4166,8 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
     const auto outer_binding = supporting_binding(*outer_view);
     ASSERT_NE(middle_binding, model.relations.end());
     ASSERT_NE(outer_binding, model.relations.end());
+    EXPECT_TRUE(context_contains_conjunctive_child(model, middle_view->context_id, middle_binding->context_id));
+    EXPECT_TRUE(context_contains_conjunctive_child(model, outer_view->context_id, outer_binding->context_id));
     EXPECT_EQ(model.occurrences[*middle_binding->boundary_occurrence].function_index,
               model.occurrences[middle_binding->source_occurrence].function_index)
         << "B -> C's call boundary and actual pointer must remain in B's scope.";
@@ -4374,7 +4415,9 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     callee.calling_convention_profile = **profile_result;
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    recode::services::class_recovery::SemanticQueryIndexSpillOptions spill_options;
+    spill_options.maximum_resident_bytes = 0U;
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service(spill_options);
     const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
     const auto graph_result = global_dfg->build_functions(inputs);
     ASSERT_TRUE(graph_result) << graph_result.error().message;
@@ -4382,6 +4425,57 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     const auto model_result = semantic_service->build(*global_dfg, "compact-projection-incoming-index-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+
+    const auto type_evidence_spill_span = std::ranges::find(
+        spans.spans(), "class_recovery.type_evidence_pre_index_spill",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(type_evidence_spill_span, spans.spans().end());
+    /// Reads one integer residency metric from the pre-index type-evidence release span.
+    /// @param key Exact span attribute that describes the early spill boundary.
+    /// @return The signed metric when present with the expected type.
+    const auto early_spill_integer = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(type_evidence_spill_span->attributes, key, &telemetry::Field::key);
+        if (found == type_evidence_spill_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto early_spill_rows = early_spill_integer("class_recovery.type_evidence_pre_index_spill.row_count");
+    const auto early_spill_before = early_spill_integer("class_recovery.type_evidence_pre_index_spill.resident_bytes_before");
+    const auto early_spill_after = early_spill_integer("class_recovery.type_evidence_pre_index_spill.resident_bytes_after");
+    const auto early_spill_backed = early_spill_integer("class_recovery.type_evidence_pre_index_spill.backed_bytes_after");
+    const auto early_spill_bytes = early_spill_integer("class_recovery.type_evidence_pre_index_spill.new_spill_bytes");
+    ASSERT_TRUE(early_spill_rows.has_value());
+    ASSERT_TRUE(early_spill_before.has_value());
+    ASSERT_TRUE(early_spill_after.has_value());
+    ASSERT_TRUE(early_spill_backed.has_value());
+    ASSERT_TRUE(early_spill_bytes.has_value());
+    EXPECT_GT(*early_spill_rows, 0);
+    EXPECT_GT(*early_spill_before, 0);
+    EXPECT_EQ(*early_spill_after, 0);
+    EXPECT_GT(*early_spill_backed, 0);
+    EXPECT_GT(*early_spill_bytes, 0);
+    EXPECT_TRUE(std::ranges::any_of(type_evidence_spill_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.type_evidence_pre_index_spill.page_backed_after" &&
+               std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(type_evidence_spill_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.type_evidence_pre_index_spill.last_consumer" &&
+               std::holds_alternative<std::string>(field.value) &&
+               std::get<std::string>(field.value) ==
+                   "final_type_constraints_and_pointer_width_index";
+    }));
+    EXPECT_TRUE(model.type_evidence.is_paged_backed())
+        << "The finalized facts must remain available from bounded pages after build-time projection.";
+    const auto first_type_evidence = model.type_evidence.read(0U);
+    ASSERT_TRUE(first_type_evidence) << first_type_evidence.error().message;
+
+    const auto type_evidence_spill_log = std::ranges::find_if(logs.logs(), [](const auto& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Released finalized type-evidence rows before query-index construction";
+    });
+    ASSERT_NE(type_evidence_spill_log, logs.logs().end())
+        << "The residency transition should also be visible in structured lifecycle logs.";
 
     /// Resolves a function key to the dense function row used by semantic occurrences.
     /// @param key Stable function identity published by the semantic model.
@@ -4419,10 +4513,11 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     const auto receiver_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::call_argument &&
                relation.boundary_occurrence == projected_field->projection_call_occurrence &&
-               relation.source_occurrence == projected_field->projection_actual_occurrence &&
-               relation.context_id == projected_field->context_id;
+               relation.source_occurrence == projected_field->projection_actual_occurrence;
     });
     ASSERT_NE(receiver_binding, model.relations.end());
+    EXPECT_TRUE(context_contains_conjunctive_child(model, projected_field->context_id,
+                                                   receiver_binding->context_id));
     ASSERT_TRUE(receiver_binding->destination_bits.has_value());
     EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
         return evidence.subject_occurrence == receiver_binding->destination_occurrence &&
@@ -4742,10 +4837,11 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     const auto receiver_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::call_argument &&
                relation.boundary_occurrence == caller_field->projection_call_occurrence &&
-               relation.source_occurrence == caller_field->projection_actual_occurrence &&
-               relation.context_id == caller_field->context_id;
+               relation.source_occurrence == caller_field->projection_actual_occurrence;
     });
     ASSERT_NE(receiver_binding, model.relations.end());
+    EXPECT_TRUE(context_contains_conjunctive_child(model, caller_field->context_id,
+                                                   receiver_binding->context_id));
     EXPECT_EQ(caller_field->strength, receiver_binding->strength)
         << "A projected field inherits the resolver's call certainty instead of strengthening it.";
     const auto caller_root = std::ranges::find_if(

@@ -32,6 +32,7 @@ target_sources(class_recovery_tests
             class_recovery_dependency_resume_tests.cppm
             class_recovery_packed_demand_integration_tests.cppm
             class_recovery_snapshot_codec_tests.cppm
+            class_recovery_snapshot_codec_exception_tests.cppm
             class_recovery_compact_snapshot_tests.cppm
             class_recovery_snapshot_input_validation_tests.cppm
             class_recovery_snapshot_store_tests.cppm

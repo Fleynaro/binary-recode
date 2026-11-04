@@ -7,8 +7,6 @@ A leaf field read demands an ABI receiver through a relay whose body has no loca
 | Item | Value |
 |---|---|
 | Program identity | `call-only-relay-abi-formal-v1` |
-| Model identity | `psm-model-sha256-v24-f2e33b345d15a691fcfdd32c6de694223effa7b5f710335eda7913588a447229` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -252,12 +250,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / shared_guard_projection_callee / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C0 `true` | field #2 / call_only_relay / G4 +0x10 / 4 bytes (delta +0x0, may; constant address) | call_only_relay O9223372036854775831 -> shared_guard_projection_callee O3 | C3 / call_only_relay / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` |
-| field #2 / immediate parent #0 / call_only_relay / G4 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C0 `true` | field #3 / call_only_relay_caller / G1 +0x10 / 4 bytes (delta +0x0, may; constant address) | call_only_relay_caller O3 -> call_only_relay O9223372036854775831 | C2 / call_only_relay_caller / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` |
+| field #0 / local observation / shared_guard_projection_callee / G0 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C0 `true` | field #2 / call_only_relay / G4 +0x10 / 4 bytes (delta +0x0, may; constant address; context C6: true) | call_only_relay O9223372036854775831 -> shared_guard_projection_callee O3 | C3 / call_only_relay / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` |
+| field #2 / immediate parent #0 / call_only_relay / G4 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C0 `true` | field #3 / call_only_relay_caller / G1 +0x10 / 4 bytes (delta +0x0, may; constant address; context C7: true) | call_only_relay_caller O3 -> call_only_relay O9223372036854775831 | C2 / call_only_relay_caller / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -267,6 +265,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F1 | O23 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F2 | O5 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C0 | shared_guard_projection_callee / F0 | `true` |
+| C6 | C3 | call_only_relay / F2 | `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` |
+| C7 | C2 | call_only_relay_caller / F1 | `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` |
+| C7 | C6 | function-neutral | `projected F2 AND(context#3, context#0)` |
 
 ## Context-qualified relation graph
 

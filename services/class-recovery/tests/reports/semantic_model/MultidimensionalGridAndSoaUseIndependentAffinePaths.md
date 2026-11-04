@@ -7,8 +7,6 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v24-ffd2302f528be21ec95399714c78762159c01092b4b095d9eb1119461a274a62` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -671,6 +669,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C33 | 0 | yes | F4 | - | B3 | e4 | `< unsigned` | O166 (32) | O168 (32) | O136 | may |
 | C34 | 0 | yes | F4 | - | B1 | e2 | `< unsigned` | O166 (32) | O151 (32) | O133 | may |
 | C34 | 0 | yes | F4 | - | B3 | e4 | `< unsigned` | O166 (32) | O168 (32) | O136 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

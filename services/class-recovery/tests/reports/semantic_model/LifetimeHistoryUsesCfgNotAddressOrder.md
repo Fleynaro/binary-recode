@@ -7,8 +7,6 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v24-92623146e116510e79cd1e6adb648a900f919a596f27589523ec0f46dc04be62` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -190,6 +188,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C6 | 2 | yes | F0 | - | B1 | e2 | `!=` | O19 (8) | O20 (8) | O2 | may |
 | C6 | 2 | yes | F0 | - | B1 | e3 | `==` | O19 (8) | O20 (8) | O2 | may |
 | C6 | 3 | yes | F0 | - | B1 | e2 | `!=` | O19 (8) | O20 (8) | O2 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

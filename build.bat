@@ -39,6 +39,7 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+set "RUN_DISABLED_GTESTS=0"
 set "CTEST_PARALLEL_ARGUMENT=--parallel"
 if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
 rem Preserve CMake's standard parallel-level override while keeping parallel builds as the default.
@@ -410,6 +411,22 @@ if defined GTEST_FILTER_SPECIFIED if "%GTEST_FILTER_SUPPORTED%"=="0" (
     echo ERROR: The selected mode does not run GoogleTest executables.
     exit /b 2
 )
+if "%RUN_DISABLED_GTESTS%"=="1" if "%RUN_TESTS%"=="0" (
+    echo ERROR: --run-disabled requires --test.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if not defined GTEST_FILTER_SPECIFIED (
+    echo ERROR: --run-disabled requires an explicit --gtest_filter to keep the opt-in test run bounded.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if /I not "%MODE%"=="class_recovery" (
+    echo ERROR: --run-disabled is currently supported only for the class_recovery mode.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if "%PROFILE_TESTS%"=="1" (
+    echo ERROR: --run-disabled cannot be combined with --profile.
+    exit /b 2
+)
 if defined GTEST_FILTER_SPECIFIED (
     if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
     if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
@@ -566,14 +583,47 @@ if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     if errorlevel 1 exit /b 1
 )
 
+if "%RUN_DISABLED_GTESTS%"=="1" set "DISABLED_GTEST_OUTPUT=%TEMP%\recode-disabled-gtest-%RANDOM%-%RANDOM%-%RANDOM%.log"
+
 if "%RUN_TESTS%"=="1" (
-    if "%PROFILE_TESTS%"=="1" (
-        "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
+    if "%RUN_DISABLED_GTESTS%"=="1" (
+        if not exist "%BUILD_DIR%\services\class-recovery\tests\class_recovery_tests.exe" (
+            echo ERROR: Class Recovery test executable not found under "%BUILD_DIR%\services\class-recovery\tests".
+            exit /b 1
+        )
+        if exist "%DISABLED_GTEST_OUTPUT%" (
+            echo ERROR: Temporary disabled-test output path already exists; refusing to overwrite it.
+            exit /b 1
+        )
+        echo Running opt-in disabled GoogleTest filter directly: %GTEST_FILTER%
+        "%BUILD_DIR%\services\class-recovery\tests\class_recovery_tests.exe" --gtest_also_run_disabled_tests --gtest_fail_if_no_test_selected "--gtest_filter=%GTEST_FILTER%" > "%DISABLED_GTEST_OUTPUT%" 2>&1
+        if errorlevel 1 (
+            type "%DISABLED_GTEST_OUTPUT%"
+            echo ERROR: The selected disabled GoogleTest process failed or selected no test case.
+            del /q "%DISABLED_GTEST_OUTPUT%"
+            exit /b 1
+        )
+        type "%DISABLED_GTEST_OUTPUT%"
+        rem Require a real run event as a second empty-selection guard if a different GoogleTest build exits zero here.
+        findstr /L /C:"[ RUN " "%DISABLED_GTEST_OUTPUT%" >nul
+        if errorlevel 1 (
+            del /q "%DISABLED_GTEST_OUTPUT%"
+            echo ERROR: GoogleTest selected no test cases for the disabled-test filter.
+            exit /b 1
+        )
+        del /q "%DISABLED_GTEST_OUTPUT%"
+        rem Disabled cases are absent from CTest's discovered list. Still validate loader identity and reports without
+        rem rerunning the aggregate GoogleTest executable through CTest.
+        "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 ctest --test-dir "%BUILD_DIR%" -R "^(class_recovery_loader_identity_tests|class_recovery_mermaid_validation)$"
     ) else (
-        if "%FULL_BUILD%"=="1" (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" %CTEST_PARALLEL_ARGUMENT%
+        if "%PROFILE_TESTS%"=="1" (
+            "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
         ) else (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" %CTEST_PARALLEL_ARGUMENT%
+            if "%FULL_BUILD%"=="1" (
+                "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" %CTEST_PARALLEL_ARGUMENT%
+            ) else (
+                "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" %CTEST_PARALLEL_ARGUMENT%
+            )
         )
     )
     if errorlevel 1 exit /b 1
@@ -770,11 +820,12 @@ if /I "%BUILD_ARGUMENT:~0,9%"=="--config=" (
 if /I "%~1"=="--test" set "RUN_TESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
+if /I "%~1"=="--run-disabled" set "RUN_DISABLED_GTESTS=1"
 call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--snapshot-mode=VERIFY^|REWRITE] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--snapshot-mode=VERIFY^|REWRITE] [--clean] [--profile] [--gtest_filter=PATTERN] [--run-disabled]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Default configuration: RelWithDebInfo. It uses optimized code and keeps debug information.
@@ -789,6 +840,7 @@ echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
+echo For a bounded disabled case in class_recovery, use --run-disabled with an explicit --gtest_filter; it runs the executable directly and fails if no case matches.
 echo Set CTEST_PARALLEL_LEVEL to bound the number of test executables CTest runs at once.
 endlocal
 exit /b 0

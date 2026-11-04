@@ -7,8 +7,6 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v24-0d356f3a085772446fd379355abcb3cead25d815003c9ecb605f1e699ddf0450` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -539,12 +537,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / ped_virtual_update / G0 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | field #6 / dispatch_returned_receivers / G9 +0x18 / 4 bytes (delta +0x0, may; constant address) | dispatch_returned_receivers O14 -> ped_virtual_update O4 | C10 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
-| field #1 / local observation / vehicle_virtual_update / G1 +0x10 / 8 bytes / operation vehicle_virtual_update O2 / constant address / original guard C1 `true` | field #7 / dispatch_returned_receivers / G8 +0x10 / 8 bytes (delta +0x0, may; constant address) | dispatch_returned_receivers O9 -> vehicle_virtual_update O4 | C8 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
+| field #0 / local observation / ped_virtual_update / G0 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | field #6 / dispatch_returned_receivers / G9 +0x18 / 4 bytes (delta +0x0, may; constant address; context C17: true) | dispatch_returned_receivers O14 -> ped_virtual_update O4 | C10 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
+| field #1 / local observation / vehicle_virtual_update / G1 +0x10 / 8 bytes / operation vehicle_virtual_update O2 / constant address / original guard C1 `true` | field #7 / dispatch_returned_receivers / G8 +0x10 / 8 bytes (delta +0x0, may; constant address; context C18: true) | dispatch_returned_receivers O9 -> vehicle_virtual_update O4 | C8 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
 | field #2 / local observation / dispatch_returned_receivers / G2 +0x0 / 8 bytes / operation dispatch_returned_receivers O9 / constant address / original guard C2 `true` | вЂ” | dispatch_returned_receivers O6 -> dispatch_returned_receivers O3 | C7 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` |
 | field #4 / local observation / dispatch_returned_receivers / G4 +0x0 / 8 bytes / operation dispatch_returned_receivers O15 / constant address / original guard C2 `true` | вЂ” | dispatch_returned_receivers O8 -> dispatch_returned_receivers O4 | C9 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` |
 | field #6 / immediate parent #0 / dispatch_returned_receivers / G9 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | вЂ” | return_virtual_receiver O1 -> dispatch_returned_receivers O2 | C6 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` |
@@ -564,6 +562,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 0 | yes | F2 | O18 | - | - | No typed atoms | - | - | - | - |
 | C9 | 0 | yes | F2 | O44 | - | - | No typed atoms | - | - | - | - |
 | C10 | 0 | yes | F2 | O7 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C17 | C0 | ped_virtual_update / F0 | `true` |
+| C17 | C10 | dispatch_returned_receivers / F2 | `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
+| C18 | C1 | vehicle_virtual_update / F1 | `true` |
+| C18 | C8 | dispatch_returned_receivers / F2 | `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
 
 ## Context-qualified relation graph
 

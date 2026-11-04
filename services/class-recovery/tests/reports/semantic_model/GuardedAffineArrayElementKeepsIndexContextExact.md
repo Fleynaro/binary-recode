@@ -7,8 +7,6 @@ The Low P-code reads Element[i].type, branches on type == 1, then reads payload 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-affine-array-element-v1` |
-| Model identity | `psm-model-sha256-v24-b3a20adff9165997e3d3d5f40a52d6d0865351b8d028efdf7d89f430facba6fc` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -233,6 +231,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C6 | 0 | yes | F0 | - | B1 | e2 | `==` | O21 (32) | O40 (32) | O3 | may |
 | C7 | 0 | yes | F0 | - | B1 | e2 | `==` | O21 (32) | O40 (32) | O3 | may |
 | C8 | 0 | yes | F0 | - | B1 | e2 | `==` | O21 (32) | O40 (32) | O3 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

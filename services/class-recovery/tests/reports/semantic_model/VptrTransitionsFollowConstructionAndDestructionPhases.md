@@ -7,8 +7,6 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v24-a75bf67c1ae0f12bbbbda180860a29453fab159b0cf1c451dab9e32bc163afb5` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -919,15 +917,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / vehicle_virtual_destructor / G0 +0x28 / 4 bytes / operation vehicle_virtual_destructor O2 / constant address / original guard C0 `true` | field #23 / construct_destroy_reuse_image / G9 +0x28 / 4 bytes (delta +0x0, may; constant address) | construct_destroy_reuse_image O13 -> vehicle_virtual_destructor O4 | C10 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` |
-| field #1 / local observation / vehicle_virtual_query / G1 +0x20 / 4 bytes / operation vehicle_virtual_query O2 / constant address / original guard C1 `true` | field #24 / construct_destroy_reuse_image / G7 +0x20 / 4 bytes (delta +0x0, may; constant address) | construct_destroy_reuse_image O9 -> vehicle_virtual_query O4 | C9 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` |
-| field #2 / local observation / ped_virtual_query / G2 +0x18 / 4 bytes / operation ped_virtual_query O2 / constant address / original guard C2 `true` | field #25 / construct_destroy_reuse_image / G14 +0x18 / 4 bytes (delta +0x0, may; constant address) | construct_destroy_reuse_image O26 -> ped_virtual_query O4 | C13 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` |
-| field #3 / local observation / entity_virtual_destructor / G3 +0x10 / 4 bytes / operation entity_virtual_destructor O2 / constant address / original guard C3 `true` | field #26 / construct_destroy_reuse_image / G11 +0x10 / 4 bytes (delta +0x0, may; constant address) | construct_destroy_reuse_image O17 -> entity_virtual_destructor O4 | C11 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` |
-| field #22 / local observation / entity_virtual_query / G16 +0x10 / 4 bytes / operation entity_virtual_query O2 / constant address / original guard C6 `true` | field #27 / construct_destroy_reuse_image / G5 +0x10 / 4 bytes (delta +0x0, may; constant address) | construct_destroy_reuse_image O4 -> entity_virtual_query O4 | C8 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` |
+| field #0 / local observation / vehicle_virtual_destructor / G0 +0x28 / 4 bytes / operation vehicle_virtual_destructor O2 / constant address / original guard C0 `true` | field #23 / construct_destroy_reuse_image / G9 +0x28 / 4 bytes (delta +0x0, may; constant address; context C27: true) | construct_destroy_reuse_image O13 -> vehicle_virtual_destructor O4 | C10 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` |
+| field #1 / local observation / vehicle_virtual_query / G1 +0x20 / 4 bytes / operation vehicle_virtual_query O2 / constant address / original guard C1 `true` | field #24 / construct_destroy_reuse_image / G7 +0x20 / 4 bytes (delta +0x0, may; constant address; context C28: true) | construct_destroy_reuse_image O9 -> vehicle_virtual_query O4 | C9 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` |
+| field #2 / local observation / ped_virtual_query / G2 +0x18 / 4 bytes / operation ped_virtual_query O2 / constant address / original guard C2 `true` | field #25 / construct_destroy_reuse_image / G14 +0x18 / 4 bytes (delta +0x0, may; constant address; context C29: true) | construct_destroy_reuse_image O26 -> ped_virtual_query O4 | C13 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` |
+| field #3 / local observation / entity_virtual_destructor / G3 +0x10 / 4 bytes / operation entity_virtual_destructor O2 / constant address / original guard C3 `true` | field #26 / construct_destroy_reuse_image / G11 +0x10 / 4 bytes (delta +0x0, may; constant address; context C30: true) | construct_destroy_reuse_image O17 -> entity_virtual_destructor O4 | C11 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` |
+| field #22 / local observation / entity_virtual_query / G16 +0x10 / 4 bytes / operation entity_virtual_query O2 / constant address / original guard C6 `true` | field #27 / construct_destroy_reuse_image / G5 +0x10 / 4 bytes (delta +0x0, may; constant address; context C31: true) | construct_destroy_reuse_image O4 -> entity_virtual_query O4 | C8 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` |
 
 ## Typed guard atoms
 
@@ -942,6 +940,23 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C11 | 0 | yes | F7 | O50 | - | - | No typed atoms | - | - | - | - |
 | C12 | 0 | yes | F7 | O25 | - | - | No typed atoms | - | - | - | - |
 | C13 | 0 | yes | F7 | O34 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C27 | C0 | vehicle_virtual_destructor / F0 | `true` |
+| C27 | C10 | construct_destroy_reuse_image / F7 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` |
+| C28 | C1 | vehicle_virtual_query / F1 | `true` |
+| C28 | C9 | construct_destroy_reuse_image / F7 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` |
+| C29 | C2 | ped_virtual_query / F3 | `true` |
+| C29 | C13 | construct_destroy_reuse_image / F7 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` |
+| C30 | C3 | entity_virtual_destructor / F5 | `true` |
+| C30 | C11 | construct_destroy_reuse_image / F7 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` |
+| C31 | C6 | entity_virtual_query / F8 | `true` |
+| C31 | C8 | construct_destroy_reuse_image / F7 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` |
 
 ## Context-qualified relation graph
 

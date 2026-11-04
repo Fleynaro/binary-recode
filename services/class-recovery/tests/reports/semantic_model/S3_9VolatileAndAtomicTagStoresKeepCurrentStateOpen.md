@@ -7,8 +7,6 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v24-1505bc84376379eae13f988da106d7639a36c58b7967a483bae537111c820db8` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -401,6 +399,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C26 | 0 | yes | F1 | O57 | B1 | e2 | `==` | O49 (32) | O60 (32) | O35 | may |
 | C27 | 0 | yes | F1 | O57 | B1 | e2 | `==` | O49 (32) | O60 (32) | O35 | may |
 | C27 | 0 | yes | F1 | O57 | B3 | e4 | `==` | O53 (32) | O62 (32) | O42 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

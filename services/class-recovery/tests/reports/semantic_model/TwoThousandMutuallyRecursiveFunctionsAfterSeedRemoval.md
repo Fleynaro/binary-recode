@@ -7,8 +7,6 @@ The only external caller is removed and the model is rebuilt. The sampled report
 | Item | Value |
 |---|---|
 | Program identity | `scale-l5-recursive-support-v1` |
-| Model identity | `psm-model-sha256-v24-a383d4419aa2e7cc436fd15db8babaf2b64b281fc11c3890fcda756883d066ca` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -331,6 +329,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C1999 | 0 | yes | F1999 | O2036 | - | - | No typed atoms | - | - | - | - |
 
 _Showing 16 evenly sampled rows out of 2000; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

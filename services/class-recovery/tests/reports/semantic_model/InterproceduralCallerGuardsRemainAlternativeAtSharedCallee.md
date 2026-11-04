@@ -7,8 +7,6 @@ Two functions call one shared callee with the same object argument under distinc
 | Item | Value |
 |---|---|
 | Program identity | `distinct-caller-guards-shared-callee-v1` |
-| Model identity | `psm-model-sha256-v24-edbc73679faa23ce7e2ff69dad64fbc298a1560635cb67a4777d213ab71aa824` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -288,12 +286,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C2 `true` | field #3 / guarded_pedestrian_caller / G0 +0x10 / 4 bytes (delta +0x0, may; constant address) | guarded_pedestrian_caller O4 -> shared_guard_projection_callee O3 | C3 / guarded_pedestrian_caller / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` |
-| field #2 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C2 `true` | field #4 / guarded_vehicle_caller / G1 +0x10 / 4 bytes (delta +0x0, may; constant address) | guarded_vehicle_caller O4 -> shared_guard_projection_callee O3 | C4 / guarded_vehicle_caller / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
+| field #2 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C2 `true` | field #3 / guarded_pedestrian_caller / G0 +0x10 / 4 bytes (delta +0x0, may; constant address; context C8: value:v2[unique:10326280:4] == const:2:4) | guarded_pedestrian_caller O4 -> shared_guard_projection_callee O3 | C3 / guarded_pedestrian_caller / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` |
+| field #2 / local observation / shared_guard_projection_callee / G2 +0x10 / 4 bytes / operation shared_guard_projection_callee O2 / constant address / original guard C2 `true` | field #4 / guarded_vehicle_caller / G1 +0x10 / 4 bytes (delta +0x0, may; constant address; context C9: value:v2[unique:10322184:4] == const:1:4) | guarded_vehicle_caller O4 -> shared_guard_projection_callee O3 | C4 / guarded_vehicle_caller / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
 
 ## Typed guard atoms
 
@@ -303,6 +301,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F0 | O8 | B1 | e2 | `==` | O8 (32) | O13 (32) | O2 | may |
 | C4 | 0 | yes | F1 | O25 | B1 | e2 | `==` | O25 (32) | O30 (32) | O19 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C8 | C2 | shared_guard_projection_callee / F2 | `true` |
+| C8 | C3 | guarded_pedestrian_caller / F0 | `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` |
+| C9 | C2 | shared_guard_projection_callee / F2 | `true` |
+| C9 | C4 | guarded_vehicle_caller / F1 | `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` |
 
 ## Context-qualified relation graph
 

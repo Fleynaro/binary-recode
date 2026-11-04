@@ -7,8 +7,6 @@ Two independent caller functions pass unadjusted object pointers to one helper. 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-helper-type-views-v1` |
-| Model identity | `psm-model-sha256-v24-e5a06cd4dbd0aba30a7ec8090c71f94ad833bff1a6d2eb9a424e391dd54ba0cd` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -207,10 +205,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
-| G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
+| G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `(true && value:v2[unique:slot1:4] == const:1:4)` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
-| G1 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
+| G1 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `(true && value:v2[unique:slot1:4] == const:1:4)` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G2 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `(true && value:v2[unique:slot1:4] == const:1:4)` | must | machine observation |
@@ -308,22 +306,22 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O33 (guarded_shared_helper / V1)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` | `O22 (guarded_shared_helper / op1)` |
 | `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
 | `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
-| `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
-| `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` | `O22 (guarded_shared_helper / op1)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` | `O22 (guarded_shared_helper / op1)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
-| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
-| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | none | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
 | `O38 (guarded_shared_helper / V6)` | data pointer | 64 bits | lower alternative | none | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O29 (guarded_shared_helper / op8)` |
 | `O37 (guarded_shared_helper / V5)` | data pointer | 64 bits | upper requirement | none | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O29 (guarded_shared_helper / op8)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` | `O22 (guarded_shared_helper / op1)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` | `O22 (guarded_shared_helper / op1)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
 | `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
-| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
-| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C12 / `(callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
+| `O41 (guarded_shared_helper / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `(callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)) && ((true && value:v2[unique:10293512:4] == const:1:4))` | `O27 (guarded_shared_helper / op6)` |
 | `O37 (guarded_shared_helper / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O29 (guarded_shared_helper / op8)` |
 | `O33 (guarded_shared_helper / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_shared_helper / op1)` |
 | `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | lower alternative | none | may | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (guarded_shared_helper / op6)` |
@@ -333,14 +331,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / constant address / original guard C2 `true` | field #5 / second_guarded_helper_caller / G0 +0x8 / 4 bytes (delta +0x0, may; constant address) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
-| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / constant address / original guard C2 `true` | field #6 / first_guarded_helper_caller / G1 +0x8 / 4 bytes (delta +0x0, may; constant address) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
-| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / constant address / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #7 / second_guarded_helper_caller / G0 +0x10 / 8 bytes (delta +0x0, may; constant address) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
-| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / constant address / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #8 / first_guarded_helper_caller / G1 +0x10 / 8 bytes (delta +0x0, may; constant address) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / constant address / original guard C2 `true` | field #5 / second_guarded_helper_caller / G0 +0x8 / 4 bytes (delta +0x0, may; constant address; context C17: true) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / constant address / original guard C2 `true` | field #6 / first_guarded_helper_caller / G1 +0x8 / 4 bytes (delta +0x0, may; constant address; context C18: true) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / constant address / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #7 / second_guarded_helper_caller / G0 +0x10 / 8 bytes (delta +0x0, may; constant address; context C19: (true && value:v2[unique:slot1:4] == const:1:4)) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / constant address / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #8 / first_guarded_helper_caller / G1 +0x10 / 8 bytes (delta +0x0, may; constant address; context C20: (true && value:v2[unique:slot1:4] == const:1:4)) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -354,11 +352,28 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C9 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
 | C10 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
 | C11 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
-| C12 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
-| C13 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
 | C14 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
 | C15 | 0 | yes | F2 | - | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
 | C16 | 0 | yes | F2 | O41 | B1 | e2 | `==` | O34 (32) | O44 (32) | O24 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C12 | C4 | second_guarded_helper_caller / F0 | `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| C12 | C9 | guarded_shared_helper / F2 | `(true && value:v2[unique:slot1:4] == const:1:4)` |
+| C13 | C5 | first_guarded_helper_caller / F1 | `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| C13 | C9 | guarded_shared_helper / F2 | `(true && value:v2[unique:slot1:4] == const:1:4)` |
+| C17 | C2 | guarded_shared_helper / F2 | `true` |
+| C17 | C4 | second_guarded_helper_caller / F0 | `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| C18 | C2 | guarded_shared_helper / F2 | `true` |
+| C18 | C5 | first_guarded_helper_caller / F1 | `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| C19 | C4 | second_guarded_helper_caller / F0 | `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| C19 | C16 | guarded_shared_helper / F2 | `(true && value:v2[unique:slot1:4] == const:1:4)` |
+| C20 | C5 | first_guarded_helper_caller / F1 | `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| C20 | C16 | guarded_shared_helper / F2 | `(true && value:v2[unique:slot1:4] == const:1:4)` |
 
 ## Context-qualified relation graph
 
@@ -548,7 +563,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `guarded_shared_helper/V5` / G0: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `guarded_shared_helper/V5` / G0: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld. Guard normalization detail: guard route did not match a field of the receiver object.
 
 ### Caller one view
 
@@ -556,21 +571,15 @@ flowchart LR
 
 Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. Projected routes display caller and callee source contexts separately because their predicates belong to different function scopes. An annotation may use a different context ID when it duplicates the source field's exact local CFG route; it is never joined by display text alone. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
 
-Graph status: **partial evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0; frontier: source_model_partial.
+Graph status: **partial evidence slice**; nodes: 1; field routes: 2; type-use fact links: 14; recursive components: 0; frontier: source_model_partial.
 
 ```mermaid
 graph TD
-  G0["candidate object view G1<br/>context C5"]
-  F0["field +8 B / 4 B access<br/>READ / occurrence O23 / function F2 / local O2<br/>context C5 / may<br/>callee source context C2"]
+  G0["candidate object view G1<br/>context C20"]
+  F0["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C20 / unknown<br/>callee source context C16"]
   G0 -->|owns| F0
-  V34["contents occurrence O34 / function F2 / local V2"]
-  F0 -->|contents| V34
-  TE21["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
-  V34 -.->|type-use evidence| TE21
-  F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C5 / unknown<br/>callee source context C16"]
-  G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]
-  F1 -->|contents| V37
+  F0 -->|contents| V37
   TE16["machine type-use evidence, not a source declaration<br/>data pointer use / 64 bits<br/>lower alternative / no pointee effect / must<br/>provenance occurrence O30 / function F2 / local O9 / context C3"]
   V37 -.->|type-use evidence| TE16
   TE17["machine type-use evidence, not a source declaration<br/>data pointer use / 64 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O30 / function F2 / local O9 / context C3"]
@@ -587,10 +596,10 @@ graph TD
   V37 -.->|type-use evidence| TE73
   R0[target region 0 not expanded as an object view]
   V37 -.->|open or unresolved target| R0
-  F2["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C5 / unknown<br/>callee source context C16"]
-  G0 -->|owns| F2
+  F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C20 / unknown<br/>callee source context C16"]
+  G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]
-  F2 -->|contents| V37
+  F1 -->|contents| V37
   V37 -.->|type-use evidence| TE16
   V37 -.->|type-use evidence| TE17
   V37 -.->|type-use evidence| TE40
@@ -610,21 +619,15 @@ Repeated field routes retain separate operation and context provenance; they are
 
 Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. Projected routes display caller and callee source contexts separately because their predicates belong to different function scopes. An annotation may use a different context ID when it duplicates the source field's exact local CFG route; it is never joined by display text alone. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
 
-Graph status: **partial evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0; frontier: source_model_partial.
+Graph status: **partial evidence slice**; nodes: 1; field routes: 2; type-use fact links: 14; recursive components: 0; frontier: source_model_partial.
 
 ```mermaid
 graph TD
-  G0["candidate object view G0<br/>context C4"]
-  F0["field +8 B / 4 B access<br/>READ / occurrence O23 / function F2 / local O2<br/>context C4 / may<br/>callee source context C2"]
+  G0["candidate object view G0<br/>context C19"]
+  F0["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C19 / unknown<br/>callee source context C16"]
   G0 -->|owns| F0
-  V34["contents occurrence O34 / function F2 / local V2"]
-  F0 -->|contents| V34
-  TE21["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
-  V34 -.->|type-use evidence| TE21
-  F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C4 / unknown<br/>callee source context C16"]
-  G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]
-  F1 -->|contents| V37
+  F0 -->|contents| V37
   TE16["machine type-use evidence, not a source declaration<br/>data pointer use / 64 bits<br/>lower alternative / no pointee effect / must<br/>provenance occurrence O30 / function F2 / local O9 / context C3"]
   V37 -.->|type-use evidence| TE16
   TE17["machine type-use evidence, not a source declaration<br/>data pointer use / 64 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O30 / function F2 / local O9 / context C3"]
@@ -641,10 +644,10 @@ graph TD
   V37 -.->|type-use evidence| TE73
   R0[target region 0 not expanded as an object view]
   V37 -.->|open or unresolved target| R0
-  F2["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C4 / unknown<br/>callee source context C16"]
-  G0 -->|owns| F2
+  F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C19 / unknown<br/>callee source context C16"]
+  G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]
-  F2 -->|contents| V37
+  F1 -->|contents| V37
   V37 -.->|type-use evidence| TE16
   V37 -.->|type-use evidence| TE17
   V37 -.->|type-use evidence| TE40

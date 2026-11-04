@@ -1360,7 +1360,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_NE(invocation_lookup_strategy, invocation_binding_span->attributes.end());
     const auto* invocation_lookup_strategy_value = std::get_if<std::string>(&invocation_lookup_strategy->value);
     ASSERT_NE(invocation_lookup_strategy_value, nullptr);
-    EXPECT_EQ(*invocation_lookup_strategy_value, "sorted_call_argument_boundary_range");
+    EXPECT_EQ(*invocation_lookup_strategy_value,
+              "sorted_call_argument_boundary_range+indirect_target_occurrence_index");
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Bound memory-state callsite argument ranges")
@@ -1545,7 +1546,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
@@ -2306,13 +2307,12 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
             traversed_callee_store_guards.insert(transition.guard);
         }
     }
-    // Exact byte sources coexist with an open address dependency: the traversal reaches the caller's preserved RSP
-    // call-effect input, whose symbolic entry value is not materialized as a scalar producer node.
-    EXPECT_TRUE(backward_memory_flow.incomplete);
-    EXPECT_EQ(backward_memory_flow.incomplete_reason, "preserved_input_lookup_incomplete");
-    EXPECT_TRUE(std::ranges::any_of(backward_memory_flow.frontiers, [](const GlobalDfgTraversalFrontier& frontier) {
+    // The call overlay has enough frame and byte-range provenance to connect both callee stores and the caller's
+    // preserved bytes. The address register selects the memory location but is not a value source for the loaded bits.
+    EXPECT_FALSE(backward_memory_flow.incomplete) << backward_memory_flow.incomplete_reason;
+    EXPECT_TRUE(std::ranges::none_of(backward_memory_flow.frontiers, [](const GlobalDfgTraversalFrontier& frontier) {
         return frontier.reason == "preserved_input_lookup_incomplete";
-    })) << "The value-flow report must expose the preserved-register boundary while retaining every known byte route.";
+    })) << "A resolver-complete call overlay must not report the old symbolic stack-input frontier.";
     EXPECT_EQ(traversed_callee_store_ranges.size(), 2U)
         << "Transparent backward value flow must expose both guarded callee byte sources through the call. ";
     EXPECT_EQ(traversed_callee_store_guards.size(), 2U)
@@ -2401,7 +2401,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     ASSERT_EQ(callee_origin_destinations.size(), 2U);
     EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.begin()->second), 0U);
     EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.rbegin()->second), 16U);
-    // Both directions emit transitions, but only backward flow reaches the unresolved symbolic caller RSP input.
+    // Both directions emit exact branch-aware transitions and report the completed resolver result.
     const auto has_value_flow_span = [&](std::string_view span_name, bool expected_incomplete) {
         return std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
             if (span.name != span_name)
@@ -2422,8 +2422,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
             return std::get<bool>(incomplete->value) == expected_incomplete;
         });
     };
-    EXPECT_TRUE(has_value_flow_span("global_dfg.query.backward_value_flow", true))
-        << "Backward flow reports its explicit preserved-input frontier beside all known callee byte transitions.";
+    EXPECT_TRUE(has_value_flow_span("global_dfg.query.backward_value_flow", false))
+        << "Backward flow reports the resolved frame boundary beside all known callee byte transitions.";
     EXPECT_TRUE(has_value_flow_span("global_dfg.query.forward_value_flow", false));
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.value_flow.reverse_memory_consumers" &&
@@ -4185,11 +4185,11 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     const auto open_encoded = service->encode_snapshot(**open_model_result);
     ASSERT_TRUE(open_encoded) << open_encoded.error().message;
     auto schema_44 = *open_encoded;
-    const auto schema_marker = schema_44.find("\"schema\":53");
+    const auto schema_marker = schema_44.find("\"schema\":54");
     const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
     ASSERT_NE(schema_marker, std::string::npos);
     ASSERT_NE(empty_contracts, std::string::npos);
-    schema_44.replace(schema_marker, std::string_view{"\"schema\":53"}.size(), "\"schema\":44");
+    schema_44.replace(schema_marker, std::string_view{"\"schema\":54"}.size(), "\"schema\":44");
     schema_44.erase(empty_contracts, std::string_view{",\"external_memory_no_write_contracts\":[]"}.size());
     const auto migrated = service->decode_snapshot(schema_44);
     ASSERT_TRUE(migrated) << migrated.error().message;

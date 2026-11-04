@@ -7,8 +7,6 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-pointer-call-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-897b2a96dec42fd822a752e141459ef512806966566c013ff68b3c5ce3a764f5` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -220,12 +218,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / constant address / original guard C0 `true` | field #1 / repeated_callsite_caller / G8 +0x10 / 4 bytes (delta +0x0, may; constant address) | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
-| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / constant address / original guard C0 `true` | field #2 / repeated_callsite_caller / G2 +0x10 / 4 bytes (delta +0x0, may; constant address) | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
+| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / constant address / original guard C0 `true` | field #1 / repeated_callsite_caller / G8 +0x10 / 4 bytes (delta +0x0, may; constant address; context C6: true) | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
+| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / constant address / original guard C0 `true` | field #2 / repeated_callsite_caller / G2 +0x10 / 4 bytes (delta +0x0, may; constant address; context C7: true) | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -237,6 +235,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C2 | 0 | yes | F0 | O6 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F0 | O21 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F0 | O8 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C0 | pointer_touching_callee / F1 | `true` |
+| C6 | C1 | repeated_callsite_caller / F0 | `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
+| C7 | C0 | pointer_touching_callee / F1 | `true` |
+| C7 | C3 | repeated_callsite_caller / F0 | `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
 
 ## Context-qualified relation graph
 

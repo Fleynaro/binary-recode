@@ -7,8 +7,6 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v24-129c26d0c9a82f76c18150b814d122d28e13a1371016d71c4eae100c75af8582` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -378,12 +376,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / constant address / original guard C0 `true` | field #4 / virtual_slot_dispatch_machine / G1 +0x8 / 8 bytes (delta +0x0, may; constant address) | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
-| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / constant address / original guard C0 `true` | field #5 / ordinary_callback_dispatch_machine / G3 +0x8 / 8 bytes (delta +0x0, may; constant address) | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
+| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / constant address / original guard C0 `true` | field #4 / virtual_slot_dispatch_machine / G1 +0x8 / 8 bytes (delta +0x0, may; constant address; context C9: true) | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
+| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / constant address / original guard C0 `true` | field #5 / ordinary_callback_dispatch_machine / G3 +0x8 / 8 bytes (delta +0x0, may; constant address; context C10: true) | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -393,6 +391,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F1 | O5 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F2 | O5 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | shared_handler_machine / F0 | `true` |
+| C9 | C3 | virtual_slot_dispatch_machine / F1 | `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
+| C10 | C0 | shared_handler_machine / F0 | `true` |
+| C10 | C4 | ordinary_callback_dispatch_machine / F2 | `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
 
 ## Context-qualified relation graph
 

@@ -7,8 +7,6 @@ The caller stores `0x11223344`, then invokes a callee that writes `0x88` to byte
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-branch-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-3cc4a06277f85525e26391f80f5968b346b844e8a7beedf3cf3e1ad515a1f740` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -178,8 +176,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 260 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 260 | 1 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `(true && register:16:8 == const:0:8)` via call O5 / actual O4 / delta 256 |
-| G0 | 262 | 1 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:8 != const:0:8)` via call O5 / actual O4 / delta 256 |
+| G0 | 260 | 1 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 == const:0:8)` | may | prior row #2 / original machine field #2 / source guard context C1 `(true && register:16:8 == const:0:8)` via call O5 / actual O4 / delta 256 |
+| G0 | 262 | 1 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 != const:0:8)` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:8 != const:0:8)` via call O5 / actual O4 / delta 256 |
 | G1 | 260 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 4 | 1 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 == const:0:8)` | must | machine observation |
 | G2 | 6 | 1 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 != const:0:8)` | must | machine observation |
@@ -224,8 +222,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O6 (branching_partial_memory_reader / op7)` | `O2 (branching_partial_memory_reader / op3)<br>O30 (branching_partial_memory_writer / op7)` | `O4 (branching_partial_memory_reader / op5)` | `true` | C15 / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` | - | memory base `register:0x20:8` + +0x104 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R20: `O12 (branching_partial_memory_reader / V4)` &rarr; `O39 (branching_partial_memory_writer / V7)` / may | yes | yes |
-| `O6 (branching_partial_memory_reader / op7)` | `O27 (branching_partial_memory_writer / op4)<br>O2 (branching_partial_memory_reader / op3)` | `O4 (branching_partial_memory_reader / op5)` | `true` | C15 / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` | - | memory base `register:0x20:8` + +0x104 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R20: `O12 (branching_partial_memory_reader / V4)` &rarr; `O39 (branching_partial_memory_writer / V7)` / may | yes | yes |
+| `O6 (branching_partial_memory_reader / op7)` | `O2 (branching_partial_memory_reader / op3)<br>O30 (branching_partial_memory_writer / op7)` | `O4 (branching_partial_memory_reader / op5)` | `true` | C17 / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` | - | memory base `register:0x20:8` +0x104 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R20: `O12 (branching_partial_memory_reader / V4)` &rarr; `O39 (branching_partial_memory_writer / V7)` / may | yes | yes |
+| `O6 (branching_partial_memory_reader / op7)` | `O27 (branching_partial_memory_writer / op4)<br>O2 (branching_partial_memory_reader / op3)` | `O4 (branching_partial_memory_reader / op5)` | `true` | C17 / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` | - | memory base `register:0x20:8` +0x104 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R20: `O12 (branching_partial_memory_reader / V4)` &rarr; `O39 (branching_partial_memory_writer / V7)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -303,12 +301,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / branching_partial_memory_writer / G2 +0x4 / 1 bytes / operation branching_partial_memory_writer O4 / constant address / original guard C1 `(true && register:16:8 == const:0:8)` | field #4 / branching_partial_memory_reader / G0 +0x104 / 1 bytes (delta +0x100, may; constant address) | branching_partial_memory_reader O4 -> branching_partial_memory_writer O7 | C3 / branching_partial_memory_reader / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
-| field #3 / local observation / branching_partial_memory_writer / G2 +0x6 / 1 bytes / operation branching_partial_memory_writer O7 / constant address / original guard C2 `(true && register:16:8 != const:0:8)` | field #5 / branching_partial_memory_reader / G0 +0x106 / 1 bytes (delta +0x100, may; constant address) | branching_partial_memory_reader O4 -> branching_partial_memory_writer O7 | C3 / branching_partial_memory_reader / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
+| field #2 / local observation / branching_partial_memory_writer / G2 +0x4 / 1 bytes / operation branching_partial_memory_writer O4 / constant address / original guard C1 `(true && register:16:8 == const:0:8)` | field #4 / branching_partial_memory_reader / G0 +0x104 / 1 bytes (delta +0x100, may; constant address; context C15: (true && register:16:8 == const:0:8)) | branching_partial_memory_reader O4 -> branching_partial_memory_writer O7 | C3 / branching_partial_memory_reader / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
+| field #3 / local observation / branching_partial_memory_writer / G2 +0x6 / 1 bytes / operation branching_partial_memory_writer O7 / constant address / original guard C2 `(true && register:16:8 != const:0:8)` | field #5 / branching_partial_memory_reader / G0 +0x106 / 1 bytes (delta +0x100, may; constant address; context C16: (true && register:16:8 != const:0:8)) | branching_partial_memory_reader O4 -> branching_partial_memory_writer O7 | C3 / branching_partial_memory_reader / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -323,13 +321,26 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 0 | yes | F1 | - | B1 | e3 | `==` | O36 (64) | O37 (64) | O24 | may |
 | C9 | 0 | yes | F1 | - | B1 | e2 | `!=` | O36 (64) | O37 (64) | O24 | may |
 | C9 | 0 | yes | F1 | - | B1 | e3 | `==` | O36 (64) | O37 (64) | O24 | may |
-| C10 | 0 | yes | F1 | - | B1 | e3 | `==` | O36 (64) | O37 (64) | O24 | may |
 | C11 | 0 | yes | F1 | - | B1 | e2 | `!=` | O36 (64) | O37 (64) | O24 | may |
 | C12 | 0 | yes | F1 | - | B1 | e3 | `==` | O36 (64) | O37 (64) | O24 | may |
 | C12 | 0 | yes | F1 | - | B1 | e2 | `!=` | O36 (64) | O37 (64) | O24 | may |
 | C13 | 0 | yes | F1 | - | B1 | e2 | `!=` | O36 (64) | O37 (64) | O24 | may |
-| C14 | 0 | yes | F1 | - | B1 | e2 | `!=` | O36 (64) | O37 (64) | O24 | may |
-| C15 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C17 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C10 | C3 | branching_partial_memory_reader / F0 | `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
+| C10 | C7 | branching_partial_memory_writer / F1 | `(true && register:16:8 == const:0:8)` |
+| C14 | C3 | branching_partial_memory_reader / F0 | `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
+| C14 | C11 | branching_partial_memory_writer / F1 | `(true && register:16:8 != const:0:8)` |
+| C15 | C1 | branching_partial_memory_writer / F1 | `(true && register:16:8 == const:0:8)` |
+| C15 | C3 | branching_partial_memory_reader / F0 | `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
+| C16 | C2 | branching_partial_memory_writer / F1 | `(true && register:16:8 != const:0:8)` |
+| C16 | C3 | branching_partial_memory_reader / F0 | `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` |
 
 ## Context-qualified relation graph
 

@@ -24,7 +24,7 @@ class CALL_F2 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v24-533e1f77269cb834ca54db1397af1b0baf872215cec70a9b350e518e2fcf7f60` (epoch 1) pinned to Global DFG target revision 6. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 6. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -555,18 +555,23 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `preserved_input_lookup_incomplete`; traversed states: **7**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **9**; nodes: **4**; edges: **4**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F0_V1(["guarded_shared_writer_caller / V1 call effect<br/>RDI<br/>def O6"])
 F0_V2(["guarded_shared_writer_caller / V2 call effect<br/>RDI<br/>def O8"])
+F0_V10(["guarded_shared_writer_caller / V10 local entry<br/>RDI"])
+class F0_V10 entryPoint;
 F0_V17(("guarded_shared_writer_caller / V17 PHI<br/>RDI<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
 class F0_V17 traversalOrigin;
 F0_V17 -.->|PHI alternative / may| F0_V1
 F0_V17 -.->|PHI alternative / may| F0_V2
+F0_V1 -.->|call effect / return state / may / value:v5&#91;u_81e108:4&#93; != 0x1:4| F0_V10
+F0_V2 -.->|call effect / return state / may / value:v5&#91;u_81e108:4&#93; == 0x1:4| F0_V10
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V17_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: preserved_input_lookup_incomplete<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V17_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V17_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

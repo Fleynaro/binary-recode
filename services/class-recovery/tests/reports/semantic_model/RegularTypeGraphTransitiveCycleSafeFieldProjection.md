@@ -7,8 +7,6 @@ Three functions form the recursive call cycle A -> B -> C -> A. Each reads a loc
 | Item | Value |
 |---|---|
 | Program identity | `field-projection-recursive-cycle-v1` |
-| Model identity | `psm-model-sha256-v24-d99b80bb73ca57887d88ee44e784e3be14d8d49a3339cbf8155d03b8629738e5` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -277,16 +275,16 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | field #3 / projection_cycle_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
-| field #1 / local observation / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | field #4 / projection_cycle_C / G0 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
-| field #2 / local observation / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | field #5 / projection_cycle_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
-| field #3 / immediate parent #0 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | field #6 / projection_cycle_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
-| field #4 / immediate parent #1 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | field #7 / projection_cycle_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
-| field #5 / immediate parent #2 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | field #8 / projection_cycle_C / G0 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
+| field #0 / local observation / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | field #3 / projection_cycle_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address; context C9: true) | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
+| field #1 / local observation / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | field #4 / projection_cycle_C / G0 +0x20 / 4 bytes (delta +0x0, may; constant address; context C10: true) | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
+| field #2 / local observation / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | field #5 / projection_cycle_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address; context C11: true) | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
+| field #3 / immediate parent #0 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | field #6 / projection_cycle_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address; context C12: true) | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
+| field #4 / immediate parent #1 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | field #7 / projection_cycle_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address; context C13: true) | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
+| field #5 / immediate parent #2 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | field #8 / projection_cycle_C / G0 +0x20 / 4 bytes (delta +0x0, may; constant address; context C14: true) | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
 | field #6 / immediate parent #3 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | вЂ” | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
 | field #7 / immediate parent #4 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | вЂ” | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
 | field #8 / immediate parent #5 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | вЂ” | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
@@ -300,6 +298,25 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C3 | 0 | yes | F0 | O17 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F1 | O28 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F2 | O6 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | projection_cycle_C / F0 | `true` |
+| C9 | C5 | projection_cycle_B / F2 | `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
+| C10 | C1 | projection_cycle_A / F1 | `true` |
+| C10 | C3 | projection_cycle_C / F0 | `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
+| C11 | C2 | projection_cycle_B / F2 | `true` |
+| C11 | C4 | projection_cycle_A / F1 | `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
+| C12 | C4 | projection_cycle_A / F1 | `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
+| C12 | C9 | function-neutral | `projected F2 AND(context#5, context#0)` |
+| C13 | C5 | projection_cycle_B / F2 | `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
+| C13 | C10 | function-neutral | `projected F0 AND(context#3, context#1)` |
+| C14 | C3 | projection_cycle_C / F0 | `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
+| C14 | C11 | function-neutral | `projected F1 AND(context#4, context#2)` |
 
 ## Context-qualified relation graph
 

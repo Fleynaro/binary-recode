@@ -2117,9 +2117,8 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
     write_call_graph(service, output, functions, query_policy);
     if (query_policy.analysis_target_overlay) {
         output << "## Analysis-owned target view\n\n"
-               << "Interprocedural queries use immutable view `"
-               << markdown_cell(query_policy.analysis_target_overlay->session_identity)
-               << "` (epoch " << query_policy.analysis_target_overlay->epoch << ") pinned to Global DFG target revision "
+               << "Interprocedural queries use an immutable analysis-owned view (epoch "
+               << query_policy.analysis_target_overlay->epoch << ") pinned to Global DFG target revision "
                << query_policy.analysis_target_overlay->source_target_snapshot_version << ". This view supplies the "
                   "call graph and traversal queries without publishing derived rows into the shared target registry.\n\n";
     }

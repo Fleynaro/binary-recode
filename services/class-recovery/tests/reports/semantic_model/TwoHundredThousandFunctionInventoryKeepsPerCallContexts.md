@@ -7,8 +7,6 @@ A 200,000-function program contains 199,999 callers that pass an untouched RCX i
 | Item | Value |
 |---|---|
 | Program identity | `scale-two-hundred-thousand-function-fanin-v2` |
-| Model identity | `psm-model-sha256-v24-c0d8c1739ff33a6b118b74b50742fbba9524729ef6239fc529c761ac50960dc5` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 50 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -727,6 +725,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C199998 | 0 | yes | F199999 | O773111 | - | - | No typed atoms | - | - | - | - |
 
 _Showing 128 evenly sampled rows out of 199999; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

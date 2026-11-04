@@ -7,8 +7,6 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Item | Value |
 |---|---|
 | Program identity | `signed-unsigned-ordering-guards-v1` |
-| Model identity | `psm-model-sha256-v24-9a37cb6cec0162dec701d729a27d91751831ed83a621162e1691ca1f90d6af72` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -261,6 +259,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C9 | 0 | yes | F1 | - | B1 | e2 | `< signed` | O32 (32) | O40 (32) | O24 | may |
 | C10 | 0 | yes | F1 | - | B1 | e2 | `< signed` | O32 (32) | O40 (32) | O24 | may |
 | C11 | 0 | yes | F1 | - | B1 | e2 | `< signed` | O32 (32) | O40 (32) | O24 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

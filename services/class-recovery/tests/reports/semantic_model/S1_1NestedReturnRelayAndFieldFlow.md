@@ -7,8 +7,6 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v24-393c48f1609d6703e829068e3a505976c19e901eba63b1d0cb4ac80c48f4bf7a` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -327,15 +325,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / fx_relay_leaf / G0 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #3 / fx_relay_middle / G9 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_middle O9223372036854775847 -> fx_relay_leaf O4 | C7 / fx_relay_middle / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` |
+| field #0 / local observation / fx_relay_leaf / G0 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #3 / fx_relay_middle / G9 +0x10 / 8 bytes (delta +0x0, may; constant address; context C11: true) | fx_relay_middle O9223372036854775847 -> fx_relay_leaf O4 | C7 / fx_relay_middle / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` |
 | field #1 / local observation / fx_relay_user / G1 +0x8 / 4 bytes / operation fx_relay_user O3 / constant address / original guard C1 `true` | вЂ” | fx_relay_leaf O3 -> fx_relay_user O1 | C4 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` |
 | field #2 / local observation / fx_relay_top / G2 +0x18 / 8 bytes / operation fx_relay_top O3 / constant address / original guard C2 `true` | вЂ” | fx_relay_leaf O3 -> fx_relay_top O1 | C6 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` |
-| field #3 / immediate parent #0 / fx_relay_middle / G9 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #4 / fx_relay_top / G7 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_top O9223372036854775845 -> fx_relay_middle O9223372036854775847 | C5 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` |
-| field #4 / immediate parent #3 / fx_relay_top / G7 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #5 / fx_relay_user / G8 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_user O9223372036854775846 -> fx_relay_top O9223372036854775845 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` |
+| field #3 / immediate parent #0 / fx_relay_middle / G9 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #4 / fx_relay_top / G7 +0x10 / 8 bytes (delta +0x0, may; constant address; context C12: true) | fx_relay_top O9223372036854775845 -> fx_relay_middle O9223372036854775847 | C5 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` |
+| field #4 / immediate parent #3 / fx_relay_top / G7 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #5 / fx_relay_user / G8 +0x10 / 8 bytes (delta +0x0, may; constant address; context C13: true) | fx_relay_user O9223372036854775846 -> fx_relay_top O9223372036854775845 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` |
 
 ## Typed guard atoms
 
@@ -348,6 +346,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C5 | 0 | yes | F2 | O39 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F2 | O26 | - | - | No typed atoms | - | - | - | - |
 | C7 | 0 | yes | F3 | O7 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C11 | C0 | fx_relay_leaf / F0 | `true` |
+| C11 | C7 | fx_relay_middle / F3 | `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` |
+| C12 | C5 | fx_relay_top / F2 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` |
+| C12 | C11 | function-neutral | `projected F3 AND(context#7, context#0)` |
+| C13 | C3 | fx_relay_user / F1 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` |
+| C13 | C12 | function-neutral | `projected F2 AND(context#5, context#11)` |
 
 ## Context-qualified relation graph
 

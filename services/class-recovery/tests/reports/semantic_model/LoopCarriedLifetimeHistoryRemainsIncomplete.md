@@ -7,8 +7,6 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v24-76f61d142110e8ac0f6c2a1202b081876d89a2bb982ce14875c65d8b2867adba` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -190,6 +188,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C3 | 1 | partial | F0 | - | B1 | e2 | `!=` | O25 (8) | O26 (8) | O8 | unknown |
 | C4 | 0 | partial | F0 | - | - | - | No typed atoms | - | - | - | - |
 | C4 | 1 | partial | F0 | - | B1 | e2 | `!=` | O25 (8) | O26 (8) | O8 | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

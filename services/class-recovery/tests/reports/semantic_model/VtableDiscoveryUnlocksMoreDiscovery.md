@@ -7,8 +7,6 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v24-801b609b1ad1d00d92445ee27bc0125bea451a0a691f94d1f2db9bea3c92bc06` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -330,11 +328,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / feedback_field_reader_B / G1 +0x20 / 4 bytes / operation feedback_field_reader_B O2 / constant address / original guard C1 `true` | field #4 / feedback_dispatch_driver / G8 +0x20 / 4 bytes (delta +0x0, may; constant address) | feedback_dispatch_driver O4 -> feedback_field_reader_B O4 | C4 / feedback_dispatch_driver / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` |
+| field #1 / local observation / feedback_field_reader_B / G1 +0x20 / 4 bytes / operation feedback_field_reader_B O2 / constant address / original guard C1 `true` | field #4 / feedback_dispatch_driver / G8 +0x20 / 4 bytes (delta +0x0, may; constant address; context C6: true) | feedback_dispatch_driver O4 -> feedback_field_reader_B O4 | C4 / feedback_dispatch_driver / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` |
 
 ## Typed guard atoms
 
@@ -344,6 +342,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F2 | O24 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F2 | O13 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C1 | feedback_field_reader_B / F1 | `true` |
+| C6 | C4 | feedback_dispatch_driver / F2 | `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` |
 
 ## Context-qualified relation graph
 

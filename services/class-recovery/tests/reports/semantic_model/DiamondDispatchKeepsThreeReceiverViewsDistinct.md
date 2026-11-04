@@ -7,8 +7,6 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v24-4ebf667a696a86c477eac1ef438bd69700c2eded26b80dc9cac9cdbb152291db` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -532,6 +530,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C1 | 0 | yes | F1 | O5 | - | - | No typed atoms | - | - | - | - |
 | C2 | 0 | yes | F1 | O5 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F1 | O5 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

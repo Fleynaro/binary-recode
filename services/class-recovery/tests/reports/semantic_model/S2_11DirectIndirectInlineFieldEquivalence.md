@@ -7,8 +7,6 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v24-b3dce40c7743c51e36845d8a22e3338b178d65f78cb442eba2b855e776f605f1` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -389,12 +387,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / lowering_indirect_body / G0 +0x10 / 8 bytes / operation lowering_indirect_body O2 / constant address / original guard C0 `true` | field #5 / lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may; constant address) | lowering_sequence O6 -> lowering_indirect_body O4 | C4 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=8) && (true)` |
-| field #4 / local observation / lowering_direct_body / G4 +0x10 / 8 bytes / operation lowering_direct_body O2 / constant address / original guard C2 `true` | field #6 / lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may; constant address) | lowering_sequence O2 -> lowering_direct_body O4 | C3 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=3) && (true)` |
+| field #0 / local observation / lowering_indirect_body / G0 +0x10 / 8 bytes / operation lowering_indirect_body O2 / constant address / original guard C0 `true` | field #5 / lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may; constant address; context C9: true) | lowering_sequence O6 -> lowering_indirect_body O4 | C4 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=8) && (true)` |
+| field #4 / local observation / lowering_direct_body / G4 +0x10 / 8 bytes / operation lowering_direct_body O2 / constant address / original guard C2 `true` | field #6 / lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may; constant address; context C10: true) | lowering_sequence O2 -> lowering_direct_body O4 | C3 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -404,6 +402,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F1 | O45 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F1 | O7 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | lowering_indirect_body / F0 | `true` |
+| C9 | C4 | lowering_sequence / F1 | `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=8) && (true)` |
+| C10 | C2 | lowering_direct_body / F2 | `true` |
+| C10 | C3 | lowering_sequence / F1 | `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=3) && (true)` |
 
 ## Context-qualified relation graph
 

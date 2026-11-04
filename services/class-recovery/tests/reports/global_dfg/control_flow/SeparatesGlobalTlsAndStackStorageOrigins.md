@@ -1,6 +1,6 @@
 # Global DFG Integration Report: SeparatesGlobalTlsAndStackStorageOrigins
 
-The same numeric absolute address is accessed through process-wide memory and an explicit TLS address space; matching frame-relative slots are accessed by two independent stack activations, and another stack access follows a dynamically aligned temporary base. A direct call writes the TLS template before its caller reads a four-byte subrange through an exported synthetic region coordinate. Storage-space and frame evidence control aggregation; source sketches are explanatory oracles only.
+The same numeric absolute address is accessed through process-wide memory and an explicit TLS address space; matching frame-relative slots are accessed by two independent stack activations, and another stack access follows a dynamically aligned temporary base. Exact nonrecursive frame coordinates permit a local stack query to resolve its STORE while cross-frame reuse and a same-function query across a nested call remain explicitly unresolved without a dynamic activation token. A direct call writes the TLS template before its caller reads a four-byte subrange through an exported synthetic region coordinate. Storage-space and frame evidence control aggregation; source sketches are explanatory oracles only.
 
 ## Call graph
 
@@ -16,7 +16,9 @@ CALL_F4(["stack_frame_flags_writer<br/>ram:0xa20400"])
 CALL_F5(["stack_frame_flags_reader<br/>ram:0xa20500"])
 CALL_F6(["dynamically_realigned_stack_reader<br/>ram:0xa20600"])
 CALL_F7(["tls_template_call_reader<br/>ram:0xa20700"])
+CALL_F8(["stack_frame_call_boundary_reader<br/>ram:0xa20800"])
 CALL_F7 -->|O1 at ram:0xa20700 / direct| CALL_F3
+CALL_F8 -->|O4 at ram:0xa20803 / direct| CALL_F4
 classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
 classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
 classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -28,11 +30,12 @@ class CALL_F4 reportFunction;
 class CALL_F5 reportFunction;
 class CALL_F6 reportFunction;
 class CALL_F7 reportFunction;
+class CALL_F8 reportFunction;
 ```
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v24-a83bcb581fb1dd32b1fce5a72ddde2b62ffd64dde70239460ca715fd91ab0c34` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -52,6 +55,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 | stack_frame_flags_reader | class-recovery-stack-origin-fixture | yes | none |
 | dynamically_realigned_stack_reader | class-recovery-stack-origin-fixture | yes | none |
 | tls_template_call_reader | none | no | none |
+| stack_frame_call_boundary_reader | class-recovery-stack-origin-fixture | yes | none |
 
 ### Resolved function calling conventions
 
@@ -67,6 +71,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 | stack_frame_flags_reader | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | dynamically_realigned_stack_reader | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | tls_template_call_reader | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
+| stack_frame_call_boundary_reader | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 
 ## Function inventory
 
@@ -80,6 +85,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 | stack_frame_flags_reader | ram:0xa20500 | 1 | 5 | 9 | 0 | 1 | yes |
 | dynamically_realigned_stack_reader | ram:0xa20600 | 1 | 7 | 12 | 0 | 1 | yes |
 | tls_template_call_reader | ram:0xa20700 | 1 | 3 | 5 | 1 | 1 | yes |
+| stack_frame_call_boundary_reader | ram:0xa20800 | 2 | 7 | 12 | 1 | 2 | yes |
 
 ## Query observations
 
@@ -1108,6 +1114,175 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O2 | LOAD | V4 | V1 | 8 | none observed | yes |
+
+## Function stack_frame_call_boundary_reader
+
+Entry: ram:0xa20800; local graph revision: 9; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+unsigned int stack_frame_call_boundary_reader(void) {
+    unsigned int local_flags = 0x33;
+    stack_frame_flags_writer();
+    return local_flags; // The owner-local value remains unresolved across the call.
+}
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa20800 | 0 | INT_SUB | RSP | RSP, 0x38:8 |
+| ram:0xa20801 | 0 | INT_ADD | u_a20900:8 | RSP, 0x18:8 |
+| ram:0xa20802 | 0 | STORE | — | 0x1:8, u_a20900:8, 0x33:4 |
+| ram:0xa20803 | 0 | CALL | — | 0xa20400:8 |
+| ram:0xa20804 | 0 | LOAD | u_a20908:4 | 0x1:8, u_a20900:8 |
+| ram:0xa20805 | 0 | INT_ADD | RSP | RSP, 0x38:8 |
+| ram:0xa20806 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F8_ENTRY([function entry])
+F8_B1["B1\nram:0xa20800 … ram:0xa20803\nops=4"]
+F8_B2["B2\nram:0xa20804 … ram:0xa20806\nops=3"]
+F8_ENTRY -->|entry e1| F8_B1
+F8_B1 -->|e2 unconditional / in-slot 0| F8_B2
+class F8_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F8_V1["V1 call effect\nRSP"]
+F8_V4["V4 SSA output\nu_a20908:4"]
+F8_V5["V5 SSA output\nRSP"]
+F8_V6["V6 local entry\nRSP"]
+class F8_V6 entryPoint;
+F8_V7["V7 constant\n0x38:8\n0x38"]
+class F8_V7 constantValue;
+F8_V8["V8 constant\n0x18:8\n0x18"]
+class F8_V8 constantValue;
+F8_V9["V9 constant\n0x1:8\n0x1"]
+class F8_V9 constantValue;
+F8_V10["V10 constant\n0x33:4\n0x33"]
+class F8_V10 constantValue;
+F8_V11["V11 constant\n0xa20400:8\n0xa20400"]
+class F8_V11 constantValue;
+F8_V12["V12 constant\n0x0:8\n0x0"]
+class F8_V12 constantValue;
+F8_O1["O1 INT_SUB\nB1"]
+F8_O2["O2 INT_ADD\nB1"]
+F8_O3["O3 STORE\nB1"]
+class F8_O3 loadStoreOperation;
+F8_O4["O4 CALL\nB1"]
+F8_O5["O5 LOAD\nB2"]
+class F8_O5 loadStoreOperation;
+F8_O6["O6 INT_ADD\nB2"]
+F8_O7["O7 RETURN\nB2"]
+F8_V6 -->|input 0| F8_O1
+F8_V7 -->|input 1| F8_O1
+F8_O1 -->|writes RSP / input 0| F8_O2
+F8_V8 -->|input 1| F8_O2
+F8_V9 -->|input 0| F8_O3
+F8_O2 -->|writes u_a20900:8 / input 1| F8_O3
+F8_V10 -->|input 2| F8_O3
+F8_V11 -->|input 0| F8_O4
+F8_V9 -->|input 0| F8_O5
+F8_O2 -->|writes u_a20900:8 / input 1| F8_O5
+F8_O5 -->|writes u_a20908:4| F8_V4
+F8_V1 -->|input 0| F8_O6
+F8_V7 -->|input 1| F8_O6
+F8_O6 -->|writes RSP| F8_V5
+F8_V12 -->|input 0| F8_O7
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xa20800 + 0 | INT_SUB | V6, V7 | V2 | true | exact under CFG |
+| O2 | B1 | ram:0xa20801 + 0 | INT_ADD | V2, V8 | V3 | true | exact under CFG |
+| O3 | B1 | ram:0xa20802 + 0 | STORE | V9, V3, V10 | — | true | exact under CFG |
+| O4 | B1 | ram:0xa20803 + 0 | CALL | V11 | — | true | exact under CFG |
+| O5 | B2 | ram:0xa20804 + 0 | LOAD | V9, V3 | V4 | true | exact under CFG |
+| O6 | B2 | ram:0xa20805 + 0 | INT_ADD | V1, V7 | V5 | true | exact under CFG |
+| O7 | B2 | ram:0xa20806 + 0 | RETURN | V12 | — | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | call effect | RSP | O4 | — |  | yes |
+| V2 | SSA output | RSP | O1 | — |  | yes |
+| V3 | SSA output | u_a20900:8 | O2 | — |  | yes |
+| V4 | SSA output | u_a20908:4 | O5 | — |  | yes |
+| V5 | SSA output | RSP | O6 | — |  | yes |
+| V6 | local entry | RSP | — | — |  | yes |
+| V7 | constant | 0x38:8 | — | 0x38 |  | yes |
+| V8 | constant | 0x18:8 | — | 0x18 |  | yes |
+| V9 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V10 | constant | 0x33:4 | — | 0x33 |  | yes |
+| V11 | constant | 0xa20400:8 | — | 0xa20400 |  | yes |
+| V12 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
+
+### Actual local input reads
+
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
+
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RSP (register offset 0x20, 8 bytes) | O1 INT_SUB input[0] | V6 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O2 INT_ADD input[0] | V2 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O3 STORE input[1] | V3 | u_a20900:8 |
+| RSP (register offset 0x20, 8 bytes) | O5 LOAD input[1] | V3 | u_a20900:8 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RSP (register offset 0x20, 8 bytes) | must read | Exact range and 8 byte facts agree |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| stack_frame_call_boundary_reader@ram:10618880/g:9/call:10618883:0 | 0 | O4 | V11 | 0xa20400 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+| M1 | O3 | STORE | V3 | V10 | 4 | none observed | no |
+| M2 | O5 | LOAD | V3 | V4 | 4 | M1 | yes |
 
 
 ## DFG traversal

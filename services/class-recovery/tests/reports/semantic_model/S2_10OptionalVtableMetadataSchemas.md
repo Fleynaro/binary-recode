@@ -7,8 +7,6 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v24-5cd7e727a0b1fa7b1d9facb3147fedb5177562762ae3af819ec9e53db2221e03` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -737,13 +735,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / metadata_target_B / G0 +0x20 / 8 bytes / operation metadata_target_B O2 / constant address / original guard C0 `true` | field #9 / metadata_dispatch_B / G1 +0x20 / 8 bytes (delta +0x0, may; constant address) | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
-| field #3 / local observation / metadata_target_A / G3 +0x20 / 8 bytes / operation metadata_target_A O2 / constant address / original guard C2 `true` | field #10 / metadata_dispatch_A / G7 +0x20 / 8 bytes (delta +0x0, may; constant address) | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
-| field #6 / local observation / metadata_target_C / G6 +0x20 / 8 bytes / operation metadata_target_C O2 / constant address / original guard C4 `true` | field #11 / metadata_dispatch_C / G4 +0x20 / 8 bytes (delta +0x0, may; constant address) | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
+| field #0 / local observation / metadata_target_B / G0 +0x20 / 8 bytes / operation metadata_target_B O2 / constant address / original guard C0 `true` | field #9 / metadata_dispatch_B / G1 +0x20 / 8 bytes (delta +0x0, may; constant address; context C15: true) | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
+| field #3 / local observation / metadata_target_A / G3 +0x20 / 8 bytes / operation metadata_target_A O2 / constant address / original guard C2 `true` | field #10 / metadata_dispatch_A / G7 +0x20 / 8 bytes (delta +0x0, may; constant address; context C16: true) | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
+| field #6 / local observation / metadata_target_C / G6 +0x20 / 8 bytes / operation metadata_target_C O2 / constant address / original guard C4 `true` | field #11 / metadata_dispatch_C / G4 +0x20 / 8 bytes (delta +0x0, may; constant address; context C17: true) | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -754,6 +752,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C6 | 0 | yes | F1 | O7 | - | - | No typed atoms | - | - | - | - |
 | C7 | 0 | yes | F4 | O59 | - | - | No typed atoms | - | - | - | - |
 | C8 | 0 | yes | F6 | O34 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C15 | C0 | metadata_target_B / F0 | `true` |
+| C15 | C6 | metadata_dispatch_B / F1 | `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
+| C16 | C2 | metadata_target_A / F3 | `true` |
+| C16 | C8 | metadata_dispatch_A / F6 | `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
+| C17 | C4 | metadata_target_C / F5 | `true` |
+| C17 | C7 | metadata_dispatch_C / F4 | `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
 
 ## Context-qualified relation graph
 

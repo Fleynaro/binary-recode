@@ -7,8 +7,6 @@ The relay writes a dword, and the nested leaf overwrites its middle two bytes. T
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-memory-fragment-composition-v1` |
-| Model identity | `psm-model-sha256-v24-2c4e4145d9f9a1857425496437c000a46723d5c9d24267d32278953faadd4e18` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -251,8 +249,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O27 (fragmented_memory_reader / op3)` | `true` | C9 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | - | memory base `register:0x20:8` + +0x104 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R21: `O34 (fragmented_memory_reader / V3)` &rarr; `O18 (fragmented_memory_relay / V4)` / may | yes | yes |
-| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O13 (fragmented_memory_relay / op5)` | `true` | C10 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x10:8` + -0xc (same exact address)<br>R18: `O17 (fragmented_memory_relay / V3)` &rarr; `O4 (fragmented_memory_writer / V2)` / may | yes | yes |
+| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O27 (fragmented_memory_reader / op3)` | `true` | C12 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | - | memory base `register:0x20:8` +0x104 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R21: `O34 (fragmented_memory_reader / V3)` &rarr; `O18 (fragmented_memory_relay / V4)` / may | yes | yes |
+| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O13 (fragmented_memory_relay / op5)` | `true` | C13 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | - | memory base `register:0x8:8` +0x4 &rarr; `register:0x10:8` -0xc (same exact address)<br>R18: `O17 (fragmented_memory_relay / V3)` &rarr; `O4 (fragmented_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -304,13 +302,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / fragmented_memory_writer / G0 -0xb / 2 bytes / operation fragmented_memory_writer O2 / constant address / original guard C0 `true` | field #3 / fragmented_memory_relay / G1 +0x5 / 2 bytes (delta +0x10, may; constant address) | fragmented_memory_relay O3 -> fragmented_memory_writer O2 | C3 / fragmented_memory_relay / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` |
-| field #1 / local observation / fragmented_memory_relay / G1 +0x4 / 4 bytes / operation fragmented_memory_relay O2 / constant address / original guard C1 `true` | field #4 / fragmented_memory_reader / G10 +0x104 / 4 bytes (delta +0x100, may; constant address) | fragmented_memory_reader O3 -> fragmented_memory_relay O4 | C4 / fragmented_memory_reader / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
-| field #3 / immediate parent #0 / fragmented_memory_relay / G1 +0x5 / 2 bytes / operation fragmented_memory_writer O2 / constant address / original guard C0 `true` | field #5 / fragmented_memory_reader / G10 +0x105 / 2 bytes (delta +0x100, may; constant address) | fragmented_memory_reader O3 -> fragmented_memory_relay O4 | C4 / fragmented_memory_reader / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
+| field #0 / local observation / fragmented_memory_writer / G0 -0xb / 2 bytes / operation fragmented_memory_writer O2 / constant address / original guard C0 `true` | field #3 / fragmented_memory_relay / G1 +0x5 / 2 bytes (delta +0x10, may; constant address; context C9: true) | fragmented_memory_relay O3 -> fragmented_memory_writer O2 | C3 / fragmented_memory_relay / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` |
+| field #1 / local observation / fragmented_memory_relay / G1 +0x4 / 4 bytes / operation fragmented_memory_relay O2 / constant address / original guard C1 `true` | field #4 / fragmented_memory_reader / G10 +0x104 / 4 bytes (delta +0x100, may; constant address; context C10: true) | fragmented_memory_reader O3 -> fragmented_memory_relay O4 | C4 / fragmented_memory_reader / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
+| field #3 / immediate parent #0 / fragmented_memory_relay / G1 +0x5 / 2 bytes / operation fragmented_memory_writer O2 / constant address / original guard C0 `true` | field #5 / fragmented_memory_reader / G10 +0x105 / 2 bytes (delta +0x100, may; constant address; context C11: true) | fragmented_memory_reader O3 -> fragmented_memory_relay O4 | C4 / fragmented_memory_reader / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -320,8 +318,21 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C3 | 0 | yes | F1 | O4 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F2 | O18 | - | - | No typed atoms | - | - | - | - |
-| C9 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
-| C10 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+| C12 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
+| C13 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | fragmented_memory_writer / F0 | `true` |
+| C9 | C3 | fragmented_memory_relay / F1 | `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` |
+| C10 | C1 | fragmented_memory_relay / F1 | `true` |
+| C10 | C4 | fragmented_memory_reader / F2 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
+| C11 | C4 | fragmented_memory_reader / F2 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` |
+| C11 | C9 | function-neutral | `projected F1 AND(context#3, context#0)` |
 
 ## Context-qualified relation graph
 

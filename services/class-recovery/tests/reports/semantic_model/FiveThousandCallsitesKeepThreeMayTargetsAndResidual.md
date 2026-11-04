@@ -7,8 +7,6 @@
 | Item | Value |
 |---|---|
 | Program identity | `scale-five-thousand-three-way-open-v1` |
-| Model identity | `psm-model-sha256-v24-1ea61454f8784b91d9bc09936c9ef8ac2541592f7eae1cf6eeeb54198b30783b` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -604,6 +602,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C19999 | 0 | yes | F5002 | O45007 | - | - | No typed atoms | - | - | - | - |
 
 _Showing 16 evenly sampled rows out of 20000; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

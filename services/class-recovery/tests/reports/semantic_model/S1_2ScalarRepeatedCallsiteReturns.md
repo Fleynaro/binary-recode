@@ -7,8 +7,6 @@ Two callsites invoke the same scalar helper with distinct constants. The helper 
 | Item | Value |
 |---|---|
 | Program identity | `two-scalar-callsite-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-b6d1ed668ebcb0b481100f7f9c0d6138ee7943aa8f580c2c4e06bc65c8840d00` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -202,6 +200,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C1 | 0 | yes | F1 | O10 | - | - | No typed atoms | - | - | - | - |
 | C2 | 0 | yes | F1 | O2 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F1 | O11 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

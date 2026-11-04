@@ -20,7 +20,7 @@ class CALL_F1 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v24-9fe75fd17da84821c483001d7a41f2bb3ea12cd8ad6c54d6ca7e3a5ee3f137e2` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -53,7 +53,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 ## Query observations
 
-- Pre-LOAD memory query: visited 33 states, returned 2 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
+- Pre-LOAD memory query: visited 35 states, returned 2 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
 - Caller LOAD memory base: register:0x38:8 + 16; callee STORE memory base: register:0x8:8 + 16.
 - Direct call-output memory query: returned 1 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
 - Direct call-output call context counted_loop_memory_driver@ram:8568832/g:1/call:8568840:0 guard unknown(call_context_guard); caller memory base register:0x38:8 + 16; callee memory base register:0x8:8 + 16.

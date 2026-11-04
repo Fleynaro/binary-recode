@@ -165,6 +165,11 @@ Markdown golden snapshot comparison.
   opaque-frame frontier. The report includes the durable origin-evidence table, shows that equal shapes do not merge
   known origins, and keeps the raw CFG, memory tables,
   and traversal diagrams are under [global_dfg/control_flow/](global_dfg/control_flow/).
+- [Mutually recursive escaped-stack report](semantic_model/MutualRecursionPreservesEscapedCallerStackObjectBinding.md)
+  follows a caller-owned stack object through A -> B -> A, keeps the guarded base-case STORE as a concrete candidate,
+  and excludes both functions' same-displacement RSP locals. Its semantic Mermaid diagram shows the repeated cycle
+  until the depth guard reaches the base case; the paired raw call graph and local DFGs are under
+  [global_dfg/interprocedural/](global_dfg/interprocedural/MutualRecursionPreservesEscapedCallerStackObjectBinding.md).
 - [Historical/current discriminator report](semantic_model/HistoricalAndCurrentDiscriminatorEpochsRemainSeparate.md)
   shows `kind == 1` from the pre-STORE LOAD separately from `kind == 2` read after the STORE. The +0x08 field retains
   only historical branch evidence; the nested +0x10 field carries both predicates on their distinct value

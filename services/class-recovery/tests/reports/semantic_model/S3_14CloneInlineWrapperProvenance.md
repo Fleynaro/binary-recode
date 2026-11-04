@@ -7,8 +7,6 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Item | Value |
 |---|---|
 | Program identity | `S3.14_clone_inline_wrapper_provenance` |
-| Model identity | `psm-model-sha256-v24-fc43a0d7dc614617d790e7708f1312096fbef20d4c9c8615337dd589a2c23308` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -367,14 +365,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / s3_14_clone_b / G0 +0x10 / 8 bytes / operation s3_14_clone_b O2 / constant address / original guard C0 `true` | field #3 / s3_14_dispatch_shapes / G11 +0x10 / 8 bytes (delta +0x0, may; constant address) | s3_14_dispatch_shapes O3 -> s3_14_clone_b O4 | C5 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` |
-| field #1 / local observation / s3_14_clone_a / G1 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #4 / s3_14_forwarding_wrapper / G12 +0x10 / 8 bytes (delta +0x0, may; constant address) | s3_14_forwarding_wrapper O9223372036854775862 -> s3_14_clone_a O4 | C3 / s3_14_forwarding_wrapper / `callsite(psm-function-sha256-v1-49fbf984fe6ddb4127fbe6ec9a645d194b7869faf778d009ab6aa69b7a9ba7b2,op=1) && (true)` |
-| field #1 / local observation / s3_14_clone_a / G1 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #5 / s3_14_dispatch_shapes / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | s3_14_dispatch_shapes O9 -> s3_14_clone_a O4 | C4 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` |
-| field #4 / immediate parent #1 / s3_14_forwarding_wrapper / G12 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #6 / s3_14_dispatch_shapes / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | s3_14_dispatch_shapes O4 -> s3_14_forwarding_wrapper O9223372036854775862 | C6 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=7) && (true)` |
+| field #0 / local observation / s3_14_clone_b / G0 +0x10 / 8 bytes / operation s3_14_clone_b O2 / constant address / original guard C0 `true` | field #3 / s3_14_dispatch_shapes / G11 +0x10 / 8 bytes (delta +0x0, may; constant address; context C10: true) | s3_14_dispatch_shapes O3 -> s3_14_clone_b O4 | C5 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` |
+| field #1 / local observation / s3_14_clone_a / G1 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #4 / s3_14_forwarding_wrapper / G12 +0x10 / 8 bytes (delta +0x0, may; constant address; context C11: true) | s3_14_forwarding_wrapper O9223372036854775862 -> s3_14_clone_a O4 | C3 / s3_14_forwarding_wrapper / `callsite(psm-function-sha256-v1-49fbf984fe6ddb4127fbe6ec9a645d194b7869faf778d009ab6aa69b7a9ba7b2,op=1) && (true)` |
+| field #1 / local observation / s3_14_clone_a / G1 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #5 / s3_14_dispatch_shapes / G2 +0x10 / 8 bytes (delta +0x0, may; constant address; context C12: true) | s3_14_dispatch_shapes O9 -> s3_14_clone_a O4 | C4 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` |
+| field #4 / immediate parent #1 / s3_14_forwarding_wrapper / G12 +0x10 / 8 bytes / operation s3_14_clone_a O2 / constant address / original guard C1 `true` | field #6 / s3_14_dispatch_shapes / G2 +0x10 / 8 bytes (delta +0x0, may; constant address; context C13: true) | s3_14_dispatch_shapes O4 -> s3_14_forwarding_wrapper O9223372036854775862 | C6 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=7) && (true)` |
 
 ## Typed guard atoms
 
@@ -386,6 +384,21 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C4 | 0 | yes | F3 | O22 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F3 | O11 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F3 | O54 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C10 | C0 | s3_14_clone_b / F1 | `true` |
+| C10 | C5 | s3_14_dispatch_shapes / F3 | `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` |
+| C11 | C1 | s3_14_clone_a / F2 | `true` |
+| C11 | C3 | s3_14_forwarding_wrapper / F0 | `callsite(psm-function-sha256-v1-49fbf984fe6ddb4127fbe6ec9a645d194b7869faf778d009ab6aa69b7a9ba7b2,op=1) && (true)` |
+| C12 | C1 | s3_14_clone_a / F2 | `true` |
+| C12 | C4 | s3_14_dispatch_shapes / F3 | `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` |
+| C13 | C6 | s3_14_dispatch_shapes / F3 | `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=7) && (true)` |
+| C13 | C11 | function-neutral | `projected F0 AND(context#3, context#1)` |
 
 ## Context-qualified relation graph
 

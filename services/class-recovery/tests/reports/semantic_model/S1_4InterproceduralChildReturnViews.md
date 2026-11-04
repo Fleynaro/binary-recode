@@ -7,8 +7,6 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v24-6743d284c8b6314cf55408b542b57f628e6035aa9177e4b25abb2983f39047bb` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -234,7 +232,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `(true && register:16:4 == const:1:4)` | must | machine observation |
 | G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O3 / actual O13 / delta 0 |
-| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `true` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:4 == const:1:4)` via call O8 / actual O9 / delta 0 |
+| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `(true && register:16:4 == const:1:4)` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:4 == const:1:4)` via call O8 / actual O9 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -351,15 +349,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
 | field #0 / local observation / s1_4_child_return_caller / G0 +0x8 / 4 bytes / operation s1_4_child_return_caller O5 / constant address / original guard C0 `true` | вЂ” | s1_4_get_next O3 -> s1_4_child_return_caller O1 | C4 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` |
 | field #1 / local observation / s1_4_child_return_caller / G1 +0x8 / 4 bytes / operation s1_4_child_return_caller O10 / constant address / original guard C0 `true` | вЂ” | s1_4_choose_next_or_self O5 -> s1_4_child_return_caller O4 | C7 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` |
 | field #1 / local observation / s1_4_child_return_caller / G1 +0x8 / 4 bytes / operation s1_4_child_return_caller O10 / constant address / original guard C0 `true` | вЂ” | s1_4_choose_next_or_self O2 -> s1_4_child_return_caller O4 | C8 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` |
-| field #2 / local observation / s1_4_get_next / G2 +0x0 / 8 bytes / operation s1_4_get_next O2 / constant address / original guard C1 `true` | field #4 / s1_4_child_return_caller / G9 +0x0 / 8 bytes (delta +0x0, may; constant address) | s1_4_child_return_caller O13 -> s1_4_get_next O4 | C3 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` |
-| field #3 / local observation / s1_4_choose_next_or_self / G3 +0x0 / 8 bytes / operation s1_4_choose_next_or_self O6 / constant address / original guard C2 `(true && register:16:4 == const:1:4)` | field #5 / s1_4_child_return_caller / G9 +0x0 / 8 bytes (delta +0x0, may; constant address) | s1_4_child_return_caller O9 -> s1_4_choose_next_or_self O9 | C6 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` |
+| field #2 / local observation / s1_4_get_next / G2 +0x0 / 8 bytes / operation s1_4_get_next O2 / constant address / original guard C1 `true` | field #4 / s1_4_child_return_caller / G9 +0x0 / 8 bytes (delta +0x0, may; constant address; context C15: true) | s1_4_child_return_caller O13 -> s1_4_get_next O4 | C3 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` |
+| field #3 / local observation / s1_4_choose_next_or_self / G3 +0x0 / 8 bytes / operation s1_4_choose_next_or_self O6 / constant address / original guard C2 `(true && register:16:4 == const:1:4)` | field #5 / s1_4_child_return_caller / G9 +0x0 / 8 bytes (delta +0x0, may; constant address; context C16: (true && register:16:4 == const:1:4)) | s1_4_child_return_caller O9 -> s1_4_choose_next_or_self O9 | C6 / s1_4_child_return_caller / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` |
 
 ## Typed guard atoms
 
@@ -376,7 +374,19 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 0 | yes | F0 | O14 | - | - | No typed atoms | - | - | - | - |
 | C12 | 0 | yes | F2 | - | B1 | e2 | `==` | O54 (32) | O55 (32) | O40 | may |
 | C13 | 0 | yes | F2 | - | B1 | e2 | `==` | O54 (32) | O55 (32) | O40 | may |
-| C14 | 0 | yes | F2 | - | B1 | e2 | `==` | O54 (32) | O55 (32) | O40 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C14 | C8 | s1_4_child_return_caller / F0 | `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` |
+| C14 | C12 | s1_4_choose_next_or_self / F2 | `(true && register:16:4 == const:1:4)` |
+| C15 | C1 | s1_4_get_next / F1 | `true` |
+| C15 | C3 | s1_4_child_return_caller / F0 | `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` |
+| C16 | C2 | s1_4_choose_next_or_self / F2 | `(true && register:16:4 == const:1:4)` |
+| C16 | C6 | s1_4_child_return_caller / F0 | `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` |
 
 ## Context-qualified relation graph
 
@@ -571,4 +581,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_return_incomplete** at `s1_4_child_return_caller/V3` / context C6 / bits [0,32): Callee return binding includes an unresolved target, clobber, or execution path.
-- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `s1_4_choose_next_or_self/V4` / G9 / bits [0,64): An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `s1_4_choose_next_or_self/V4` / G9 / bits [0,64): An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld. Guard normalization detail: guard route did not match a field of the receiver object.

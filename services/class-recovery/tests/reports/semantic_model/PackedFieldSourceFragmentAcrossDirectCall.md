@@ -7,8 +7,6 @@ The callee writes a qword at object+0x10. The caller reads the upper dword at ob
 | Item | Value |
 |---|---|
 | Program identity | `packed-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v24-b5edc2e63daed2cd609b5b084725992d14ce7e9ab41006454dcc2d011c3150e3` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -202,8 +200,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
-| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
+| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C6 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` +0x14 &rarr; `register:0x8:8` +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
+| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C6 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` +0x14 &rarr; `register:0x8:8` +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -238,11 +236,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / packed_interprocedural_memory_writer / G1 +0x10 / 8 bytes / operation packed_interprocedural_memory_writer O2 / constant address / original guard C1 `true` | field #3 / packed_interprocedural_memory_reader / G4 +0x10 / 8 bytes (delta +0x0, may; constant address) | packed_interprocedural_memory_reader O2 -> packed_interprocedural_memory_writer O2 | C2 / packed_interprocedural_memory_reader / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` |
+| field #1 / local observation / packed_interprocedural_memory_writer / G1 +0x10 / 8 bytes / operation packed_interprocedural_memory_writer O2 / constant address / original guard C1 `true` | field #3 / packed_interprocedural_memory_reader / G4 +0x10 / 8 bytes (delta +0x0, may; constant address; context C5: true) | packed_interprocedural_memory_reader O2 -> packed_interprocedural_memory_writer O2 | C2 / packed_interprocedural_memory_reader / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -251,7 +249,16 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F0 | O29 | - | - | No typed atoms | - | - | - | - |
-| C5 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C5 | C1 | packed_interprocedural_memory_writer / F1 | `true` |
+| C5 | C2 | packed_interprocedural_memory_reader / F0 | `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` |
 
 ## Context-qualified relation graph
 

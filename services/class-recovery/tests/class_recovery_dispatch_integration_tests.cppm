@@ -4404,9 +4404,27 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
                frontier.object_group == may_end_after->owner_group;
     })) << "The new view explains that the trusted external summary permits an object lifetime end.";
 
+    // Reusing a caller session label for a new semantic generation must not reuse the old Global DFG query-cache key.
+    constexpr std::string_view shared_memory_overlay_session{"external-lifetime-shared-overlay-session-v1"};
+    const auto no_end_overlay = service->create_memory_region_overlay(
+        **no_end_model, *global_dfg, shared_memory_overlay_session);
+    ASSERT_TRUE(no_end_overlay) << no_end_overlay.error().message;
+    const auto may_end_overlay = service->create_memory_region_overlay(
+        **may_end_model, *global_dfg, shared_memory_overlay_session);
+    ASSERT_TRUE(may_end_overlay) << may_end_overlay.error().message;
+    const auto no_end_overlay_repeat = service->create_memory_region_overlay(
+        **no_end_model, *global_dfg, shared_memory_overlay_session);
+    ASSERT_TRUE(no_end_overlay_repeat) << no_end_overlay_repeat.error().message;
+    EXPECT_NE((*no_end_overlay)->session_identity, (*may_end_overlay)->session_identity)
+        << "One session label must not let changed lifetime/memory views alias in Global DFG's cache key.";
+    EXPECT_EQ((*no_end_overlay)->session_identity, (*no_end_overlay_repeat)->session_identity)
+        << "The same immutable model generation should still produce a deterministic query-view identity.";
+    EXPECT_EQ((*no_end_overlay)->epoch, 1U);
+    EXPECT_EQ((*may_end_overlay)->epoch, 1U);
+
     const auto encoded = service->encode_snapshot(**may_end_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->external_lifetime_effect_contracts.size(), 1U);
@@ -4514,6 +4532,13 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
                has_string("class_recovery.external_lifetime_contract_lookup_release.last_consumer",
                           "per_operation_lifetime_epoch_assignment");
     })) << "The exact-target lookup directory remains until its final call-boundary consumer, then reports release.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        return span.name == "class_recovery.create_memory_region_overlay" && std::ranges::any_of(
+            span.attributes, [](const auto& attribute) {
+                return attribute.key == "class_recovery.memory_overlay.model_generation_bound" &&
+                       std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+            });
+    })) << "Overlay telemetry must state that query-cache identity includes the semantic model generation.";
     const auto captured_logs = logs.logs();
     EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
         return record.component == "class_recovery" &&
@@ -4562,7 +4587,8 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
         {"The second view may refer to replacement storage at the same runtime address."},
         {"The address reuse proves the pre-call and post-call observations belong to one live object."},
         {}, origins,
-        {"The external lifetime summary is preserved in the durable model manifest and changes its content identity."});
+        {"The external lifetime summary is preserved in the durable model manifest and changes its content identity.",
+         "Reusing one caller session label still yields a distinct Global DFG memory-overlay identity for this model generation."});
 }
 
 /// Verifies that a callee reached through an image-backed CALLIND can expose a second CALLIND target.
@@ -5714,6 +5740,244 @@ TEST(ClassRecoveryDispatchIntegration, RejectsInvalidStaticDispatchFeedbackBudge
         const auto model = service->build(*global_dfg, "invalid-static-dispatch-feedback-budget-v1", policy);
         EXPECT_FALSE(model) << "The invalid round limit " << limit << " must fail closed.";
     }
+}
+
+/// Proves a projected field's caller and callee guards compose while retaining independent function namespaces.
+/// The caller requires kind == 1, then the callee locally requires enabled != 0 before reading payload.
+TEST(ClassRecoveryDispatchIntegration, ProjectsCallerAndCalleeGuardsAsScopedConjunction) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    constexpr std::uint64_t caller_entry = 0xD85000U;
+    constexpr std::uint64_t callee_entry = 0xD86000U;
+    const auto caller_kind_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto caller_kind = storage("unique", caller_entry + 0x108U, 4U);
+    const auto caller_condition = storage("unique", caller_entry + 0x110U, 1U);
+    auto caller = function_input("guard_composition_caller", "ram", caller_entry, {
+        instruction("guard_composition_caller", Address{AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::int_add, caller_kind_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, caller_kind,
+                      {storage("const", 1U, 8U), caller_kind_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, caller_condition,
+                      {caller_kind, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", caller_entry + 2U, 8U), caller_condition}),
+        }, conditional_flow("ram", caller_entry + 2U)),
+        one_operation_instruction("guard_composition_caller", "ram", caller_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction("guard_composition_caller", Address{AddressSpaceId{"ram"}, caller_entry + 2U}, {
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+
+    const auto enabled_address = storage("unique", callee_entry + 0x100U, 8U);
+    const auto enabled = storage("unique", callee_entry + 0x108U, 4U);
+    const auto enabled_condition = storage("unique", callee_entry + 0x110U, 1U);
+    const auto payload_address = storage("unique", callee_entry + 0x118U, 8U);
+    const auto payload = storage("unique", callee_entry + 0x120U, 4U);
+    auto callee = function_input("guard_composition_callee", "ram", callee_entry, {
+        instruction("guard_composition_callee", Address{AddressSpaceId{"ram"}, callee_entry}, {
+            operation(PcodeOpcode::int_add, enabled_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x0cU, 8U)}),
+            operation(PcodeOpcode::load, enabled,
+                      {storage("const", 1U, 8U), enabled_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_not_equal, enabled_condition,
+                      {enabled, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", callee_entry + 2U, 8U), enabled_condition}),
+        }, conditional_flow("ram", callee_entry + 2U)),
+        one_operation_instruction("guard_composition_callee", "ram", callee_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction("guard_composition_callee", Address{AddressSpaceId{"ram"}, callee_entry + 2U}, {
+            operation(PcodeOpcode::int_add, payload_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    callee.calling_convention_profile = profile;
+
+    const auto caller_graph = global_dfg->build_function(caller);
+    const auto callee_graph = global_dfg->build_function(callee);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    ASSERT_TRUE(callee_graph) << callee_graph.error().message;
+    const auto built = service->build(*global_dfg, "interprocedural-guard-conjunction-v1");
+    ASSERT_TRUE(built) << built.error().message;
+    const auto& model = **built;
+
+    const auto call_operation = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation_row) {
+        return operation_row.low_pcode.opcode == PcodeOpcode::call &&
+               operation_row.instruction_address.offset == caller_entry + 2U;
+    });
+    const auto payload_operation = std::ranges::find_if((*callee_graph)->operations, [&](const auto& operation_row) {
+        return operation_row.low_pcode.opcode == PcodeOpcode::load &&
+               operation_row.instruction_address.offset == callee_entry + 2U;
+    });
+    ASSERT_NE(call_operation, (*caller_graph)->operations.end());
+    ASSERT_NE(payload_operation, (*callee_graph)->operations.end());
+    const auto call_occurrence = dispatch_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, call_operation->id);
+    const auto payload_occurrence = dispatch_model_occurrence(
+        model, callee.function.key, SemanticNodeKind::operation, payload_operation->id);
+    ASSERT_TRUE(call_occurrence);
+    ASSERT_TRUE(payload_occurrence);
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *payload_occurrence && field.byte_offset == 0x10 && !field.is_write;
+    });
+    ASSERT_NE(source_field, model.fields.end());
+    ASSERT_LT(source_field->context_id, model.contexts.size());
+    const auto argument_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.boundary_occurrence == call_occurrence && relation.context_id < model.contexts.size();
+    });
+    ASSERT_NE(argument_binding, model.relations.end());
+    const auto caller_context_id = argument_binding->context_id;
+    const auto callee_context_id = source_field->context_id;
+    ASSERT_NE(caller_context_id, callee_context_id);
+    ASSERT_FALSE(model.contexts[caller_context_id].typed_predicates.empty());
+    ASSERT_FALSE(model.contexts[callee_context_id].typed_predicates.empty());
+    EXPECT_EQ(model.contexts[caller_context_id].function_index,
+              model.occurrences[*call_occurrence].function_index);
+    EXPECT_EQ(model.contexts[callee_context_id].function_index,
+              model.occurrences[*payload_occurrence].function_index);
+
+    const auto source_field_index = static_cast<std::uint32_t>(std::distance(model.fields.begin(), source_field));
+    const auto projected = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+               field.projection_call_occurrence == call_occurrence;
+    });
+    ASSERT_NE(projected, model.fields.end());
+    ASSERT_LT(projected->context_id, model.contexts.size());
+    const auto& conjunction = model.contexts[projected->context_id];
+    ASSERT_EQ(conjunction.conjunctive_contexts.size(), 2U);
+    EXPECT_TRUE(std::ranges::find(conjunction.conjunctive_contexts, caller_context_id) !=
+                conjunction.conjunctive_contexts.end());
+    EXPECT_TRUE(std::ranges::find(conjunction.conjunctive_contexts, callee_context_id) !=
+                conjunction.conjunctive_contexts.end());
+    EXPECT_TRUE(conjunction.typed_predicates.empty());
+    EXPECT_TRUE(conjunction.guard_alternatives.empty());
+    EXPECT_EQ(conjunction.function_index, std::numeric_limits<std::uint32_t>::max())
+        << "A composed context has no single function-local CFG namespace of its own.";
+    EXPECT_NE(projected->guard.find("&&"), std::string::npos)
+        << "The compatibility guard text must visibly retain caller AND callee conditions.";
+
+    for (std::uint32_t context_index = 0U; context_index < model.contexts.size(); ++context_index) {
+        const auto context = model.contexts.view(context_index);
+        for (const auto& predicate : context.typed_predicates) {
+            const auto expect_predicate_scope = [&](std::uint32_t occurrence, std::string_view role) {
+                ASSERT_LT(occurrence, model.occurrences.size()) << "Context C" << context_index << " " << role;
+                EXPECT_EQ(model.occurrences[occurrence].function_index, context.function_index)
+                    << "Context C" << context_index << " F" << context.function_index << " has " << role
+                    << " O" << model.occurrences[occurrence].local_id << " in F"
+                    << model.occurrences[occurrence].function_index;
+            };
+            expect_predicate_scope(predicate.left_occurrence, "left predicate value");
+            expect_predicate_scope(predicate.branch_condition_occurrence, "branch condition");
+            if (predicate.right_occurrence)
+                expect_predicate_scope(*predicate.right_occurrence, "right predicate value");
+            if (predicate.comparison_operation_occurrence)
+                expect_predicate_scope(*predicate.comparison_operation_occurrence, "comparison operation");
+        }
+    }
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_LT(projected->context_id, (*decoded)->contexts.size());
+    EXPECT_EQ((*decoded)->contexts[projected->context_id].conjunctive_contexts,
+              conjunction.conjunctive_contexts);
+    EXPECT_EQ((*decoded)->model_id, model.model_id);
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, *caller_graph,
+         "void guard_composition_caller(Object *p) {\n"
+         "    if (p->kind == 1) guard_composition_callee(p);\n"
+         "}\n"},
+        {callee, *callee_graph,
+         "unsigned int guard_composition_callee(Object *p) {\n"
+         "    if (p->enabled != 0) return p->payload;\n"
+         "    return 0;\n"
+         "}\n"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralCallerAndCalleeGuardsComposeByNamespace",
+        "A caller passes an object only under kind == 1; the callee reads payload only under its local enabled != 0 "
+        "branch. The projected field context must require both conditions while preserving each guard's function-local "
+        "SSA and CFG identity.",
+        report_functions, model,
+        {"The payload LOAD is projected to the caller object view with a context referencing both guard facts.",
+         "Caller and callee typed predicates remain scoped to their own function manifests."},
+        {"The conjunction does not prove either predicate globally outside this call route."},
+        {"Caller and callee guard atoms are flattened into one function scope or treated as OR alternatives."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false,
+        "\n## Guard projection oracle\n\n"
+        "The projected +0x10 payload access is valid only under caller kind == 1 AND callee enabled != 0. The "
+        "context composition table links the projected context to two function-scoped typed guard rows.\n");
+
+    // Assert the human-facing view pairs the source observation with its caller projection. This guards against a
+    // report-only regression where composite context IDs hid a valid caller-relative field from the table.
+    const std::vector<std::string> report_must{
+        "The payload LOAD is projected to the caller object view with a context referencing both guard facts.",
+        "Caller and callee typed predicates remain scoped to their own function manifests."};
+    const std::vector<std::string> report_may{
+        "The conjunction does not prove either predicate globally outside this call route."};
+    const std::vector<std::string> report_must_not{
+        "Caller and callee guard atoms are flattened into one function scope or treated as OR alternatives."};
+    const auto rendered_semantic_report = render_semantic_model_report(
+        "InterproceduralCallerAndCalleeGuardsComposeByNamespace",
+        "A caller passes an object only under kind == 1; the callee reads payload only under its local enabled != 0 "
+        "branch. The projected field context must require both conditions while preserving each guard's function-local "
+        "SSA and CFG identity.",
+        report_functions, model, report_must, report_may, report_must_not);
+    const auto projected_field_index = static_cast<std::uint32_t>(std::distance(model.fields.begin(), projected));
+    const auto source_view_prefix = "field #" + std::to_string(source_field_index) +
+                                    " / local observation / guard_composition_callee";
+    const auto source_view_position = rendered_semantic_report.find(source_view_prefix);
+    ASSERT_NE(source_view_position, std::string::npos);
+    const auto source_view_line_begin = rendered_semantic_report.rfind('\n', source_view_position);
+    const auto source_view_line_end = rendered_semantic_report.find('\n', source_view_position);
+    const auto source_view_line_start = source_view_line_begin == std::string::npos
+        ? 0U : source_view_line_begin + 1U;
+    const auto source_view_line = rendered_semantic_report.substr(
+        source_view_line_start, source_view_line_end - source_view_line_start);
+    EXPECT_NE(source_view_line.find("field #" + std::to_string(projected_field_index) +
+                                    " / guard_composition_caller"), std::string::npos)
+        << "The caller field row must be shown beside the callee observation it projects.";
+    EXPECT_NE(source_view_line.find("context C" + std::to_string(projected->context_id) + ":"),
+              std::string::npos)
+        << "The displayed caller row must identify the composite guard context.";
+    const auto caller_child_row = "| C" + std::to_string(projected->context_id) + " | C" +
+                                  std::to_string(caller_context_id) + " | guard_composition_caller / F";
+    const auto callee_child_row = "| C" + std::to_string(projected->context_id) + " | C" +
+                                  std::to_string(callee_context_id) + " | guard_composition_callee / F";
+    EXPECT_NE(rendered_semantic_report.find(caller_child_row), std::string::npos);
+    EXPECT_NE(rendered_semantic_report.find(callee_child_row), std::string::npos);
+
+    const auto projection_span = std::ranges::find(spans.spans(), "class_recovery.field_projection",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(projection_span, spans.spans().end());
+    const auto composed_count = std::ranges::find(projection_span->attributes,
+        "class_recovery.projected_conjunctive_context_field_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(composed_count, projection_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(composed_count->value));
+    EXPECT_GT(std::get<std::int64_t>(composed_count->value), 0);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Composed caller invocation and callee-local guards on projected field observations";
+    })) << "Guard composition must also be visible as a structured log event.";
 }
 
 } // namespace recode::services::class_recovery::dispatch_tests

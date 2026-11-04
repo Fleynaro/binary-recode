@@ -7,8 +7,6 @@ Two separate helpers access the same exact unguarded field through one caller-ow
 | Item | Value |
 |---|---|
 | Program identity | `shared-cross-function-field-type-v1` |
-| Model identity | `psm-model-sha256-v24-eece9f11eae35ae5b9e2aa55d662fba874e8bfac6d2e0e5650c991291e3bde2b` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -277,12 +275,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / write_shared_float_field / G0 +0x10 / 4 bytes / operation write_shared_float_field O2 / constant address / original guard C0 `true` | field #2 / use_shared_float_field / G6 +0x10 / 4 bytes (delta +0x0, may; constant address) | use_shared_float_field O3 -> write_shared_float_field O2 | C3 / use_shared_float_field / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` |
-| field #1 / local observation / read_shared_float_field / G1 +0x10 / 4 bytes / operation read_shared_float_field O2 / constant address / original guard C1 `true` | field #3 / use_shared_float_field / G6 +0x10 / 4 bytes (delta +0x0, may; constant address) | use_shared_float_field O2 -> read_shared_float_field O5 | C2 / use_shared_float_field / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` |
+| field #0 / local observation / write_shared_float_field / G0 +0x10 / 4 bytes / operation write_shared_float_field O2 / constant address / original guard C0 `true` | field #2 / use_shared_float_field / G6 +0x10 / 4 bytes (delta +0x0, may; constant address; context C6: true) | use_shared_float_field O3 -> write_shared_float_field O2 | C3 / use_shared_float_field / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` |
+| field #1 / local observation / read_shared_float_field / G1 +0x10 / 4 bytes / operation read_shared_float_field O2 / constant address / original guard C1 `true` | field #3 / use_shared_float_field / G6 +0x10 / 4 bytes (delta +0x0, may; constant address; context C7: true) | use_shared_float_field O2 -> read_shared_float_field O5 | C2 / use_shared_float_field / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -292,6 +290,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F1 | O34 | - | - | No typed atoms | - | - | - | - |
 | C3 | 0 | yes | F1 | O4 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C6 | C0 | write_shared_float_field / F0 | `true` |
+| C6 | C3 | use_shared_float_field / F1 | `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` |
+| C7 | C1 | read_shared_float_field / F2 | `true` |
+| C7 | C2 | use_shared_float_field / F1 | `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` |
 
 ## Context-qualified relation graph
 

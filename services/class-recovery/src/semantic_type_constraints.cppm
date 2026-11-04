@@ -155,6 +155,10 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t scanned_affine_term_count{};
     /// Guarded call-projected observations admitted under an exact receiver binding and matching caller guard.
     std::uint64_t projected_guarded_candidate_count{};
+    /// Function-local guard scopes selected from durable caller/callee context conjunctions.
+    std::uint64_t conjunctive_context_local_scope_count{};
+    /// Projected conjunctions rejected because their exact call/source child roles could not be proven.
+    std::uint64_t conjunctive_context_unsupported_count{};
     /// True when a projected candidate needs cross-function guard composition that this solver does not yet model.
     bool guarded_projection_chain_frontier_emitted{};
     /// Typed guard formula tokens inspected under the deterministic equivalence-key budget.
@@ -189,6 +193,8 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t scalar_guard_affine_expression_max_depth{};
     /// Unsigned ordered predicates normalized through a sufficient no-wrap affine guard subset.
     std::uint64_t scalar_guard_ordered_affine_predicate_rebase_count{};
+    /// Non-identical unsigned range atoms accepted because the caller interval is a subset of the source interval.
+    std::uint64_t unsigned_guard_range_implication_count{};
     /// True when the bounded relation scan or call-binding lookup omitted possible routes.
     bool call_binding_index_truncated{};
     /// True when the candidate or relation bound left unprocessed slots.
@@ -682,6 +688,45 @@ void seed_pointer_access_requirements(
         return ScalarGuardBindingResult{ScalarGuardBindingStatus::found, *selected_actual};
     };
 
+    /// Recovers the exact caller-local invocation context retained inside a projected field's composed context.
+    /// @param field Projected row whose receiver binding must be validated.
+    /// @return The unique context that has an exact call/actual/formal edge, or no value when ambiguous.
+    /// @invariants A callee-local source guard is never accepted as a substitute for the callsite context.
+    const auto projected_invocation_context_id = [&](const SemanticFieldObservationView& field)
+        -> std::optional<std::uint32_t> {
+        if (!field.projection_source_field || !field.projection_call_occurrence ||
+            !field.projection_actual_occurrence || *field.projection_source_field >= model.fields.size() ||
+            *field.projection_call_occurrence >= model.occurrences.size() ||
+            *field.projection_actual_occurrence >= model.occurrences.size())
+            return std::nullopt;
+        const auto source_field = model.fields.view(*field.projection_source_field);
+        if (source_field.owner_group >= model.object_groups.size())
+            return std::nullopt;
+
+        std::optional<std::uint32_t> selected_context;
+        const auto consider_context = [&](std::uint32_t context_id, std::uint32_t formal_occurrence) {
+            if (context_id == no_context ||
+                !has_exact_call_argument_binding(*field.projection_call_occurrence, context_id,
+                                                 *field.projection_actual_occurrence, formal_occurrence))
+                return true;
+            if (selected_context && *selected_context != context_id)
+                return false;
+            selected_context = context_id;
+            return true;
+        };
+        for (const auto root : model.object_groups[source_field.owner_group].root_occurrences) {
+            if (!consider_context(field.context_id, root))
+                return std::nullopt;
+            if (field.context_id < model.contexts.size()) {
+                const auto context = model.contexts.view(field.context_id);
+                for (const auto child_context_id : context.conjunctive_contexts)
+                    if (!consider_context(child_context_id, root))
+                        return std::nullopt;
+            }
+        }
+        return selected_context;
+    };
+
     /// Checks that one projected row has an exact call-argument edge into its source field's owner.
     /// @param field Projected row whose immediate receiver edge is being checked.
     /// @param caller_function Function scope containing that row's call operation.
@@ -705,26 +750,82 @@ void seed_pointer_access_requirements(
         // The projected owner view may be rooted at an earlier SSA alias than the exact call actual. The field
         // projection stage already bound this actual to `field.owner_group`; requiring it to be a literal root
         // would reject ordinary COPY aliases. The exact call-argument edge below validates the callee-side receiver.
-        const auto& source_roots = model.object_groups[source.owner_group].root_occurrences;
-        return std::ranges::any_of(source_roots, [&](std::uint32_t root) {
-            return has_exact_call_argument_binding(*field.projection_call_occurrence, field.context_id,
-                                                   *field.projection_actual_occurrence, root);
-        });
+        return projected_invocation_context_id(field).has_value();
     };
 
+    // Context-composition nodes can contain only invocation identities and unconditional child contexts. Treating
+    // every AND node as a guard incorrectly split an unguarded field slot by callsite and suppressed valid
+    // cross-function type-assignability facts. Resolve the context DAG iteratively and memoize each result so a deep
+    // relay chain does not recurse on the host stack or repeatedly rescan shared children.
+    std::vector<std::uint8_t> unconditional_context_state(model.contexts.size(), 0U);
+    struct ContextUnconditionalFrame final {
+        std::uint32_t context_id{};
+        std::size_t next_alternative{};
+        std::size_t next_conjunctive{};
+    };
+    std::vector<ContextUnconditionalFrame> context_unconditional_work;
+    context_unconditional_work.reserve(32U);
+    const auto context_is_unconditional = [&](std::uint32_t root_context) {
+        if (root_context == no_context)
+            return true;
+        if (root_context >= model.contexts.size())
+            return false;
+        if (unconditional_context_state[root_context] != 0U)
+            return unconditional_context_state[root_context] == 3U;
+
+        context_unconditional_work.clear();
+        unconditional_context_state[root_context] = 1U;
+        context_unconditional_work.push_back(ContextUnconditionalFrame{root_context});
+        while (!context_unconditional_work.empty()) {
+            auto& frame = context_unconditional_work.back();
+            const auto context = model.contexts.view(frame.context_id);
+            const bool has_typed_guard = !context.typed_predicates.empty() ||
+                std::ranges::any_of(context.guard_routes, [](const SemanticGuardAlternativeRow& route) {
+                    return route.predicate_count != 0U || route.complete == 0U;
+                });
+            if (has_typed_guard) {
+                unconditional_context_state[frame.context_id] = 2U;
+                context_unconditional_work.pop_back();
+                continue;
+            }
+
+            std::optional<std::uint32_t> child_context;
+            if (frame.next_alternative < context.alternative_contexts.size()) {
+                child_context = context.alternative_contexts[frame.next_alternative++];
+            } else if (frame.next_conjunctive < context.conjunctive_contexts.size()) {
+                child_context = context.conjunctive_contexts[frame.next_conjunctive++];
+            } else {
+                unconditional_context_state[frame.context_id] = 3U;
+                context_unconditional_work.pop_back();
+                continue;
+            }
+
+            if (*child_context == no_context)
+                continue;
+            if (*child_context >= model.contexts.size()) {
+                unconditional_context_state[frame.context_id] = 2U;
+                context_unconditional_work.pop_back();
+                continue;
+            }
+            const auto child_state = unconditional_context_state[*child_context];
+            if (child_state == 2U || child_state == 1U) {
+                // Guarded, malformed, or cyclic context DAGs are never treated as unconditional.
+                unconditional_context_state[frame.context_id] = 2U;
+                context_unconditional_work.pop_back();
+                continue;
+            }
+            if (child_state == 0U) {
+                unconditional_context_state[*child_context] = 1U;
+                context_unconditional_work.push_back(ContextUnconditionalFrame{*child_context});
+            }
+        }
+        return unconditional_context_state[root_context] == 3U;
+    };
     /// Distinguishes an unconditional row from a typed, incomplete, or presentation-only path qualifier.
     const auto has_unconditional_field_context = [&](const SemanticFieldObservationView& field) {
         if (field.guard != "true")
             return false;
-        if (field.context_id == no_context)
-            return true;
-        if (field.context_id >= model.contexts.size())
-            return false;
-        const auto context = model.contexts.view(field.context_id);
-        return context.alternative_contexts.empty() && context.typed_predicates.empty() &&
-            std::ranges::none_of(context.guard_routes, [](const SemanticGuardAlternativeRow& route) {
-                return route.predicate_count != 0U || route.complete == 0U;
-            });
+        return context_is_unconditional(field.context_id);
     };
     /// Collects one exact field-projection chain from a caller view to its original machine access.
     /// @param field_index Caller-view field row at the head of the chain.
@@ -1080,28 +1181,89 @@ void seed_pointer_access_requirements(
         if (!hop.projection_source_field || !hop.projection_call_occurrence ||
             !hop.projection_actual_occurrence)
             return std::nullopt;
+        // The discriminator LOAD commonly executes before the branch that qualifies the target field, so the
+        // projected guard read and the projected target field can carry different context IDs. Match the exact
+        // receiver/call projection first, then require every context-specific copy to describe the same field value.
         const auto key = std::tuple{source_field, *hop.projection_call_occurrence,
-                                    *hop.projection_actual_occurrence, hop.context_id, hop.owner_group};
+                                    *hop.projection_actual_occurrence, hop.owner_group};
         const auto projection_route_key = [&](std::uint32_t index) {
             const auto field = model.fields.view(index);
             return std::tuple{field.projection_source_field.value_or(no_context),
                               field.projection_call_occurrence.value_or(no_context),
-                              field.projection_actual_occurrence.value_or(no_context), field.context_id,
-                              field.owner_group};
+                              field.projection_actual_occurrence.value_or(no_context), field.owner_group};
         };
         const auto first = std::lower_bound(
             projected_field_rows.begin(), projected_field_rows.end(), key,
             [&](std::uint32_t index, const auto& target) { return projection_route_key(index) < target; });
         if (first == projected_field_rows.end() || projection_route_key(*first) != key)
             return std::nullopt;
-        const auto next = first + 1;
-        if (next != projected_field_rows.end() && projection_route_key(*next) == key)
+        const auto source = model.fields.view(source_field);
+        const auto source_affine_terms = canonical_guard_affine_terms(source);
+        if (!source_affine_terms)
             return std::nullopt;
-        const auto projected = model.fields.view(*first);
-        if (*projected.projection_source_field != source_field ||
-            !has_exact_projection_edge(projected,
-                model.occurrences[*projected.projection_call_occurrence].function_index))
-            return std::nullopt;
+        for (auto current = first; current != projected_field_rows.end() && projection_route_key(*current) == key;
+             ++current) {
+            const auto projected = model.fields.view(*current);
+            const auto projected_affine_terms = canonical_guard_affine_terms(projected);
+            const auto invocation_context_id = projected_invocation_context_id(projected);
+            // Projection rows can carry context-local value handles even when they denote the same physical field
+            // path. This lookup rebases a guard's storage location, not its loaded value, so exact source/call/actual
+            // provenance plus identical geometry is the relevant condition; value equality is never inferred here.
+            // Dynamic array indices are substituted through exact full-width ABI bindings at this callsite rather
+            // than compared by their function-local occurrence IDs.
+            if (projected.is_write || projected.byte_offset != source.byte_offset ||
+                projected.access_width_bytes != source.access_width_bytes ||
+                projected.logical_bits != source.logical_bits ||
+                !std::ranges::equal(projected.bit_mappings, source.bit_mappings) ||
+                projected.array_stride_bytes != source.array_stride_bytes ||
+                !projected_affine_terms || !invocation_context_id ||
+                !has_exact_projection_edge(projected,
+                    model.occurrences[*projected.projection_call_occurrence].function_index))
+                return std::nullopt;
+
+            std::vector<GuardAffineTerm> substituted_terms;
+            substituted_terms.reserve(source_affine_terms->size());
+            for (const auto& term : *source_affine_terms) {
+                if (std::get<0>(term) != 2U) {
+                    substituted_terms.push_back(term);
+                    continue;
+                }
+                const auto binding = find_unique_scalar_actual(*projected.projection_call_occurrence,
+                                                                *invocation_context_id, std::get<2>(term));
+                if (binding.status != ScalarGuardBindingStatus::found ||
+                    binding.actual_occurrence >= model.occurrences.size())
+                    return std::nullopt;
+                substituted_terms.emplace_back(2U, model.occurrences[binding.actual_occurrence].function_index,
+                                               binding.actual_occurrence, std::string_view{}, std::get<4>(term));
+            }
+            const auto affine_term_identity = [](const GuardAffineTerm& term) {
+                return GuardAffineIdentity{std::get<0>(term), std::get<1>(term), std::get<2>(term),
+                                           std::get<3>(term)};
+            };
+            std::ranges::sort(substituted_terms, [&](const GuardAffineTerm& left, const GuardAffineTerm& right) {
+                return affine_term_identity(left) < affine_term_identity(right);
+            });
+            std::vector<GuardAffineTerm> canonical_substituted_terms;
+            canonical_substituted_terms.reserve(substituted_terms.size());
+            for (const auto& term : substituted_terms) {
+                if (!canonical_substituted_terms.empty() &&
+                    affine_term_identity(canonical_substituted_terms.back()) == affine_term_identity(term)) {
+                    auto& previous_stride = std::get<4>(canonical_substituted_terms.back());
+                    const auto stride = std::get<4>(term);
+                    if ((stride > 0 && previous_stride > std::numeric_limits<std::int64_t>::max() - stride) ||
+                        (stride < 0 && previous_stride < std::numeric_limits<std::int64_t>::min() - stride))
+                        return std::nullopt;
+                    previous_stride += stride;
+                } else {
+                    canonical_substituted_terms.push_back(term);
+                }
+            }
+            std::erase_if(canonical_substituted_terms, [](const GuardAffineTerm& term) {
+                return std::get<4>(term) == 0;
+            });
+            if (canonical_substituted_terms != *projected_affine_terms)
+                return std::nullopt;
+        }
         return *first;
     };
 
@@ -1157,21 +1319,132 @@ void seed_pointer_access_requirements(
     /// @param chain_index Position of that context's field row in the caller-to-source ancestry.
     /// @param chain Exact field projection chain whose head is the final owner view.
     /// @return Canonical DNF or no value for unsupported/malformed facts or an exhausted token budget.
-    const auto make_guard_formula_key = [&](SemanticContextFactView context, std::size_t chain_index,
-                                            const std::vector<std::uint32_t>& chain)
+    std::string guard_formula_failure_reason;
+    std::string first_guarded_projection_failure_reason;
+    const auto note_guard_formula_failure = [&](std::string_view reason) {
+        if (guard_formula_failure_reason.empty())
+            guard_formula_failure_reason = reason;
+    };
+    const auto make_guard_formula_key = [&](auto&& make_guard_formula_key, SemanticContextFactView context,
+                                            std::size_t chain_index, const std::vector<std::uint32_t>& chain)
         -> std::optional<GuardFormulaKey> {
-        if (chain_index >= chain.size() || context.function_index >= model.functions.size() ||
-            !context.alternative_contexts.empty() || context.typed_predicates.empty() ||
-            context.guard_routes.empty() ||
-            (context.strength != SemanticEvidenceStrength::must &&
-             context.strength != SemanticEvidenceStrength::may &&
-             context.strength != SemanticEvidenceStrength::unknown))
+        if (chain_index >= chain.size())
             return std::nullopt;
-        // A branch-qualified context is often marked unknown at the enclosing path level. Its completed typed
-        // predicate routes can still support a MAY type constraint; each route and atom is validated below.
         const auto context_field = model.fields.view(chain[chain_index]);
         if (context_field.owner_group >= model.object_groups.size())
             return std::nullopt;
+
+        // A projected field context is an AND node whose children retain separate function-local namespaces.
+        // Select only the child for this hop's caller scope; later source scopes are checked independently by the
+        // ancestry loop below. Combining all children here would make every projection trivially imply its own
+        // callee guard and would incorrectly admit mismatched caller discriminators.
+        if (!context.conjunctive_contexts.empty()) {
+            if (!context.alternative_contexts.empty() ||
+                context.function_index != std::numeric_limits<std::uint32_t>::max() ||
+                !context.typed_predicates.empty() || !context.guard_routes.empty() ||
+                !context_field.projection_source_field || chain_index + 1U >= chain.size() ||
+                *context_field.projection_source_field != chain[chain_index + 1U] ||
+                !context_field.projection_call_occurrence || !context_field.projection_actual_occurrence ||
+                *context_field.projection_call_occurrence >= model.occurrences.size() ||
+                *context_field.projection_actual_occurrence >= model.occurrences.size()) {
+                ++summary.conjunctive_context_unsupported_count;
+                return std::nullopt;
+            }
+
+            const auto source_context_id = model.fields.view(chain[chain_index + 1U]).context_id;
+            const auto call_occurrence = *context_field.projection_call_occurrence;
+            const auto actual_occurrence = *context_field.projection_actual_occurrence;
+            const auto has_exact_invocation_binding = [&](std::uint32_t child_context_id) {
+                const CallArgumentBindingKey key{call_occurrence, child_context_id, actual_occurrence, 0U};
+                const auto first = std::lower_bound(
+                    exact_call_argument_bindings.begin(), exact_call_argument_bindings.end(), key,
+                    [&](const ExactCallArgumentBinding& binding, const CallArgumentBindingKey& target) {
+                        return call_argument_binding_key(binding) < target;
+                    });
+                return first != exact_call_argument_bindings.end() &&
+                    first->call_occurrence == call_occurrence && first->context_id == child_context_id &&
+                    first->actual_occurrence == actual_occurrence;
+            };
+
+            std::optional<std::uint32_t> invocation_context_id;
+            bool has_source_context{};
+            for (const auto child_context_id : context.conjunctive_contexts) {
+                if (child_context_id >= model.contexts.size()) {
+                    ++summary.conjunctive_context_unsupported_count;
+                    return std::nullopt;
+                }
+                if (source_context_id != no_context && child_context_id == source_context_id) {
+                    if (has_source_context) {
+                        ++summary.conjunctive_context_unsupported_count;
+                        return std::nullopt;
+                    }
+                    has_source_context = true;
+                    continue;
+                }
+                if (!has_exact_invocation_binding(child_context_id) || invocation_context_id) {
+                    ++summary.conjunctive_context_unsupported_count;
+                    return std::nullopt;
+                }
+                invocation_context_id = child_context_id;
+            }
+            if (!has_source_context || !invocation_context_id) {
+                ++summary.conjunctive_context_unsupported_count;
+                return std::nullopt;
+            }
+            ++summary.conjunctive_context_local_scope_count;
+            return make_guard_formula_key(make_guard_formula_key,
+                                          model.contexts.view(*invocation_context_id), chain_index, chain);
+        }
+
+        // compose_projection_context can reuse the source context when the exact caller context is already one of
+        // its children. Resolve that source view at its own ancestry position, never as a caller-local predicate.
+        if (context_field.projection_source_field && chain_index + 1U < chain.size() &&
+            *context_field.projection_source_field == chain[chain_index + 1U] &&
+            context.id == model.fields.view(chain[chain_index + 1U]).context_id)
+            return make_guard_formula_key(make_guard_formula_key, context, chain_index + 1U, chain);
+
+        const auto context_function = context_field.projection_call_occurrence &&
+                                      *context_field.projection_call_occurrence < model.occurrences.size()
+            ? model.occurrences[*context_field.projection_call_occurrence].function_index
+            : context_field.operation_occurrence < model.occurrences.size()
+                ? model.occurrences[context_field.operation_occurrence].function_index
+                : std::numeric_limits<std::uint32_t>::max();
+        if (context.function_index != context_function || context.function_index >= model.functions.size() ||
+            !context.alternative_contexts.empty() ||
+            (context.strength != SemanticEvidenceStrength::must &&
+             context.strength != SemanticEvidenceStrength::may &&
+             context.strength != SemanticEvidenceStrength::unknown)) {
+            note_guard_formula_failure("typed guard context does not match the projected call's function scope");
+            return std::nullopt;
+        }
+
+        // A call can carry an explicit identity context even when it contributes no local branch predicate. The
+        // callsite marker is metadata rather than a guard atom when its complete predicate is exactly `true`; accept
+        // only the service-generated spelling in the expected function scope and complete empty guard routes.
+        const bool exact_callsite_identity = context.predicate.starts_with("callsite(") &&
+            context.predicate.ends_with(") && (true)") && context.function_index == context_function &&
+            context.function_index < model.functions.size() && context.alternative_contexts.empty() &&
+            context.conjunctive_contexts.empty() &&
+            (context.strength == SemanticEvidenceStrength::must ||
+             context.strength == SemanticEvidenceStrength::may ||
+             context.strength == SemanticEvidenceStrength::unknown);
+        const bool has_only_complete_empty_guard_routes = std::ranges::all_of(
+            context.guard_routes, [&](const SemanticGuardAlternativeRow& route) {
+                return route.complete != 0U && route.predicate_count == 0U &&
+                    route.predicate_offset <= context.guard_predicate_arena.size();
+            });
+        // Model a confirmed identity route as neutral so a guarded callee remains a source-side requirement, not a
+        // caller guard that can authorize an unconditional writer.
+        if (context.typed_predicates.empty() && has_only_complete_empty_guard_routes &&
+            context.alternative_contexts.empty() && context.conjunctive_contexts.empty() &&
+            (context.predicate.empty() || context.predicate == "true" || exact_callsite_identity))
+            return GuardFormulaKey{GuardRouteKey{}};
+        if (context.typed_predicates.empty() || context.guard_routes.empty()) {
+            note_guard_formula_failure("typed guard has no complete structured route");
+            return std::nullopt;
+        }
+        // A branch-qualified context is often marked unknown at the enclosing path level. Its completed typed
+        // predicate routes can still support a MAY type constraint; each route and atom is validated below.
         if (context_field.projection_call_occurrence) {
             if (*context_field.projection_call_occurrence >= model.occurrences.size() ||
                 model.occurrences[*context_field.projection_call_occurrence].function_index !=
@@ -1189,26 +1462,36 @@ void seed_pointer_access_requirements(
             // Demand-created ABI ports are local semantic values even when the source graph has no entry node.
             if (occurrence >= model.occurrences.size() ||
                 !is_semantic_value_node_kind(model.occurrences[occurrence].kind) ||
-                model.occurrences[occurrence].function_index != context.function_index)
+                model.occurrences[occurrence].function_index != context.function_index) {
+                note_guard_formula_failure("guard operand is not a semantic value in its function scope");
                 return std::nullopt;
+            }
             auto local_field = find_local_guard_field(context_field.owner_group, occurrence,
                                                       context.function_index);
             if (local_field) {
                 auto projected_field = *local_field;
                 for (auto hop_index = chain_index; hop_index > 0U; --hop_index) {
                     const auto rebased = find_projected_guard_field(projected_field, chain[hop_index - 1U]);
-                    if (!rebased)
+                    if (!rebased) {
+                        note_guard_formula_failure(
+                            "guard field has no unique exact receiver projection for this call hop");
                         return std::nullopt;
+                    }
                     projected_field = *rebased;
                 }
                 const auto final_field = model.fields.view(projected_field);
                 if (final_field.owner_group != model.fields.view(chain.front()).owner_group ||
-                    !same_affine_selection(final_field, model.fields.view(chain.front())))
+                    !same_affine_selection(final_field, model.fields.view(chain.front()))) {
+                    note_guard_formula_failure(
+                        "rebased guard field belongs to another receiver or affine array element");
                     return std::nullopt;
+                }
                 NormalizedGuardOperand normalized;
                 normalized.kind = NormalizedGuardOperand::Kind::field;
-                if (!append_guard_field_key(normalized.key, projected_field))
+                if (!append_guard_field_key(normalized.key, projected_field)) {
+                    note_guard_formula_failure("rebased guard field has unsupported storage or bit coordinates");
                     return std::nullopt;
+                }
                 route_tests_owner_field = true;
                 return normalized;
             }
@@ -1275,13 +1558,19 @@ void seed_pointer_access_requirements(
                 const auto& formal = model.occurrences[normalized_occurrence];
                 if (summary.call_binding_index_truncated || call.kind != SemanticNodeKind::operation ||
                     call.function_index != receiver_actual.function_index ||
-                    formal.function_index != expected_function || hop.context_id == no_context) {
+                    formal.function_index != expected_function) {
                     ++summary.scalar_guard_call_binding_missing_count;
                     ++summary.scalar_guard_call_binding_invalid_hop_count;
                     return std::nullopt;
                 }
-                const auto binding = find_unique_scalar_actual(*hop.projection_call_occurrence, hop.context_id,
-                                                               normalized_occurrence);
+                const auto invocation_context_id = projected_invocation_context_id(hop);
+                if (!invocation_context_id) {
+                    ++summary.scalar_guard_call_binding_missing_count;
+                    ++summary.scalar_guard_call_binding_invalid_hop_count;
+                    return std::nullopt;
+                }
+                const auto binding = find_unique_scalar_actual(*hop.projection_call_occurrence,
+                                                               *invocation_context_id, normalized_occurrence);
                 if (binding.status == ScalarGuardBindingStatus::ambiguous) {
                     ++summary.scalar_guard_call_binding_ambiguous_count;
                     return std::nullopt;
@@ -1461,8 +1750,10 @@ void seed_pointer_access_requirements(
                     !valid_operation || predicate.left_width_bits == 0U ||
                     (predicate.right_occurrence && predicate.right_width_bits == 0U) ||
                     (predicate.strength != SemanticEvidenceStrength::must &&
-                     predicate.strength != SemanticEvidenceStrength::may))
+                     predicate.strength != SemanticEvidenceStrength::may)) {
+                    note_guard_formula_failure("typed guard predicate has invalid value or operation provenance");
                     return std::nullopt;
+                }
 
                 GuardAtomKey atom;
                 if (!append_guard_token(atom, std::to_underlying(predicate.predicate)) ||
@@ -1476,14 +1767,18 @@ void seed_pointer_access_requirements(
                     return std::nullopt;
                 auto left_operand = normalize_operand(predicate.left_occurrence, predicate.left_width_bits,
                                                      route_tests_owner_field);
-                if (!left_operand)
+                if (!left_operand) {
+                    note_guard_formula_failure("left guard operand normalization failed");
                     return std::nullopt;
+                }
                 std::optional<NormalizedGuardOperand> right_operand;
                 if (predicate.right_occurrence) {
                     right_operand = normalize_operand(*predicate.right_occurrence, predicate.right_width_bits,
                                                       route_tests_owner_field);
-                    if (!right_operand)
+                    if (!right_operand) {
+                        note_guard_formula_failure("right guard operand normalization failed");
                         return std::nullopt;
+                    }
                 }
 
                 const bool equality_predicate = predicate.predicate == GlobalDfgPredicateOperator::equal ||
@@ -1589,8 +1884,10 @@ void seed_pointer_access_requirements(
                     return std::nullopt;
                 route_key.push_back(std::move(atom));
             }
-            if (!route_tests_owner_field)
+            if (!route_tests_owner_field) {
+                note_guard_formula_failure("guard route did not match a field of the receiver object");
                 return std::nullopt;
+            }
             std::ranges::sort(route_key);
             route_key.erase(std::unique(route_key.begin(), route_key.end()), route_key.end());
             formula.push_back(std::move(route_key));
@@ -1600,17 +1897,114 @@ void seed_pointer_access_requirements(
         return formula;
     };
 
+    /// Decodes a supported unsigned comparison into its exact closed interval.
+    /// Empty intervals are deliberately unsupported so unreachable caller paths do not vacuously prove guards.
+    const auto unsigned_guard_interval = [](const GuardAtomKey& atom)
+        -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+        // Canonical atom layout is eight fixed metadata tokens, the normalized left operand, a right-present
+        // marker, and the width-qualified numeric literal [6, width, bits]. Keeping the parsing local avoids a
+        // side table proportional to all unique guard atoms in a large binary.
+        if (atom.size() < 14U || atom[4U] != 0U || atom[6U] != 0U || atom[atom.size() - 4U] != 1U ||
+            atom[atom.size() - 3U] != 6U)
+            return std::nullopt;
+        const auto width = atom[2U];
+        if (width == 0U || width > 64U || atom[3U] != width || atom[atom.size() - 2U] != width)
+            return std::nullopt;
+        const auto bound = atom.back();
+        const auto maximum = width == 64U
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (std::uint64_t{1U} << width) - 1U;
+        switch (static_cast<GlobalDfgPredicateOperator>(atom[0U])) {
+        case GlobalDfgPredicateOperator::unsigned_less:
+            if (bound == 0U)
+                return std::nullopt;
+            return std::pair{std::uint64_t{0U}, bound - 1U};
+        case GlobalDfgPredicateOperator::unsigned_less_equal:
+            return std::pair{std::uint64_t{0U}, bound};
+        case GlobalDfgPredicateOperator::unsigned_greater:
+            if (bound == maximum)
+                return std::nullopt;
+            return std::pair{bound + 1U, maximum};
+        case GlobalDfgPredicateOperator::unsigned_greater_equal:
+            return std::pair{bound, maximum};
+        default:
+            return std::nullopt;
+        }
+    };
+
+    /// Finds a caller-side range atom that entails one source atom without scanning a whole guard route.
+    const auto caller_range_implies = [&](const GuardRouteKey& caller_route, const GuardAtomKey& source_atom) {
+        const auto source_interval = unsigned_guard_interval(source_atom);
+        if (!source_interval || source_atom.size() < 14U ||
+            source_atom[1U] > std::to_underlying(SemanticEvidenceStrength::may))
+            return false;
+
+        // Guard atoms are sorted by their canonical token vectors. Probe the beginning of each of the four
+        // unsigned-comparison partitions and inspect only atoms with the same certainty, width, and subject.
+        // This keeps range implication O(log N + matching thresholds), preserving scale for large guard routes.
+        constexpr std::array unsigned_predicates{
+            GlobalDfgPredicateOperator::unsigned_less,
+            GlobalDfgPredicateOperator::unsigned_less_equal,
+            GlobalDfgPredicateOperator::unsigned_greater,
+            GlobalDfgPredicateOperator::unsigned_greater_equal,
+        };
+        auto probe = source_atom;
+        const auto source_subject_end = source_atom.end() - 4;
+        if (source_subject_end - source_atom.begin() <= 8)
+            return false;
+        for (const auto predicate : unsigned_predicates) {
+            probe[0U] = std::to_underlying(predicate);
+            probe.back() = 0U;
+            for (auto current = std::lower_bound(caller_route.begin(), caller_route.end(), probe);
+                 current != caller_route.end(); ++current) {
+                const auto& caller_atom = *current;
+                if (caller_atom.size() < 14U || caller_atom[0U] != probe[0U] ||
+                    caller_atom[1U] != source_atom[1U] || caller_atom[2U] != source_atom[2U] ||
+                    caller_atom[3U] != source_atom[3U] || caller_atom[4U] != source_atom[4U] ||
+                    caller_atom[5U] != source_atom[5U] || caller_atom[6U] != source_atom[6U] ||
+                    caller_atom[7U] != source_atom[7U] || caller_atom.size() != source_atom.size() ||
+                    caller_atom[4U] != 0U || caller_atom[6U] != 0U ||
+                    caller_atom[caller_atom.size() - 4U] != 1U ||
+                    caller_atom[caller_atom.size() - 3U] != 6U)
+                    break;
+
+                // Both predicates must compare the same normalized symbolic value. The preceding metadata and
+                // fixed-width suffix are equal, so the opaque operand identity occupies matching token ranges.
+                const auto caller_subject_end = caller_atom.end() - 4;
+                if (!std::equal(source_atom.begin() + 8, source_subject_end,
+                                caller_atom.begin() + 8, caller_subject_end))
+                    break;
+                const auto caller_interval = unsigned_guard_interval(caller_atom);
+                if (!caller_interval || caller_interval->first < source_interval->first ||
+                    caller_interval->second > source_interval->second)
+                    continue;
+                ++summary.unsigned_guard_range_implication_count;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /// Proves one caller atom entails one source atom using exact equality or a strict unsigned interval subset.
+    const auto guard_atom_implies = [&](const GuardRouteKey& caller_route, const GuardAtomKey& source_atom) {
+        if (std::ranges::binary_search(caller_route, source_atom))
+            return true;
+        // Preserve the atom certainty when weakening a range. Explicit must/may predicates are comparable only at
+        // the same strength; hypotheses and unknown evidence remain on the exact canonical-match path.
+        return caller_range_implies(caller_route, source_atom);
+    };
+
     /// Reports whether every caller route implies at least one complete source route.
     /// @param caller Formula carried by the candidate's outer callsite.
     /// @param source Guard required by an intermediate projected source row.
-    /// @return True when a caller route contains every atom of at least one source route.
-    const auto formula_implies = [](const GuardFormulaKey& caller, const GuardFormulaKey& source) {
+    /// @return True when every caller route entails all atoms of one source route.
+    const auto formula_implies = [&](const GuardFormulaKey& caller, const GuardFormulaKey& source) {
         if (caller.empty() || source.empty())
             return false;
         return std::ranges::all_of(caller, [&](const GuardRouteKey& caller_route) {
             return std::ranges::any_of(source, [&](const GuardRouteKey& source_route) {
                 return std::ranges::all_of(source_route, [&](const GuardAtomKey& source_atom) {
-                    return std::ranges::binary_search(caller_route, source_atom);
+                    return guard_atom_implies(caller_route, source_atom);
                 });
             });
         });
@@ -1658,8 +2052,11 @@ void seed_pointer_access_requirements(
         }
 
         const auto outer_context = model.contexts.view(field.context_id);
-        const auto outer_formula = make_guard_formula_key(outer_context, 0U, *ancestry);
+        guard_formula_failure_reason.clear();
+        const auto outer_formula = make_guard_formula_key(make_guard_formula_key, outer_context, 0U, *ancestry);
         if (!outer_formula) {
+            if (first_guarded_projection_failure_reason.empty())
+                first_guarded_projection_failure_reason = guard_formula_failure_reason;
             if (summary.budget_exhausted) {
                 first_omitted_occurrence = candidate.value_occurrence;
                 return true;
@@ -1680,8 +2077,13 @@ void seed_pointer_access_requirements(
                 return true;
             }
             const auto source_context = model.contexts.view(source_field.context_id);
-            const auto source_formula = make_guard_formula_key(source_context, index, *ancestry);
+            guard_formula_failure_reason.clear();
+            const auto source_formula = make_guard_formula_key(make_guard_formula_key, source_context, index, *ancestry);
             if (!source_formula || !formula_implies(*outer_formula, *source_formula)) {
+                if (first_guarded_projection_failure_reason.empty())
+                    first_guarded_projection_failure_reason = source_formula
+                        ? "caller context does not imply a required source guard"
+                        : guard_formula_failure_reason;
                 if (summary.budget_exhausted)
                     first_omitted_occurrence = candidate.value_occurrence;
                 else
@@ -1709,7 +2111,11 @@ void seed_pointer_access_requirements(
             candidate.context_partition_id = partition->second;
         }
         candidate.context_id = field.context_id;
-        candidate.function_index = outer_context.function_index;
+        candidate.function_index = field.projection_call_occurrence
+            ? model.occurrences[*field.projection_call_occurrence].function_index
+            : field.operation_occurrence < model.occurrences.size()
+                ? model.occurrences[field.operation_occurrence].function_index
+                : outer_context.function_index;
         if (!field.projection_source_field) {
             auto& preferred_context = preferred_context_by_partition[candidate.context_partition_id];
             if (preferred_context == no_context || field.context_id < preferred_context)
@@ -1753,13 +2159,17 @@ void seed_pointer_access_requirements(
     std::vector<std::uint32_t>{}.swap(projected_field_rows);
 
     if (first_guarded_projection_occurrence) {
-        model.frontiers.push_back(SemanticFrontier{
-            "guarded_interprocedural_field_slot_type_constraint_unsupported",
-            first_guarded_projection_occurrence, first_guarded_projection_group,
+        std::string explanation =
             "An exact projected field crosses a function-local guard that the complete typed caller context does not "
             "prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. "
             "Scalar argument mappings must be unique for the exact callsite and invocation context. Field and "
-            "call-boundary provenance remain available, but field-slot type compatibility is withheld."});
+            "call-boundary provenance remain available, but field-slot type compatibility is withheld.";
+        if (!first_guarded_projection_failure_reason.empty())
+            explanation += " Guard normalization detail: " + first_guarded_projection_failure_reason + ".";
+        model.frontiers.push_back(SemanticFrontier{
+            "guarded_interprocedural_field_slot_type_constraint_unsupported",
+            first_guarded_projection_occurrence, first_guarded_projection_group,
+            std::move(explanation)});
     }
 
     const auto candidate_field = [&](const Candidate& candidate) {
@@ -1994,6 +2404,10 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(summary.scanned_affine_term_count));
     span.attribute("class_recovery.field_slot_type_projected_guarded_candidate_count",
                    static_cast<std::int64_t>(summary.projected_guarded_candidate_count));
+    span.attribute("class_recovery.field_slot_type_conjunctive_context_local_scope_count",
+                   static_cast<std::int64_t>(summary.conjunctive_context_local_scope_count));
+    span.attribute("class_recovery.field_slot_type_conjunctive_context_unsupported_count",
+                   static_cast<std::int64_t>(summary.conjunctive_context_unsupported_count));
     span.attribute("class_recovery.field_slot_type_scanned_guard_formula_token_count",
                    static_cast<std::int64_t>(summary.scanned_guard_formula_token_count));
     span.attribute("class_recovery.field_slot_type_scanned_call_binding_relation_count",
@@ -2024,6 +2438,8 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(summary.scalar_guard_affine_expression_max_depth));
     span.attribute("class_recovery.field_slot_type_scalar_guard_ordered_affine_predicate_rebase_count",
                    static_cast<std::int64_t>(summary.scalar_guard_ordered_affine_predicate_rebase_count));
+    span.attribute("class_recovery.field_slot_type_unsigned_guard_range_implication_count",
+                   static_cast<std::int64_t>(summary.unsigned_guard_range_implication_count));
     span.attribute("class_recovery.field_slot_type_guard_projection_support_occurrence_count",
                    static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count));
     span.attribute("class_recovery.field_slot_type_call_binding_index_truncated",
@@ -2077,6 +2493,10 @@ void seed_pointer_access_requirements(
                                         static_cast<std::int64_t>(summary.scanned_affine_term_count)},
                        telemetry::Field{"projected_guarded_candidate_count",
                                         static_cast<std::int64_t>(summary.projected_guarded_candidate_count)},
+                       telemetry::Field{"conjunctive_context_local_scope_count",
+                                        static_cast<std::int64_t>(summary.conjunctive_context_local_scope_count)},
+                       telemetry::Field{"conjunctive_context_unsupported_count",
+                                        static_cast<std::int64_t>(summary.conjunctive_context_unsupported_count)},
                        telemetry::Field{"guarded_projection_chain_frontier_emitted",
                                         summary.guarded_projection_chain_frontier_emitted},
                        telemetry::Field{"scanned_guard_formula_token_count",
@@ -2115,6 +2535,8 @@ void seed_pointer_access_requirements(
                        telemetry::Field{"scalar_guard_ordered_affine_predicate_rebase_count",
                                         static_cast<std::int64_t>(
                                             summary.scalar_guard_ordered_affine_predicate_rebase_count)},
+                       telemetry::Field{"unsigned_guard_range_implication_count",
+                                        static_cast<std::int64_t>(summary.unsigned_guard_range_implication_count)},
                        telemetry::Field{"guard_projection_support_occurrence_count",
                                         static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count)},
                        telemetry::Field{"call_binding_index_truncated",

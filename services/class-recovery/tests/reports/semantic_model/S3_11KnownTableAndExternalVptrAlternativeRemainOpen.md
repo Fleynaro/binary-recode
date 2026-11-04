@@ -7,8 +7,6 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v24-b42948293f4527fc183571329ff83aa7c66a847934975ae90b8dac35b426c8bd` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -308,12 +306,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #5 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C4 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` |
-| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #6 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C5 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` |
+| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #5 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address; context C9: (((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8)) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C4 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` |
+| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #6 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address; context C10: (((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8)) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C5 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` |
 
 ## Typed guard atoms
 
@@ -337,6 +335,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 2 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
 | C8 | 2 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
 | C8 | 3 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | fx_known_vehicle_method / F0 | `true` |
+| C9 | C4 | fx_known_or_external_vptr_dispatch / F1 | `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` |
+| C10 | C0 | fx_known_vehicle_method / F0 | `true` |
+| C10 | C5 | fx_known_or_external_vptr_dispatch / F1 | `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` |
 
 ## Context-qualified relation graph
 

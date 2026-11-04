@@ -129,6 +129,68 @@ namespace telemetry = recode::runtime::telemetry;
     return input;
 }
 
+/// Builds a recursive function whose local frame slot is observed across a recursive call.
+/// @param entry Function code entry that scopes the stack-frame SSA values and operation anchors.
+/// @param profile Established Microsoft x64 convention used for the depth argument and call binding.
+/// @param effects Machine contract describing the entry stack pointer and return-address width.
+/// @return Function that stores the current depth in its local slot, recurses for nonzero depths, and has a base store.
+[[nodiscard]] GlobalDfgFunctionInput recursive_stack_memory_activation_fixture(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"recursive_stack_memory_activation"};
+    const auto stack_pointer = storage("register", 0x20U, 8U);
+    const auto depth = storage("register", 0x10U, 8U);
+    const auto frame_slot = storage("unique", entry + 0x100U, 8U);
+    const auto is_base_case = storage("unique", entry + 0x108U, 1U);
+    const auto decremented_depth = storage("unique", entry + 0x110U, 8U);
+    constexpr std::uint64_t base_case_offset = 0x20U;
+    const auto base_case_entry = entry + base_case_offset;
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_sub, stack_pointer,
+                      {stack_pointer, storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, frame_slot,
+                      {stack_pointer, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), frame_slot, depth}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::int_equal, is_base_case, {depth, storage("const", 0U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", base_case_entry, 8U), is_base_case}),
+            recode::services::global_dfg::tests::conditional_flow("ram", base_case_entry)),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::int_sub, decremented_depth, {depth, storage("const", 1U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::copy, depth, {decremented_depth})),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", entry, 8U), depth}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, entry}, std::nullopt, true, false}),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::load, storage("unique", entry + 0x118U, 8U),
+                      {storage("const", 1U, 8U), frame_slot}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::int_add, stack_pointer,
+                      {stack_pointer, storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        one_operation_instruction(name, "ram", base_case_entry,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), frame_slot, storage("const", 0x22U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", base_case_entry + 1U,
+            operation(PcodeOpcode::int_add, stack_pointer,
+                      {stack_pointer, storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", base_case_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
 /// Reuses one RSP-relative slot on both sides of a direct call with no installed body or effect summary.
 /// @param entry Function code entry that scopes the Low P-code temporaries and operation addresses.
 /// @param profile Established calling convention attached to the graph for stable ABI interpretation.
@@ -833,6 +895,24 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
     const auto acyclic_view = stack_view_for(3U);
     ASSERT_TRUE(acyclic_view);
     EXPECT_FALSE(acyclic_view->stack_activation_ambiguous);
+    const auto stack_overlay = semantic_service->create_memory_region_overlay(
+        model, *global_dfg, "recursive-stack-overlay-activation-check-v1");
+    ASSERT_TRUE(stack_overlay) << (stack_overlay ? "" : stack_overlay.error().message);
+    EXPECT_EQ((*stack_overlay)->stack_frame_binding_count, 12U)
+        << "All four fixtures have three exact accesses whose coordinates remain scoped to their own root frame.";
+    EXPECT_EQ((*stack_overlay)->stack_frame_binding_omitted_count, 0U);
+    for (std::size_t fixture_index = 0U; fixture_index < inputs.size(); ++fixture_index) {
+        const auto matching_rows = std::ranges::count_if(
+            (*stack_overlay)->ranges_by_access, [&](const auto& row) {
+                return row.first.function == inputs[fixture_index].function.key;
+            });
+        EXPECT_EQ(matching_rows, 3U) << inputs[fixture_index].function.name;
+        EXPECT_TRUE(std::ranges::all_of(
+            (*stack_overlay)->ranges_by_access, [&](const auto& row) {
+                return row.first.function != inputs[fixture_index].function.key ||
+                       row.second.activation_owner == inputs[fixture_index].function.key;
+            })) << "Every stack row is tied to its exact owner, including recursive functions.";
+    }
     const auto recursive_group_view = semantic_service->get_group(
         model, model.fields[*self_first].owner_group);
     ASSERT_TRUE(recursive_group_view) << recursive_group_view.error().message;
@@ -845,7 +925,7 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
 
     const auto encoded = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_LT(model.fields[*self_first].owner_group, (*decoded)->object_groups.size());
@@ -873,6 +953,19 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
                           std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
                });
     })) << "The public alias-query span must report when recursion prevented an exact answer.";
+    EXPECT_TRUE(std::ranges::any_of(captured_lifetime_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.create_memory_region_overlay" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_overlay.stack_binding_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 12;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_overlay.stack_candidate_field_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 12;
+               });
+    })) << "Overlay telemetry reports exact owner-bound rows for recursive and acyclic frame layouts.";
 
     // The SCC rows and call adjacency must end at separate last-consumer boundaries before local CFG epoch work.
     const auto recursive_staging_release = std::ranges::find(
@@ -989,13 +1082,19 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
         "| self-recursive: same slot before/after recursive call | {} | {} | `{}` |\n"
         "| self-recursive: slot versus adjacent slot | {} | {} | `{}` |\n"
         "| acyclic: same slot across reads | {} | {} | `{}` |\n"
-        "| acyclic: slot versus adjacent slot | {} | {} | `{}` |\n",
+        "| acyclic: slot versus adjacent slot | {} | {} | `{}` |\n"
+        "\n## Local stack overlay boundary\n\n"
+        "The Global DFG memory overlay contains **{}** exact stack-frame access rows and omits **{}** eligible rows "
+        "at its 65,536-row cap. Each row retains its owning function, including the self-recursive and mutually "
+        "recursive fixtures. A root query may use its owner's coordinate; that static frame offset does not identify "
+        "a deeper runtime activation, and the alias queries remain conservative.\n",
         alias_kind_name(recursive_same_slot->kind), recursive_same_slot->complete ? "yes" : "no",
         recursive_same_slot->reason, alias_kind_name(recursive_different_slots->kind),
         recursive_different_slots->complete ? "yes" : "no", recursive_different_slots->reason,
         alias_kind_name(acyclic_same_slot->kind), acyclic_same_slot->complete ? "yes" : "no",
         acyclic_same_slot->reason, alias_kind_name(acyclic_different_slots->kind),
-        acyclic_different_slots->complete ? "yes" : "no", acyclic_different_slots->reason);
+        acyclic_different_slots->complete ? "yes" : "no", acyclic_different_slots->reason,
+        (*stack_overlay)->stack_frame_binding_count, (*stack_overlay)->stack_frame_binding_omitted_count);
     std::vector<SemanticReportFunction> report_functions;
     const std::array<std::string, 4> sketches{
         "struct Frame { unsigned long long slot; unsigned long long adjacent; };\n"
@@ -1029,6 +1128,455 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
          "Different relative offsets in distinct recursive activations prove no_alias.",
          "The ambiguity marker is applied to acyclic stack frames."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false, alias_report);
+}
+
+/// Prevents a recursive callee's same-offset local STORE from becoming the root activation's current stack value.
+/// Global DFG translates the root-owned physical address through the exact recursive call stack transform, while
+/// keeping the recursive memory-history frontier explicit instead of treating a child-relative coordinate as proof.
+TEST(ClassRecoveryStackMemoryIntegration, RecursiveStackStoreDoesNotCrossActivationBoundary) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0xA21800U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto input = recursive_stack_memory_activation_fixture(entry, profile, stack_effects(profile));
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = **graph_result;
+    ASSERT_EQ(graph.call_boundaries.size(), 1U);
+    EXPECT_EQ(graph.call_boundaries.front().direct_target, std::optional<std::uint64_t>{entry});
+    ASSERT_EQ(graph.memory_accesses.size(), 3U)
+        << "The function has one entry-depth STORE, one recursive LOAD, and one base-case STORE.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "recursive-stack-activation-memory-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto exported_overlay = semantic_service->create_memory_region_overlay(
+        model, *global_dfg, "recursive-stack-activation-memory-export-v1");
+    ASSERT_TRUE(exported_overlay) << exported_overlay.error().message;
+    const auto recursive_load = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
+        return operation.instruction_address.offset == entry + 8U &&
+               operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(recursive_load, graph.operations.end());
+    const auto recursive_load_access = std::ranges::find_if(
+        graph.memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.operation == recursive_load->id;
+        });
+    ASSERT_NE(recursive_load_access, graph.memory_accesses.end());
+    const GlobalDfgMemoryAccessRef recursive_load_ref{
+        input.function.key, graph.graph_version, recursive_load_access->id};
+    const auto exported_range = (*exported_overlay)->ranges_by_access.find(recursive_load_ref);
+    ASSERT_NE(exported_range, (*exported_overlay)->ranges_by_access.end())
+        << "Class Recovery should export a root-activation frame coordinate with its owner attached.";
+    ASSERT_EQ(exported_range->second.activation_owner,
+              std::optional<recode::core::FunctionKey>{input.function.key});
+    ASSERT_TRUE(exported_range->second.complete_single_target);
+    EXPECT_EQ(exported_range->second.certainty, GlobalDfgProofState::must);
+
+    const auto frame_slot = storage("unique", entry + 0x100U, 8U);
+
+    GlobalDfgLocation query{storage("unique", entry + 0x300U, 8U), true, AddressSpaceId{"ram"}, frame_slot, 0};
+    query.semantic_memory_range = exported_range->second;
+    GlobalDfgQueryPolicy query_policy;
+    query_policy.expected_graph_version = graph.graph_version;
+    query_policy.expected_target_snapshot_version = model.target_snapshot_version;
+    query_policy.memory_region_overlay = *exported_overlay;
+    query_policy.maximum_call_depth = 4U;
+    const auto memory_result = global_dfg->resolve_value_at(
+        graph.function, GlobalDfgProgramPoint{recursive_load->id, GlobalDfgPointPosition::before,
+                                             graph.graph_version},
+        query, query_policy);
+    ASSERT_TRUE(memory_result) << memory_result.error().message;
+    const auto recursive_call = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
+        return operation.instruction_address.offset == entry + 7U &&
+               operation.low_pcode.opcode == PcodeOpcode::call;
+    });
+    ASSERT_NE(recursive_call, graph.operations.end());
+    const auto root_store = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
+        return operation.instruction_address.offset == entry + 2U &&
+               operation.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_NE(root_store, graph.operations.end());
+    const auto root_pre_call_result = global_dfg->resolve_value_at(
+        graph.function, GlobalDfgProgramPoint{recursive_call->id, GlobalDfgPointPosition::before,
+                                             graph.graph_version},
+        query, query_policy);
+    ASSERT_TRUE(root_pre_call_result) << root_pre_call_result.error().message;
+    const auto root_store_candidate = std::ranges::find_if(
+        root_pre_call_result->alternatives, [&](const GlobalDfgResolutionAlternative& alternative) {
+            return std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& source) {
+                return source.function == input.function.key && source.is_operation && source.id == root_store->id;
+            });
+        });
+    ASSERT_NE(root_store_candidate, root_pre_call_result->alternatives.end())
+        << "The exported stack coordinate must resolve the root activation's earlier STORE before recursion.";
+    EXPECT_FALSE(root_pre_call_result->has_unresolved_remainder)
+        << "A root-local query before the recursive CALL must not inherit the nested activation frontier.";
+    EXPECT_TRUE(memory_result->has_unresolved_remainder)
+        << "An exact physical stack translation does not prove the complete recursive memory history.";
+    EXPECT_FALSE(std::ranges::any_of(memory_result->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x22U &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "The recursive base-case STORE must not become a MUST value for the caller's frame slot.";
+
+    const auto captured_spans = spans.spans();
+    const auto has_int_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key, std::int64_t expected) {
+        return std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == key && std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == expected;
+        });
+    };
+    const auto has_string_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                         std::string_view key, std::string_view expected) {
+        return std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == key && std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == expected;
+        });
+    };
+    std::string activation_span_diagnostics;
+    for (const auto& span : captured_spans) {
+        if (span.name.find("stack_activation") == std::string::npos)
+            continue;
+        activation_span_diagnostics += std::format("{} outcome={}; ", span.name, span.outcome);
+        for (const auto& attribute : span.attributes)
+            activation_span_diagnostics += std::format("{}={}, ", attribute.key, std::visit([](const auto& value) {
+                return std::format("{}", value);
+            }, attribute.value));
+    }
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.stack_activation_binding" &&
+               has_string_attribute(span, "recode.result", "exact") &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.caller_address_offset", -0x20) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.caller_stack_delta", -0x40) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.target_address_offset", 0x28) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.path_depth", 1);
+    })) << "The exact binding must translate root entry-SP-0x20 to child entry-SP+0x28 "
+          "after the caller's 0x40-byte frame allocation and the 8-byte return address. Observed spans: "
+       << activation_span_diagnostics;
+
+    const std::string source_oracle =
+        "struct Frame { unsigned long long slot; };\n"
+        "unsigned long long recursive_frame(unsigned long long depth) {\n"
+        "    Frame local; local.slot = depth;\n"
+        "    if (depth == 0) { local.slot = 0x22; return 0; }\n"
+        "    recursive_frame(depth - 1);\n"
+        "    (void)local.slot;\n"
+        "    return 0;\n"
+        "}";
+    const std::vector<SemanticReportFunction> report_functions{
+        SemanticReportFunction{input, graph_result.value(), source_oracle}};
+    const auto observed_value = std::ranges::find_if(memory_result->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x22U;
+    });
+    const auto root_after_call_candidate = std::ranges::find_if(
+        memory_result->alternatives, [&](const GlobalDfgResolutionAlternative& alternative) {
+            return std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& source) {
+                return source.function == input.function.key && source.is_operation && source.id == root_store->id;
+            });
+        });
+    const auto proof_name = [](GlobalDfgProofState certainty) {
+        switch (certainty) {
+        case GlobalDfgProofState::must: return "must";
+        case GlobalDfgProofState::may: return "may";
+        case GlobalDfgProofState::unknown: return "unknown";
+        }
+        return "unknown";
+    };
+    const auto base_case_constant = std::ranges::find_if(graph.values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.storage == storage("const", 0x22U, 8U);
+    });
+    ASSERT_NE(base_case_constant, graph.values.end());
+    const std::vector<GlobalDfgSliceOrigin> report_traversal_origins{
+        GlobalDfgSliceOrigin{graph.function, base_case_constant->id, false, graph.graph_version}};
+    const std::string query_report = std::format(
+        "\n## Recursive stack activation query\n\n"
+        "The production overlay exports **{}** recursive-frame rows with the function owner attached. A query before "
+        "the recursive CALL remains in the root activation and resolves the earlier STORE with certainty **{}**. "
+        "Across the recursive edge, Global DFG translates that same physical address from `entry RSP - 0x20` "
+        "to `callee entry RSP + 0x28`: the caller's live RSP is `entry RSP - 0x40`, and CALL pushes an 8-byte "
+        "return address. The post-call LOAD remains **{}** with reason `{}` because the bounded recursive memory "
+        "history is still incomplete. The caller's earlier STORE is retained after the call: **{}** (certainty: "
+        "**{}**). The base-case constant `0x22` is present as a candidate: **{}** (certainty: **{}**); it is "
+        "never promoted to MUST for the root object.\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "    root[\"Root activation<br/>object at entry RSP - 0x20\"] --> root_store[\"Root STORE<br/>incoming depth\"]\n"
+        "    root_store --> root_candidate[\"Root pre-call candidate<br/>certainty: {}\"]\n"
+        "    root --> caller_sp[\"At recursive CALL<br/>live RSP = entry - 0x40\"]\n"
+        "    caller_sp --> recursive_call[\"CALL pushes 8-byte return address\"]\n"
+        "    recursive_call --> child[\"Child entry RSP = root entry - 0x48\"]\n"
+        "    child -->|\"same physical address: +0x28\"| child_query[\"Bound query address<br/>child entry RSP + 0x28\"]\n"
+        "    child --> child_local[\"Child local slot<br/>child entry RSP - 0x20\"]\n"
+        "    child_local -. \"different physical address\" .-> unknown[\"Recursive history remains partial<br/>must not merge frames\"]\n"
+        "    child_query --> unknown\n"
+        "    child_local --> base_store[\"Base-case STORE<br/>writes 0x22\"]\n"
+        "    base_store -. \"not the root object\" .-> unknown\n"
+        "```\n",
+        std::ranges::count_if((*exported_overlay)->ranges_by_access, [&](const auto& row) {
+            return row.first.function == input.function.key;
+        }),
+        root_store_candidate->certainty == GlobalDfgProofState::must ? "must"
+            : root_store_candidate->certainty == GlobalDfgProofState::may ? "may" : "unknown",
+        memory_result->has_unresolved_remainder ? "partial" : "complete",
+        memory_result->incomplete_reason.empty() ? "none" : memory_result->incomplete_reason,
+        root_after_call_candidate != memory_result->alternatives.end() ? "yes" : "no",
+        root_after_call_candidate != memory_result->alternatives.end()
+            ? proof_name(root_after_call_candidate->certainty) : "not available",
+        observed_value != memory_result->alternatives.end() ? "yes" : "no",
+        observed_value != memory_result->alternatives.end()
+            ? proof_name(observed_value->certainty) : "not available",
+        root_store_candidate->certainty == GlobalDfgProofState::must ? "must"
+            : root_store_candidate->certainty == GlobalDfgProofState::may ? "may" : "unknown");
+    verify_semantic_reports(
+        *global_dfg, "RecursiveStackStoreDoesNotCrossActivationBoundary",
+        "A recursive function stores its depth in an RSP-relative local, recurses with a decremented depth, and has "
+        "a distinct base-case STORE. Class Recovery exports an exact root-frame coordinate with its owning function "
+        "attached; Global DFG must translate the physical address into the child frame and retain Unknown for any "
+        "recursive memory history that is not proven.",
+        report_functions, model,
+        {"Class Recovery exports a root-query stack coordinate while retaining its static activation owner.",
+         "The exact root-local STORE resolves before recursion, while the post-call query remains an explicit Unknown frontier.",
+         "Global DFG retains an explicit incomplete route at the deeper recursive activation.",
+         "The recursive base-case constant is never a MUST value for the root activation."},
+        {"The exported static frame coordinate uniquely identifies every recursive activation."},
+        {"A function-relative stack offset is a unique runtime object across recursive activations.",
+         "The base-case STORE value is MUST at the root LOAD."},
+        {}, report_traversal_origins,
+        {std::format("Root pre-call stack query: {} alternatives, root-store certainty `{}`, unresolved remainder {}; "
+                     "post-call stack query: {} alternatives, incomplete reason `{}`; "
+                     "no recursive base-case constant was promoted to MUST.",
+                     root_pre_call_result->alternatives.size(),
+                     root_store_candidate->certainty == GlobalDfgProofState::must ? "must"
+                         : root_store_candidate->certainty == GlobalDfgProofState::may ? "may" : "unknown",
+                     root_pre_call_result->has_unresolved_remainder ? "yes" : "no",
+                     memory_result->alternatives.size(),
+                     memory_result->incomplete_reason.empty() ? "none" : memory_result->incomplete_reason)},
+        std::numeric_limits<std::size_t>::max(), {}, false, query_report, query_policy);
+}
+
+/// Verifies exact stack-address rebasing composes across multiple installed callees.
+/// The root owns an object at entry-RSP-0x20, Relay calls Leaf from a second frame, and Leaf writes that exact
+/// physical address through its translated entry-SP+0x60 coordinate. The query must retain the two-hop provenance.
+TEST(ClassRecoveryStackMemoryIntegration, StackActivationBindingComposesAcrossTwoCalls) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t root_entry = 0xA21900U;
+    constexpr std::uint64_t relay_entry = 0xA21A00U;
+    constexpr std::uint64_t leaf_entry = 0xA21B00U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto effects = stack_effects(profile);
+    const auto stack_pointer = storage("register", 0x20U, 8U);
+    const auto root_slot = storage("unique", root_entry + 0x100U, 8U);
+    const auto root_observed = storage("unique", root_entry + 0x108U, 8U);
+    const auto leaf_slot = storage("unique", leaf_entry + 0x100U, 8U);
+
+    auto root = function_input("stack_activation_root", "ram", root_entry, {
+        one_operation_instruction("stack_activation_root", "ram", root_entry,
+            operation(PcodeOpcode::int_sub, stack_pointer,
+                      {stack_pointer, storage("const", 0x40U, 8U)})),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 1U,
+            operation(PcodeOpcode::int_add, root_slot,
+                      {stack_pointer, storage("const", 0x20U, 8U)})),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), root_slot, storage("const", 0x11U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 3U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, relay_entry}, std::nullopt, true, false}),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 4U,
+            operation(PcodeOpcode::load, root_observed,
+                      {storage("const", 1U, 8U), root_slot}, memory_space("ram"))),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 5U,
+            operation(PcodeOpcode::int_add, stack_pointer,
+                      {stack_pointer, storage("const", 0x40U, 8U)})),
+        one_operation_instruction("stack_activation_root", "ram", root_entry + 6U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    root.calling_convention_profile = profile;
+
+    auto relay = function_input("stack_activation_relay", "ram", relay_entry, {
+        one_operation_instruction("stack_activation_relay", "ram", relay_entry,
+            operation(PcodeOpcode::int_sub, stack_pointer,
+                      {stack_pointer, storage("const", 0x30U, 8U)})),
+        one_operation_instruction("stack_activation_relay", "ram", relay_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", leaf_entry, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, leaf_entry}, std::nullopt, true, false}),
+        one_operation_instruction("stack_activation_relay", "ram", relay_entry + 2U,
+            operation(PcodeOpcode::int_add, stack_pointer,
+                      {stack_pointer, storage("const", 0x30U, 8U)})),
+        one_operation_instruction("stack_activation_relay", "ram", relay_entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    relay.calling_convention_profile = profile;
+
+    auto leaf = function_input("stack_activation_leaf", "ram", leaf_entry, {
+        one_operation_instruction("stack_activation_leaf", "ram", leaf_entry,
+            operation(PcodeOpcode::int_add, leaf_slot,
+                      {stack_pointer, storage("const", 0x60U, 8U)})),
+        one_operation_instruction("stack_activation_leaf", "ram", leaf_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), leaf_slot, storage("const", 0x33U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction("stack_activation_leaf", "ram", leaf_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    leaf.calling_convention_profile = profile;
+
+    std::vector<GlobalDfgFunctionInput> inputs{root, relay, leaf};
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    for (std::size_t index = 0U; index < graph_batch->size(); ++index)
+        ASSERT_TRUE((*graph_batch)[index]) << inputs[index].function.name;
+    ASSERT_EQ((*graph_batch)[0]->call_boundaries.size(), 1U);
+    ASSERT_EQ((*graph_batch)[1]->call_boundaries.size(), 1U);
+    EXPECT_TRUE((*graph_batch)[2]->call_boundaries.empty());
+
+    const auto model_result = semantic_service->build(*global_dfg, "stack-activation-two-hop-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto overlay_result = semantic_service->create_memory_region_overlay(
+        model, *global_dfg, "stack-activation-two-hop-overlay-v1");
+    ASSERT_TRUE(overlay_result) << overlay_result.error().message;
+    const auto& root_graph = *(*graph_batch)[0];
+    const auto load = std::ranges::find_if(root_graph.operations, [&](const GlobalDfgOperation& candidate) {
+        return candidate.instruction_address.offset == root_entry + 4U &&
+               candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, root_graph.operations.end());
+    const auto load_access = std::ranges::find_if(root_graph.memory_accesses, [&](const auto& access) {
+        return !access.is_write && access.operation == load->id;
+    });
+    ASSERT_NE(load_access, root_graph.memory_accesses.end());
+    const GlobalDfgMemoryAccessRef load_ref{root_graph.function, root_graph.graph_version, load_access->id};
+    const auto root_range = (*overlay_result)->ranges_by_access.find(load_ref);
+    ASSERT_NE(root_range, (*overlay_result)->ranges_by_access.end());
+    ASSERT_EQ(root_range->second.activation_owner, std::optional<recode::core::FunctionKey>{root_graph.function});
+
+    GlobalDfgLocation query{storage("unique", root_entry + 0x300U, 8U), true,
+                            AddressSpaceId{"ram"}, root_slot, 0};
+    query.semantic_memory_range = root_range->second;
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = root_graph.graph_version;
+    policy.expected_target_snapshot_version = model.target_snapshot_version;
+    policy.memory_region_overlay = *overlay_result;
+    policy.maximum_call_depth = 6U;
+    const auto resolved = global_dfg->resolve_value_at(
+        root_graph.function,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, root_graph.graph_version}, query, policy);
+    ASSERT_TRUE(resolved) << resolved.error().message;
+
+    const auto has_int_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key, std::int64_t expected) {
+        return std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == key && std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == expected;
+        });
+    };
+    const auto has_bool_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                       std::string_view key, bool expected) {
+        return std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == key && std::holds_alternative<bool>(attribute.value) &&
+                   std::get<bool>(attribute.value) == expected;
+        });
+    };
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.stack_activation_binding" &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.caller_address_offset", 0x28) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.caller_stack_delta", -0x30) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.target_address_offset", 0x60) &&
+               has_int_attribute(span, "recode.global_dfg.stack_activation.path_depth", 2);
+    })) << "The second binding must compose Relay entry+0x28 through Relay's -0x30 SP delta and the "
+          "8-byte return address into Leaf entry+0x60.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.call_memory_base_binding" &&
+               has_int_attribute(span, "recode.global_dfg.memory_base.call_depth", 3) &&
+               has_bool_attribute(span,
+                   "recode.global_dfg.memory_base.stack_activation_entry_coordinate_valid", true) &&
+               has_bool_attribute(span, "recode.global_dfg.memory_base.entry_pointer_identity_preserved", true);
+    })) << "The relay's stack prologue changes live RSP but must not invalidate the bound entry-SP coordinate.";
+    std::string memory_binding_diagnostics;
+    for (const auto& span : captured_spans) {
+        if (span.name != "global_dfg.stack_activation_binding" &&
+            span.name != "global_dfg.call_memory_base_binding")
+            continue;
+        memory_binding_diagnostics += std::format("{}: ", span.name);
+        for (const auto& attribute : span.attributes)
+            if (attribute.key.starts_with("recode.global_dfg.stack_activation.") ||
+                attribute.key.starts_with("recode.global_dfg.memory_base."))
+                memory_binding_diagnostics += std::format("{}={}, ", attribute.key, std::visit(
+                    [](const auto& value) { return std::format("{}", value); }, attribute.value));
+        memory_binding_diagnostics += "\n";
+    }
+    const auto leaf_value = std::ranges::find_if(resolved->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x33U;
+    });
+    EXPECT_NE(leaf_value, resolved->alternatives.end())
+        << "The leaf STORE to the translated physical address should be represented as a candidate value. "
+        << "Observed bindings:\n" << memory_binding_diagnostics;
+    EXPECT_FALSE(resolved->has_unresolved_remainder)
+        << "The closed root -> relay -> leaf route should have no unknown memory writer: "
+        << resolved->incomplete_reason << "\nObserved bindings:\n" << memory_binding_diagnostics;
+    if (leaf_value != resolved->alternatives.end())
+        EXPECT_EQ(leaf_value->certainty, GlobalDfgProofState::must);
+
+    const std::vector<SemanticReportFunction> report_functions{
+        SemanticReportFunction{inputs[0], (*graph_batch)[0],
+            "void stack_activation_root(void) { unsigned long long local = 0x11; "
+            "stack_activation_relay(); (void)local; }"},
+        SemanticReportFunction{inputs[1], (*graph_batch)[1],
+            "void stack_activation_relay(void) { stack_activation_leaf(); }"},
+        SemanticReportFunction{inputs[2], (*graph_batch)[2],
+            "void stack_activation_leaf(void) { *(unsigned long long *)(entry_rsp + 0x60) = 0x33; }"},
+    };
+    const std::string path_report = std::format(
+        "\n## Two-hop stack activation translation\n\n"
+        "The generated model's unresolved-frontier list above describes its conservative build-time memory evidence. "
+        "This explicit point query supplies the exact root-owned coordinate and follows the pinned direct-call "
+        "targets; it closes to a MUST value when the full two-hop memory route is proven.\n\n"
+        "The root object is at `root entry RSP - 0x20`. Root's live RSP is `entry - 0x40`; its CALL pushes "
+        "8 bytes, so Relay sees the same address at `entry RSP + 0x28`. Relay then moves its RSP down by `0x30`; "
+        "its CALL pushes another 8 bytes, so Leaf sees the address at `entry RSP + 0x60`. The query returned "
+        "constant `0x33` with certainty **{}**; unresolved remainder: **{}** (`{}`).\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "    root[\"Root object<br/>root entry RSP - 0x20\"] --> root_call[\"Root CALL<br/>live RSP -0x40; push 8\"]\n"
+        "    root_call --> relay[\"Relay entry RSP +0x28\"]\n"
+        "    relay --> relay_call[\"Relay CALL<br/>live RSP -0x30; push 8\"]\n"
+        "    relay_call --> leaf[\"Leaf entry RSP +0x60\"]\n"
+        "    leaf --> leaf_store[\"Leaf STORE<br/>constant 0x33\"]\n"
+        "    leaf_store --> root_load[\"Root LOAD after Relay returns\"]\n"
+        "```\n",
+        leaf_value == resolved->alternatives.end() ? "not observed" :
+            leaf_value->certainty == GlobalDfgProofState::must ? "must" :
+            leaf_value->certainty == GlobalDfgProofState::may ? "may" : "unknown",
+        resolved->has_unresolved_remainder ? "yes" : "no",
+        resolved->incomplete_reason.empty() ? "none" : resolved->incomplete_reason);
+    verify_semantic_reports(
+        *global_dfg, "StackActivationBindingComposesAcrossTwoCalls",
+        "A stack-owned object crosses two exact installed call frames. The root-to-relay and relay-to-leaf SP "
+        "transforms must compose without merging either callee's local frame with the root object.",
+        report_functions, model,
+        {"The exact point query returns Leaf's constant `0x33` with MUST certainty and no unresolved remainder.",
+         "The first call translates it to Relay entry `RSP + 0x28`.",
+         "The second call translates it to Leaf entry `RSP + 0x60`.",
+         "The root coordinate is not confused with a same-relative-offset local in either callee."},
+        {},
+        {"Equal numeric stack offsets in different dynamic activations identify one object."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false, path_report, policy);
 }
 
 } // namespace recode::services::class_recovery::lifetime_integration_tests

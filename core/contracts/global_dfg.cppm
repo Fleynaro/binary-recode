@@ -685,6 +685,9 @@ struct GlobalDfgMemoryRegionCoordinate final {
     bool complete_single_target{};
     /// Certainty of the region/range evidence, kept separate from target-set completeness.
     GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+    /// Owner of an activation-local stack frame. Such a coordinate is usable only in a root query for this exact
+    /// function; it is never propagated through a call boundary without a dynamic activation binding.
+    std::optional<FunctionKey> activation_owner;
 
     /// Compares the complete region coordinate and proof conditions.
     friend bool operator==(const GlobalDfgMemoryRegionCoordinate&,
@@ -927,6 +930,46 @@ struct GlobalDfgProgramPoint final {
     std::optional<std::uint64_t> graph_version;
 };
 
+/// One stable invocation edge used to qualify a query-local dynamic stack activation.
+struct GlobalDfgStackActivationStep final {
+    /// Function graph containing the invocation call.
+    FunctionKey caller_function;
+    /// Immutable caller graph revision containing the invocation call.
+    std::uint64_t caller_graph_version{};
+    /// Stable call boundary selected by the resolver for this invocation.
+    GlobalDfgCallSiteId call_site;
+    /// Exact target function selected for this invocation edge.
+    FunctionKey callee_function;
+    /// Immutable callee graph revision bound at the same target snapshot.
+    std::uint64_t callee_graph_version{};
+
+    /// Compares one complete invocation identity edge.
+    friend bool operator==(const GlobalDfgStackActivationStep&,
+                           const GlobalDfgStackActivationStep&) = default;
+};
+
+/// Query-local identity for a stack address translated through exact call-frame transformations.
+/// This is not persisted in the semantic model or graph. Public root-query entry points discard client-supplied
+/// bindings; Global DFG creates the binding only after proving each invocation edge and stack-pointer transform.
+struct GlobalDfgStackActivationBinding final {
+    /// Function whose activation owns the original stack object.
+    FunctionKey owner_function;
+    /// Function whose entry-SP coordinate currently represents the same physical stack address.
+    FunctionKey current_function;
+    /// Immutable local graph revision associated with current_function.
+    std::uint64_t current_graph_version{};
+    /// Exact stack-pointer storage selected by the current function's machine-effect profile.
+    StorageLocation current_stack_pointer;
+    /// Signed address displacement from current_function's entry stack pointer.
+    std::int64_t address_offset_from_entry_stack_pointer{};
+    /// Exact owner-to-current call path; repeated call-site IDs remain distinct by their path position.
+    std::vector<GlobalDfgStackActivationStep> invocation_path;
+
+    /// Compares the complete query-local activation binding.
+    friend bool operator==(const GlobalDfgStackActivationBinding&,
+                           const GlobalDfgStackActivationBinding&) = default;
+};
+
 /// Selects a storage value or memory-content location for demand-driven resolution.
 struct GlobalDfgLocation final {
     /// Register/stack/unique slice, or absolute `const`-space address when requesting memory contents.
@@ -943,6 +986,13 @@ struct GlobalDfgLocation final {
     /// Optional PSM-derived region coordinate for this memory-content query. It lets a query relate distinct SSA
     /// pointer bases while retaining Unknown whenever the supplied target set is open or non-singleton.
     std::optional<GlobalDfgMemoryRegionCoordinate> semantic_memory_range;
+    /// True when `memory_base` names the value present at this function's entry. Interprocedural memory queries set
+    /// this after an exact ABI substitution so a later write through the same register after reassignment cannot be
+    /// mistaken for a write to the original object.
+    bool memory_base_is_entry_value{};
+    /// Resolver-created dynamic stack identity. It is present only while an exact owner-to-current call route and
+    /// every intervening entry-SP transformation have been proven; public query entry points ignore caller values.
+    std::optional<GlobalDfgStackActivationBinding> stack_activation_binding;
 };
 
 /// Forward declaration for an immutable analysis-local target view stored in query policies.
@@ -1749,18 +1799,35 @@ inline constexpr std::size_t global_dfg_query_no_write_call_target_limit{65536U}
 
 /// Carries query-scoped region coordinates and memory no-write effects without changing installed graphs.
 /// Coordinates are keyed by function, graph revision, and access identity so a stale local operation can never reuse
-/// the memory meaning from a replaced body. A producer should publish a coordinate only when its region support is
-/// retained; incomplete or non-singleton targets must keep `complete_single_target` false.
+/// the memory meaning from a replaced body. Process/TLS coordinates may cross ordinary call summaries subject to
+/// their own runtime-instance semantics. An activation owner marks a stack coordinate that is valid for root queries
+/// in that function; the resolver rejects cross-function and nested-call use unless an exact pointer binding rebases
+/// the query onto a caller-owned object or an exact call/stack transform creates a query-local activation binding.
+/// A nested call may also preserve root-local history only when this exact query overlay includes a no-write contract
+/// for that call's complete direct target. Otherwise the resolver returns
+/// `stack_frame_activation_context_unavailable`. Owner-bound stack coordinates are valid for a root query in their
+/// owner function; crossing into a callee requires an exact pointer-argument or entry-SP rebasing. The transient
+/// binding records the exact owner-to-current call path and translated entry-SP displacement; it is query-local and
+/// is not a runtime frame token. Static overlay rows remain activation-agnostic, so nested stack alias decisions use
+/// the translated physical stack coordinate and preserve Unknown when that proof is unavailable. A producer should
+/// publish a coordinate only when its region support is retained; incomplete or non-singleton targets must keep
+/// `complete_single_target` false.
 struct GlobalDfgQueryAnalysisMemoryOverlay final {
-    /// Stable nonempty identity used for query-cache isolation and telemetry correlation.
+    /// Stable nonempty identity used with `epoch` for query-cache isolation and telemetry correlation. Equal identity
+    /// and epoch pairs must denote the same immutable access rows and memory-effect contracts.
     std::string session_identity;
     /// Global DFG target/graph snapshot on which all access coordinates were computed.
     std::uint64_t source_target_snapshot_version{};
-    /// Monotone revision local to the immutable memory view; changed rows require a larger epoch.
+    /// Monotone revision local to the immutable memory view; changed rows require a new identity or larger epoch.
     std::uint64_t epoch{};
     /// Sorted access-to-region rows for logarithmic lookup in local memory resolution.
     std::map<GlobalDfgMemoryAccessRef, GlobalDfgMemoryRegionCoordinate, GlobalDfgMemoryAccessRefLess>
         ranges_by_access;
+    /// Number of exact owner-bound function-frame access rows admitted to this bounded overlay, including recursive
+    /// functions whose coordinates remain restricted to root queries and exact call-argument rebasing.
+    std::uint64_t stack_frame_binding_count{};
+    /// Eligible stack access rows omitted after the explicit overlay budget was reached.
+    std::uint64_t stack_frame_binding_omitted_count{};
     /// Exact direct-call targets whose complete memory-write effect is proven empty for this query epoch.
     /// This narrows memory-state queries only; it says nothing about register clobbers, returns, exceptions, object
     /// lifetime, or indirect/residual targets. Targets are absolute machine addresses from the pinned image revision.

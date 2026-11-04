@@ -322,6 +322,15 @@ revision is returned afterward.
   and summary-span attributes; its [memory report](reports/memory/RecursiveMemorySummaryPreservesExactDisjointConstantRange.md)
   shows both address-specific traversals and their explicit `global_memory_order_unknown` frontiers. This is exact
   constant-address preservation only; symbolic aliases and may-overlap writes remain conservative.
+  `RecursiveSymbolicFieldSummaryRequiresStablePointerArgument` adds one exact object-relative self-recursive field
+  case: the ABI pointer register must still resolve to its unique incoming `local_entry` at the recursive CALL, and
+  the terminal STORE must match the same normalized base, displacement, and width. A guarded singleton MAY pointer
+  value can prove that identity only when no unresolved pointer route remains. Its concrete recursive write remains
+  MAY beside the unbounded-cycle Unknown; the paired reassigned-base fixture is rejected by the summary preflight,
+  and its report visualizes the accepted field route and the bounded backward traversal. The fixture gives the object
+  pointer a test-only ABI slot in callee-preserved RDI, so the post-recursion RDI+8 write does not rely on volatile
+  RCX surviving a call. Its backward traversal reconnects the preserved call effect to the persistent RDI entry and
+  stops at an explicit recursive `call_depth_budget` frontier.
   `GroundedRecursiveReturnFixedPointUsesTerminalValue` solves a self-recursive `RAX = base_value union RAX` shape
   only when a separate literal or exact full-width COPY-from-constant RETURN exists and every recursive edge is an
   exact direct self-call relay. It
@@ -374,8 +383,40 @@ revision is returned afterward.
   categorized [two-member](reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md) and
   [three-member](reports/memory/ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation.md) reports. The
   three-member case also constrains `maximum_recursive_memory_component_peer_body_bytes` to one byte and checks the
-  body-free preflight returns to conservative resolution with zero peer-body acquisitions. Branched call SCCs,
-  symbolic ranges, variable or partial stores, local loops, and general recursive MemorySSA remain unsupported.
+  body-free preflight returns to conservative resolution with zero peer-body acquisitions. The bounded
+  `BranchingRecursiveMemoryCycleKeepsGuardedOverwriteAlternatives` case adds one post-call conditional with two
+  terminal exact-store leaves; it checks separate guards and branch/store provenance against the raw resolver, plus
+  the unchanged Unknown cycle frontier. The raw exact route remains MUST under each full guard, while the recursive
+  summary conservatively weakens its finite alternatives to MAY. Its [branch report](reports/memory/BranchingRecursiveMemoryCycleKeepsGuardedOverwriteAlternatives.md)
+  shows the complete A -> B -> A fixture and all three function graphs. Nested branches, joins, memory-preserving
+  leaves, branched call SCCs, other symbolic bases, variable or partial stores, local loops, and general recursive
+  MemorySSA remain on the conservative resolver path. The negative sibling
+  `BranchingRecursiveMemoryCyclePreservesMemoryOnOneLeaf` verifies that a leaf with no STORE prevents equation
+  publication and preserves the child B=0xB2 result through the A no-write route; see its
+  [fallback report](reports/memory/BranchingRecursiveMemoryCyclePreservesMemoryOnOneLeaf.md).
+  `MutualRecursiveSymbolicFieldSummaryRequiresStableArgumentAcrossEveryMember` proves an exact `RDI+8` field through
+  a closed A -> B -> A cycle only when both members use the same ABI profile, pass the pointer in the declared
+  argument slot, preserve it across CALL, and resolve back to their exact entry value after the call. Its paired
+  negative cycle rewrites RDI from another formal and keeps an Unknown remainder. The test also queries the same
+  post-STORE point twice: the current RDI value resolves the `0xE1` write, while the original entry-RDI object remains
+  Unknown, proving the result cache includes the entry-pointer identity. The address proof follows the post-call
+  call-effect only because every known target's ABI preserves RDI, then discovers its RDX root mismatch. Callers seed
+  the field so the report shows the incoming 0x77 route, B's final 0xB2 STORE, and exclusion of A's overwritten 0xA1.
+  Both stable SCC members also write `object+0`; the recursive equation admits those writes only after normalizing
+  their actual SSA addresses to the unchanged entry RDI and proving the four-byte intervals disjoint from `object+8`.
+  They also write `object+0x10` and `object+0x14` as adjacent four-byte fragments. The low fragment is constant; the
+  high fragment is `INT_ADD(SUBPIECE(RDX, 0), 1)`, computed as a pure SSA chain before the first branch and recursive
+  CALL. An eight-byte query over `object+0x10..object+0x18` returns a MAY `memory_result` with two ordered source fragments and
+  exact STORE provenance; the report includes backward/forward traversals from the constant and computed source. The
+  solver accepts the computed fragment only after proving its definition and every dependency precede control flow,
+  use no memory/call/PHI value, cannot trap, and terminate at an entry register or constant; telemetry captures the proof result and
+  rejection reason. The fragment summary does not claim a scalar value or infer byte order.
+  An eight-byte query spanning `object+4..object+12` remains partial when those four-byte stores cover only part of
+  it, and the test rejects a whole-width MUST constant. The reassigned-pointer member cannot borrow the disjointness
+  proof because its actual base resolves to RDX.
+  Backward and forward DFG traversal reaches the caller pointer entry and both stable and reassigned field STOREs while
+  displaying the remaining recursive call-depth and unknown-store-alias frontiers; see the categorized
+  [symbolic-cycle report](reports/control_flow/MutualRecursiveSymbolicFieldSummaryRequiresStableArgumentAcrossEveryMember.md).
   `GuardedRecursiveBitVectorTransformChainsKeepOperationsAndProvenance` extends the literal transform subset with
   `INT_MULT`, `INT_OR`, `INT_XOR`, `INT_AND`, `INT_LEFT`, `INT_RIGHT`, and `INT_SRIGHT` on two mutually exclusive
   self-call routes. The shift counts are four-byte constants while RAX is eight bytes wide. It checks the exact final
@@ -430,8 +471,9 @@ revision is returned afterward.
   `RSP+0x104` and `RSP+0x204` to callee `RCX+0x4` without merging the callsite contexts, and asserts the aggregate
   query span; the service also emits a bounded structured debug log for exact and unresolved rebase outcomes. The paired
   [interprocedural report](reports/interprocedural/CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate.md)
-  renders both local CFG/DFGs, call-input evidence, and forward/backward traversals from each pointer. This is a
-  static address translation proof; it does not identify a runtime stack activation.
+  renders both local CFG/DFGs, call-input evidence, and forward/backward traversals from each pointer. Its backward
+  traversal from the second object also shows the preserved RSP entry relation and the explicit no-known-caller
+  boundary. This is a static address translation proof; it does not identify a runtime stack activation.
 - `GlobalDfgLowPcodeReports.CallsiteNestedStackAddressTranslationComposesRelayAdjustments` extends that proof over a
   transit-only relay. The caller's `RSP+0x104` query maps to relay `RCX+4`; the relay passes `RCX+0x10` in RDX, so the
   writer's STORE at `RDX-0x0c` maps back to the same bytes. The test checks both hop records, exact writer value,

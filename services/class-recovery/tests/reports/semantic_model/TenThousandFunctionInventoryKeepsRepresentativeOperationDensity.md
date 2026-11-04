@@ -7,8 +7,6 @@ Ten thousand independent functions each contain fifty ordered Low P-code operati
 | Item | Value |
 |---|---|
 | Program identity | `dense-ten-thousand-function-inventory-v1` |
-| Model identity | `psm-model-sha256-v24-6218e01a7a052b5c3876df1c2bfb2e44ddcc7bfc55e3b2ec9cdc50d47492ce5e` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 40 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -1264,6 +1262,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
 
 _Showing 128 evenly sampled rows out of 30000; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

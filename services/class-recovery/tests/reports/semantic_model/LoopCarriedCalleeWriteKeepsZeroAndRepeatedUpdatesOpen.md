@@ -7,8 +7,6 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Item | Value |
 |---|---|
 | Program identity | `p4-loop-carried-callee-memory-state-v1` |
-| Model identity | `psm-model-sha256-v24-9fe75fd17da84821c483001d7a41f2bb3ea12cd8ad6c54d6ca7e3a5ee3f137e2` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -232,7 +230,7 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O14 (counted_loop_memory_driver / op15)` | `O43 (counted_loop_memory_increment / op4)` | `O8 (counted_loop_memory_driver / op9)` | `unknown(call_context_guard)` | C11 / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
+| `O14 (counted_loop_memory_driver / op15)` | `O43 (counted_loop_memory_increment / op4)` | `O8 (counted_loop_memory_driver / op9)` | `unknown(call_context_guard)` | C11 / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (true)` | - | memory base `register:0x38:8` +0x10 &rarr; `register:0x8:8` +0x10 (same exact address) | yes | yes |
 
 ## Type-use evidence
 
@@ -283,7 +281,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
@@ -311,6 +309,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 1 | partial | F0 | O20 | B4 | e6 | `!=` | O24 (64) | O34 (64) | O10 | unknown |
 | C11 | 0 | partial | F0 | O20 | B1 | e2 | `!=` | O20 (64) | O34 (64) | O4 | unknown |
 | C11 | 1 | partial | F0 | O20 | B4 | e6 | `!=` | O24 (64) | O34 (64) | O10 | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

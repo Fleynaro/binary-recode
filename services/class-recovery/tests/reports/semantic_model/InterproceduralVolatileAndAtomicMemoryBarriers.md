@@ -7,8 +7,6 @@ Each caller seeds Record::payload, calls a direct writer whose STORE is annotate
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-volatile-atomic-memory-v1` |
-| Model identity | `psm-model-sha256-v24-13f5aeaacbf0fda82521757fa0ccbb0f68336ac797e18663c8a7ad000f49fb86` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -365,12 +363,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #4 / local observation / volatile_memory_writer / G4 +0x10 / 4 bytes / operation volatile_memory_writer O2 / constant address / original guard C2 `true` | field #6 / volatile_memory_reader / G0 +0x10 / 4 bytes (delta +0x0, may; constant address) | volatile_memory_reader O2 -> volatile_memory_writer O2 | C4 / volatile_memory_reader / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` |
-| field #5 / local observation / atomic_memory_writer / G5 +0x10 / 4 bytes / operation atomic_memory_writer O2 / constant address / original guard C3 `true` | field #7 / atomic_memory_reader / G2 +0x10 / 4 bytes (delta +0x0, may; constant address) | atomic_memory_reader O2 -> atomic_memory_writer O2 | C5 / atomic_memory_reader / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` |
+| field #4 / local observation / volatile_memory_writer / G4 +0x10 / 4 bytes / operation volatile_memory_writer O2 / constant address / original guard C2 `true` | field #6 / volatile_memory_reader / G0 +0x10 / 4 bytes (delta +0x0, may; constant address; context C12: true) | volatile_memory_reader O2 -> volatile_memory_writer O2 | C4 / volatile_memory_reader / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` |
+| field #5 / local observation / atomic_memory_writer / G5 +0x10 / 4 bytes / operation atomic_memory_writer O2 / constant address / original guard C3 `true` | field #7 / atomic_memory_reader / G2 +0x10 / 4 bytes (delta +0x0, may; constant address; context C13: true) | atomic_memory_reader O2 -> atomic_memory_writer O2 | C5 / atomic_memory_reader / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -380,6 +378,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C4 | 0 | yes | F0 | O44 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F1 | O53 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C12 | C2 | volatile_memory_writer / F2 | `true` |
+| C12 | C4 | volatile_memory_reader / F0 | `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` |
+| C13 | C3 | atomic_memory_writer / F3 | `true` |
+| C13 | C5 | atomic_memory_reader / F1 | `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` |
 
 ## Context-qualified relation graph
 

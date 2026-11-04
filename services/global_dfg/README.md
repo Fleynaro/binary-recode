@@ -258,6 +258,10 @@ conservative. Query spans record range counts, transitions by precision, and fro
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
 call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.
+For a callee-preserved register effect, a virtual local-entry result is reconnected to the exact materialized entry
+value in the caller graph when one exists; if the entry has no persistent node, the traversal retains the CALL as an
+explicit incomplete frontier. Recursive caller expansion remains bounded by the query's call-depth budget and reports
+that frontier instead of treating a static recursive cycle as complete.
 Each edge and frontier also carries a result-local parent-linked call-context ID. For routes within the configured
 materialization cap, the compatibility `call_chain` remains populated; deeper routes omit that repeated vector and
 clients reconstruct the exact call-site path with `materialize_slice_call_context` against the result's context table.
@@ -373,9 +377,13 @@ does not create a new existential may-use fact, while missing bodies, residual t
 remain `Unknown`. Register-preservation summaries use a finite descending worklist over reachable call targets, so
 recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
-effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice,
-except for the proven register-return relay route, the grounded self-recursive return shape, and the iterative
-no-write memory closure. Relay
+effect queries use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice. The
+value-resolution cache fingerprints semantic memory ranges with their activation owner and optional offset presence;
+it also distinguishes a missing symbolic memory offset from an explicit zero. Otherwise identical ranges cannot reuse
+results whose activation or address precision differs. An owner-bound stack range is valid only in its owning root
+activation and must stop at an unbound activation boundary. Specialized exceptions are the proven register-return
+relay route, the grounded self-recursive return shape, and the iterative no-write memory closure.
+Relay
 proofs accept small acyclic branch routing before and after one nested call when every entry-to-return route executes
 that call, all local effects are full-width copies into unique space, and each post-call edge guard is exactly known.
 Pre-call branch conditions can be discharged because they cannot select whether the child call executes; post-call
@@ -416,15 +424,43 @@ the resolver can then compose address-ordered fragments across distinct SSA poin
 same closed, exact region. Different closed regions are excluded, partial overlaps invalidate stale whole-value
 definitions, and open or ambiguous target sets remain possible clobbers. The overlay is immutable, keyed by function,
 graph revision, and local access ID, and pinned to the Global DFG target snapshot. It is an analysis-session input and
-does not mutate installed graphs or shared call-target state. The first Class Recovery exporter currently publishes
-only unambiguous must-strength absolute-storage coordinates; stack/TLS, affine-array, dynamic, and context-conflicting
-rows are intentionally omitted until their mapping and update semantics are covered.
+does not mutate installed graphs or shared call-target state. The Class Recovery exporter publishes unambiguous
+must-strength absolute-storage and TLS-template coordinates, plus a bounded set of exact owner-bound stack-frame
+coordinates whose field accesses belong to their owning functions. Exact static coordinates may also be exported for
+recursive functions; they retain the function owner and do not claim that a relative offset uniquely identifies a
+runtime activation. Such coordinates are accepted directly only by root queries in the owner function. At each known
+call with established caller/callee stack profiles, Global DFG translates an exact owner-bound address into the
+callee's entry-SP coordinate and attaches a query-local `GlobalDfgStackActivationBinding` containing the complete
+owner-to-current call path. Normal CALLs include the configured return-address width; tail transfers do not. The
+binding is resolver-created, excluded from installed graphs and persisted overlays, and discarded at public query
+entry points. Static overlay rows remain activation-agnostic; nested stack alias checks use the translated physical
+stack coordinate and retain `stack_frame_activation_context_unavailable` when any call target, stack transform, or
+address proof is incomplete. This is not a runtime stack token or a complete recursive memory-state solution:
+recursive history, opaque effects, and unsupported routes can still leave a query partial. The overlay caps stack rows
+at 65,536 and reports omissions. Affine-array, dynamic, cross-function-projected, and context-conflicting rows remain
+omitted; recursive static coordinates can be retained when each access is exact, while semantic alias conclusions
+across possible activations remain conservative.
 The focused Global DFG contract tests also distinguish a strong partial write (the exact written bytes replace older
 bytes while untouched fragments survive), a weak may-alias write (Unknown and the pre-write value remain separate
-alternatives), and strong-fragment composition across direct and nested exact-rebase call boundaries. These fixtures
-do not establish general interprocedural alias analysis, runtime stack activation identity, or MemorySSA epochs.
+alternatives), and strong-fragment composition across direct and nested exact-rebase call boundaries. Class Recovery's
+resolver integration tests cover recursive one-hop isolation and two-hop A-to-B-to-C stack-address translation with
+different frame sizes and both return-address pushes. These fixtures do not establish runtime frame handles, general
+interprocedural alias analysis, or complete MemorySSA epochs.
 The guarded-diamond case also replays a two-path memory query with semantic region coordinates and confirms that each
 branch's value retains its own predicate instead of becoming one unconditional write.
+Grounded recursive-memory SCC summaries also support exact symbolic object-relative ranges when every member proves
+the same ABI entry-pointer identity. An additional nonvolatile STORE is ignored only after its actual SSA address is
+normalized to that same entry pointer and checked byte intervals prove it disjoint from the query. For a bounded query
+of at most 256 bytes, ordered same-guard STORE fragments can compose a complete range when each source is either an
+exact-width constant or a pure SSA expression proven in the entry block before its first control transfer or call. The
+expression proof follows only earlier same-block definitions and grounded register/constant leaves; memory reads,
+PHIs, call results, post-call definitions, trapping or unknown effects, volatile/atomic operations, and incomplete
+coverage reject the composition. A composed range is represented as `memory_result` with exact byte mappings and STORE provenance; it
+does not imply scalar copy identity or byte order. Changed pointer roots, overlapping writes with incompatible guards,
+arithmetic overflow, volatile/atomic access, or unresolved memory effects stay on the conservative resolver path; finite
+recursive effects still retain the unbounded-recursion Unknown frontier. The categorized
+`MutualRecursiveSymbolicFieldSummaryRequiresStableArgumentAcrossEveryMember` report checks disjoint fields, a partial
+overlap, and a split eight-byte query whose high four-byte fragment comes from pre-call `INT_ADD(SUBPIECE(RDX, 0), 1)`.
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.
@@ -468,14 +504,41 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   adapter currently populates a complete register alias map automatically.
 - Stack mapping applies the established call return-address shift and follows exact constant `COPY`, `INT_ADD`, and
   `INT_SUB` SP expressions when incoming `PHI` alternatives agree. It does not interpret arbitrary stack-pointer
-  arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
+  arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions. A caller-owned stack-memory
+  query can cross a bounded chain of exact direct calls when each hop's unique ABI pointer argument proves the same
+  address. A CALLIND hop is also accepted when the pinned target view is exhaustive and each candidate's ABI pointer
+  argument independently proves that same address. Candidate effects remain separate under their target guards;
+  open indirect sets or candidates without an exact base mapping retain Unknown.
+  The caller frame owner is discharged only on the query-local copy after the first exact pointer binding; every
+  later hop must independently rebind the memory base, so a pointer-only relay needs no local LOAD or STORE.
+  Unresolved pointer arithmetic and stack coordinates without an exact pointer route remain Unknown. Recursive
+  activation identity and escaped-object lifetime are not inferred from this route.
 - Memory queries do not implement general points-to/alias analysis, symbolic range disambiguation, or arbitrary
   interprocedural MemorySSA. Exact recursive-memory subsets recognize a complete acyclic function with one direct
   self-call or a closed direct-call cycle of two through 16 functions, an independent guarded base return per member,
-  and an exact constant `STORE` immediately after each recursive call. They return the caller entry-memory alternative,
-  the root function's overwrite, and a partial Unknown cycle frontier. Multi-function proofs preflight aggregate peer
-  body estimates against `maximum_recursive_memory_component_peer_body_bytes` (128 MiB by default), then recheck
-  decoded body estimates during acquisition; an over-budget proof falls back before peer bodies are pinned.
+  and exact constant `STORE` effects in each recursive continuation after optional pure address calculations. The
+  single-member self-recursive proof also accepts one exact object-relative query when its base is an ABI argument
+  register, resolves to that same `local_entry` at the recursive CALL, and the STORE's normalized base, displacement,
+  and width exactly match. The multi-member cycle proof accepts the same symbolic range only when every member and
+  its direct target use an identical ABI profile, the queried register is an integer/pointer argument and is
+  callee-preserved, and local resolution after each recursive CALL still reaches that member's exact entry value.
+  For multi-member symbolic queries up to 256 bytes, one return route may compose multiple nonvolatile, non-atomic
+  constant stores when their actual SSA addresses normalize to the same entry pointer, their complete byte coverage
+  is exact, and their complete path guards agree. The result retains one source-to-destination byte component per
+  surviving store fragment as `memory_result`; it is never reinterpreted as a scalar copy without an explicit byte
+  order. Oversized queries retain the prior exact whole-width-store restriction. A reassigned or
+  profile-incompatible base fails this proof even when the register spelling and offset match. Guarded singleton
+  `MAY` pointer alternatives are accepted only without an unresolved remainder; computed/ambiguous bases remain on
+  the conservative path. Finite recursive overwrites remain `MAY` and retain an Unknown cycle frontier.
+  Once a symbolic base is substituted across a call boundary, `GlobalDfgLocation::memory_base_is_entry_value` keeps
+  that query anchored to the incoming pointer value rather than the register's later contents. Exact local writes are
+  revalidated by reducing the complete address SSA through full-width COPY, equal PHIs, constant ADD/SUB, and only
+  ABI-proven preserving call effects. A changed or unresolved entry root becomes an explicit may-alias Unknown; it is
+  never upgraded because the static register name and byte offset happen to match. The query cache includes this
+  entry-value bit so current-register and incoming-object queries cannot reuse one another's result.
+  Multi-function proofs preflight aggregate peer body estimates against
+  `maximum_recursive_memory_component_peer_body_bytes` (128 MiB by default), then recheck decoded body estimates
+  during acquisition; an over-budget proof falls back before peer bodies are pinned.
   Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
   arithmetic. Partial byte-fragment-to-scalar mapping requires an explicit data byte order; unknown order produces a
   dotted unresolved route. Dynamic selector mappings remain conservative, and unequal-width call-effect ranges
@@ -488,8 +551,8 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   have several direct calls, including identity-return paths that converge at a shared RETURN; the path-sensitive exit
   resolver enumerates each incoming route before the component solver unions grounded alternatives. Computed operations
   after a recursive call, open or indirect targets, local loops, and other general output SCCs remain on bounded
-  fallback. Recursive memory SCCs with symbolic ranges, variable stores, multiple recursive calls, local loops, or
-  other transfer shapes remain unsupported. Other recursive call-summary expansion retains its stack-safe ceiling of
+  fallback. Recursive memory SCCs with other symbolic bases, variable stores, multiple recursive calls, local loops,
+  or other transfer shapes remain unsupported. Other recursive call-summary expansion retains its stack-safe ceiling of
   256. Explicit slices can follow
   deeper parent-linked routes. Backward and forward slices pair call frames, but this is not yet a universal
   matched-return engine for every query family. A same-service source-revision regression verifies that replacing one

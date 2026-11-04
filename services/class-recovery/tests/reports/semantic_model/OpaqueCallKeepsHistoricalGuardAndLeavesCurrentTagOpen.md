@@ -7,8 +7,6 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v24-3bd3a436400a88ddc8c1ca6ba24d20651feee9242c726cc57b4b026c44b5dff7` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -240,6 +238,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C10 | 0 | yes | F0 | O26 | B1 | e2 | `==` | O18 (32) | O29 (32) | O2 | may |
 | C11 | 0 | yes | F0 | O16 | B1 | e2 | `==` | O18 (32) | O29 (32) | O2 | may |
 | C11 | 0 | yes | F0 | O16 | B3 | e4 | `==` | O22 (32) | O31 (32) | O10 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

@@ -168,7 +168,7 @@ abstract-region, CFG-edge identity, semantic-tag, observed-layout shape, source-
 rows/text can spill; image manifests and object projections, nested proof payloads, and
 a hard mapped-page working-set policy remain open P10 work, alongside runtime integration and the 200,000-function
 memory gate. A
-separate schema-v53 compact codec now writes a versioned CBOR table container with a fixed header,
+separate schema-v54 compact codec now writes a versioned CBOR table container with a fixed header,
 root-array directory, offsets, lengths, and CRC-32 checks for the directory and each table section. The decoder
 validates this directory before its bounded two-pass SAX reconstruction; the content-addressed store verifies the
 complete artifact with SHA-256 before returning it. The compact encoder is explicitly available through
@@ -748,7 +748,7 @@ relations. Opaque effects remain incomplete, and no synchronous callback frame i
 `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` accepts provider-owned, versioned facts for exact
 external code addresses. During a build these facts close only memory-write uncertainty for matching absent direct
 calls; installed bodies take precedence, and indirect or residual targets remain open. The contracts are included in
-the durable model identity and schema-v53 snapshots, and `create_memory_region_overlay` exports them for later Global
+the durable model identity and schema-v54 snapshots, and `create_memory_region_overlay` exports them for later Global
 DFG queries. They do not claim register preservation, return values, exceptions, object lifetime, or any other effect.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
@@ -778,20 +778,25 @@ The regular type graph additionally attaches context-compatible type-use evidenc
 including scalar interpretations and pointee read/write requirements. Its independent annotation budget can make the
 query partial without dropping structural routes, and these annotations remain machine evidence rather than nominal
 source type declarations.
-`create_memory_region_overlay` exports a separate immutable Global DFG query view for exact absolute process-storage
-and explicitly addressed TLS-template fields. It pins each binding to the source function body revision and target
-snapshot, uses stable abstract-region identity plus signed byte coordinates, and drops access rows whose contextual
-owners disagree. A TLS coordinate names a per-thread storage template; it can carry a same-thread synchronous call's
-memory effect but does not identify one concrete thread instance or establish cross-thread object identity. The
-exporter still omits activation-local stack, affine-array, dynamic, open-target, and otherwise ambiguous mappings.
-The current stack-region identity contains function scope and inferred static lifetime epoch, but no dynamic call-stack
-activation token; exporting it as an exact cross-call coordinate would merge separate invocations of a helper or
-recursive frame. Supporting stack effects in this overlay requires call-context-qualified bindings and resolver-side
-activation matching. The exporter also does not yet implement general strong/weak updates, CFG-wide byte reaching
-definitions, or opaque-call memory summaries. The stress fixture passes both global and TLS rows through synthetic
-query storages into Global DFG; the TLS
-case checks a direct writer call and the original callee STORE provenance, while separate assertions keep equal
-numeric RAM/TLS coordinates distinct and stack frames unexported.
+`create_memory_region_overlay` exports a separate immutable Global DFG query view for exact absolute process-storage,
+explicitly addressed TLS-template, and bounded owner-local stack-frame fields. It pins each binding to the source
+function body revision and target snapshot, uses stable abstract-region identity plus signed byte coordinates, and
+drops access rows whose contextual owners disagree. The returned cache identity is derived from the caller's session
+label, the complete semantic model identity, and the pinned target/image revisions; rebuilding the overlay for a new
+model generation therefore cannot reuse query results cached for an older memory view. The immutable pair of this
+identity and epoch identifies the overlay contents. A TLS coordinate names a per-thread storage template; it can carry
+a same-thread synchronous call's memory effect but does not identify one concrete thread instance or establish
+cross-thread object identity. A stack coordinate is admitted only when the field address, function owner, and static
+frame epoch are exact; recursive functions may contribute exact static coordinates without implying unique runtime
+activation identity. Semantic-group incompleteness caused by unresolved value or call effects does not by itself erase
+that coordinate: Global DFG can retain candidate-specific routes while keeping the residual target as Unknown and the
+overall answer partial. Stack coordinates still do not identify runtime activations; foreign-root and nested-call use
+requires a resolver-created exact binding at every supported call hop. Recursive alias conclusions and memory histories
+remain conservative when a complete activation path or effect summary cannot be established. The exporter also does
+not implement general alias-driven strong/weak updates, all CFG-wide byte-reaching definitions, or opaque-call memory
+summaries. Integration fixtures cover exact local, direct-relay, closed indirect, disjoint-write, no-write,
+open-residual, recursive, and two-hop nested stack cases, while preserving the distinction between a known guarded
+route and a complete query.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
@@ -834,8 +839,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v53 while
-retaining read compatibility with schemas v2-v53. Schema v46 added grouped relation provenance; schema v47 added
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v54 while
+retaining read compatibility with schemas v2-v54. Schema v46 added grouped relation provenance; schema v47 added
 rule identities but its provenance-based premise claims migrate conservatively as unknown. Schema v48 stores explicit
 premise occurrences separately from provenance anchors. Schema v49 folds occurrence memberships into the canonical
 node identity directory and drops the duplicate top-level occurrence array. Independent derivation bundles are OR alternatives, and
@@ -857,8 +862,10 @@ type compatibility for repeated observations without claiming value or nominal-t
 direct caller-projected helper field to participate under the caller's matching DNF guard only with an exact full-width
 receiver binding and an unguarded helper source row. Rule set v38 extends this through exact, unguarded intermediate
 field projections: every call hop is validated and retained as provenance, while the outer caller's guard stays on the
-projected constraint. Guarded intermediate source rows remain separate because cross-function guard composition is not
-modeled yet.
+projected constraint. The type-implication solver still rejects guarded intermediate source rows. Schema v54 preserves
+their caller AND callee guard composition as explicit context references, with each child retaining its own function-
+local typed predicates and CFG edges; no cross-function type implication is asserted until the solver proves those
+child predicates against the exact projected receiver chain.
 Rule set v39 discovers ABI register formals that are only forwarded through direct-call relays, even when the relay has
 no local P-code read of that register; it materializes the existing implicit-entry-port fact and derives call-argument
 bindings from the bounded reverse demand chain.

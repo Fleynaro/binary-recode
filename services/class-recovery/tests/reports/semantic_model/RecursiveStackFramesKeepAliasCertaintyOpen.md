@@ -7,8 +7,6 @@ A self-recursive function and a mutually recursive pair each access function-rel
 | Item | Value |
 |---|---|
 | Program identity | `recursive-stack-alias-certainty-v1` |
-| Model identity | `psm-model-sha256-v24-6245ff8662eb5299e6596808fed5b4cc223a2832d7e86adb50e3f9a174b464ca` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -445,6 +443,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C5 | 0 | yes | F1 | O33 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F3 | O80 | - | - | No typed atoms | - | - | - | - |
 
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
+
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
@@ -866,3 +872,7 @@ These results come from the public alias query over field rows in this persisted
 | self-recursive: slot versus adjacent slot | may_alias | no | `recursive_stack_activation_identity_unknown` |
 | acyclic: same slot across reads | must_alias | yes | `same_owner_exact_range` |
 | acyclic: slot versus adjacent slot | no_alias | yes | `same_owner_disjoint_ranges` |
+
+## Local stack overlay boundary
+
+The Global DFG memory overlay contains **12** exact stack-frame access rows and omits **0** eligible rows at its 65,536-row cap. Each row retains its owning function, including the self-recursive and mutually recursive fixtures. A root query may use its owner's coordinate; that static frame offset does not identify a deeper runtime activation, and the alias queries remain conservative.

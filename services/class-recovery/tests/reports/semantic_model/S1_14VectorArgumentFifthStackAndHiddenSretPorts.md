@@ -7,8 +7,6 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v24-c179272e298828c2da4adac9e6de5dd833820bb728d1fb9e22419dbf6bd0b526` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -569,13 +567,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / s1_14_hidden_sret_callee / G1 +0x8 / 4 bytes / operation s1_14_hidden_sret_callee O2 / constant address / original guard C1 `true` | field #5 / s1_14_hidden_sret_and_receiver_caller / G17 -0x18 / 4 bytes (delta -0x20, may; constant address) | s1_14_hidden_sret_and_receiver_caller O6 -> s1_14_hidden_sret_callee O5 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
-| field #2 / local observation / s1_14_hidden_sret_callee / G2 +0x20 / 4 bytes / operation s1_14_hidden_sret_callee O4 / constant address / original guard C1 `true` | field #6 / s1_14_hidden_sret_and_receiver_caller / G18 +0x20 / 4 bytes (delta +0x0, may; constant address) | s1_14_hidden_sret_and_receiver_caller O5 -> s1_14_hidden_sret_callee O9 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
-| field #4 / local observation / s1_14_fifth_stack_callee / G4 +0x10 / 4 bytes / operation s1_14_fifth_stack_callee O4 / constant address / original guard C3 `true` | field #7 / s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, must; constant address) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
+| field #1 / local observation / s1_14_hidden_sret_callee / G1 +0x8 / 4 bytes / operation s1_14_hidden_sret_callee O2 / constant address / original guard C1 `true` | field #5 / s1_14_hidden_sret_and_receiver_caller / G17 -0x18 / 4 bytes (delta -0x20, may; constant address; context C16: true) | s1_14_hidden_sret_and_receiver_caller O6 -> s1_14_hidden_sret_callee O5 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
+| field #2 / local observation / s1_14_hidden_sret_callee / G2 +0x20 / 4 bytes / operation s1_14_hidden_sret_callee O4 / constant address / original guard C1 `true` | field #6 / s1_14_hidden_sret_and_receiver_caller / G18 +0x20 / 4 bytes (delta +0x0, may; constant address; context C16: true) | s1_14_hidden_sret_and_receiver_caller O5 -> s1_14_hidden_sret_callee O9 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
+| field #4 / local observation / s1_14_fifth_stack_callee / G4 +0x10 / 4 bytes / operation s1_14_fifth_stack_callee O4 / constant address / original guard C3 `true` | field #7 / s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, must; constant address; context C17: true) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -587,6 +585,17 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C5 | 0 | yes | F4 | O97 | - | - | No typed atoms | - | - | - | - |
 | C6 | 0 | yes | F5 | O19 | - | - | No typed atoms | - | - | - | - |
 | C7 | 0 | yes | F5 | O61 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C16 | C1 | s1_14_hidden_sret_callee / F1 | `true` |
+| C16 | C6 | s1_14_hidden_sret_and_receiver_caller / F5 | `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
+| C17 | C3 | s1_14_fifth_stack_callee / F7 | `true` |
+| C17 | C5 | s1_14_fifth_stack_caller / F4 | `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
 
 ## Context-qualified relation graph
 

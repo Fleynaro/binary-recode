@@ -7,8 +7,6 @@ The same payload load is reachable through a direct first-tag match or a second-
 | Item | Value |
 |---|---|
 | Program identity | `guard-route-disjunction-v1` |
-| Model identity | `psm-model-sha256-v24-c3e80cbb085d8585c4beefb751ddad664f9715d2473697f3b59b020eebb8d56e` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -220,6 +218,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C11 | 0 | yes | F0 | O30 | B1 | e2 | `==` | O14 (32) | O25 (32) | O2 | may |
 | C11 | 1 | yes | F0 | O30 | B1 | e3 | `!=` | O14 (32) | O25 (32) | O2 | may |
 | C11 | 1 | yes | F0 | O30 | B2 | e4 | `==` | O17 (32) | O28 (32) | O6 | may |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

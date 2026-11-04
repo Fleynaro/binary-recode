@@ -48,12 +48,15 @@ documentation-only oracles and are never passed to the analyzer.
   cache limit across simultaneously live models.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
   diagnostic JSON encoding, bounded table splitting, cancellation during large model validation and parser events,
-  typed callback failures, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation
+  row/parser counters, and correlated service/codec span outcomes using a 10,000-operation
   Low P-code fixture. The fixture deliberately crosses a table-batch boundary so report counters cannot pass on an
   unchunked small input. Boundary coverage inserts an ignored 3 MiB row extension to prove one batch may exceed the
   4 MiB target, confirms canonical round trip, rejects a 33 MiB row above the 64 MiB estimate, and rejects a 600-level
   nested extension above the parser depth limit. Producer-failure cleanup and cancellation after staging are covered
   by the snapshot-store suite.
+- [class_recovery_snapshot_codec_exception_tests.cppm](class_recovery_snapshot_codec_exception_tests.cppm) isolates
+  the throwing cancellation-probe regression in its own small C++ module. It verifies both encode and decode translate
+  callback exceptions into sanitized diagnostics without exposing exception payloads.
 - [class_recovery_compact_snapshot_tests.cppm](class_recovery_compact_snapshot_tests.cppm) verifies compact CBOR
   table encoding, deterministic and lossless decode/encode identity, checksummed corruption rejection, and exact
   byte equivalence between streaming publication and the compatibility store API. It also checks bounded codec span
@@ -225,6 +228,17 @@ documentation-only oracles and are never passed to the analyzer.
   after that comparison. A separate same-offset/different-address-space case protects the key's space component. The
   test pins empty caller-owned target and memory overlays to both relocated services, then verifies their
   identities/pointers are unchanged after the builder releases its own final query environment and overlay handles.
+  `ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts` also exports two different immutable
+  model generations with the same memory-session label and asserts distinct stable Global DFG overlay identities,
+  preventing query-cache reuse across lifetime-state changes.
+  `ClassRecoveryDispatchIntegration.ProjectsCallerAndCalleeGuardsAsScopedConjunction` guards a direct call on the
+  caller's `kind` field and guards the callee payload read on an independent `enabled` field. It checks that the
+  projected `+0x10` observation carries an explicit AND context linking caller- and callee-scoped typed predicates,
+  survives schema-v54 snapshot round-trip, appears in both semantic/raw reports, and emits projection span/log counts.
+  Its paired artifacts are [the semantic guard-composition report](reports/semantic_model/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md)
+  and [the raw Global DFG/CFG report](reports/global_dfg/control_flow/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md).
+  The test also asserts that the report places the caller-relative projected field beside its callee source row and
+  names the composite context's caller and callee children.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`
@@ -504,7 +518,7 @@ documentation-only oracles and are never passed to the analyzer.
   `PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot` adds a second route: a reader constrains an exact `+0x10/4B`
   field to f32 and a separate writer stores an XMM1 value through the same caller-owned object view. It checks that
   a provenance-backed MAY `type_assignability` relation carries the use constraint across functions while creating
-  neither exact-bit nor nominal-type identity. The schema-v53 round-trip preserves the directed rule, and a v50 marker
+  neither exact-bit nor nominal-type identity. The schema-v54 round-trip preserves the directed rule, and a v50 marker
   on that relation is rejected. A direct bounded-pass check confirms an exhausted field-row scan publishes a partial frontier.
   The pass caps its scan at 2,000,000 rows, candidate storage at 250,000 fixed-size rows, and output at 100,000
   relations, further limited by the build work budget. Its paired reports are
@@ -778,15 +792,16 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   [semantic report](reports/semantic_model/S1_15StackEscapePointerSlotReuse.md) and
   [raw Global DFG report](reports/global_dfg/memory/S1_15StackEscapePointerSlotReuse.md).
   `RecursiveStackFramesKeepAliasCertaintyOpen` exercises an iterative call-graph SCC pass on one self-recursive
-  function and one mutually recursive pair. It confirms repeated and adjacent RSP-relative coordinates remain MAY
-  across potentially distinct activations, while the acyclic control still proves exact same-slot alias and adjacent
-  slot disjointness. Schema-v38 round-trip preserves the explicit ambiguity marker, and the paired reports show the
-  query results beside each raw function graph. The same fixture checks the post-SCC scratch release, the exact three
-  forward/reverse call edges released after effect propagation, release ordering before local CFG epoch rows, zero
-  remainders, and matching lifecycle logs.
+  function and one mutually recursive pair. Exact stack access coordinates for all four fixtures enter the memory
+  overlay with their owning function retained; recursive aliases remain MAY across potentially distinct activations,
+  while the acyclic control proves exact same-slot alias and adjacent-slot disjointness. A recursive coordinate is
+  usable in a root query but does not identify a deeper frame. Schema-v38 round-trip preserves the explicit ambiguity
+  marker, and the paired reports show query results beside each raw function graph. The same fixture checks the post-
+  SCC scratch release, the exact three forward/reverse call edges released after effect propagation, release ordering
+  before local CFG epoch rows, zero remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v53 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v54 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. It also reverses provider order for multiple lifetime/no-write contracts and checks
   canonical compact-row ordering, stable model identity, and handoff span/log accounting. The handoff metrics
   distinguish the no-write ordinal directory released after insertion from the lifetime lookup directory retained
@@ -960,9 +975,15 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   same entry-SP-relative local slot from separate stack activations. A fourth stack path rounds a temporary base down
   to 16-byte alignment, so the test requires a useful local `+0x20` field view and an explicit opaque-origin frontier.
   It requires global roots to share their static storage view, keeps TLS and global address spaces separate without
-  claiming thread-independent object identity, and rejects stack-to-global object relations. Its semantic-model and
-  categorized raw Global DFG reports preserve the distinct origins and the remaining frontiers. Schema-v13 reload
-  preserves exact global/TLS addresses and function-scoped stack origins, while schema-v12 migration omits origin facts.
+  claiming thread-independent object identity, and rejects stack-to-global object relations. The bounded Global DFG
+  overlay exports exact owner-bound stack accesses, including recursive static layouts, while the owner prevents a
+  reader's same-offset frame slot from inheriting the writer's STORE. A nested query may cross a known call only after
+  Global DFG translates the same physical address through each exact stack-pointer transform; distinct callee-local
+  slots remain separate. Resolver-created bindings include the full call path and account for each normal CALL's
+  return-address width. Dynamic alignment, non-affine frames, and context-conflicting stack coordinates remain open. Its
+  semantic-model and categorized raw Global DFG reports preserve the distinct origins and remaining frontiers.
+  Schema-v13 reload preserves exact global/TLS addresses and function-scoped stack origins, while schema-v12 migration
+  omits origin facts.
 - `ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate` implements S3.12 with an actual
   pre-STORE `kind == 1` LOAD, an exact `kind = 2` STORE, a field read under the historical branch, and a nested field
   read guarded by a distinct post-STORE LOAD equal to 2. It verifies exact SSA value subjects so contradictory tag
@@ -1169,8 +1190,10 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   opt-in. It requires 24 GiB of available system commit at startup, rechecks every 4,096 functions and before the
   semantic-model phase, rechecks the temporary-volume budget before model construction, and skips with an explicit
   reason if either resource is insufficient. Run it with
-  `build\services\class-recovery\tests\class_recovery_tests.exe --gtest_also_run_disabled_tests
+  `build.bat class_recovery --test --run-disabled
   --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity`.
+  The wrapper runs this explicitly selected disabled case directly (CTest does not discover disabled GoogleTests),
+  fails if the filter selects no test, and then runs the loader-identity and Mermaid-validation CTest entries.
   Its measured linear estimate from the 10k sample is about 20 GiB, so the actual run records rather than assumes the
   resulting peak. The 10k and 200k cases share one fixture implementation, keeping their operation shape and report
   assertions identical. The test-only append-only body spool losslessly compresses each canonical graph record when
@@ -1181,11 +1204,68 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   forward value-flow maps, composed field ranges, computed-versus-exact relations, and that read/write observations
   point to the extracted and updated lane SSA values. Its semantic report lists lanes from low to high and separates
   logical widths from 16-bit carrier widths; its raw Global DFG report includes both traversal directions.
-- `ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins` also checks the first session-overlay exporter: only
-  the exact global-storage LOAD/STORE pair receives coordinates, while thread-local and function-stack observations
-  are omitted. It then passes the exported global STORE coordinate into Global DFG with a synthetic query storage and
-  resolves the stored `0x2a` value, exercising the producer and consumer contracts end to end. The Global DFG's own
+- `ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins` also checks the session-overlay exporter: exact
+  global/TLS accesses and bounded owner-local stack accesses receive coordinates, while dynamic-alignment
+  stack evidence stays omitted. It passes the exported global and stack STORE coordinates into Global DFG with
+  synthetic query storage and resolves the stored `0x2a` value at the valid owner-local query. Reusing the stack
+  coordinate from a different function, or resolving the caller's stack slot through a nested call, returns explicit
+  Unknown. This exercises the producer/consumer contracts end to end without treating static function identity as a
+  dynamic frame token. The Global DFG's own
   regressions verify composition across distinct pointer SSA bases and preservation of Unknown for open points-to sets.
+  `ClassRecoveryStackMemoryIntegration.ResolvesPassedStackObjectThroughDirectLeafCall` passes a caller's local stack
+  object in RCX to a direct leaf helper; the caller's post-call LOAD resolves the exact constant with STORE and CALL
+  provenance. `ResolvesPassedStackObjectThroughClosedIndirectLeafCall` covers both an exhaustive singleton and a
+  closed two-writer CALLIND target set. Each candidate's unique RCX binding resolves the same caller-owned stack
+  object, and the two values remain separate under target guards with their own STORE provenance. Its paired
+  `OpenIndirectStackTargetRemainsUnknown` report adds a residual target and verifies that known candidates cannot
+  discharge the owner or produce a complete MUST result. Candidates without exact base mappings and open target
+  sets remain Unknown. `ClosedIndirectDisjointWritePreservesCallerStackValue` seeds object+8 before an exhaustive
+  three-target CALLIND: one target overwrites object+8, one writes only object+12, and one performs no memory
+  access. The result retains three target-guarded MUST alternatives: `0x7c` from the exact overwrite and two
+  separate `0x4a` routes from the disjoint-store and body-proven no-write targets. Both preserving routes retain the
+  caller STORE/CALL provenance; only the disjoint-store route carries an exact callee memory-base mapping because
+  the no-write body has no memory access to bind. The test also checks that Class Recovery emits no stale
+  invocation-binding frontier and the paired report distinguishes all three effects.
+  The binder resolves the no-write leaf from the exact `target(entity@space:offset)` alternative and verifies that
+  key against the CALLIND's installed candidate set; it never selects a body by name prefix. The temporary target
+  directory stores two 32-bit indexes per indirect-call fact (8 bytes per row), is built linearly, sorted only if the
+  canonical occurrence order is not already sorted, and serves each proof lookup with binary search. OTel span and
+  log fields expose its row count and capacity plus successful direct and indirect no-write proofs.
+  `SharedCalleeKeepsDistinctCallerStackObjectsAndValues` calls one memory-writing helper twice from caller A and once from caller B. A's second call rewrites the same `entry RSP-0x18` field with a different RDX value; its later LOAD must retain the second CALL/STORE route and exclude the first call's superseded memory epoch. Caller B uses an equal frame-relative offset in its own stack object and must retain a distinct region identity. Per-callsite `resolve_call_input` queries bind the helper's RCX/RDX formals to each actual pointer and constant. The semantic report shows all three call routes and their memory epochs; both categorized semantic-model and raw Global DFG reports are snapshotted.
+  `RecursiveStackStoreDoesNotCrossActivationBoundary` adds the resolver-level recursion check: a recursive function stores its depth in an RSP-relative slot and has a different base-case STORE at the same static offset. Class Recovery exports an exact root-frame coordinate with its static owner attached; Global DFG translates the address through the recursive call but keeps incomplete recursive memory history open and never promotes the nested `0x22` STORE to a root MUST value. `StackActivationBindingComposesAcrossTwoCalls` adds an A-to-B-to-C route with different stack allocations, verifies the path-depth-2 binding and live-RSP/entry-RSP distinction, and proves Leaf's `0x33` STORE reaches the root LOAD as MUST. The paired reports include the call graph, local DFGs, and a Mermaid diagram of the coordinate transitions.
+  `OpenIndirectNoWriteCandidateRetainsUnknown` adds a residual target beside those known candidates. The exact local
+  stack coordinate remains exported even though the semantic group is incomplete from call-effect uncertainty; the
+  no-write target retains the prior `0x4a` value under its target guard, while the aggregate result keeps Unknown and
+  stays partial. The report separates this guarded known route from the unresolved residual frontier, and the overlay
+  span counts stack coordinates admitted from incomplete groups. See the paired semantic-model and raw Global DFG
+  reports in the adjacent categorized report directories.
+  `ResolvesPassedStackObjectThroughDirectRelayToLeaf` extends the proof through a pointer-only relay:
+  the owner call binds caller `RSP-0x18` to relay `RCX+8`, then the relay's call independently binds that range to
+  leaf `RCX+8`. The relay owns no memory access, and the result preserves both calls and the leaf STORE. Span
+  assertions check caller/callee identities, call-site identity, exact offsets, nested-call status, and query-local
+  owner discharge. Foreign-frame and unbound nested-call routes remain negative cases. Both byte-order metadata and
+  the local frame origin are explicit. See the generated semantic and raw Global DFG reports under
+  [reports/semantic_model](reports/semantic_model) and
+  [reports/global_dfg/control_flow](reports/global_dfg/control_flow).
+  `RecursiveCallPreservesEscapedCallerStackObjectBinding` passes one caller-owned stack object through a self-
+  recursive helper, which forwards RCX and decrements RDX until its base case stores `0x5a` at object+8. In that
+  same base case, the helper writes `0xe1` to its own RSP-0x18 local, deliberately matching the caller field's
+  numeric displacement. The test requires the caller LOAD to keep the escaped-object route and exclude the
+  helper-local STORE, while preserving caller and recursive CALL/STORE provenance, query-local owner discharge,
+  invocation-context records, OTel span/log evidence, and the whole-query Unknown frontier. The paired reports show
+  the two stores as distinct activation-owned objects and keep the concrete route separate from the partial
+  recursion result. Reused `RDX` text is function-local across recursive activations, and the callsite records do not
+  create an unbounded dynamic activation token. This is a positive escaped-object route with an equal-offset
+  negative control; recursive-frame identity, termination proof, and full G07 remain open.
+  `MutualRecursionPreservesEscapedCallerStackObjectBinding` extends the positive path to A -> B -> A: A decrements
+  the recursion counter, B forwards the same RCX pointer, and A's base case stores `0x5a` into the caller object.
+  Both recursive functions also write their own RSP-0x18 locals. The test requires the concrete value route to retain
+  the outer call and both SCC callsites, excludes the two activation-local stores, checks the exact stack-owner
+  binding telemetry, and keeps the memory result partial with its recursive frontier. Its semantic Mermaid diagram
+  shows the terminating guard and the repeated A/B cycle; paired reports are under
+  [reports/semantic_model](reports/semantic_model) and
+  [reports/global_dfg/interprocedural](reports/global_dfg/interprocedural). It validates one bounded mutual-cycle
+  candidate, not an unbounded activation identity or a general recursive-memory fixed point.
   It also proves the static absolute-address index has entries at its release boundary, while
   `ReleasesAbsoluteStorageLifetimeIndexAfterProjection` uses an unknown call followed by an absolute RAM LOAD to cover
   a populated lifetime-qualified index. Both check zero released rows, structured-log parity, and retained model

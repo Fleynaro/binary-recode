@@ -7,8 +7,6 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v24-cafca15b29e1a969f91f6835a8211b3b9d3c1d0107f239a07d1953455f7a8caf` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -268,16 +266,16 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / recursive_member_A / G0 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | field #3 / recursive_member_C / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
-| field #1 / local observation / recursive_member_B / G1 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #4 / recursive_member_A / G0 +0x28 / 4 bytes (delta +0x0, may; constant address) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
-| field #2 / local observation / recursive_member_C / G2 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #5 / recursive_member_B / G1 +0x30 / 4 bytes (delta +0x0, may; constant address) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
-| field #3 / immediate parent #0 / recursive_member_C / G2 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | field #6 / recursive_member_B / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
-| field #4 / immediate parent #1 / recursive_member_A / G0 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #7 / recursive_member_C / G2 +0x28 / 4 bytes (delta +0x0, may; constant address) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
-| field #5 / immediate parent #2 / recursive_member_B / G1 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #8 / recursive_member_A / G0 +0x30 / 4 bytes (delta +0x0, may; constant address) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #0 / local observation / recursive_member_A / G0 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | field #3 / recursive_member_C / G2 +0x20 / 4 bytes (delta +0x0, may; constant address; context C9: true) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| field #1 / local observation / recursive_member_B / G1 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #4 / recursive_member_A / G0 +0x28 / 4 bytes (delta +0x0, may; constant address; context C10: true) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #2 / local observation / recursive_member_C / G2 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #5 / recursive_member_B / G1 +0x30 / 4 bytes (delta +0x0, may; constant address; context C11: true) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #3 / immediate parent #0 / recursive_member_C / G2 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | field #6 / recursive_member_B / G1 +0x20 / 4 bytes (delta +0x0, may; constant address; context C12: true) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #4 / immediate parent #1 / recursive_member_A / G0 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #7 / recursive_member_C / G2 +0x28 / 4 bytes (delta +0x0, may; constant address; context C13: true) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| field #5 / immediate parent #2 / recursive_member_B / G1 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #8 / recursive_member_A / G0 +0x30 / 4 bytes (delta +0x0, may; constant address; context C14: true) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
 | field #6 / immediate parent #3 / recursive_member_B / G1 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | вЂ” | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
 | field #7 / immediate parent #4 / recursive_member_C / G2 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | вЂ” | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
 | field #8 / immediate parent #5 / recursive_member_A / G0 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | вЂ” | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
@@ -291,6 +289,25 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C3 | 0 | yes | F0 | O17 | - | - | No typed atoms | - | - | - | - |
 | C4 | 0 | yes | F1 | O28 | - | - | No typed atoms | - | - | - | - |
 | C5 | 0 | yes | F2 | O6 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C9 | C0 | recursive_member_A / F0 | `true` |
+| C9 | C5 | recursive_member_C / F2 | `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| C10 | C1 | recursive_member_B / F1 | `true` |
+| C10 | C3 | recursive_member_A / F0 | `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| C11 | C2 | recursive_member_C / F2 | `true` |
+| C11 | C4 | recursive_member_B / F1 | `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| C12 | C4 | recursive_member_B / F1 | `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| C12 | C9 | function-neutral | `projected F2 AND(context#5, context#0)` |
+| C13 | C5 | recursive_member_C / F2 | `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| C13 | C10 | function-neutral | `projected F0 AND(context#3, context#1)` |
+| C14 | C3 | recursive_member_A / F0 | `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| C14 | C11 | function-neutral | `projected F1 AND(context#4, context#2)` |
 
 ## Context-qualified relation graph
 

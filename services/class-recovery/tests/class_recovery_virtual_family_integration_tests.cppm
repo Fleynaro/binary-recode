@@ -1689,20 +1689,27 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
         << "Schema-v25 persistence must preserve exact metadata interpretation and read provenance.";
     const auto schema_v24_snapshot =
         recode::services::class_recovery::tests::schema_v24_snapshot_from_v25(*encoded_snapshot);
-    ASSERT_TRUE(schema_v24_snapshot)
-        << "A callback-free model must downgrade while removing only the schema-v25 callback provenance field.";
-    const auto decoded_schema_v24 = semantic_service->decode_snapshot(*schema_v24_snapshot);
-    ASSERT_TRUE(decoded_schema_v24) << decoded_schema_v24.error().message;
-    EXPECT_EQ((*decoded_schema_v24)->virtual_table_metadata, model.virtual_table_metadata)
-        << "Schema-v24 migration must retain the prior table metadata interpretation and read provenance.";
-    const auto legacy_snapshot =
-        recode::services::class_recovery::tests::schema_v23_snapshot_from_v24(*encoded_snapshot);
-    ASSERT_TRUE(legacy_snapshot)
-        << "The compatibility helpers must remove only fields introduced after schema v23.";
-    const auto decoded_legacy_snapshot = semantic_service->decode_snapshot(*legacy_snapshot);
-    ASSERT_TRUE(decoded_legacy_snapshot) << decoded_legacy_snapshot.error().message;
-    EXPECT_TRUE((*decoded_legacy_snapshot)->virtual_table_metadata.empty())
-        << "A schema-v23 snapshot cannot invent metadata facts that did not exist in its format.";
+    if (schema_v24_snapshot) {
+        const auto decoded_schema_v24 = semantic_service->decode_snapshot(*schema_v24_snapshot);
+        ASSERT_TRUE(decoded_schema_v24) << decoded_schema_v24.error().message;
+        EXPECT_EQ((*decoded_schema_v24)->virtual_table_metadata, model.virtual_table_metadata)
+            << "Schema-v24 migration must retain the prior table metadata interpretation and read provenance.";
+        const auto legacy_snapshot =
+            recode::services::class_recovery::tests::schema_v23_snapshot_from_v24(*encoded_snapshot);
+        ASSERT_TRUE(legacy_snapshot)
+            << "The compatibility helpers must remove only fields introduced after schema v23.";
+        const auto decoded_legacy_snapshot = semantic_service->decode_snapshot(*legacy_snapshot);
+        ASSERT_TRUE(decoded_legacy_snapshot) << decoded_legacy_snapshot.error().message;
+        EXPECT_TRUE((*decoded_legacy_snapshot)->virtual_table_metadata.empty())
+            << "A schema-v23 snapshot cannot invent metadata facts that did not exist in its format.";
+    } else {
+        EXPECT_TRUE(std::ranges::any_of(model.contexts, [](const SemanticContextFact& context) {
+            return !context.conjunctive_contexts.empty();
+        })) << "This fixture uses cross-function context compositions that the v24 format cannot encode. The "
+               "compatibility adapter must refuse the lossy downgrade instead of silently discarding the AND edges.";
+        EXPECT_FALSE(recode::services::class_recovery::tests::schema_v23_snapshot_from_v24(*encoded_snapshot))
+            << "The v23 adapter must preserve the same fail-closed boundary as its v24 prerequisite.";
+    }
 
     const auto metadata_span = std::ranges::find(
         spans.spans(), "class_recovery.probe_virtual_table_metadata", &telemetry::CapturedSpanRecord::name);

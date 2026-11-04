@@ -7,8 +7,6 @@
 | Item | Value |
 |---|---|
 | Program identity | `repeated-shape-loads-one-thousand-v1` |
-| Model identity | `psm-model-sha256-v24-ee4e25095d999306af25f47ea56b46cf98e4adb544668c7ec384403e126c20ef` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -438,6 +436,14 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
 
 _Showing 16 evenly sampled rows out of 1100; model counts and test assertions cover the complete result._
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
 
 ## Context-qualified relation graph
 

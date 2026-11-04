@@ -460,22 +460,26 @@ classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,colo
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `preserved_input_lookup_incomplete`; traversed states: **5**; nodes: **4**; edges: **3**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **6**; nodes: **5**; edges: **4**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F0_V1(["stack_address_caller / V1 call effect<br/>RSP<br/>def O3"])
 F0_V7(("stack_address_caller / V7 SSA output<br/>second object<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
 class F0_V7 traversalOrigin;
+F0_V11(["stack_address_caller / V11 local entry<br/>RSP"])
+class F0_V11 entryPoint;
 F0_V16(["stack_address_caller / V16 constant<br/>0x200:8<br/>0x200"])
 class F0_V16 constantValue;
 F0_O6["stack_address_caller / O6 INT_ADD<br/>ram:0x4a85<br/>writes second object<br/>inputs RSP, 0x200:8"]
 F0_O6 -->|value / def-use / must| F0_V1
+F0_V1 -.->|call effect / return state / may| F0_V11
 F0_O6 -->|value / def-use / must| F0_V16
 F0_V7 -->|value / def-use / must| F0_O6
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: preserved_input_lookup_incomplete<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

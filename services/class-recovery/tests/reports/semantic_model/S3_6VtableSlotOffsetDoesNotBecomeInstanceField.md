@@ -7,8 +7,6 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v24-db3402a6dab55902db44b43d34e94a440d6b1ddfe1b27e4d811fbaab19e734f7` |
-| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -282,11 +280,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes; a composite context below links them with an explicit AND edge. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / table_slot_offset_collision_method / G0 +0x20 / 4 bytes / operation table_slot_offset_collision_method O2 / constant address / original guard C0 `true` | field #3 / table_slot_offset_collision_dispatcher / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
+| field #0 / local observation / table_slot_offset_collision_method / G0 +0x20 / 4 bytes / operation table_slot_offset_collision_method O2 / constant address / original guard C0 `true` | field #3 / table_slot_offset_collision_dispatcher / G1 +0x20 / 4 bytes (delta +0x0, may; constant address; context C5: true) | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
 
 ## Typed guard atoms
 
@@ -295,6 +293,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F1 | O9 | - | - | No typed atoms | - | - | - | - |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| C5 | C0 | table_slot_offset_collision_method / F0 | `true` |
+| C5 | C2 | table_slot_offset_collision_dispatcher / F1 | `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
 
 ## Context-qualified relation graph
 
