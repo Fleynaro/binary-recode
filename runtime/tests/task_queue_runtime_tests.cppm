@@ -1254,6 +1254,151 @@ TEST(RuntimeTaskQueue, TaskHistoryPageUsesOneLeanSqlRead) {
     EXPECT_EQ(select_count, 1U);
 }
 
+/// Verifies persisted generic task names are indexed and may be refreshed without changing stable task identity.
+TEST(RuntimeTaskQueue, TaskNameIsSearchableAndExcludedFromStableIdentity) {
+    ScopedTaskQueueDirectory directory{"task-name-search"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "fn.task-name-search",
+        .function_identity = "fn.task-name-search",
+        .payload_json = "{}",
+        .input_fingerprint = "input-v1",
+        .requested_revision = 7U,
+        .parameters_json = R"({"functionIdentity":"fn.task-name-search"})",
+        .task_name = "Decompile function old_title_marker (ram:0x401000)",
+    };
+    const auto first = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_EQ(first->size(), 1U);
+    const auto old_name = (*store)->list("decompilation", 0, 10U, std::nullopt, std::nullopt, "old_title_marker");
+    ASSERT_TRUE(old_name) << (old_name ? "" : old_name.error().message);
+    ASSERT_EQ(old_name->size(), 1U);
+    EXPECT_EQ(old_name->front().task_name, request.task_name);
+
+    request.task_name = "Decompile function new_title_marker (ram:0x401000)";
+    const auto renamed = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(renamed) << (renamed ? "" : renamed.error().message);
+    ASSERT_EQ(renamed->size(), 1U);
+    EXPECT_EQ(renamed->front().task_id, first->front().task_id);
+    EXPECT_FALSE(renamed->front().new_run);
+
+    const auto old_name_after_update =
+        (*store)->list("decompilation", 0, 10U, std::nullopt, std::nullopt, "old_title_marker");
+    ASSERT_TRUE(old_name_after_update) << (old_name_after_update ? "" : old_name_after_update.error().message);
+    EXPECT_TRUE(old_name_after_update->empty());
+    const auto new_name = (*store)->list("decompilation", 0, 10U, std::nullopt, std::nullopt, "new_title_marker");
+    ASSERT_TRUE(new_name) << (new_name ? "" : new_name.error().message);
+    ASSERT_EQ(new_name->size(), 1U);
+    EXPECT_EQ(new_name->front().task_id, first->front().task_id);
+    EXPECT_EQ(new_name->front().task_name, request.task_name);
+}
+
+/// Measures the indexed task-name search near the 200,000-function planning scale; kept opt-in because it creates a
+/// large temporary SQLite/FTS fixture. Run with --gtest_also_run_disabled_tests and this exact test filter.
+TEST(RuntimeTaskQueue, DISABLED_TaskNameSearchPlanningScaleDiagnostic) {
+    ScopedTaskQueueDirectory directory{"task-name-planning-scale"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    constexpr std::uint64_t task_count = 200'000U;
+    auto schema = recode::runtime::storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(schema) << (schema ? "" : schema.error().message);
+    const auto inserted = (*schema)->execute(
+        "BEGIN IMMEDIATE;"
+        "WITH RECURSIVE sequence(task_number) AS ("
+        "SELECT 1 UNION ALL SELECT task_number+1 FROM sequence WHERE task_number<200000) "
+        "INSERT INTO runtime_tasks(queue_name,task_kind,deduplication_key,function_identity,payload_json,"
+        "input_fingerprint,requested_revision,status,priority,created_at_ms,updated_at_ms,task_name) "
+        "SELECT 'decompilation',CASE WHEN task_number%2=0 THEN 'decompile_function' ELSE 'dependency_fanout' END,"
+        "'planning-scale:'||task_number,'fn.planning-scale.'||task_number,'{}','',1,'pending',100,1,1,"
+        "'' FROM sequence;"
+        "COMMIT;");
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+
+    const auto checkpoint_before_names = (*schema)->execute("PRAGMA wal_checkpoint(TRUNCATE);");
+    ASSERT_TRUE(checkpoint_before_names) << (checkpoint_before_names ? "" : checkpoint_before_names.error().message);
+    const auto task_queue_file_bytes = [&] {
+        std::uintmax_t bytes{};
+        for (const auto& entry : std::filesystem::directory_iterator{directory.path()})
+            if (entry.is_regular_file())
+                bytes += entry.file_size();
+        return bytes;
+    };
+    const auto bytes_without_names = task_queue_file_bytes();
+    const auto names_added = (*schema)->execute(
+        "BEGIN IMMEDIATE;"
+        "UPDATE runtime_tasks SET task_name=CASE WHEN task_id=200000 "
+        "THEN 'Decompile function perf_target_name_needle (ram:0x401000)' "
+        "ELSE 'Decompile function ns::routine_'||task_id||' (ram:0x401000)' END;"
+        "COMMIT;");
+    ASSERT_TRUE(names_added) << (names_added ? "" : names_added.error().message);
+    const auto checkpoint_after_names = (*schema)->execute("PRAGMA wal_checkpoint(TRUNCATE);");
+    ASSERT_TRUE(checkpoint_after_names) << (checkpoint_after_names ? "" : checkpoint_after_names.error().message);
+    const auto bytes_with_names = task_queue_file_bytes();
+
+    std::string plan_text;
+    const auto plan = (*schema)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT t.task_id FROM runtime_tasks t "
+        "JOIN runtime_task_search_fts search ON search.rowid=t.task_id "
+        "WHERE t.queue_name='decompilation' AND t.status='pending' AND t.task_kind='decompile_function' "
+        "AND search.search_text LIKE '%perf_target_name_needle%' "
+        "AND search.search_text LIKE '%perf_target_name_needle%' ESCAPE '\\' "
+        "ORDER BY t.task_id DESC LIMIT 100;");
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+    for (const auto& row : *plan)
+        for (const auto& detail : row)
+            plan_text.append(detail).push_back(' ');
+    EXPECT_NE(plan_text.find("VIRTUAL TABLE INDEX"), std::string::npos) << plan_text;
+
+    constexpr std::size_t sample_count = 10U;
+    std::chrono::nanoseconds total_duration{};
+    std::chrono::nanoseconds maximum_duration{};
+    for (std::size_t sample{}; sample < sample_count; ++sample) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto page = (*store)->list("decompilation", 0, 100U, "pending", std::nullopt,
+                                          "perf_target_name_needle", "decompile_function");
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        ASSERT_TRUE(page) << (page ? "" : page.error().message);
+        ASSERT_EQ(page->size(), 1U);
+        EXPECT_EQ(page->front().task_name, "Decompile function perf_target_name_needle (ram:0x401000)");
+        total_duration += elapsed;
+        maximum_duration = std::max(maximum_duration,
+                                    std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed));
+    }
+    const auto average_duration = total_duration / sample_count;
+    EXPECT_LT(average_duration, std::chrono::seconds{1});
+    EXPECT_LT(maximum_duration, std::chrono::seconds{3});
+    std::chrono::nanoseconds broad_total_duration{};
+    std::chrono::nanoseconds broad_maximum_duration{};
+    for (std::size_t sample{}; sample < sample_count; ++sample) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto page = (*store)->list("decompilation", 0, 100U, "pending", std::nullopt,
+                                          "Decompile function", "decompile_function");
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        ASSERT_TRUE(page) << (page ? "" : page.error().message);
+        ASSERT_EQ(page->size(), 100U);
+        broad_total_duration += elapsed;
+        broad_maximum_duration = std::max(broad_maximum_duration,
+                                          std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed));
+    }
+    const auto broad_average_duration = broad_total_duration / sample_count;
+    EXPECT_LT(broad_average_duration, std::chrono::seconds{1});
+    EXPECT_LT(broad_maximum_duration, std::chrono::seconds{3});
+    std::cout << "task_queue_name_search_rows=" << task_count << " samples=" << sample_count
+              << " average_ms=" << std::chrono::duration<double, std::milli>{average_duration}.count()
+              << " max_ms=" << std::chrono::duration<double, std::milli>{maximum_duration}.count()
+              << " broad_average_ms=" << std::chrono::duration<double, std::milli>{broad_average_duration}.count()
+              << " broad_max_ms=" << std::chrono::duration<double, std::milli>{broad_maximum_duration}.count()
+              << " task_name_added_disk_bytes=" << (bytes_with_names - bytes_without_names)
+              << " plan=" << plan_text << '\n';
+}
+
 /// Verifies historical substring search stays inside SQLite, reaches rows beyond the newest page, escapes LIKE
 /// metacharacters literally, composes with existing filters, and rebuilds the index during a v2-to-v3 migration.
 TEST(RuntimeTaskQueue, TaskHistorySearchUsesTheDurableTrigramIndexAcrossTheFullBacklog) {

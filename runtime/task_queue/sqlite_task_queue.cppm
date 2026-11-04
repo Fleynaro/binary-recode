@@ -194,6 +194,8 @@ struct TaskRequest final {
     bool retry_failed_terminal_only{};
     /// Optional execution payload used when a user restarts this stable logical task.
     std::string restart_payload_json;
+    /// Human-readable display/search title persisted separately from the stable task identity.
+    std::string task_name;
 };
 
 /// Returns the durable identity and coalescing outcome of a task submission.
@@ -328,6 +330,8 @@ struct TaskPageRecord final {
     std::uint64_t progress_completed{};
     /// Total work units known to a persistent coordinator, or zero until known.
     std::uint64_t progress_total{};
+    /// Human-readable title stored at task admission and included in the SQLite search index.
+    std::string task_name;
 };
 
 /// Represents one bounded execution history entry beneath a stable logical task row.
@@ -579,6 +583,16 @@ public:
             if (request.requested_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Task revision exceeds SQLite's signed integer range"));
+            if (request.task_name.size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Task name cannot exceed 4096 UTF-8 bytes"));
+            auto task_name = request.task_name.empty()
+                                 ? request.task_kind == "decompile_function"
+                                       ? "Decompile function " + request.function_identity
+                                       : request.task_kind
+                                 : request.task_name;
+            if (task_name.size() > 4096U)
+                task_name = request.task_kind;
             const std::array<std::string, 2> queue_values{request.queue_name, "1"};
             if (const auto ensured = connection_->execute_cached(
                     "INSERT OR IGNORE INTO runtime_queues(queue_name, concurrency_limit, enabled) VALUES(?, ?, 1);",
@@ -675,7 +689,7 @@ public:
                     "input_fingerprint=CASE WHEN requested_revision<=CAST(? AS INTEGER) THEN ? ELSE input_fingerprint END, "
                     "requested_revision=MAX(requested_revision,CAST(? AS INTEGER)),priority=MIN(priority,CAST(? AS INTEGER)), "
                     "gate_batch_id=CASE WHEN ?<>'' AND requested_revision<=CAST(? AS INTEGER) THEN ? ELSE gate_batch_id END, "
-                    "current_run_id=?,paused=?,parent_task_id=CASE WHEN task_kind='decompile_function' THEN NULL "
+                    "current_run_id=?,paused=?,task_name=?,parent_task_id=CASE WHEN task_kind='decompile_function' THEN NULL "
                     "ELSE COALESCE(NULLIF(?,''),CASE WHEN "
                     "runtime_tasks.parent_task_id IS NOT NULL AND EXISTS(SELECT 1 FROM runtime_tasks parent "
                     "WHERE parent.task_id=runtime_tasks.parent_task_id AND parent.status IN "
@@ -683,13 +697,13 @@ public:
                     "persistent=MAX(persistent,?), "
                     "operation_id=CASE WHEN ?<>'' THEN ? ELSE operation_id END, "
                     "traceparent=CASE WHEN ?<>'' THEN ? ELSE traceparent END,updated_at_ms=?,status=? WHERE task_id=?;",
-                    std::array<std::string, 24>{
+                    std::array<std::string, 25>{
                         identity_hash, canonical_parameters, requested_revision, next_payload,
                         request.restart_payload_json, request.restart_payload_json,
                         requested_revision, next_fingerprint, next_revision, std::to_string(request.priority),
                         gate_text, requested_revision, gate_text,
                         created_run ? std::to_string(created_run->run_id) : std::to_string(*current_run),
-                        next_paused,
+                        next_paused, task_name,
                         request.parent_task_id ? std::to_string(*request.parent_task_id) : std::string{},
                         request.persistent ? std::string{"1"} : std::string{"0"},
                         next_operation_id, next_operation_id, next_traceparent, next_traceparent,
@@ -722,7 +736,7 @@ public:
                 created_span.attribute("recode.task_queue.enqueue_operation_id", parent_operation_id.value());
             const auto traceparent = telemetry::capture_context(operation_id).traceparent();
             const auto now = std::to_string(task_queue_detail::now_milliseconds());
-            const std::array<std::string, 19> insert_values{
+            const std::array<std::string, 20> insert_values{
                 request.queue_name, request.task_kind, request.deduplication_key, request.function_identity,
                 request.payload_json, request.input_fingerprint, std::to_string(request.requested_revision),
                 std::to_string(request.priority), gate_text, now, now, operation_id.value(), traceparent,
@@ -730,13 +744,13 @@ public:
                 request.task_kind == "decompile_function"
                     ? std::string{}
                     : request.parent_task_id ? std::to_string(*request.parent_task_id) : std::string{},
-                request.persistent ? std::string{"1"} : std::string{"0"}, request.restart_payload_json};
+                request.persistent ? std::string{"1"} : std::string{"0"}, request.restart_payload_json, task_name};
             const auto inserted = connection_->execute_cached(
                 "INSERT INTO runtime_tasks(queue_name, task_kind, deduplication_key, function_identity, payload_json, "
                 "input_fingerprint, requested_revision, status, priority, gate_batch_id, created_at_ms, updated_at_ms, "
                 "operation_id, traceparent,parameters_hash,parameters_json,initial_payload_json,parent_task_id,persistent,"
-                "restart_payload_json) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?);",
+                "restart_payload_json,task_name) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?);",
                 insert_values);
             if (!inserted)
                 return std::unexpected(inserted.error());
@@ -1409,15 +1423,16 @@ public:
         std::vector<std::string> ordered_parameters{std::string(queue_name), cursor_text,
                                                     std::to_string(after_task_id), status_text, status_text,
                                                     function_text, function_text};
+        std::string sql;
         std::vector<std::string> search_parameters;
-        std::string sql{"SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,"
-                        "t.input_fingerprint,t.requested_revision,"
-                        "CASE WHEN t.paused=1 AND t.status='pending' THEN 'paused' ELSE t.status END,t.attempt_count,"
-                        "COALESCE(t.lease_expires_at_ms,0),t.created_at_ms,t.updated_at_ms,"
-                        "COALESCE(t.started_at_ms,0),COALESCE(t.completed_at_ms,0),t.result_key,t.last_error,"
-                        "t.operation_id,COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),"
-                        "t.parameters_hash,t.parameters_json,COALESCE(t.parent_task_id,0),t.persistent,t.paused,"
-                        "t.pause_requested,t.progress_completed,t.progress_total FROM runtime_tasks t"};
+        sql += "SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,"
+               "t.input_fingerprint,t.requested_revision,"
+               "CASE WHEN t.paused=1 AND t.status='pending' THEN 'paused' ELSE t.status END,t.attempt_count,"
+               "COALESCE(t.lease_expires_at_ms,0),t.created_at_ms,t.updated_at_ms,"
+               "COALESCE(t.started_at_ms,0),COALESCE(t.completed_at_ms,0),t.result_key,t.last_error,"
+               "t.operation_id,COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),"
+               "t.parameters_hash,t.parameters_json,COALESCE(t.parent_task_id,0),t.persistent,t.paused,"
+               "t.pause_requested,t.progress_completed,t.progress_total,t.task_name FROM runtime_tasks t";
         if (search_text && !search_text->empty()) {
             // FTS5 trigram postings narrow long-history searches before SQLite applies filters and keyset paging.
             sql += " JOIN runtime_task_search_fts search ON search.rowid=t.task_id";
@@ -1455,7 +1470,7 @@ public:
         std::vector<TaskPageRecord> records;
         records.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 27U)
+            if (row.size() != 28U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Runtime task page row has an invalid shape"));
             const auto task_id = task_queue_detail::parse_i64(row[0], "task identity");
@@ -1518,7 +1533,8 @@ public:
                                              row[23] == "1",
                                              row[24] == "1",
                                              *progress_completed,
-                                             *progress_total});
+                                             *progress_total,
+                                             row[27]});
         }
         return records;
     }
@@ -2111,6 +2127,7 @@ private:
                 "CREATE TABLE IF NOT EXISTS runtime_tasks("
                 "task_id INTEGER PRIMARY KEY AUTOINCREMENT, queue_name TEXT NOT NULL REFERENCES runtime_queues(queue_name), "
                 "task_kind TEXT NOT NULL, deduplication_key TEXT NOT NULL, function_identity TEXT NOT NULL DEFAULT '', "
+                "task_name TEXT NOT NULL DEFAULT '', "
                 "payload_json TEXT NOT NULL, input_fingerprint TEXT NOT NULL DEFAULT '', requested_revision INTEGER NOT NULL, "
                 "status TEXT NOT NULL CHECK(status IN ('pending','running','retry_wait','completed','failed','cancelled','superseded')), "
                 "priority INTEGER NOT NULL DEFAULT 100, gate_batch_id INTEGER REFERENCES queue_batches(batch_id), "
@@ -2191,7 +2208,7 @@ private:
                 return column.size() > 1U && column[1] == name;
             });
         };
-        const std::array<std::pair<std::string_view, std::string_view>, 12> task_migrations{{
+        const std::array<std::pair<std::string_view, std::string_view>, 13> task_migrations{{
             {"parameters_hash", "ALTER TABLE runtime_tasks ADD COLUMN parameters_hash TEXT NOT NULL DEFAULT '';"},
             {"parameters_json", "ALTER TABLE runtime_tasks ADD COLUMN parameters_json TEXT NOT NULL DEFAULT '';"},
             {"initial_payload_json", "ALTER TABLE runtime_tasks ADD COLUMN initial_payload_json TEXT NOT NULL DEFAULT '';"},
@@ -2204,6 +2221,7 @@ private:
             {"pause_requested", "ALTER TABLE runtime_tasks ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0;"},
             {"progress_completed", "ALTER TABLE runtime_tasks ADD COLUMN progress_completed INTEGER NOT NULL DEFAULT 0;"},
             {"retry_at_ms", "ALTER TABLE runtime_tasks ADD COLUMN retry_at_ms INTEGER;"},
+            {"task_name", "ALTER TABLE runtime_tasks ADD COLUMN task_name TEXT NOT NULL DEFAULT '';"},
         }};
         for (const auto& [name, sql] : task_migrations) {
             if (has_column(name))
@@ -2442,7 +2460,36 @@ private:
             }
             stored_version = 7U;
         }
-        if (stored_version != 7U)
+        if (stored_version == 7U) {
+            // Names are added to the existing FTS row only when a task is created or renamed; the migration does not
+            // scan retained history during project open. Old rows keep their existing searchable metadata.
+            const auto migrated = connection_->execute(
+                "BEGIN IMMEDIATE;"
+                "DROP TRIGGER IF EXISTS runtime_task_search_insert;"
+                "DROP TRIGGER IF EXISTS runtime_task_search_update;"
+                "DROP TRIGGER IF EXISTS runtime_task_search_delete;"
+                "CREATE TRIGGER runtime_task_search_insert AFTER INSERT ON runtime_tasks BEGIN "
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) VALUES(NEW.task_id,"
+                "CAST(NEW.task_id AS TEXT)||' '||NEW.queue_name||' '||NEW.task_kind||' '||NEW.task_name||' '||"
+                "NEW.deduplication_key||' '||NEW.function_identity||' '||NEW.status||' '||NEW.result_key||' '||"
+                "NEW.last_error); END;"
+                "CREATE TRIGGER runtime_task_search_update AFTER UPDATE ON runtime_tasks BEGIN "
+                "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id;"
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) VALUES(NEW.task_id,"
+                "CAST(NEW.task_id AS TEXT)||' '||NEW.queue_name||' '||NEW.task_kind||' '||NEW.task_name||' '||"
+                "NEW.deduplication_key||' '||NEW.function_identity||' '||NEW.status||' '||NEW.result_key||' '||"
+                "NEW.last_error); END;"
+                "CREATE TRIGGER runtime_task_search_delete AFTER DELETE ON runtime_tasks BEGIN "
+                "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id; END;"
+                "UPDATE runtime_schema_versions SET version='8' WHERE component='task_queue';"
+                "COMMIT;");
+            if (!migrated) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                return std::unexpected(migrated.error());
+            }
+            stored_version = 8U;
+        }
+        if (stored_version != 8U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Runtime task queue database schema is not supported",

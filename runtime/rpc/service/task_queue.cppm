@@ -309,15 +309,16 @@ public:
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
         span.attribute("recode.task_queue.kind_filter_enabled", kind_filter.has_value());
-        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter,
-                                                       kind_filter);
-        if (!records)
-            throw RpcError{-32000, records.error().message};
+        const auto selected_records = facade->runtime_task_page(cursor, limit, state_filter, function_filter,
+                                                                 search_filter, kind_filter);
+        if (!selected_records)
+            throw RpcError{-32000, selected_records.error().message};
+        auto records = std::move(*selected_records);
         std::vector<std::string> function_identities;
-        function_identities.reserve(records->size());
+        function_identities.reserve(records.size());
         std::unordered_set<std::string> unique_function_identities;
-        unique_function_identities.reserve(records->size());
-        for (const auto& task : *records)
+        unique_function_identities.reserve(records.size());
+        for (const auto& task : records)
             if (!task.function_identity.empty() && unique_function_identities.insert(task.function_identity).second)
                 function_identities.push_back(task.function_identity);
 
@@ -328,15 +329,22 @@ public:
             const auto live_query = facade->query();
             const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
             if (function_query) {
-                const auto metadata = function_query->function_metadata_by_identity(function_identities);
-                if (metadata) {
-                    functions_by_identity.reserve(metadata->size());
+                constexpr auto metadata_batch_size = core::contracts::maximum_function_identity_metadata_batch_size;
+                functions_by_identity.reserve(function_identities.size());
+                for (std::size_t offset{}; offset < function_identities.size(); offset += metadata_batch_size) {
+                    const auto count = std::min(metadata_batch_size, function_identities.size() - offset);
+                    const auto batch = std::span<const std::string>{function_identities}.subspan(offset, count);
+                    const auto metadata = function_query->function_metadata_by_identity(batch);
+                    if (!metadata) {
+                        functions_by_identity.clear();
+                        function_metadata_status = "failed";
+                        break;
+                    }
                     for (const auto& function : *metadata)
                         functions_by_identity.emplace(function.identity.value(), function);
-                    function_metadata_status = "loaded";
-                } else {
-                    function_metadata_status = "failed";
                 }
+                if (function_metadata_status != "failed")
+                    function_metadata_status = "loaded";
             }
         }
         span.attribute("recode.task_queue.function_identity_count",
@@ -344,56 +352,64 @@ public:
         span.attribute("recode.task_queue.function_metadata_count",
                        static_cast<std::int64_t>(functions_by_identity.size()));
         span.attribute("recode.task_queue.function_metadata_status", function_metadata_status);
-        JsonValue::Array tasks;
-        tasks.reserve(records->size());
-        for (const auto& task : *records) {
-            JsonValue::Object row{{"taskId", task.task_id},
-                                  {"queue", task.queue_name},
-                                  {"kind", task.task_kind},
-                                  {"functionId", task.function_identity},
-                                  {"status", task.status},
-                                  {"attemptCount", static_cast<std::int64_t>(task.attempt_count)},
-                                  {"requestedRevision", bounded_count(task.requested_revision)},
-                                  {"createdAtMs", task.created_at_ms},
-                                  {"updatedAtMs", task.updated_at_ms},
-                                  {"startedAtMs", task.started_at_ms},
-                                  {"completedAtMs", task.completed_at_ms},
-                                  {"leaseExpiresAtMs", task.lease_expires_at_ms},
-                                  {"stage", task.status == "retry_wait" ? "retry_backoff" : task.status},
-                                  {"workerLane", task.status == "running" ? task.queue_name + "-dispatcher" : ""},
-                                  {"resultKey", task.result_key},
-                                  {"persistent", task.persistent},
-                                  {"paused", task.paused || task.pause_requested},
-                                  {"progressCompleted", bounded_count(task.progress_completed)},
-                                  {"progressTotal", bounded_count(task.progress_total)}};
-            if (task.parent_task_id)
-                row.emplace("parentTaskId", *task.parent_task_id);
-            if (!task.operation_id.empty())
-                row.emplace("operationId", task.operation_id);
-            if (!task.input_fingerprint.empty())
-                row.emplace("inputFingerprint", task.input_fingerprint);
-            if (!task.function_identity.empty()) {
-                const auto function = functions_by_identity.find(task.function_identity);
-                if (function != functions_by_identity.end()) {
-                    const auto simple_name = function->second.name.empty()
-                                                 ? core::make_function_identifier(function->second.entry.offset)
-                                                 : function->second.name;
-                    const auto display_name = function->second.namespace_name.empty()
-                                                  ? simple_name
-                                                  : function->second.namespace_name + "::" + simple_name;
-                    row.emplace("functionName", display_name);
-                    row.emplace("entryAddress", core::format_address(function->second.entry));
+        const auto serialize_tasks = [&](const auto& task_records) {
+            JsonValue::Array result;
+            result.reserve(task_records.size());
+            for (const auto& task : task_records) {
+                JsonValue::Object row{{"taskId", task.task_id},
+                                      {"queue", task.queue_name},
+                                      {"kind", task.task_kind},
+                                      {"taskName", task.task_name.empty() ? task.task_kind : task.task_name},
+                                      {"functionId", task.function_identity},
+                                      {"status", task.status},
+                                      {"attemptCount", static_cast<std::int64_t>(task.attempt_count)},
+                                      {"requestedRevision", bounded_count(task.requested_revision)},
+                                      {"createdAtMs", task.created_at_ms},
+                                      {"updatedAtMs", task.updated_at_ms},
+                                      {"startedAtMs", task.started_at_ms},
+                                      {"completedAtMs", task.completed_at_ms},
+                                      {"leaseExpiresAtMs", task.lease_expires_at_ms},
+                                      {"stage", task.status == "retry_wait" ? "retry_backoff" : task.status},
+                                      {"workerLane", task.status == "running" ? task.queue_name + "-dispatcher" : ""},
+                                      {"resultKey", task.result_key},
+                                      {"persistent", task.persistent},
+                                      {"paused", task.paused || task.pause_requested},
+                                      {"progressCompleted", bounded_count(task.progress_completed)},
+                                      {"progressTotal", bounded_count(task.progress_total)}};
+                if (task.parent_task_id)
+                    row.emplace("parentTaskId", *task.parent_task_id);
+                if (!task.operation_id.empty())
+                    row.emplace("operationId", task.operation_id);
+                if (!task.input_fingerprint.empty())
+                    row.emplace("inputFingerprint", task.input_fingerprint);
+                if (!task.function_identity.empty()) {
+                    const auto function = functions_by_identity.find(task.function_identity);
+                    if (function != functions_by_identity.end()) {
+                        const auto simple_name = function->second.name.empty()
+                                                     ? core::make_function_identifier(function->second.entry.offset)
+                                                     : function->second.name;
+                        const auto display_name = function->second.namespace_name.empty()
+                                                      ? simple_name
+                                                      : function->second.namespace_name + "::" + simple_name;
+                        row.emplace("functionName", display_name);
+                        const auto entry_address = core::format_address(function->second.entry);
+                        row.emplace("entryAddress", entry_address);
+                        if (task.task_name.empty() && task.task_kind == "decompile_function")
+                            row["taskName"] = "Decompile function " + display_name + " (" + entry_address + ")";
+                    }
                 }
+                if (!task.last_error.empty())
+                    row.emplace("lastError", bounded_error(task.last_error));
+                result.emplace_back(std::move(row));
             }
-            if (!task.last_error.empty())
-                row.emplace("lastError", bounded_error(task.last_error));
-            tasks.emplace_back(std::move(row));
-        }
+            return result;
+        };
+        auto tasks = serialize_tasks(records);
         std::optional<std::int64_t> next_cursor;
-        if (records->size() == limit && !records->empty())
-            next_cursor = records->back().task_id;
-        span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(records->size()));
-        span.result(records->empty() ? "empty" : "ok");
+        if (records.size() == limit && !records.empty())
+            next_cursor = records.back().task_id;
+        span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(records.size()));
+        span.result(records.empty() ? "empty" : "ok");
         return object({{"queue", "decompilation"},
                        {"tasks", std::move(tasks)},
                        {"nextCursor", next_cursor ? JsonValue{*next_cursor} : JsonValue{}}});

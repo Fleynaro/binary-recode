@@ -2190,6 +2190,7 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
     EXPECT_LE(task_page.at("tasks").array().size(), 2U);
     for (const auto& task : task_page.at("tasks").array()) {
         EXPECT_TRUE(task.find("taskId") != nullptr);
+        EXPECT_TRUE(task.find("taskName") != nullptr);
         EXPECT_TRUE(task.find("functionId") != nullptr);
         EXPECT_TRUE(task.find("status") != nullptr);
         EXPECT_EQ(task.find("payload"), nullptr) << task.stringify();
@@ -2205,6 +2206,32 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
                                   {"limit", std::int64_t{2}}}));
     ASSERT_TRUE(function_tasks.at("tasks").is_array());
     EXPECT_TRUE(function_tasks.at("tasks").array().empty());
+
+    const auto function_candidates = service().handle(
+        "search/global", object({{"query", ""}, {"filter", "functions"}, {"limit", std::int64_t{30}},
+                                  {"requestId", "task-queue-function-name-candidates"}}));
+    ASSERT_FALSE(function_candidates.at("results").array().empty()) << function_candidates.stringify();
+    std::string named_function_id;
+    std::string named_function_name;
+    for (const auto& candidate : function_candidates.at("results").array()) {
+        const auto enqueued = service().handle(
+            "taskQueue/enqueueFunctions",
+            object({{"functionIds", JsonValue::Array{candidate.at("id")}},
+                    {"requestId", candidate.at("id").string() + ":task-queue-name-search"}}));
+        if (enqueued.at("acceptedCount").integer() == 0)
+            continue;
+        named_function_id = candidate.at("id").string();
+        named_function_name = candidate.at("name").string();
+        break;
+    }
+    ASSERT_FALSE(named_function_id.empty()) << "No internal function from the bounded search page was queueable";
+    const auto searched_by_task_name = service().handle(
+        "taskQueue/list", object({{"query", named_function_name}, {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(searched_by_task_name.at("tasks").array(), [&](const auto& task) {
+        return task.at("functionId").string() == named_function_id &&
+               task.at("taskName").string().find(named_function_name) != std::string::npos;
+    })) << searched_by_task_name.stringify();
+
     expect_rpc_error([&] {
         return service().handle("taskQueue/list", object({{"taskKind", std::string(129U, 'x')}}));
     }, -32602, "kind");

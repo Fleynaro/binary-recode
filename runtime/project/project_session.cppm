@@ -1256,6 +1256,43 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
     return nlohmann::json{{"functionIdentity", function_identity}}.dump();
 }
 
+/// Builds the persisted display title from bounded function metadata available at task admission.
+[[nodiscard]] std::string decompile_function_task_name(
+    std::string_view function_identity,
+    const core::contracts::FunctionIdentityMetadata* metadata = nullptr) {
+    std::string display_name{function_identity};
+    std::string address;
+    if (metadata != nullptr) {
+        const auto simple_name = metadata->name.empty() ? core::make_function_identifier(metadata->entry.offset)
+                                                        : metadata->name;
+        display_name = metadata->namespace_name.empty() ? simple_name : metadata->namespace_name + "::" + simple_name;
+        address = core::format_address(metadata->entry);
+    }
+    auto title = "Decompile function " + display_name;
+    if (!address.empty())
+        title += " (" + address + ")";
+    return title;
+}
+
+/// Resolves display names for only the requested bounded admission page.
+template <typename Query>
+[[nodiscard]] std::unordered_map<std::string, std::string>
+decompile_function_task_names(Query& query, std::span<const std::string> function_identities) {
+    std::unordered_map<std::string, std::string> names;
+    names.reserve(function_identities.size());
+    constexpr auto batch_size = core::contracts::maximum_function_identity_metadata_batch_size;
+    for (std::size_t offset{}; offset < function_identities.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, function_identities.size() - offset);
+        const auto batch = function_identities.subspan(offset, count);
+        const auto metadata = query.function_metadata_by_identity(batch);
+        if (!metadata)
+            continue;
+        for (const auto& function : *metadata)
+            names.emplace(function.identity.value(), decompile_function_task_name(function.identity.value(), &function));
+    }
+    return names;
+}
+
 /// Builds the one canonical parentless request used by direct refreshes and both project coordinators.
 /// Queue input fingerprints remain empty because artifact builders compute the actual function-content fingerprint;
 /// the queue generation is the requested project revision plus these canonical output options.
@@ -1270,7 +1307,7 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 [[nodiscard]] task_queue::TaskRequest make_decompile_function_task_request(
     std::string_view function_identity, std::uint64_t requested_revision, DurableTaskOptions options,
     std::int32_t priority, std::optional<std::int64_t> gate_batch_id = std::nullopt,
-    bool restart_if_terminal = false, std::string restart_payload_json = {}) {
+    bool restart_if_terminal = false, std::string restart_payload_json = {}, std::string task_name = {}) {
     return task_queue::TaskRequest{
         .queue_name = "decompilation",
         .task_kind = "decompile_function",
@@ -1285,7 +1322,8 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
         .parent_task_id = std::nullopt,
         .restart_if_terminal = restart_if_terminal,
         .retry_failed_terminal_only = true,
-        .restart_payload_json = std::move(restart_payload_json)};
+        .restart_payload_json = std::move(restart_payload_json),
+        .task_name = task_name.empty() ? decompile_function_task_name(function_identity) : std::move(task_name)};
 }
 
 /// Serializes the fixed task parameters that identify one persistent project-wide operation.
@@ -2476,7 +2514,8 @@ public:
             .parameters_json = project_session_detail::serialize_decompile_all_parameters(),
             .persistent = true,
             .restart_if_terminal = terminal,
-            .restart_payload_json = restart_payload};
+            .restart_payload_json = restart_payload,
+            .task_name = "Decompile all functions"};
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
             return std::unexpected(enqueued.error());
@@ -2650,6 +2689,13 @@ public:
             .priority = 0,
             .gate_batch_id = std::nullopt,
             .parameters_json = project_session_detail::serialize_function_task_parameters(function_identity),
+            .task_name = [&] {
+                const std::array<std::string, 1> identities{std::string{function_identity}};
+                const auto names = project_session_detail::decompile_function_task_names(*query_snapshot, identities);
+                const auto found = names.find(std::string{function_identity});
+                return found == names.end() ? project_session_detail::decompile_function_task_name(function_identity)
+                                            : found->second;
+            }(),
         };
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
@@ -4343,12 +4389,19 @@ private:
                            static_cast<std::int64_t>(core::contracts::maximum_function_snapshot_identity_batch_size));
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.page_functions.size());
+            std::vector<std::string> function_identities;
+            function_identities.reserve(state.page_functions.size());
+            for (const auto& function : state.page_functions)
+                function_identities.push_back(function.function_identity);
+            const auto task_names = project_session_detail::decompile_function_task_names(*query, function_identities);
             for (const auto& function : state.page_functions) {
+                const auto task_name = task_names.find(function.function_identity);
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function.function_identity, current_revision,
                     project_session_detail::DurableTaskOptions{true, state.force_all}, 100, std::nullopt, true,
                     project_session_detail::serialize_task_options(
-                        project_session_detail::DurableTaskOptions{true, true})));
+                        project_session_detail::DurableTaskOptions{true, true}),
+                    task_name == task_names.end() ? std::string{} : task_name->second));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -4532,10 +4585,16 @@ private:
                 return std::unexpected(marked.error());
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.page_functions.size());
+            const auto function_query = projection_->pinned_snapshot();
+            const auto task_names = function_query
+                                        ? project_session_detail::decompile_function_task_names(*function_query,
+                                                                                                state.page_functions)
+                                        : std::unordered_map<std::string, std::string>{};
             for (const auto& function_identity : state.page_functions)
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function_identity, state.project_revision, state.options, state.priority, std::nullopt,
-                    state.restart_existing_tasks));
+                    state.restart_existing_tasks, {},
+                    task_names.contains(function_identity) ? task_names.at(function_identity) : std::string{}));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
@@ -6268,12 +6327,18 @@ private:
                 return std::unexpected(marked.error());
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(function_ids.size());
+            const auto function_query = projection_->pinned_snapshot();
+            const auto task_names = function_query
+                                        ? project_session_detail::decompile_function_task_names(*function_query,
+                                                                                                function_ids)
+                                        : std::unordered_map<std::string, std::string>{};
             for (const auto& function_id : function_ids) {
                 if (function_id.empty())
                     continue;
+                const auto task_name = task_names.find(function_id);
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function_id, target_revision, task_options, priority, **gate_batch_id,
-                    restart_existing_tasks));
+                    restart_existing_tasks, {}, task_name == task_names.end() ? std::string{} : task_name->second));
             }
             if (requests.empty())
                 return {};
@@ -6321,6 +6386,8 @@ private:
                     .gate_batch_id = **gate_batch_id,
                     .persistent = true,
                     .restart_if_terminal = restart_existing_tasks,
+                    .task_name = "Dependency fan-out: " + key.entity_id +
+                                 (key.facet.empty() ? std::string{} : " (" + key.facet + ")"),
                 };
                 const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
                 if (!enqueued)
