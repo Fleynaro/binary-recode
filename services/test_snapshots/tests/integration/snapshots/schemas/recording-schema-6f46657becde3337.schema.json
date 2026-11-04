@@ -1,0 +1,370 @@
+{
+  "format": "recode.snapshot_recording_schema",
+  "version": 1,
+  "target": {
+    "key": "FUN_140001300",
+    "identity": {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4864
+    },
+    "enterSchemaId": "target.enter",
+    "leaveSchemaId": "target.leave"
+  },
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64",
+    "stackPointerRegister": "rsp"
+  },
+  "limits": {
+    "defaultArrayElements": 20,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumCalls": 4096,
+    "maximumPathSteps": 64
+  },
+  "schemas": [
+    {
+      "id": "callee.4784.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [
+        {
+          "id": "callee.4784.arg_memory.0",
+          "base": {
+            "root": {
+              "kind": "register",
+              "register": "rcx"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 24
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.4784.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96948
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "callee.4784.arg.0",
+          "role": "argument",
+          "typeId": "type.pdb.node.4168",
+          "width": 8,
+          "encoding": "address_or_bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "callee.4784.arg.1",
+          "role": "argument",
+          "typeId": "type.int4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        }
+      ],
+      "cells": [
+        {
+          "id": "callee.4784.arg_memory.0.value",
+          "objectId": "callee.4784.arg_memory.0",
+          "offset": 0,
+          "elementWidth": 24,
+          "stride": 24,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "callee.4784.global_memory.0.cell.0",
+          "objectId": "callee.4784.global_memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.4784.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [
+        {
+          "id": "callee.4784.arg_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.4784.enter",
+              "objectId": "callee.4784.arg_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 24
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.4784.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.4784.enter",
+              "objectId": "callee.4784.global_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "callee.4784.result",
+          "role": "result",
+          "typeId": "type.int4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": [
+        {
+          "id": "callee.4784.arg_memory.0.value",
+          "objectId": "callee.4784.arg_memory.0",
+          "offset": 0,
+          "elementWidth": 24,
+          "stride": 24,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "callee.4784.global_memory.0.cell.0",
+          "objectId": "callee.4784.global_memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "target.enter",
+      "fingerprint": "high-pcode-enter-v1",
+      "phase": "target_enter",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96948
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "target.arg.0",
+          "role": "argument",
+          "typeId": "undefined8",
+          "width": 8,
+          "encoding": "address_or_bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "target.arg.1",
+          "role": "argument",
+          "typeId": "type.int4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        }
+      ],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "target.leave",
+      "fingerprint": "high-pcode-leave-v1",
+      "phase": "target_leave",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "target.result",
+          "role": "result",
+          "typeId": "type.int4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    }
+  ],
+  "callSites": [
+    {
+      "id": "call.11",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 4875
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 4880
+      },
+      "calleeKey": "callee.4784",
+      "mode": "mock"
+    }
+  ],
+  "callees": [
+    {
+      "key": "callee.4784",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 4784
+      },
+      "enterSchemaId": "callee.4784.enter",
+      "leaveSchemaId": "callee.4784.leave"
+    }
+  ],
+  "returnSites": [
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4872
+    },
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4875
+    }
+  ]
+}

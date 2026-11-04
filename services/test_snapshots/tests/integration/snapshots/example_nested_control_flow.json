@@ -1,9 +1,9 @@
 {
   "format": "recode.schema_function_snapshot",
   "version": 1,
-  "targetKey": "function-5368715040",
+  "targetKey": "FUN_140001720",
   "schemaId": "target.enter",
-  "schemaFingerprint": "e317e19136884370",
+  "schemaFingerprint": "6acad8836f10079b",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -489,5 +489,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-f09c2f8a7ed63635.schema.json"
+  "schemaPath": "schemas/recording-schema-ce8a5f3de261e222.schema.json"
 }

@@ -2,7 +2,7 @@
   "format": "recode.snapshot_recording_schema",
   "version": 1,
   "target": {
-    "key": "function-5368713312",
+    "key": "FUN_140001060",
     "identity": {
       "module": "test_analyzers_integration.exe",
       "relativeAddress": 4192

@@ -1,0 +1,101 @@
+{
+  "format": "recode.snapshot_recording_schema",
+  "version": 1,
+  "target": {
+    "key": "FUN_140001290",
+    "identity": {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4752
+    },
+    "enterSchemaId": "target.enter",
+    "leaveSchemaId": "target.leave"
+  },
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64",
+    "stackPointerRegister": "rsp"
+  },
+  "limits": {
+    "defaultArrayElements": 20,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumCalls": 4096,
+    "maximumPathSteps": 64
+  },
+  "schemas": [
+    {
+      "id": "target.enter",
+      "fingerprint": "high-pcode-enter-v1",
+      "phase": "target_enter",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "target.arg.0",
+          "role": "argument",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "target.arg.1",
+          "role": "argument",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "target.leave",
+      "fingerprint": "high-pcode-leave-v1",
+      "phase": "target_leave",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "target.result",
+          "role": "result",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": []
+    }
+  ],
+  "callSites": [],
+  "callees": [],
+  "returnSites": [
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4320
+    },
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4336
+    },
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 4352
+    }
+  ]
+}
