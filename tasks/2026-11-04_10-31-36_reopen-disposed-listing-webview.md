@@ -1,0 +1,82 @@
+﻿# Task Execution Report — Reopen Disposed Listing Webview
+
+## Task Statement
+
+Fix the frontend issue where closing the Listing component's VS Code editor tab prevents it from being opened again from Global Search. The reported error is `Global Search could not open the selected declaration: Webview is disposed`. Inspect the lifecycle of other components that retain Webview panels and make them recover if their retained panel has been disposed.
+
+The first lifecycle fix did not resolve the user's reproduction: they ran `pnpm run dev:extension:real:migration` and still received the same error. Continue until the Listing message-delivery race is addressed. Add OpenTelemetry diagnostics that can be correlated in Grafana and make the toast identify the failing navigation stage and trace ID. Do not use computer UI automation.
+
+After the follow-up patch, the user reproduced a new detailed failure at `listing.select_host` with trace ID `900c3913db3ccba9971574882578eaf3`. Inspect that exact trace, identify the remaining disposed-panel access, and fix cleanup so Global Search can continue with a replacement Listing.
+
+## Execution Timeline
+
+- 2026-11-04 10:31:36 UTC — Created this report and began locating the frontend ownership and navigation paths.
+- Investigation — Located the sibling frontend checkout using `scripts/show_project_paths.bat`, read its `AGENTS.md`, and traced the Listing, project lifecycle, sidebar, Observability, and Trace Recorder panel owners.
+- Implementation — Added stale-panel detection and recovery to reusable panel owners; scoped disposal callbacks to the panel instance they own; removed disposed Listing state before the next open; made Global Search retry navigation through a fresh Listing if the lifecycle Webview rejects its message.
+- Validation — Typecheck and focused ESLint passed. Tests and integrated VS Code launch were not run under the higher-priority instruction prohibiting tests unless the user requests verification.
+- 2026-11-04 10:56 UTC — Completed final source review and updated this report.
+- Post-handoff reproduction — The user ran the migration profile and confirmed that the original fix still failed with `Webview is disposed`.
+- Follow-up investigation — Found that standalone Listing navigation still called `postMessage` without awaiting its result, and the migration Listing's deferred-ready path also discarded its message result. Both paths could lose a navigation or surface a late Webview error after Global Search had returned.
+- Follow-up implementation — Awaited Listing message delivery, recreated a Listing with the requested target when delivery is rejected/disposed, preserved operation identity for deferred recovery, and added stage-specific OTel logs/events and trace details to the error toast.
+- Follow-up validation — Focused TypeScript typecheck, ESLint, and `git diff --check` passed. The user requested no computer use, so the migration profile was not relaunched through a UI-opening command after this patch; tests were not run under the higher-priority test restriction.
+- Final review — Extended Observability viewer recovery to treat a `postMessage` result of `false` as stale delivery, then reran typecheck, ESLint, and diff checks successfully.
+- 2026-11-04 11:24 UTC — Added bounded `error.summary` values (`webview_disposed`, `message_not_accepted`, or `navigation_failed`) to exported navigation diagnostics and completed final static checks.
+- 2026-11-04 11:25 UTC — Completed final source and report review; frontend typecheck, focused ESLint, and frontend/backend diff checks are clean.
+- 2026-11-04 11:29 UTC — The user provided a post-patch toast and trace ID. Queried the configured Tempo datasource; the trace confirms an exception at `listing.select_host` with `error.summary=webview_disposed` before Listing message delivery.
+- 2026-11-04 11:29 UTC — Source inspection found that disposed project-panel cleanup reads `panel.webview` repeatedly; replace those lookups with a Webview reference cached when the panel is created.
+- Follow-up implementation — Cached each project lifecycle Webview in a `WeakMap` at panel creation; cleanup now removes pending state using that cached reference and never evaluates `panel.webview` after disposal. Host selection records a correlated warning/event and continues into the standalone Listing fallback.
+- Follow-up validation — Typecheck, focused ESLint, and `git diff --check` all passed after the cached-Webview cleanup change.
+- 2026-11-04 11:37 UTC — Completed the trace-driven source review and final execution-report update; the report's final whitespace check passed.
+
+## Implementation Details
+
+- [analysisPanels.ts](../../re-vscode/extension/src/analysisPanels.ts) recognizes disposed-panel errors, rechecks the panel registry after asynchronous editor-column reveal, and releases each `onDidDispose` subscription when its tab closes. Listing navigation now awaits `webview.postMessage`; if the current Webview rejects or disposes the message, its state is cleared and a fresh Listing is created with the requested address as initial render state. Deferred failures are caught and reported rather than becoming unhandled Promise rejections. Recovery events/logs include the operation ID, trace ID, stage, error class, and bounded error summary when available.
+- [globalSearchView.ts](../../re-vscode/extension/src/globalSearchView.ts) caches each project panel's Webview in a `WeakMap` and uses the cached handle to clear per-Webview queues after disposal, avoiding the disposed `panel.webview` getter during cleanup. If host selection catches a disposed migration Listing, it logs `listing.select_host` recovery details, clears that panel, and continues by opening a standalone Listing. Deferred project-panel navigation retains its originating operation ID and awaits delivery when the Webview becomes ready. Global Search failures record a bounded navigation stage, error class and summary, operation ID, and trace ID; the toast and output channel include the stage and trace ID. Disposal handlers target their own panel instance so an old callback cannot clear a replacement.
+- [observabilityPanel.ts](../../re-vscode/extension/src/observabilityPanel.ts) clears its retained panel state and opens a fresh viewer when reveal or message delivery reports a disposed Webview or the destination message is rejected.
+- [traceRecorderPanel.ts](../../re-vscode/extension/src/traceRecorderPanel.ts) clears a disposed recorder reference before creating a replacement and explicitly tracks its disposal subscription.
+
+The extension currently creates retained panels in those four modules; the additional search found no other `createWebviewPanel` owners requiring the same recovery path. The fix only changes extension-host lifecycle bookkeeping and does not add an unbounded cache or backend work.
+
+## Problems and Resolutions
+
+- The initial source search ran from the backend checkout and did not locate the frontend code. `scripts/show_project_paths.bat` identified `C:\RE\re-vscode`; subsequent inspection and edits used that checkout.
+- A command launched without the frontend working directory failed with path-not-found messages. The paths were corrected and the source inspection continued in the frontend checkout.
+- The first `setup_multi_workspace.bat` invocation was quoted incorrectly by PowerShell (`N` was treated as a command). The corrected invocation completed; it detected that the existing workspace differed from its template, and the existing workspace was kept.
+- Running Prettier over the four whole files changed substantial unrelated formatting. Those formatter changes were restored and the lifecycle edits reapplied. The final Prettier check still flags the four files, and it also flags untouched `backendClient.ts`; the project already has non-Prettier formatting in these modules. The unrelated formatting churn was not retained.
+- The first focused ESLint run reported three `prefer-const` errors in the new disposal-subscription closures. These were changed to `const`; the subsequent ESLint run passed.
+- The user's migration-profile reproduction showed that recovering only from synchronous `reveal()` errors was insufficient. Root cause in the remaining standalone path was a fire-and-forget `Webview.postMessage`; a disposed Webview could reject asynchronously after the caller cleared pending navigation. The project lifecycle Webview also posted queued navigation without checking its asynchronous result. Both paths now await delivery, preserve the requested target during recovery, and catch deferred failures.
+- The first follow-up ESLint run reported `preserve-caught-error` because the replacement-opening error omitted its cause. The thrown diagnostic now retains `{ cause: recoveryError }`, and the focused ESLint rerun passed.
+- Final review showed the Observability viewer also ignored the boolean result from `postMessage`; a rejected destination could therefore be silently lost without throwing. A false result now clears the stale viewer and recreates it with the selected target, with a structured warning log.
+- After the user retried with the new toast, Tempo trace `900c3913db3ccba9971574882578eaf3` showed `error.summary=webview_disposed` during `listing.select_host`; the route and root spans ended in about 0.7 ms and 1.7 ms respectively. The first recovery patch only handled errors from `panel.reveal`; its catch then called `clearProjectPanel`, which dereferenced `panel.webview` while the panel was already disposed. Cleanup now uses the Webview cached at panel creation, so the caught disposal can no longer abort fallback before a new Listing is opened.
+
+## Validation
+
+- `pnpm --filter recode-vscode typecheck` — passed 4 times. Recorded durations: 2.664 s, 2.348 s, 6.787 s, and 2.303 s. The final run passed on the final source state.
+- `pnpm exec eslint extension/src/analysisPanels.ts extension/src/globalSearchView.ts extension/src/observabilityPanel.ts extension/src/traceRecorderPanel.ts` — run twice. First run failed after 18.670 s with three `prefer-const` findings; second run passed after the 30 s command wait and one immediate completion check.
+- `pnpm exec prettier --check extension/src/analysisPanels.ts extension/src/globalSearchView.ts extension/src/observabilityPanel.ts extension/src/traceRecorderPanel.ts` — failed on the initial source and on the final source (about 1.1 s and 1.05 s). It passed once on the intermediate whole-file-formatted state (0.752 s), which was then restored to remove unrelated formatting. An unchanged file, `extension/src/backendClient.ts`, also fails the same Prettier check (1.05 s), confirming the baseline formatting limitation.
+- `pnpm exec prettier --write` on the four changed files — run once (0.677 s); its unrelated whole-file changes were reverted.
+- `git diff --check` — run 6 times; all passed. Final recorded run: 0.213 s.
+- Follow-up after the user's reproduction: `pnpm --filter recode-vscode typecheck` — passed twice (2.625 s and 4.422 s). `pnpm exec eslint extension/src/analysisPanels.ts extension/src/globalSearchView.ts extension/src/observabilityPanel.ts extension/src/traceRecorderPanel.ts` — first follow-up run failed after 4.599 s with one `preserve-caught-error` finding; after preserving the error cause, the rerun passed in 6.795 s. `git diff --check` — passed twice (0.130 s and 0.272 s).
+- Final review after the Observability change: `pnpm --filter recode-vscode typecheck` passed in 3.085 s; the same focused ESLint command passed in 4.405 s; `git diff --check` passed in the frontend checkout (0.194 s) and backend checkout for the report (0.182 s).
+- Final diagnostic-attribute review: `pnpm --filter recode-vscode typecheck` passed in 2.610 s; focused ESLint passed in 3.840 s; `git diff --check` passed in the frontend checkout (0.155 s) and backend checkout for the report (0.150 s).
+- After the last report edit, backend `git diff --check` passed again; the combined diff and status command took 8.026 s.
+- A final standalone backend `git diff --check` after the report edit passed in 2.223 s; frontend and backend status commands also completed successfully.
+- For the user-provided trace, `mcp__grafana__get_tempo_trace` against datasource `tempo` returned the matching Global Search and Listing spans with `listing.select_host` and `webview_disposed`. `mcp__grafana__query_loki_stats` for `{service_name="recode-vscode",deployment_environment="development"}` over the preceding hour returned zero streams, so no matching Loki log entry was available for that occurrence.
+- After the cached-Webview fix: `pnpm --filter recode-vscode typecheck` passed in 14.792 s; focused ESLint passed in 16.152 s; frontend `git diff --check` passed in 11.249 s. These three independent commands were run concurrently; the tool call completed in about 16.3 s.
+- Tests — not added or run, following the higher-priority instruction not to add or run tests unless the user asks for testing or verification. No test result is claimed.
+- Integrated session — The user ran `pnpm run dev:extension:real:migration` before the follow-up changes and reproduced the original problem. The profile was not relaunched by the agent after the follow-up because the user explicitly requested no computer use and this launcher opens a VS Code window. The new patch therefore has static validation but no post-patch native VS Code reproduction result.
+
+## Performance and Process Reflection
+
+- Total wall-clock duration: approximately 66 minutes at final review, from 10:31:36 to 11:37:48 UTC. The trace-driven follow-up after 11:29:40 UTC took about 8 minutes.
+- Estimated effort: about 20 minutes investigating ownership, the repeat failure, and its trace; about 28 minutes editing and reviewing all iterations; under 3 minutes in TypeScript/ESLint execution; about 14 minutes on command setup, formatter cleanup, Grafana inspection, and other tooling overhead. Estimates are based on the start/end clock and measured command durations.
+- TypeScript compilation was focused (`--noEmit`) and took 26.8 seconds total across eight runs (14.1 seconds initially plus 12.7 seconds in follow-up). ESLint took about 68.3 seconds across its failed and successful invocations. No full build or test suite was run.
+- The formatter retry cost several minutes because whole-file formatting created unrelated changes; the files were restored and edits reapplied with a smaller diff. Two early commands also used the wrong working directory/quoting and were corrected. No parallel agents or worktree conflicts occurred.
+- A similar task would be faster by keeping the frontend working directory explicit on every command, checking baseline formatter behavior before writing files, and limiting validation to typecheck and the changed-source lint set.
+- The user's reproduction was useful evidence that the failure occurred after successful panel reveal. Checking the asynchronous `postMessage` result during the first lifecycle pass would have caught the missed disposal path and avoided the follow-up iteration. The user requested no computer use, so the post-patch migration flow still needs their manual reproduction; the toast and OTel attributes now make any remaining failure actionable.
+
+## Final Outcome
+
+Standalone and migration-profile Listing navigation now awaits Webview message acceptance and recreates the Listing at the selected destination if delivery is rejected or the retained Webview is disposed. The migration panel's cleanup uses its cached Webview handle, so cleanup after `panel.reveal()` reports disposal cannot fail by reading the disposed panel getter. Global Search errors expose the failing stage and trace ID in the toast and emit structured OTel logs/events correlated by `recode.operation_id` and `recode.trace_id`. The broader stale-panel recovery remains in place for the Observability viewer and Trace Recorder, with disposal callbacks scoped to their owning instances.
+
+Typecheck, ESLint, and diff checks passed. The user has not yet rerun the migration profile after this cached-Webview cleanup patch, and native VS Code behavior remains unverified because the user requested no computer use; no test result is claimed. The next validation is for the user to relaunch `pnpm run dev:extension:real:migration` and retry the close/reopen flow. If it still fails, its stage and trace ID will identify whether cleanup or the standalone fallback remains at fault.
