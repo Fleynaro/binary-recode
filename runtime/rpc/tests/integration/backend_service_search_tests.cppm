@@ -404,6 +404,26 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         return result.at("kind").string() == "types" && result.at("category").string() == "struct" &&
                result.at("name").string() == "Player";
     }));
+    const auto short_type_search = service().handle(
+        "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"requestId", "rpc-type-prefix"}}));
+    EXPECT_TRUE(std::ranges::any_of(short_type_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "types" && result.at("name").string() == "Player";
+    }));
+    const auto picker_type_search = service().handle(
+        "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"typePicker", true},
+                                 {"limit", std::int64_t{30}}, {"requestId", "rpc-type-picker"}}));
+    ASSERT_LE(picker_type_search.at("results").array().size(), 30U);
+    EXPECT_TRUE(std::ranges::all_of(picker_type_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "types" && result.at("category").string() != "field";
+    }));
+    const auto limited_picker_search = service().handle(
+        "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"typePicker", true},
+                                 {"limit", std::int64_t{2}}, {"requestId", "rpc-type-picker-limited"}}));
+    ASSERT_LE(limited_picker_search.at("results").array().size(), 2U);
+    EXPECT_THROW(service().handle(
+                     "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"typePicker", true},
+                                              {"pageCategory", "struct"}, {"requestId", "rpc-invalid-picker"}})),
+                 RpcError);
     const auto& player_result = *std::ranges::find_if(type_search.at("results").array(), [](const auto& result) {
         return result.at("kind").string() == "types" && result.at("name").string() == "Player";
     });

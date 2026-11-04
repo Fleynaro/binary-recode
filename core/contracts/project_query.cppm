@@ -666,6 +666,9 @@ struct ProjectModelTypeTextSearchRequest final {
     /// When true, return only the selected category's exact count; defaults to all matching category counts.
     /// This is intended for bounded internal indexes that already know which category they need.
     bool count_only_selected_category{};
+    /// When true, search only type descriptors and return one bounded page across all type categories.
+    /// Used by the native type picker, which does not display field results or require one page per category.
+    bool type_candidates_only{};
     /// Optional result group used for one continuation page.
     std::string page_category;
     /// Last-modified timestamp from the preceding page, absent for the first page.
@@ -837,12 +840,18 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
         (request.count_only_selected_category &&
          (request.filter != "types" || request.category_filter.empty() || request.category_filter == "all" ||
           request.page_category != request.category_filter)) ||
-        (request.filter != "types" && request.category_filter != "all"))
+        (request.filter != "types" && request.category_filter != "all") ||
+        (request.type_candidates_only &&
+         (request.filter != "types" || request.category_filter != "all" || request.query.empty() ||
+          !request.page_category.empty() || request.cursor_last_modified_at || !request.cursor_entity_id.empty())))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Project-model type text search is outside its supported bounds"));
     if (page.matches.size() > request.limit * std::max<std::size_t>(1U, page.category_counts.size()))
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                            "Type text-search page exceeds its per-category row bound"));
+    if (request.type_candidates_only && page.matches.size() > request.limit)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Type-candidate search page exceeds its global row bound"));
 
     static constexpr std::array<std::string_view, 9> known_categories{
         "primitive", "struct", "union", "enum", "typedef", "pointer", "array", "function-signature", "field"};
@@ -870,6 +879,7 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
         if (match.entity_id.empty() || match.type_id.empty() || match.relative_path.empty() ||
             type == types_by_id.end() ||
             std::ranges::find(known_categories, match.category) == known_categories.end() ||
+            (request.type_candidates_only && match.category == "field") ||
             !seen.emplace(match.category, match.entity_id).second)
             return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                                "Type text-search page contains an invalid or duplicate result row"));
