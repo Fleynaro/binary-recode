@@ -33,7 +33,11 @@ algorithms live in the `source/` child package.
   and live-watchpoint deletion, direct function dependencies, and generated-source
   symbol references. It borrows canonical query snapshots and uses narrow callbacks
   for source maps, generated artifacts, marker synchronization, and debugger
-  watchpoints.
+  watchpoints. Type text search uses the SQLite trigram index for longer terms and
+  the persisted name/namespace prefix indexes for one- and two-character queries.
+  The native picker calls the same `search/global` endpoint with `typePicker: true`
+  and receives a single page capped at 30 type rows, so opening or filtering the
+  picker never loads the complete type catalog.
 - [`task_queue.cppm`](task_queue.cppm) exposes compact task-lane counts and keyset task-history pages without importing
   decompilation-index types or coverage state.
 - [`decompilation_index.cppm`](decompilation_index.cppm) owns `function/dependents`, including entity identity parsing,

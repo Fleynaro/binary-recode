@@ -18,18 +18,22 @@ namespace telemetry = recode::observability::telemetry;
 
 namespace sqlite_entity_query_detail {
 
-/// Builds a safe FTS5 trigram conjunction for common ASCII identifier searches.
-/// Exact LIKE predicates remain responsible for literal substring semantics after candidate narrowing.
+/// Builds a safe FTS5 trigram conjunction from ASCII identifier runs in a type-search query.
+/// Punctuation separates indexed runs; the exact LIKE predicate verifies the complete substring.
 [[nodiscard]] inline std::optional<std::string> fts_trigram_conjunction(std::string_view query) {
-    if (query.size() < 3U ||
-        !std::ranges::all_of(query, [](unsigned char value) {
-            return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
-                   (value >= '0' && value <= '9') || value == '_';
-        }))
+    if (query.size() < 3U)
         return std::nullopt;
     std::set<std::string_view, std::less<>> terms;
-    for (std::size_t offset{}; offset + 3U <= query.size(); ++offset)
-        terms.emplace(query.substr(offset, 3U));
+    for (std::size_t offset{}; offset + 3U <= query.size(); ++offset) {
+        const auto term = query.substr(offset, 3U);
+        if (std::ranges::all_of(term, [](unsigned char value) {
+                return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                       (value >= '0' && value <= '9') || value == '_';
+            }))
+            terms.emplace(term);
+    }
+    if (terms.empty())
+        return std::nullopt;
     std::string result;
     result.reserve(terms.size() * 8U);
     for (const auto term : terms) {
@@ -1352,6 +1356,7 @@ public:
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
         span.attribute("recode.storage.sqlite.type_search.count_only_selected_category",
                        request.count_only_selected_category);
+        span.attribute("recode.storage.sqlite.type_search.type_candidates_only", request.type_candidates_only);
         if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
             request.limit > contracts::maximum_project_model_enumeration_page_size ||
             (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
@@ -1360,7 +1365,11 @@ public:
             (request.count_only_selected_category &&
              (request.filter != "types" || request.category_filter.empty() || request.category_filter == "all" ||
               request.page_category != request.category_filter)) ||
-            (request.filter != "types" && request.category_filter != "all")) {
+            (request.filter != "types" && request.category_filter != "all") ||
+            (request.type_candidates_only &&
+             (request.filter != "types" || request.category_filter != "all" || request.query.empty() ||
+              !request.page_category.empty() || request.cursor_last_modified_at ||
+              !request.cursor_entity_id.empty()))) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Indexed type text search is outside its supported bounds");
             span.fail(error, "validate_type_text_search");
@@ -1555,29 +1564,47 @@ public:
 
         std::string exact_pattern{"%"};
         exact_pattern.reserve(request.query.size() + 2U);
+        std::string prefix_pattern;
+        prefix_pattern.reserve(request.query.size() + 1U);
         for (const auto character : request.query) {
             // Escape SQL LIKE metacharacters so a user-entered percent or underscore remains literal search text.
             if (character == '%' || character == '_' || character == '\\')
                 exact_pattern.push_back('\\');
             exact_pattern.push_back(character);
+            if (character == '%' || character == '_' || character == '\\')
+                prefix_pattern.push_back('\\');
+            prefix_pattern.push_back(character);
         }
         exact_pattern.push_back('%');
+        prefix_pattern.push_back('%');
         const auto fts_pattern = "%" + request.query + "%";
         const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(request.query);
         bool use_indexed_candidates{};
         if (fts_match) {
-            const auto field_type_index = connection_->scalar_u64(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' "
-                "AND name='data_type_search_by_field_type');",
-                {});
-            if (!field_type_index) {
-                span.fail(field_type_index.error(), "inspect_type_field_search_index");
-                return std::unexpected(field_type_index.error());
+            if (request.type_candidates_only) {
+                use_indexed_candidates = true;
+            } else {
+                const auto field_type_index = connection_->scalar_u64(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' "
+                    "AND name='data_type_search_by_field_type');",
+                    {});
+                if (!field_type_index) {
+                    span.fail(field_type_index.error(), "inspect_type_field_search_index");
+                    return std::unexpected(field_type_index.error());
+                }
+                use_indexed_candidates = *field_type_index != 0U;
             }
-            use_indexed_candidates = *field_type_index != 0U;
         }
+        const bool use_prefix_candidates =
+            !fts_match && request.query.size() <= 2U &&
+            std::ranges::all_of(request.query, [](unsigned char value) {
+                return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                       (value >= '0' && value <= '9') || value == '_';
+            });
         span.attribute("recode.storage.sqlite.type_search.strategy",
-                       use_indexed_candidates ? "materialized_trigram_candidates" : "project_document_scan");
+                       use_indexed_candidates ? "materialized_trigram_candidates"
+                       : use_prefix_candidates ? "materialized_name_prefix_candidates"
+                                                : "project_document_scan");
         const std::string result_group = request.filter == "types"
                                              ? "d.category"
                                              : "CASE WHEN d.category='field' THEN 'fields' ELSE 'types' END";
@@ -1590,7 +1617,12 @@ public:
         // Keep the compact file table and FTS-selected type IDs outside the larger membership/document tables.
         // The reverse membership and parent/field indexes then expand only rows related to those selected keys.
         const std::string candidate_cte = use_indexed_candidates
-            ? "WITH matching_type_ids AS MATERIALIZED ("
+            ? (request.type_candidates_only
+                   ? std::string{"WITH matching_search_rows AS MATERIALIZED ("
+                                "SELECT f.rowid FROM data_type_search_fts f "
+                                "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
+                                "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field')"}
+                   : std::string{"WITH matching_type_ids AS MATERIALIZED ("
               "SELECT DISTINCT d.result_id AS type_id FROM data_type_search_fts f "
               "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
               "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field'), "
@@ -1608,19 +1640,34 @@ public:
               "WHERE d.project_id=? AND d.category='field' AND d.type_id=target.type_id UNION "
               "SELECT d.rowid FROM matching_type_ids target "
               "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_field_type "
-              "WHERE d.project_id=? AND d.category='field' AND d.field_type_id=target.type_id)"
-            : std::string{};
+              "WHERE d.project_id=? AND d.category='field' AND d.field_type_id=target.type_id)"})
+            : use_prefix_candidates
+                  ? "WITH matching_search_rows AS MATERIALIZED ("
+                    "SELECT d.rowid FROM data_type_search_documents d "
+                    "INDEXED BY data_type_search_by_name_prefix "
+                    "WHERE d.project_id=? AND d.name LIKE ? ESCAPE '\\' "
+                    + (request.type_candidates_only ? std::string{"AND d.category<>'field' "} : std::string{}) +
+                    "UNION SELECT d.rowid FROM data_type_search_documents d "
+                    "INDEXED BY data_type_search_by_namespace_prefix "
+                    "WHERE d.project_id=? AND d.category<>'field' AND d.namespace LIKE ? ESCAPE '\\')"
+                  : std::string{};
         std::string document_predicate = " WHERE d.project_id=?";
         if (request.filter == "fields")
             document_predicate += " AND d.category='field'";
+        if (request.type_candidates_only)
+            document_predicate += " AND d.category<>'field'";
         if (!request.query.empty()) {
             if (use_indexed_candidates)
                 document_predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
+            else if (use_prefix_candidates)
+                document_predicate += " AND (d.name LIKE ? ESCAPE '\\' OR "
+                                      "(d.category<>'field' AND d.namespace LIKE ? ESCAPE '\\'))";
             else
                 document_predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR ";
-            document_predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
-                                  "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
-                                  "AND target.name LIKE ? ESCAPE '\\')))";
+            if (!use_prefix_candidates)
+                document_predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
+                                      "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
+                                      "AND target.name LIKE ? ESCAPE '\\')))";
         }
         // Search documents are transactionally maintained with their current type event. Counts can read this
         // canonical document projection directly; the current-event join is needed only to order/hydrate the page.
@@ -1628,25 +1675,35 @@ public:
         const auto search_parameters = [&]() {
             std::vector<std::string> values;
             if (use_indexed_candidates) {
-                values = {*fts_match, project_.value(), *fts_match, project_.value(), project_.value(),
-                          exact_pattern, project_.value(), project_.value()};
+                if (request.type_candidates_only)
+                    values = {*fts_match, project_.value()};
+                else
+                    values = {*fts_match, project_.value(), *fts_match, project_.value(), project_.value(),
+                              exact_pattern, project_.value(), project_.value()};
+            } else if (use_prefix_candidates) {
+                values = {project_.value(), prefix_pattern, project_.value(), prefix_pattern};
             }
             values.push_back(project_.value());
             if (!request.query.empty()) {
-                if (!use_indexed_candidates)
+                if (!use_indexed_candidates && !use_prefix_candidates)
                     values.push_back(fts_pattern);
-                values.push_back(exact_pattern);
-                values.push_back(exact_pattern);
-                values.push_back(exact_pattern);
+                if (use_prefix_candidates) {
+                    values.push_back(prefix_pattern);
+                    values.push_back(prefix_pattern);
+                } else {
+                    values.push_back(exact_pattern);
+                    values.push_back(exact_pattern);
+                    values.push_back(exact_pattern);
+                }
             }
             return values;
         };
-        // Search long queries through FTS first, then visit only matching row IDs and the indexed field-type
-        // dependencies. The older join started from every project document and probed FTS by rowid, bypassing the
-        // trigram index. Empty queries remain on the canonical project/category indexes.
+        // Search longer identifier queries through FTS and one- or two-character names through prefix B-trees.
+        // Free-form queries retain substring matching; empty queries use the maintained project/category index.
         // CROSS JOIN is an intentional SQLite join-order barrier: candidate row IDs drive rowid lookups instead of
         // letting the planner scan the project/category index and test membership afterward.
-        const std::string source = use_indexed_candidates
+        const bool materialized_candidates = use_indexed_candidates || use_prefix_candidates;
+        const std::string source = materialized_candidates
             ? " FROM matching_search_rows candidate "
               "CROSS JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
               "JOIN current_entity_events current ON current.project_id=d.project_id AND "
@@ -1657,7 +1714,7 @@ public:
                   (request.query.empty()
                        ? std::string{}
                        : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
-        const std::string count_source = use_indexed_candidates
+        const std::string count_source = materialized_candidates
             ? " FROM matching_search_rows candidate "
               "CROSS JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
             : " FROM data_type_search_documents d " +
@@ -1670,7 +1727,7 @@ public:
             count_parameters.push_back(request.category_filter);
         }
         const auto count_rows = connection_->query_text_rows_without_span(
-            (use_indexed_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group + ",COUNT(*)" +
+            (materialized_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group + ",COUNT(*)" +
                 count_source + count_predicate + " GROUP BY " + result_group + ";",
             count_parameters);
         if (!count_rows) {
@@ -1700,10 +1757,12 @@ public:
         page_predicate += " AND (?='all' OR d.category=?)";
         if (request.cursor_last_modified_at)
             page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.result_id>?))";
+        const auto page_group = request.type_candidates_only ? std::string_view{"'type-picker'"}
+                                                              : std::string_view{result_group};
         const std::string page_sql =
-            (use_indexed_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
+            (materialized_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
             "SELECT current.event_id,d.project_id,d.type_id,d.result_id,d.category,d.name,d.parent_name,"
-            "current.created_key," + result_group + " AS result_group" + source + page_predicate +
+            "current.created_key," + std::string{page_group} + " AS result_group" + source + page_predicate +
             "), ranked AS (SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
             "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
             "FROM matching) SELECT event_id,type_id,result_id,category,"
@@ -1734,7 +1793,9 @@ public:
             span.fail(rows.error(), "read_type_text_search_page");
             return std::unexpected(rows.error());
         }
-        const auto maximum_page_rows = request.limit * std::max<std::size_t>(1U, result.category_counts.size());
+        const auto maximum_page_rows = request.type_candidates_only
+                                           ? request.limit
+                                           : request.limit * std::max<std::size_t>(1U, result.category_counts.size());
         if (rows->size() > maximum_page_rows) {
             const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "SQLite type-search page exceeded its category-derived row bound " +

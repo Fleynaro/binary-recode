@@ -167,11 +167,18 @@ public:
             throw RpcError{-32602, "Invalid categoryFilter"};
         const auto category_filter =
             category_filter_value == nullptr ? std::string{"all"} : category_filter_value->string();
+        const auto* type_picker_value = params.find("typePicker");
+        if (type_picker_value != nullptr && !type_picker_value->is_boolean())
+            throw RpcError{-32602, "Invalid typePicker"};
+        const bool type_picker = type_picker_value != nullptr && type_picker_value->boolean();
         const auto* page_category_value = params.find("pageCategory");
         if (page_category_value != nullptr &&
             (!page_category_value->is_string() || page_category_value->string().empty()))
             throw RpcError{-32602, "Invalid pageCategory"};
         const auto page_category = page_category_value == nullptr ? std::string{} : page_category_value->string();
+        if (type_picker &&
+            (filter != "types" || category_filter != "all" || !page_category.empty() || query.empty()))
+            throw RpcError{-32602, "Type picker search requires a nonempty query with filter=types and no category paging"};
         const auto is_function_category = [](std::string_view value) {
             return value == "export" || value == "import" || value == "internal";
         };
@@ -221,6 +228,9 @@ public:
             cursor_timestamp = timestamp->integer();
             cursor_id = id->string();
         }
+        if (type_picker && cursor_timestamp)
+            throw RpcError{-32602, "Type picker search does not support continuation cursors"};
+        span.attribute("recode.search.type_picker", type_picker);
         span.attribute("recode.search.page_size", page_size);
         span.attribute("recode.search.cursor_present", cursor_timestamp.has_value());
         span.attribute("recode.search.page_category", page_category.empty() ? "all" : page_category);
@@ -667,6 +677,7 @@ public:
             request.query = query;
             request.filter = std::string{filter};
             request.category_filter = category_filter;
+            request.type_candidates_only = type_picker;
             request.page_category = page_category;
             if (cursor_timestamp)
                 request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
@@ -758,6 +769,12 @@ public:
                                               {"name", display_qualified_name(type.namespace_name, type.name)},
                                            {"detail", detail},
                                               {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}});
+                        if (type_picker &&
+                            (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)) {
+                            result.object()["elementTypeId"] = type.element_type;
+                            if (type.kind == core::DataTypeKind::array)
+                                result.object()["elementCount"] = static_cast<std::int64_t>(type.element_count);
+                        }
                         if (!type.comment.empty())
                             result.object()["comment"] = type.comment;
                         add_result(std::move(result), relative_path, "type", false);

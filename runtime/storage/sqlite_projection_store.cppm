@@ -700,6 +700,10 @@ public:
             "data_type_search_documents(project_id,namespace,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
             "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_name_prefix ON "
+            "data_type_search_documents(project_id,name COLLATE NOCASE,category,type_id);"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_prefix ON "
+            "data_type_search_documents(project_id,namespace COLLATE NOCASE,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON data_type_search_documents(project_id,category);"
             "CREATE VIRTUAL TABLE IF NOT EXISTS data_type_search_fts USING fts5(search_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
@@ -3203,6 +3207,10 @@ private:
                 "data_type_search_documents(project_id,category);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
                 "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
+                "CREATE INDEX IF NOT EXISTS data_type_search_by_name_prefix ON "
+                "data_type_search_documents(project_id,name COLLATE NOCASE,category,type_id);"
+                "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_prefix ON "
+                "data_type_search_documents(project_id,namespace COLLATE NOCASE,name,type_id) WHERE category<>'field';"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_field_type ON "
                 "data_type_search_documents(project_id,field_type_id) WHERE category='field';"};
             restored_indexes += control_flow_reference_index_statements();
