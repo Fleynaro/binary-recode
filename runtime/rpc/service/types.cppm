@@ -1678,7 +1678,8 @@ private:
     [[nodiscard]] static std::string function_source_owner(std::string_view entity_id,
                                                            std::string_view affected_type_id) {
         const auto owner = [](std::string_view identity) -> std::string {
-            const bool function_identity = identity.starts_with("function-") || identity.starts_with("function.");
+            const bool function_identity = identity.starts_with("function-") || identity.starts_with("function.") ||
+                                           identity.starts_with("function:") || identity.starts_with("FUN_");
             if (!function_identity)
                 return {};
             for (const auto separator : {identity.find(".parameter."), identity.find(".local.")})

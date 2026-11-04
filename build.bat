@@ -36,10 +36,10 @@ set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
 set "PRESERVE_TESTS_ENABLED=0"
-rem Bare --parallel uses the native default; pass the requested level explicitly for bounded builds.
+rem CMake build parallelism uses its native default; CTest defaults to 16 slots unless overridden.
 set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
 if defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
-set "CTEST_PARALLEL_ARGUMENT=--parallel"
+set "CTEST_PARALLEL_ARGUMENT=--parallel 16"
 if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
 set "FULL_BUILD=0"
 set "PROFILE_TESTS=0"
@@ -92,7 +92,7 @@ if /I "%MODE%"=="patch" (
 )
 if /I "%MODE%"=="rpc" (
     set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
-    set "TEST_FILTER=^(recode_runtime_rpc_tests|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
     goto mode_selected
 )
 if /I "%MODE%"=="rpc_compile" (
@@ -104,7 +104,7 @@ if /I "%MODE%"=="rpc_compile" (
 if /I "%MODE%"=="rpc_debugger" (
     set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
     set "GTEST_FILTER=BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints"
-    set "TEST_FILTER=^recode_runtime_rpc_tests$"
+    set "TEST_FILTER=^recode_runtime_rpc_debugger_test$"
     goto mode_selected
 )
 if /I "%MODE%"=="services" (
@@ -825,6 +825,6 @@ echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
 echo Set CMAKE_BUILD_PARALLEL_LEVEL to bound concurrent build jobs.
-echo Set CTEST_PARALLEL_LEVEL to bound the number of test executables CTest runs at once.
+echo CTest defaults to 16 parallel test executables; set CTEST_PARALLEL_LEVEL to override it.
 endlocal
 exit /b 0

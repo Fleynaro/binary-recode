@@ -159,6 +159,12 @@ public:
         session_->set_generated_source_task_publisher(std::move(publisher));
     }
 
+    /// Registers bounded generated-file layout preparation before coordinator child tasks are admitted.
+    void set_generated_source_function_layout_preparer(
+        project::GeneratedSourceFunctionLayoutPreparer preparer) {
+        session_->set_generated_source_function_layout_preparer(std::move(preparer));
+    }
+
     /// Registers the backend cache invalidator used before background dependency fan-out admits function tasks.
     /// @param invalidator Callback that evicts generated source only for the supplied bounded function page.
     void set_generated_source_function_invalidator(project::GeneratedSourceFunctionInvalidator invalidator) {

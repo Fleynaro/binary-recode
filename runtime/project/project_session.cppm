@@ -1633,6 +1633,11 @@ using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
     const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&,
     const core::Decompilation*)>;
 
+/// Persists one bounded set of generated function-file layouts before its decompilation tasks are admitted.
+/// The expected revision fences layout planning against unrelated project mutations.
+using GeneratedSourceFunctionLayoutPreparer = std::function<core::Result<core::Revision>(
+    std::span<const core::FunctionSnapshot>, core::Revision)>;
+
 /// Invalidates process-local generated source for one bounded page of affected functions before their tasks run.
 using GeneratedSourceFunctionInvalidator = std::function<void(std::span<const std::string>)>;
 
@@ -2164,6 +2169,12 @@ public:
             std::scoped_lock lock{generated_source_task_publisher_mutex_};
             generated_source_task_publisher_ = std::move(publisher);
         }
+    }
+
+    /// Registers bounded generated-file layout preparation for a coordinator page before child tasks are queued.
+    void set_generated_source_function_layout_preparer(GeneratedSourceFunctionLayoutPreparer preparer) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_source_function_layout_preparer_ = std::move(preparer);
     }
 
     /// Registers the source-layer cache invalidator used by background dependency fan-out pages.
@@ -4008,14 +4019,14 @@ private:
         const auto backfill = dependency_index_->backfill_progress();
         if (!backfill)
             return std::unexpected(backfill.error());
-        const auto query = projection_->pinned_snapshot();
+        auto query = projection_->pinned_snapshot();
         if (!query || !backfill->has_value() || !backfill->value().enumeration_complete ||
             backfill->value().project_revision != query->current_revision().value)
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         auto work = dependency_index_->decompilation_work_summary();
         if (!work)
             return std::unexpected(work.error());
-        const auto current_revision = query->current_revision().value;
+        auto current_revision = query->current_revision().value;
         if (work->indexed_revision != current_revision ||
             work->eligible_functions != backfill->value().total_functions) {
             // The backfill worker normally reconciles coverage once the queue is idle. This coordinator itself can
@@ -4097,6 +4108,86 @@ private:
         }
 
         if (!state.page_enqueued) {
+            GeneratedSourceFunctionLayoutPreparer layout_preparer;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                layout_preparer = generated_source_function_layout_preparer_;
+            }
+            std::size_t prepared_layout_function_count{};
+            if (layout_preparer && !state.page_functions.empty()) {
+                constexpr auto layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+                auto latest_query = projection_->pinned_snapshot();
+                if (!latest_query)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project query is unavailable before generated function layout preparation"));
+                if (latest_query->current_revision().value != current_revision)
+                    return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+                query = std::move(latest_query);
+
+                std::unordered_map<std::string, std::size_t> page_function_offsets;
+                page_function_offsets.reserve(state.page_functions.size());
+                for (std::size_t index{}; index < state.page_functions.size(); ++index)
+                    page_function_offsets.emplace(state.page_functions[index].function_identity, index);
+
+                for (std::size_t offset{}; offset < state.page_functions.size(); offset += layout_batch_size) {
+                    if (stop.stop_requested())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::cancelled,
+                            "Project-wide decompilation stopped during bounded source layout preparation"));
+                    const auto count = std::min(layout_batch_size, state.page_functions.size() - offset);
+                    std::vector<std::string> function_ids;
+                    function_ids.reserve(count);
+                    for (std::size_t index{}; index < count; ++index)
+                        function_ids.push_back(state.page_functions[offset + index].function_identity);
+                    const auto functions = query->function_snapshots_by_identity(function_ids);
+                    if (!functions)
+                        return std::unexpected(functions.error());
+                    if (functions->size() != function_ids.size())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "A function selected for source layout preparation changed during the bounded page"));
+
+                    for (const auto& function : *functions) {
+                        const auto offset_entry = page_function_offsets.find(function.key.entity.value());
+                        if (offset_entry == page_function_offsets.end())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::projection_failure,
+                                "Source layout preparation returned a function outside its selected page"));
+                        auto& work_item = state.page_functions[offset_entry->second];
+                        const auto fingerprint =
+                            decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function);
+                        if (work_item.input_fingerprint != fingerprint)
+                            return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+                        work_item.input_fingerprint = fingerprint;
+                    }
+
+                    const auto expected_revision = query->current_revision();
+                    const auto prepared = layout_preparer(*functions, expected_revision);
+                    if (!prepared) {
+                        if (prepared.error().code == core::DiagnosticCode::conflict)
+                            return yield_decompile_all_task(task, state, std::chrono::milliseconds{100});
+                        return std::unexpected(prepared.error());
+                    }
+                    current_revision = prepared->value;
+                    state.project_revision = current_revision;
+                    ++prepared_layout_function_count;
+
+                    latest_query = projection_->pinned_snapshot();
+                    if (!latest_query)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project query is unavailable after generated function layout preparation"));
+                    if (latest_query->current_revision().value != current_revision)
+                        return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+                    query = std::move(latest_query);
+                }
+            }
+            state.project_revision = current_revision;
+            span.attribute("recode.task_queue.source_layout_prepared_function_count",
+                           static_cast<std::int64_t>(prepared_layout_function_count));
+            span.attribute("recode.task_queue.source_layout_batch_size",
+                           static_cast<std::int64_t>(core::contracts::maximum_function_snapshot_identity_batch_size));
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.page_functions.size());
             for (const auto& function : state.page_functions) {
@@ -4804,35 +4895,68 @@ public:
                     core::DiagnosticCode::invalid_argument,
                     "Generated-source mutation contains an invalid or duplicate removed file identity"));
 
+        std::set<std::string, std::less<>> removed_file_ids(removals.begin(), removals.end());
+        std::vector<std::string> affected_file_ids(file_ids.begin(), file_ids.end());
+        std::map<std::string, core::GeneratedSourceFile, std::less<>> current_files_by_id;
+        constexpr auto file_lookup_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
+        for (std::size_t offset{}; offset < affected_file_ids.size(); offset += file_lookup_batch_size) {
+            const auto count = std::min(file_lookup_batch_size, affected_file_ids.size() - offset);
+            auto current_files = projection_->generated_source_files_by_identity(
+                std::span<const std::string>{affected_file_ids}.subspan(offset, count));
+            if (!current_files)
+                return std::unexpected(current_files.error());
+            for (auto& current : *current_files) {
+                auto id = current.id;
+                if (!file_ids.contains(id) || !current_files_by_id.emplace(std::move(id), std::move(current)).second)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Generated-source identity batch returned an unknown or duplicate file"));
+            }
+        }
+
+        std::map<std::string, core::contracts::GeneratedSourceFileSummary, std::less<>> current_paths_by_path;
+        std::vector<std::string> affected_paths(paths.begin(), paths.end());
+        constexpr auto path_lookup_batch_size = core::contracts::maximum_generated_source_file_path_lookup_count;
+        for (std::size_t offset{}; offset < affected_paths.size(); offset += path_lookup_batch_size) {
+            const auto count = std::min(path_lookup_batch_size, affected_paths.size() - offset);
+            const auto summaries = projection_->generated_source_file_summaries_by_path(
+                std::span<const std::string>{affected_paths}.subspan(offset, count));
+            if (!summaries)
+                return std::unexpected(summaries.error());
+            for (const auto& summary : *summaries)
+                if (!paths.contains(summary.relative_path) ||
+                    !current_paths_by_path.emplace(summary.relative_path, summary).second)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Generated-source path batch returned an unknown or duplicate file"));
+        }
+
         const auto correlation = core::CorrelationId{core::make_identifier("generated-source", next_operation_++)};
         std::vector<core::events::EventDraft> events;
         events.reserve(files.size() + removals.size() + target_members.size());
         std::uint64_t next_revision = state_.revision.value + 1U;
         std::map<std::string, std::optional<core::GeneratedSourceFile>> previous_files;
         for (auto& file : files) {
-            const auto current = projection_->generated_source_file(file.id);
-            if (!current)
-                return std::unexpected(current.error());
-            previous_files.emplace(file.id, *current);
-            const auto existing_path = projection_->generated_source_file_by_path(file.relative_path);
-            if (!existing_path)
-                return std::unexpected(existing_path.error());
-            if (existing_path->has_value() && existing_path->value().id != file.id &&
-                !std::ranges::contains(removals, existing_path->value().id))
+            const auto current = current_files_by_id.find(file.id);
+            if (current == current_files_by_id.end())
+                previous_files.emplace(file.id, std::nullopt);
+            else
+                previous_files.emplace(file.id, std::move(current->second));
+            const auto existing_path = current_paths_by_path.find(file.relative_path);
+            if (existing_path != current_paths_by_path.end() && existing_path->second.id != file.id &&
+                !removed_file_ids.contains(existing_path->second.id))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "Generated-source path is already owned by another file"));
-            file.revision = current->has_value() ? current->value().revision + 1U : next_revision;
+            file.revision = current == current_files_by_id.end() ? next_revision : current->second.revision + 1U;
             ++next_revision;
         }
         for (const auto& id : removals) {
-            const auto current = projection_->generated_source_file(id);
-            if (!current)
-                return std::unexpected(current.error());
-            if (!current->has_value())
+            const auto current = current_files_by_id.find(id);
+            if (current == current_files_by_id.end())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Cannot remove an unknown generated-source file"));
-            previous_files.emplace(id, *current);
+            previous_files.emplace(id, std::move(current->second));
         }
 
         // Release retired paths first so a mutation can safely reuse a path without violating the unique path index.
@@ -6853,6 +6977,8 @@ private:
     mutable std::mutex generated_source_task_publisher_mutex_;
     /// Source-layer callback retained only by the active project composition root.
     GeneratedSourceTaskPublisher generated_source_task_publisher_;
+    /// Source-layer callback that registers generated function paths before concurrent task publication begins.
+    GeneratedSourceFunctionLayoutPreparer generated_source_function_layout_preparer_;
     /// Backend source callback that invalidates bounded dependent pages before their queued source tasks can run.
     GeneratedSourceFunctionInvalidator generated_source_function_invalidator_;
     /// Source-layer callback that materializes project-wide headers before any decompilation task can run.

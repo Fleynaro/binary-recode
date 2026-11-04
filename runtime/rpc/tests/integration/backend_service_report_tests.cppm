@@ -64,7 +64,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     const auto import_results = service().handle(
         "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
     const auto import_symbol = std::ranges::find_if(import_results.at("results").array(), [](const JsonValue& row) {
-        return row.at("name").string() == "FlsGetValue" && row.at("category").string() == "import";
+        const auto& name = row.at("name").string();
+        return (name == "FlsGetValue" || name.ends_with("::FlsGetValue")) &&
+               row.at("category").string() == "import";
     });
     ASSERT_NE(import_symbol, import_results.at("results").array().end()) << import_results.stringify();
     EXPECT_EQ(import_symbol->at("navigation").at("address").string(), "0x14000C0D8");

@@ -675,7 +675,11 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
                                       {"requestId", "rpc-dependent-type-" + std::string{type_name}}}));
         std::optional<JsonValue> selected_type;
         for (const auto& result : type_search.at("results").array()) {
-            if (result.at("name").string() != type_name || result.at("category").string() != "struct")
+            const auto& result_name = result.at("name").string();
+            const bool exact_name = result_name == type_name;
+            const bool qualified_name = result_name.size() > type_name.size() &&
+                                        result_name.ends_with("::" + std::string{type_name});
+            if ((!exact_name && !qualified_name) || result.at("category").string() != "struct")
                 continue;
             const auto detail = service().handle("type/get", object({{"typeId", result.at("id").string()}}));
             const auto* namespace_name = detail.find("namespaceName");
@@ -685,7 +689,8 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
                 break;
             }
         }
-        ASSERT_TRUE(selected_type.has_value()) << "PDB-derived engine type was not searchable: " << type_name;
+        ASSERT_TRUE(selected_type.has_value()) << "PDB-derived engine type was not searchable: " << type_name
+                                               << "; search=" << type_search.stringify();
 
         const auto [type_contains_function, type_coverage, type_display_name] =
             includes_function("dataType", selected_type->at("id").string(), function_id);

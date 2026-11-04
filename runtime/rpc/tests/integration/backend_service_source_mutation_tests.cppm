@@ -1928,7 +1928,7 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     const auto declaration_column = static_cast<std::int64_t>(
         declaration_name - (declaration_line_start == std::string::npos ? 0U : declaration_line_start + 1U));
     const auto& mapped_declaration_range = grouped_function_entry->at("range");
-    EXPECT_EQ(mapped_declaration_range.at("startLine").integer(), declaration_line);
+    EXPECT_EQ(mapped_declaration_range.at("startLine").integer(), declaration_line) << implementation_text;
     EXPECT_LE(mapped_declaration_range.at("startCharacter").integer(), declaration_column);
     EXPECT_GE(mapped_declaration_range.at("endCharacter").integer(),
               declaration_column + static_cast<std::int64_t>(std::string_view{"update_entity_pointer"}.size()));
@@ -1938,7 +1938,8 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
                 {"functionId", function_id},
                 {"line", declaration_line},
                 {"character", declaration_column}}));
-    ASSERT_FALSE(resolved_declaration.is_null()) << grouped_function_entry->stringify();
+    ASSERT_FALSE(resolved_declaration.is_null()) << grouped_function_entry->stringify() << "\n"
+                                                 << implementation_text;
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "function");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), function_id);
 }

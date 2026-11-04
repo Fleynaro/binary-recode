@@ -539,6 +539,17 @@ protected:
         if (function_id.starts_with(identity_prefix) && is_decimal(function_id.substr(identity_prefix.size())))
             return std::string{function_id};
 
+        constexpr std::string_view native_identity_prefix{"FUN_"};
+        const auto is_hexadecimal = [](std::string_view value) {
+            return !value.empty() && std::ranges::all_of(value, [](char character) {
+                       return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                              (character >= 'A' && character <= 'F');
+                   });
+        };
+        if (function_id.starts_with(native_identity_prefix) &&
+            is_hexadecimal(function_id.substr(native_identity_prefix.size())))
+            return std::string{function_id};
+
         constexpr std::string_view imported_identity_prefix{"function:"};
         if (!function_id.starts_with(imported_identity_prefix))
             return std::nullopt;
@@ -616,9 +627,36 @@ protected:
                     throw;
                 last_pending_error = error.what();
                 wait_for_decompilation_task(backend, *queued_function_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
         }
         throw std::runtime_error("Timed out waiting for the generated source map for " + std::string{function_id} +
+                                 ": " + last_pending_error);
+    }
+
+    /// Retries instruction-to-source resolution while its owning function artifact is being regenerated.
+    /// @param backend Backend that received the address-resolution request.
+    /// @param params Static address request passed to `source/resolveAddress`.
+    /// @param function_id Function expected to own the selected source range, used in timeout diagnostics.
+    /// @return The resolved document/range after queued artifact work becomes visible.
+    /// @throws std::exception for errors other than the documented asynchronous-pending response.
+    [[nodiscard]] static JsonValue source_resolve_address_when_ready(BackendService& backend, const JsonValue& params,
+                                                                     std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/resolveAddress", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+        throw std::runtime_error("Timed out waiting to resolve source address for " + std::string{function_id} +
                                  ": " + last_pending_error);
     }
 
@@ -641,6 +679,7 @@ protected:
                     throw;
                 last_pending_error = error.what();
                 wait_for_decompilation_task(backend, *queued_function_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
         }
         throw std::runtime_error("Timed out waiting to resolve a generated source symbol for " +

@@ -2524,6 +2524,10 @@ private:
             [this](const auto& function, const auto& artifact, const auto* native_decompilation) {
                 return source_rpc_.publish_queued_function_source(function, artifact, native_decompilation);
             });
+        project_state_.facade->set_generated_source_function_layout_preparer(
+            [this](std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {
+                return source_rpc_.prepare_queued_function_layouts(functions, expected_revision);
+            });
         project_state_.facade->set_generated_source_function_invalidator(
             [this](std::span<const std::string> function_ids) {
                 source_rpc_.invalidate_queued_function_sources(function_ids);
@@ -4650,7 +4654,18 @@ private:
                     symbol_name = initial_value->string();
             const auto global_id = global_symbol_id(address.space.name(), address.offset);
             if (generated_globals) {
-                const auto generated = generated_globals->symbols.find(global_id);
+                auto generated = generated_globals->symbols.find(global_id);
+                // A generated artifact may retain the canonical project identity (for example `export-26`) while
+                // this address lookup uses the synthetic `global.ram.0x...` alias. The Listing row already carries
+                // that exact identity, so use it as a second indexed lookup instead of scanning the global catalog.
+                if (generated == generated_globals->symbols.end())
+                    if (const auto* listing_id = entry.find("id"); listing_id != nullptr && listing_id->is_string()) {
+                        std::string_view symbol_id = listing_id->string();
+                        constexpr std::string_view data_prefix{"data."};
+                        if (symbol_id.starts_with(data_prefix))
+                            symbol_id.remove_prefix(data_prefix.size());
+                        generated = generated_globals->symbols.find(std::string{symbol_id});
+                    }
                 if (generated != generated_globals->symbols.end())
                     generated_global = std::addressof(generated->second);
             }
@@ -4717,6 +4732,15 @@ private:
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
             if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
                 type_id = listing_type_id->string();
+            // The base Listing serializer uses `type.symbol` as its wire-level placeholder when a symbol has no
+            // canonical type. Generated global headers use `uint1` for the same unknown one-byte declaration; keep
+            // this bounded Listing row consistent with that published fallback instead of exposing the placeholder.
+            if (data_object == nullptr && type_id == "type.symbol")
+                type_id.clear();
+            const bool named_untyped_symbol = kind_value->string() == "data" && !symbol_name.empty();
+            if (data_object == nullptr && type_id.empty() && named_untyped_symbol &&
+                !source::TypeRendering::is_string_type_name(initial_type_name_text))
+                type_id = "type.uint1";
             auto type = type_id.empty() ? std::optional<core::DataTypeDescriptor>{}
                                         : type_query->data_type(type_id);
             // A migrated symbol can retain an unresolved archive identity while the generated-source catalog has

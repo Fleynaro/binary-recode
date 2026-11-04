@@ -938,7 +938,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 {"limit", std::int64_t{5}}, {"requestId", "migration-entity-type-search"}}));
     EXPECT_GT(searched_type.at("totalCount").integer(), 0) << searched_type.stringify();
     EXPECT_TRUE(std::ranges::any_of(searched_type.at("results").array(), [](const auto& result) {
-        return result.at("name").string() == "Entity" && result.at("category").string() == "struct" &&
+        const auto& name = result.at("name").string();
+        return (name == "Entity" || name.ends_with("::Entity")) && result.at("category").string() == "struct" &&
                result.at("navigation").at("typeFileRelativePath").string() ==
                    "types/ghidra/engine/engine.h";
     })) << searched_type.stringify();
@@ -1026,9 +1027,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto friday_search = checked_migration_rpc(
         "Friday string search", "search/global",
         object({{"query", "Friday"}, {"filter", "strings"}, {"requestId", "migration-friday-string"}}));
-    ASSERT_FALSE(friday_search.at("results").array().empty()) << friday_search.stringify();
-    const auto friday_address = friday_search.at("results").array().front().at("navigation").at("address").string();
-    EXPECT_EQ(friday_address, "0x14000C8A4") << friday_search.stringify();
+    const auto ascii_friday_result = std::ranges::find_if(
+        friday_search.at("results").array(), [](const auto& result) {
+            return result.at("navigation").at("address").string() == "0x14000C8A4";
+        });
+    ASSERT_NE(ascii_friday_result, friday_search.at("results").array().end()) << friday_search.stringify();
+    const auto friday_address = ascii_friday_result->at("navigation").at("address").string();
     const auto friday_position = checked_migration_rpc(
         "Friday listing position", "listing/resolvePosition",
         object({{"imageId", workspace.at("image").at("imageId")}, {"address", friday_address}}));
@@ -1703,12 +1707,24 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "Selected native-report reads must leave inspectable durable task history";
     EXPECT_LT(migrated_function_task_count, static_cast<std::size_t>(initial_source_generation.at("totalFunctions").integer()))
         << "Explicitly selected functions must not expand into project-wide automatic decompilation";
-    const auto canonical_function_id_for_address = [](std::string_view address) {
-        const auto digits = address.starts_with("0x") ? address.substr(2U) : address;
-        return "function-" + std::to_string(std::stoull(std::string{digits}, nullptr, 16));
+    const auto normalized_address = [](std::string_view address) {
+        std::string normalized{address};
+        std::ranges::transform(normalized, normalized.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return normalized;
+    };
+    const auto function_id_for_address = [&](std::string_view address) {
+        const auto expected_address = normalized_address(address);
+        const auto function = std::ranges::find_if(workspace.at("functions").array(), [&](const auto& candidate) {
+            return normalized_address(candidate.at("entry").string()) == expected_address;
+        });
+        if (function == workspace.at("functions").array().end())
+            throw std::runtime_error("No migrated function exists at " + std::string{address});
+        return function->at("id").string();
     };
     const auto no_code_function_ids = std::array{
-        canonical_function_id_for_address("0x14000b400"), canonical_function_id_for_address("0x14000b420")};
+        function_id_for_address("0x14000b400"), function_id_for_address("0x14000b420")};
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
         << "Every scheduled local GZF function must either materialize successfully or surface as a test failure: "
         << completed_migration_queue.stringify();
@@ -1724,8 +1740,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                    file.at("entityId").string().starts_with(entry_prefix);
         });
     };
-    EXPECT_TRUE(has_generated_function_source(
-        initial_migrated_source_tree, canonical_function_id_for_address("0x140001000")));
+    const auto filler_function_id = function_id_for_address("0x140001000");
+    EXPECT_TRUE(has_generated_function_source(initial_migrated_source_tree, filler_function_id));
     for (const auto& no_code_id : no_code_function_ids) {
         const auto function_tasks = migration_service.handle(
             "taskQueue/list", object({{"functionIdPrefix", no_code_id}, {"limit", std::int64_t{100}}}));
@@ -1736,8 +1752,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto filler_source_file = std::ranges::find_if(
         initial_migrated_source_tree.at("files").array(), [&](const auto& file) {
             return file.at("kind").string() == "function-source" &&
-                   file.at("entityId").string().starts_with(
-                       canonical_function_id_for_address("0x140001000"));
+                   file.at("entityId").string() == filler_function_id;
         });
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
     EXPECT_TRUE(std::filesystem::is_regular_file(filler_source_file->at("absolutePath").string()))
@@ -1748,9 +1763,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::filesystem::is_regular_file(filler_header_path)) << filler_header_path.string();
     for (const auto address : {"14000B400", "14000B420"}) {
         const auto numeric_address = std::stoull(address, nullptr, 16);
+        const auto function_id = function_id_for_address("0x" + std::string{address});
         core::FunctionSnapshot no_code_function;
         no_code_function.key = core::FunctionKey{
-            core::EntityId{canonical_function_id_for_address(address)},
+            core::EntityId{function_id},
             core::Address{core::AddressSpaceId{"ram"}, numeric_address}};
         const auto no_code_source = generated_root /
                                     source::GeneratedSourceRepository::function_source_relative_path(

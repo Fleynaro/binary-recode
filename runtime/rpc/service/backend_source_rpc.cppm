@@ -481,6 +481,201 @@ public:
         }
     }
 
+    /// Registers missing default source paths for one bounded coordinator batch before function tasks are admitted.
+    /// The batch uses one set-oriented membership lookup, one path-index lookup, and at most one file hydration query.
+    [[nodiscard]] core::Result<core::Revision>
+    prepare_queued_function_layouts(std::span<const core::FunctionSnapshot> functions,
+                                   core::Revision expected_revision) {
+        telemetry::Span span{"source.function.layout_batch_prepare", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.layout.function_count", static_cast<std::int64_t>(functions.size()));
+        if (functions.empty()) {
+            span.result("empty");
+            return expected_revision;
+        }
+        constexpr auto maximum_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+        if (functions.size() > maximum_batch_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Generated function layout preparation exceeds its 64-function working-set bound"));
+
+        std::unique_lock state_lock{context_.state_mutex};
+        const auto facade = context_.project_state.facade;
+        if (!facade)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "A project must be open before preparing function source layouts"));
+        std::unique_lock publication_lock{context_.source_publication_mutex};
+        const auto live_query = facade->query();
+        if (!live_query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to query function source ownership"));
+        if (live_query->current_revision().value != expected_revision.value)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The project changed before its bounded function source layouts could be prepared"));
+        const auto query = live_query->pinned_snapshot();
+        if (!query || query->current_revision().value != expected_revision.value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "The project changed while function source layouts were pinned"));
+
+        std::vector<core::GeneratedSourceFileMember> members;
+        members.reserve(functions.size() * 2U);
+        for (const auto& function : functions) {
+            members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                               core::GeneratedSourceEntityRole::definition});
+            members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                               core::GeneratedSourceEntityRole::declaration});
+        }
+        const auto owners = query->generated_source_member_owners(members);
+        if (!owners)
+            return std::unexpected(owners.error());
+        std::set<core::GeneratedSourceFileMember> owned_members;
+        for (const auto& owner : *owners)
+            owned_members.emplace(owner.member);
+
+        struct PendingFile final {
+            core::GeneratedSourceFileMember member;
+            std::string path;
+            core::GeneratedSourceFileKind kind{core::GeneratedSourceFileKind::implementation};
+        };
+        std::vector<PendingFile> pending_files;
+        pending_files.reserve(functions.size() * 2U);
+        for (const auto& function : functions) {
+            const core::GeneratedSourceFileMember definition{
+                core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                core::GeneratedSourceEntityRole::definition};
+            const core::GeneratedSourceFileMember declaration{
+                core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                core::GeneratedSourceEntityRole::declaration};
+            const bool has_definition_owner = owned_members.contains(definition);
+            if (!has_definition_owner) {
+                pending_files.push_back({
+                    definition,
+                    source::GeneratedSourceRepository::function_source_relative_path(
+                        function, ".cpp", context_.query_state.project_function_count).generic_string(),
+                    core::GeneratedSourceFileKind::implementation});
+            }
+            if (!owned_members.contains(declaration) && !has_definition_owner) {
+                pending_files.push_back({
+                    declaration,
+                    source::GeneratedSourceRepository::function_source_relative_path(
+                        function, ".h", context_.query_state.project_function_count).generic_string(),
+                    core::GeneratedSourceFileKind::header});
+            }
+        }
+
+        if (pending_files.empty()) {
+            span.attribute("recode.source.layout.changed_file_count", std::int64_t{});
+            span.result("already_registered");
+            return expected_revision;
+        }
+        std::vector<std::string> paths;
+        paths.reserve(pending_files.size());
+        for (const auto& pending : pending_files)
+            paths.push_back(pending.path);
+        std::ranges::sort(paths);
+        paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+        const auto summaries = query->generated_source_file_summaries_by_path(paths);
+        if (!summaries)
+            return std::unexpected(summaries.error());
+        std::map<std::string, core::contracts::GeneratedSourceFileSummary, std::less<>> summaries_by_path;
+        std::vector<std::string> file_ids;
+        file_ids.reserve(summaries->size());
+        for (const auto& summary : *summaries) {
+            summaries_by_path.emplace(summary.relative_path, summary);
+            file_ids.push_back(summary.id);
+        }
+        std::map<std::string, core::GeneratedSourceFile, std::less<>> files_by_id;
+        if (!file_ids.empty()) {
+            const auto existing_files = query->generated_source_files_by_identity(file_ids);
+            if (!existing_files)
+                return std::unexpected(existing_files.error());
+            for (const auto& file : *existing_files)
+                files_by_id.emplace(file.id, file);
+            if (files_by_id.size() != file_ids.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Generated-source path index points to a missing file snapshot"));
+        }
+
+        std::map<std::string, core::GeneratedSourceFile, std::less<>> files_to_upsert;
+        for (const auto& pending : pending_files) {
+            core::GeneratedSourceFile target;
+            const auto summary = summaries_by_path.find(pending.path);
+            if (summary != summaries_by_path.end()) {
+                const auto pending_update = files_to_upsert.find(summary->second.id);
+                if (pending_update != files_to_upsert.end())
+                    target = pending_update->second;
+                else {
+                    const auto existing = files_by_id.find(summary->second.id);
+                    if (existing == files_by_id.end())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "Generated-source path index points to a missing file snapshot"));
+                    target = existing->second;
+                }
+                if (target.kind != pending.kind)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "A default generated function path is already owned by an incompatible file role"));
+            } else {
+                const auto pending_id = "generated-source:" + pending.path;
+                const auto pending_update = files_to_upsert.find(pending_id);
+                if (pending_update != files_to_upsert.end()) {
+                    target = pending_update->second;
+                } else {
+                    const auto unmanaged_target = std::filesystem::path{context_.project_state.descriptor.rootPath} /
+                                                  "recode" / std::filesystem::path{pending.path};
+                    std::error_code status_error;
+                    if (std::filesystem::exists(unmanaged_target, status_error))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::invalid_argument,
+                            "A default generated function path already contains an unmanaged file: " + pending.path));
+                    if (status_error)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::io_failure,
+                            "Unable to inspect a default generated function path: " + status_error.message()));
+                    target.id = pending_id;
+                    target.relative_path = pending.path;
+                    target.kind = pending.kind;
+                }
+            }
+            if (!std::ranges::contains(target.members, pending.member))
+                target.members.push_back(pending.member);
+            if (const auto invalid = core::validate_generated_source_file(target))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, *invalid));
+            files_to_upsert.insert_or_assign(target.id, std::move(target));
+        }
+
+        if (files_to_upsert.empty()) {
+            span.attribute("recode.source.layout.changed_file_count", std::int64_t{});
+            span.result("already_registered");
+            return expected_revision;
+        }
+        if (files_to_upsert.size() > 256U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Generated function layout preparation exceeds its 256-file mutation bound"));
+        std::vector<core::GeneratedSourceFile> upserts;
+        upserts.reserve(files_to_upsert.size());
+        for (auto& [id, file] : files_to_upsert) {
+            static_cast<void>(id);
+            upserts.push_back(std::move(file));
+        }
+        const auto updated = facade->mutate_generated_source_files(std::move(upserts), {}, expected_revision);
+        if (!updated)
+            return std::unexpected(updated.error());
+        if (updated->value > expected_revision.value)
+            context_.source_state.generated_function_layout_revision.fetch_add(
+                updated->value - expected_revision.value, std::memory_order_release);
+        span.attribute("recode.source.layout.changed_file_count",
+                       static_cast<std::int64_t>(files_to_upsert.size()));
+        span.attribute("recode.source.layout.revision_delta",
+                       static_cast<std::int64_t>(updated->value - expected_revision.value));
+        span.result("registered");
+        return *updated;
+    }
+
     /// Evicts cached source presentation for one dependency-index page before its generated files are regenerated.
     /// @param function_ids Stable dependent function identities returned by one bounded reverse-index page.
     void invalidate_queued_function_sources(std::span<const std::string> function_ids) {
@@ -9110,6 +9305,54 @@ public:
                                                                               std::move(metadata)));
     }
 
+    /// Reads one marked function block and records its exact generated-file line offset.
+    /// @param path Generated document that contains the marked function block.
+    /// @param function_id Stable identity embedded in the block's opening marker.
+    /// @param maximum_bytes Maximum accepted generated document and retained block size.
+    /// @param maximum_lines Maximum accepted generated document line count.
+    /// @return The zero-based line immediately after the marker and the bounded block contents.
+    [[nodiscard]] static std::optional<std::pair<std::uint32_t, std::string>>
+    read_bounded_generated_function_member(std::string_view path, std::string_view function_id,
+                                           std::uintmax_t maximum_bytes, std::size_t maximum_lines) {
+        std::error_code size_error;
+        const auto file_size = std::filesystem::file_size(std::filesystem::path{path}, size_error);
+        if (size_error || file_size > maximum_bytes || file_size > std::numeric_limits<std::size_t>::max())
+            return std::nullopt;
+        std::ifstream input{std::filesystem::path{path}, std::ios::binary};
+        if (!input)
+            return std::nullopt;
+        const auto marker = "// <recode-function id=\"" + std::string{function_id} + "\">";
+        constexpr std::string_view closing_marker{"// </recode-function>"};
+        std::string line;
+        std::string member_source;
+        std::uint64_t line_number{};
+        std::optional<std::uint32_t> line_offset;
+        while (std::getline(input, line)) {
+            if (line_number >= maximum_lines)
+                return std::nullopt;
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (!line_offset) {
+                if (line == marker) {
+                    if (line_number >= std::numeric_limits<std::uint32_t>::max())
+                        return std::nullopt;
+                    line_offset = static_cast<std::uint32_t>(line_number + 1U);
+                }
+                ++line_number;
+                continue;
+            }
+            if (line == closing_marker)
+                return std::pair{*line_offset, std::move(member_source)};
+            const auto maximum_size = static_cast<std::size_t>(maximum_bytes);
+            if (line.size() >= maximum_size || member_source.size() > maximum_size - line.size() - 1U)
+                return std::nullopt;
+            member_source.append(line);
+            member_source.push_back('\n');
+            ++line_number;
+        }
+        return std::nullopt;
+    }
+
     /// Finds the source-line base for a marked function block; unmarked single-function legacy files start at line zero.
     [[nodiscard]] static std::uint32_t function_file_member_line_offset(std::string_view path,
                                                                         std::string_view function_id) {
@@ -9448,7 +9691,6 @@ public:
         const auto emitted_function_name = TypeRendering::source_function_declaration_name(
             function.name, function.namespace_name, source_map_signature && source_map_signature->this_call);
         if (grouped_member) {
-            const auto line_offset = function_file_member_line_offset(path, function.key.entity.value());
             const auto signature = artifact->signature ? artifact->signature : function.signature;
             const bool member_function = signature && signature->this_call;
             const auto qualified = TypeRendering::source_qualified_function_name(function.name,
@@ -9457,18 +9699,37 @@ public:
             const auto name_space = !member_function && separator != std::string::npos
                                         ? qualified.substr(0U, separator)
                                         : std::string{};
-            const auto line_map = context_.materialization_service->map_composed_member_source_lines(
-                core::SourceMaterializationComposedMemberLineMapRequest{
-                    .source = source_for_line_map,
-                    .header = is_header,
-                    .strip_namespace = strip_member_namespace,
-                    .name_space = name_space,
-                });
-            if (!line_map)
-                throw RpcError{-32001, "Unable to map composed source member lines: " + line_map.error().message};
-            remap_source_map_ranges(entries, *line_map, line_offset);
-            remap_source_map_ranges(mappings, *line_map, line_offset);
-            remap_source_map_ranges(coverage_mappings, *line_map, line_offset);
+            constexpr std::uintmax_t maximum_document_bytes = 16U * 1024U * 1024U;
+            constexpr std::size_t maximum_document_lines = 250000U;
+            bool member_remapped{};
+            if (const auto member_source = read_bounded_generated_function_member(
+                    path, function.key.entity.value(), maximum_document_bytes, maximum_document_lines)) {
+                const auto line_map = context_.materialization_service->map_document_source_lines(
+                    source_for_line_map, member_source->second, static_cast<std::size_t>(maximum_document_bytes),
+                    maximum_document_lines);
+                if (line_map) {
+                    remap_source_map_ranges(entries, *line_map, member_source->first);
+                    remap_source_map_ranges(mappings, *line_map, member_source->first);
+                    remap_source_map_ranges(coverage_mappings, *line_map, member_source->first);
+                    member_remapped = true;
+                }
+            }
+            if (!member_remapped) {
+                // Keep older unmarked or oversized files navigable using the renderer's bounded composition map.
+                const auto line_offset = function_file_member_line_offset(path, function.key.entity.value());
+                const auto line_map = context_.materialization_service->map_composed_member_source_lines(
+                    core::SourceMaterializationComposedMemberLineMapRequest{
+                        .source = source_for_line_map,
+                        .header = is_header,
+                        .strip_namespace = strip_member_namespace,
+                        .name_space = name_space,
+                    });
+                if (!line_map)
+                    throw RpcError{-32001, "Unable to map composed source member lines: " + line_map.error().message};
+                remap_source_map_ranges(entries, *line_map, line_offset);
+                remap_source_map_ranges(mappings, *line_map, line_offset);
+                remap_source_map_ranges(coverage_mappings, *line_map, line_offset);
+            }
         } else {
             constexpr std::uintmax_t maximum_document_bytes = 16U * 1024U * 1024U;
             constexpr std::size_t maximum_document_lines = 250000U;

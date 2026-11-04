@@ -171,10 +171,29 @@ if(WIN32 AND TTD_RUNTIME_DIR AND EXISTS "${TTD_RUNTIME_DIR}/TTDReplay.dll" AND E
         COMMENT "Copying the optional TTD runtime beside the RPC integration tests"
     )
 endif()
-add_test(NAME recode_runtime_rpc_tests COMMAND recode_runtime_rpc_tests)
-set_tests_properties(recode_runtime_rpc_tests PROPERTIES
-    # This serial native integration executable exceeded 15 minutes while still progressing through source-generation
-    # cases; keep a finite 30-minute bound so a full run can finish without allowing an unbounded hang.
+# The integration fixture gives each process a unique project root, so GoogleTest can partition this large suite
+# across a bounded number of independent processes. This keeps the full backend suite from being dominated by one
+# serial 400+ second CTest entry while preserving one execution of every registered test.
+set(RECODE_RUNTIME_RPC_TEST_SHARD_COUNT 4)
+foreach(shard_index RANGE 0 3)
+    if(shard_index EQUAL 0)
+        set(shard_test_name recode_runtime_rpc_tests)
+    else()
+        set(shard_test_name recode_runtime_rpc_tests_shard_${shard_index})
+    endif()
+    add_test(NAME ${shard_test_name} COMMAND recode_runtime_rpc_tests)
+    set_tests_properties(${shard_test_name} PROPERTIES
+        ENVIRONMENT "GTEST_TOTAL_SHARDS=${RECODE_RUNTIME_RPC_TEST_SHARD_COUNT};GTEST_SHARD_INDEX=${shard_index};GTEST_FILTER=-BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints"
+        # Keep a finite 30-minute bound per process in case a native scenario stops progressing.
+        TIMEOUT 1800
+    )
+endforeach()
+add_test(NAME recode_runtime_rpc_debugger_test
+    COMMAND recode_runtime_rpc_tests
+            --gtest_filter=BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints
+)
+set_tests_properties(recode_runtime_rpc_debugger_test PROPERTIES
+    # This native debugger scenario is sensitive to concurrent process/resource pressure; run it after all other tests.
+    RUN_SERIAL TRUE
     TIMEOUT 1800
-    RESOURCE_LOCK win_debugger_runtime
 )

@@ -583,8 +583,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_TRUE(function_map.at("instructionCoverageMappings").is_array());
     if (!function_map.at("instructionCoverageMappings").array().empty()) {
         const auto& coverage_mapping = function_map.at("instructionCoverageMappings").array().front();
-        const auto resolved_coverage =
-            service().handle("source/resolveAddress", object({{"address", coverage_mapping.at("address")}}));
+        const auto resolved_coverage = source_resolve_address_when_ready(
+            service(), object({{"address", coverage_mapping.at("address")}}), function_id);
         ASSERT_FALSE(resolved_coverage.is_null());
         EXPECT_EQ(resolved_coverage.at("documentPath").string(), function_file->at("absolutePath").string());
         EXPECT_EQ(resolved_coverage.at("line").integer(), coverage_mapping.at("range").at("startLine").integer());
@@ -597,8 +597,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     std::size_t containment_query_count{};
     {
         telemetry::SpanCaptureScope captured_address_resolution;
-        resolved_instruction = service().handle(
-            "source/resolveAddress", object({{"address", first_instruction_mapping.at("addresses").array().front()}}));
+        resolved_instruction = source_resolve_address_when_ready(
+            service(), object({{"address", first_instruction_mapping.at("addresses").array().front()}}), function_id);
         containment_query_count = std::ranges::count_if(captured_address_resolution.spans(), [](const auto& span) {
             return span.name == "storage.sqlite_entity_query.functions_containing";
         });
@@ -611,10 +611,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
               first_instruction_mapping.at("range").at("startLine").integer());
     EXPECT_EQ(resolved_instruction.at("range").stringify(), first_instruction_mapping.at("range").stringify());
     const auto& function_entry = function_map.at("entries").array().front();
-    const auto resolved_function = service().handle(
-        "source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
-                                        {"line", function_entry.at("range").at("startLine")},
-                                        {"character", function_entry.at("range").at("startCharacter")}}));
+    const auto resolved_function = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", function_file->at("absolutePath")},
+                           {"line", function_entry.at("range").at("startLine")},
+                           {"character", function_entry.at("range").at("startCharacter")}}),
+        function_id);
     ASSERT_FALSE(resolved_function.is_null());
     EXPECT_EQ(resolved_function.at("entityType").string(), "function");
     EXPECT_EQ(resolved_function.at("editTarget").string(), "prototype");
@@ -703,16 +704,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         ASSERT_TRUE(document_stream) << document->at("relativePath").string();
         const std::string document_source((std::istreambuf_iterator<char>(document_stream)),
                                           std::istreambuf_iterator<char>());
-        const auto source_map =
-            service().handle("source/map", object({{"documentPath", document->at("absolutePath")}}));
+        const auto source_map = source_map_when_ready(
+            service(), object({{"documentPath", document->at("absolutePath")}}), function_id);
         const auto parameter = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
             return entry.at("entityType").string() == "parameter";
         });
         ASSERT_NE(parameter, source_map.at("entries").array().end()) << document->at("relativePath").string();
-        const auto parameter_name = service().handle(
-            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
-                                            {"line", parameter->at("range").at("startLine")},
-                                            {"character", parameter->at("range").at("startCharacter")}}));
+        const auto parameter_name = source_resolve_symbol_when_ready(
+            service(), object({{"documentPath", document->at("absolutePath")},
+                               {"line", parameter->at("range").at("startLine")},
+                               {"character", parameter->at("range").at("startCharacter")}}),
+            function_id);
         ASSERT_FALSE(parameter_name.is_null()) << document->at("relativePath").string();
         EXPECT_EQ(parameter_name.at("entityType").string(), "parameter");
 
@@ -721,10 +723,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                    entry.at("ownerTypeId").string() == function_id;
         });
         ASSERT_NE(parameter_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
-        const auto resolved_parameter_type = service().handle(
-            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
-                                            {"line", parameter_type->at("range").at("startLine")},
-                                            {"character", parameter_type->at("range").at("startCharacter")}}));
+        const auto resolved_parameter_type = source_resolve_symbol_when_ready(
+            service(), object({{"documentPath", document->at("absolutePath")},
+                               {"line", parameter_type->at("range").at("startLine")},
+                               {"character", parameter_type->at("range").at("startCharacter")}}),
+            function_id);
         ASSERT_FALSE(resolved_parameter_type.is_null()) << document->at("relativePath").string();
         EXPECT_EQ(resolved_parameter_type.at("entityType").string(), "type");
         EXPECT_EQ(resolved_parameter_type.at("editTarget").string(), "type");
@@ -736,10 +739,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         ASSERT_NE(return_type, source_map.at("entries").array().end())
             << document->at("relativePath").string() << "\nSource:\n" << document_source
             << "\nSource-map entries: " << source_map.stringify();
-        const auto resolved_return_type = service().handle(
-            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
-                                            {"line", return_type->at("range").at("startLine")},
-                                            {"character", return_type->at("range").at("startCharacter")}}));
+        const auto resolved_return_type = source_resolve_symbol_when_ready(
+            service(), object({{"documentPath", document->at("absolutePath")},
+                               {"line", return_type->at("range").at("startLine")},
+                               {"character", return_type->at("range").at("startCharacter")}}),
+            function_id);
         ASSERT_FALSE(resolved_return_type.is_null()) << document->at("relativePath").string();
         EXPECT_EQ(resolved_return_type.at("entityType").string(), "type");
         EXPECT_EQ(resolved_return_type.at("editTarget").string(), "type");
