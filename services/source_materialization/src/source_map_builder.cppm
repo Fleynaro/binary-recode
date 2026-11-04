@@ -2128,6 +2128,9 @@ public:
         std::vector<std::uint32_t> line_map(source_lines.size());
         std::size_t source_line{};
         std::size_t document_line{};
+        const auto blank_line = [](std::string_view line) {
+            return line.find_first_not_of(" \t") == std::string_view::npos;
+        };
         while (source_line < source_lines.size()) {
             if (document_lines.empty()) {
                 line_map[source_line++] = 0U;
@@ -2139,6 +2142,20 @@ public:
             }
             if (source_lines[source_line] == document_lines[document_line]) {
                 line_map[source_line++] = static_cast<std::uint32_t>(document_line++);
+                continue;
+            }
+
+            const bool source_blank = blank_line(source_lines[source_line]);
+            const bool document_blank = blank_line(document_lines[document_line]);
+            if (source_blank || document_blank) {
+                // Empty lines are weak alignment points: do not let one jump across generated entity markers
+                // to a repeated blank line near the end of the document and collapse every later range there.
+                if (source_blank && document_blank)
+                    line_map[source_line++] = static_cast<std::uint32_t>(document_line++);
+                else if (source_blank)
+                    line_map[source_line++] = static_cast<std::uint32_t>(document_line);
+                else
+                    ++document_line;
                 continue;
             }
 
