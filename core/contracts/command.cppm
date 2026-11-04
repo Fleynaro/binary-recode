@@ -103,6 +103,14 @@ struct AssignSymbolComment {
     std::string comment;
 };
 
+/// Requests a durable rename of one address-backed global symbol.
+struct RenameSymbol {
+    /// Stable project identity of the global symbol to rename.
+    EntityId symbol;
+    /// New source spelling for the global symbol.
+    std::string name;
+};
+
 /// Requests a data object definition.
 struct DefineData {
     /// Data object or payload defined by the command.
@@ -154,8 +162,8 @@ struct CloseProject {};
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
                  IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature, AssignSymbolComment,
-                 DefineData, AssignFunctionVariables, RemoveDataObject, CreateFunction, AddReference, SetFlowOverride,
-                 SetInstructionOverride, CloseProject>;
+                 RenameSymbol, DefineData, AssignFunctionVariables, RemoveDataObject, CreateFunction, AddReference,
+                 SetFlowOverride, SetInstructionOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {
@@ -203,6 +211,8 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "assign_function_signature";
             else if constexpr (std::is_same_v<Command, AssignSymbolComment>)
                 return "assign_symbol_comment";
+            else if constexpr (std::is_same_v<Command, RenameSymbol>)
+                return "rename_symbol";
             else if constexpr (std::is_same_v<Command, DefineData>)
                 return "define_data";
             else if constexpr (std::is_same_v<Command, AssignFunctionVariables>)

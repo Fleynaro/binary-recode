@@ -11139,6 +11139,21 @@ public:
             params, operation,
             source::SourceMutationContext{
                 .facade = context_.project_state.facade,
+                .resolve_project_global = [this](std::string_view symbol_id)
+                    -> std::optional<source::ProjectGlobalSymbol> {
+                    const auto query = context_.project_state.facade
+                                           ? context_.project_state.facade->query()
+                                           : nullptr;
+                    if (!query)
+                        return std::nullopt;
+                    const auto identity = canonical_global_symbol_id(query, symbol_id);
+                    const auto symbol = query->symbol_by_identity(identity);
+                    if (!symbol || (symbol->kind != core::SymbolKind::data &&
+                                    symbol->kind != core::SymbolKind::label) ||
+                        !symbol->address)
+                        return std::nullopt;
+                    return source::ProjectGlobalSymbol{identity, symbol->name};
+                },
                 .source_owner_function_id = std::move(source_owner_function_id),
                 .source_owner_definition_path = std::move(source_owner_definition_path),
                 .source_owner_declaration_path = std::move(source_owner_declaration_path),

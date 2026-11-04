@@ -23,11 +23,19 @@ using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::protocol::required_string;
 
+/// Durable identity and current name for one project-backed global symbol.
+struct ProjectGlobalSymbol final {
+    std::string identity;
+    std::string name;
+};
+
 /// Supplies the project, overlay state, and lock-scoped callbacks needed to apply one source edit.
 /// References and callbacks remain valid only for the synchronous, serialized mutation call.
 struct SourceMutationContext final {
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Resolves an editor/artifact ID to an address-backed project global and its current durable name.
+    std::function<std::optional<ProjectGlobalSymbol>(std::string_view)> resolve_project_global;
     /// Function identity whose indexed paths were copied before a source mutation was committed.
     std::string source_owner_function_id;
     /// Copied indexed implementation path; a missing value uses the stable default layout.
@@ -40,7 +48,7 @@ struct SourceMutationContext final {
     std::vector<core::FunctionSnapshot>& functions;
     /// Name overrides applied to variables in generated function sources.
     std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
-    /// User-selected global names indexed by stable symbol identity.
+    /// Names mirrored from a committed global rename for immediate generated-header publication.
     std::map<std::string, std::pair<std::string, std::string>>& global_renames;
     /// User-selected function names indexed by stable function identity.
     std::map<std::string, std::pair<std::string, std::string>>& function_renames;
@@ -94,7 +102,7 @@ struct SourceMutationContext final {
 class SourceMutationCoordinator final {
 public:
     /// Validates and applies one generated-source edit, then returns its change-set DTO.
-    /// Canonical data edits commit through `ProjectFacade`; source-only renames update process-local overlays.
+    /// Canonical global renames and data edits commit through `ProjectFacade`; overlays only publish committed state.
     /// @param params JSON object for the source mutation request.
     /// @param operation Mutation kind selected by the RPC endpoint.
     /// @param context Lock-scoped project and presentation state plus backend lifecycle callbacks.
@@ -861,21 +869,47 @@ public:
             {
                 std::shared_lock symbol_names_lock{context.symbol_names_mutex};
                 if (const auto known = context.global_symbol_names.find(id);
-                    known != context.global_symbol_names.end()) {
-                    for (const auto& candidate : context.global_symbol_names) {
-                        const auto current = context.global_renames.find(candidate.first);
-                        const auto& current_name =
-                            current == context.global_renames.end() ? candidate.second : current->second.second;
-                        if (candidate.first != id && current_name == name)
-                            throw RpcError{-32602, "A global variable with that name already exists"};
-                    }
+                    known != context.global_symbol_names.end())
                     known_global_name = known->second;
-                }
             }
+            const auto resolved_project_global =
+                context.resolve_project_global ? context.resolve_project_global(id) : std::nullopt;
+            if (!known_global_name && resolved_project_global)
+                known_global_name = resolved_project_global->name;
             if (known_global_name) {
+                if (!context.facade)
+                    throw RpcError{-32001, "No project is open"};
+                const auto project_query = context.facade->query();
+                if (!project_query)
+                    throw RpcError{-32001, "Global rename requires a current project query"};
+                const core::contracts::CommandRequest request{
+                    core::CommandId{"rpc-rename-global-" + id + "-" + std::to_string(context.source_version())},
+                    core::ProjectId{context.project_id},
+                    core::CorrelationId{"rpc-rename-global-correlation-" + id},
+                    std::nullopt,
+                    project_query->current_revision(),
+                    core::contracts::RenameSymbol{
+                        core::EntityId{resolved_project_global ? resolved_project_global->identity : id},
+                        name}};
+                const auto committed = context.facade->execute(request);
+                if (!committed) {
+                    const auto code = committed.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001;
+                    throw RpcError{code, committed.error().message};
+                }
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Global symbol rename did not complete"};
+                auto persisted_name = name;
+                if (committed->result)
+                    if (const auto selected_name = std::get_if<std::string>(&*committed->result))
+                        persisted_name = *selected_name;
                 const auto current = context.global_renames.find(id);
                 context.global_renames[id] = {
-                    current == context.global_renames.end() ? *known_global_name : current->second.first, name};
+                    current == context.global_renames.end() ? *known_global_name : current->second.first,
+                    persisted_name};
+                {
+                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                    context.global_symbol_names.insert_or_assign(id, persisted_name);
+                }
                 found_symbol = true;
                 ++context.source_revision;
                 // Publish before fanout invalidates the cached artifact that may be the only source of this global's

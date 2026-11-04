@@ -188,6 +188,36 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     const auto symbols = (*database)->scalar_u64("SELECT COUNT(*) FROM symbols;");
     ASSERT_TRUE(symbols.has_value()) << (symbols ? "" : symbols.error().message);
     EXPECT_GE(*symbols, static_cast<std::uint64_t>(counts.at("symbol").integer()));
+    const auto repeated_global_names = (*database)->query_text_rows(
+        "SELECT name,COUNT(DISTINCT space||':'||CAST(address AS TEXT)) FROM symbols "
+        "WHERE kind='data' AND address IS NOT NULL GROUP BY name "
+        "HAVING COUNT(DISTINCT space||':'||CAST(address AS TEXT))>1 LIMIT 1;");
+    ASSERT_TRUE(repeated_global_names.has_value())
+        << (repeated_global_names ? "" : repeated_global_names.error().message);
+    EXPECT_TRUE(repeated_global_names->empty())
+        << "Distinct migrated global addresses must not retain the same project-level name";
+    const auto suffixed_global = (*database)->query_text_rows(
+        "SELECT name,source_name_base,CAST(source_name_suffix AS TEXT),space,printf('0x%X',address),"
+        "namespace,entity_id "
+        "FROM symbols WHERE kind='data' AND address IS NOT NULL AND source_name_suffix>0 "
+        "ORDER BY source_name_base,source_name_suffix LIMIT 1;");
+    ASSERT_TRUE(suffixed_global.has_value()) << (suffixed_global ? "" : suffixed_global.error().message);
+    ASSERT_FALSE(suffixed_global->empty())
+        << "The GZF fixture must exercise collision suffix assignment for address-backed globals";
+    ASSERT_EQ(suffixed_global->front().size(), 7U);
+    EXPECT_EQ(suffixed_global->front()[0],
+              suffixed_global->front()[1] + "_" + suffixed_global->front()[2]);
+    const auto expected_search_name = suffixed_global->front()[5].empty()
+                                          ? suffixed_global->front()[0]
+                                          : suffixed_global->front()[5] + "::" + suffixed_global->front()[0];
+    const auto suffixed_global_search = migration_service.handle(
+        "search/global", object({{"query", suffixed_global->front()[0]}, {"filter", "globals"},
+                                 {"requestId", "migration-suffixed-global-search"}}));
+    EXPECT_TRUE(std::ranges::any_of(suffixed_global_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == suffixed_global->front()[6] &&
+               result.at("name").string() == expected_search_name;
+    })) << "Expected Global Search to show " << expected_search_name << " for " << suffixed_global->front()[6]
+        << ": " << suffixed_global_search.stringify();
     const auto listing_instruction_count = (*database)->scalar_u64(
         "SELECT COALESCE(SUM(entry_count),0) FROM listing_chunk_scopes WHERE project_id=?;", project_id);
     ASSERT_TRUE(listing_instruction_count.has_value())
@@ -553,6 +583,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(generated_global_shard_count, 0U);
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    auto global_projection = storage::SqliteConnection::open_readonly(
+        project_root / ".recode" / "runtime" / "projection.sqlite");
+    ASSERT_TRUE(global_projection.has_value())
+        << (global_projection ? "" : global_projection.error().message);
+    const auto suffixed_globals = (*global_projection)->query_text_rows(
+        "SELECT name FROM global_symbol_names WHERE source_name_suffix>0 ORDER BY source_name_base,"
+        "source_name_suffix LIMIT 8;");
+    ASSERT_TRUE(suffixed_globals.has_value()) << (suffixed_globals ? "" : suffixed_globals.error().message);
+    ASSERT_FALSE(suffixed_globals->empty())
+        << "The archive fixture must exercise repeated global names";
+    for (const auto& row : *suffixed_globals) {
+        ASSERT_EQ(row.size(), 1U);
+        EXPECT_NE(generated_global_text.find(row[0]), std::string::npos)
+            << "The materialized global header must use the same canonical name as Global Search: " << row[0];
+    }
     std::size_t engine_state_declaration_count{};
     std::string engine_state_declaration;
     std::istringstream global_header_lines{generated_global_text};

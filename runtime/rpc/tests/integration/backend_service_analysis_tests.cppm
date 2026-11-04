@@ -621,14 +621,23 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
         std::pair<std::string_view, std::string_view>{"module_handles", "0x140017F30"},
         std::pair<std::string_view, std::string_view>{"module_names", "0x140010EB0"},
     };
+    std::map<std::string, std::set<std::string>> assigned_names_by_base;
     for (const auto& [name, address] : expected_arrays) {
         const auto global_results = pdb_service.handle(
             "search/global", object({{"query", std::string{name}}, {"filter", "globals"},
                                      {"requestId", "pdb-global-" + std::string{name}}}));
         const auto global = std::ranges::find_if(global_results.at("results").array(), [&](const JsonValue& row) {
-            return row.at("name").string() == name && row.at("navigation").at("address").string() == address;
+            return row.at("name").string().starts_with(std::string{name} + "_") &&
+                   row.at("navigation").at("address").string() == address;
         });
         ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+        EXPECT_TRUE(assigned_names_by_base[std::string{name}].insert(global->at("name").string()).second)
+            << "Global Search must return distinct durable names for same-named globals: "
+            << global_results.stringify();
+    }
+    for (const auto& [name, address] : expected_arrays) {
+        static_cast<void>(address);
+        EXPECT_EQ(assigned_names_by_base[std::string{name}].size(), 2U) << name;
     }
 
     const auto image = pdb_service.handle("workspace/load", object({}));
@@ -658,9 +667,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     };
 
     const std::string cached_export_c = generated_c_at_rva(0x3A7CU);
-    EXPECT_NE(cached_export_c.find("function_pointers["), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("module_handles["), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("module_names["), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("function_pointers_"), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_handles_"), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_names_"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x14001a000"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x140017d80"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x14000cc90"), std::string::npos) << cached_export_c;
@@ -670,9 +679,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
 
     const std::string function_lookup_c = generated_c_at_rva(0x88CCU);
-    EXPECT_NE(function_lookup_c.find("function_pointers["), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("module_handles["), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("module_names["), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("function_pointers_"), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_handles_"), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_names_"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140017f48"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140017f30"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140010eb0"), std::string::npos) << function_lookup_c;

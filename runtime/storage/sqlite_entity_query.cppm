@@ -2712,6 +2712,241 @@ public:
         return result;
     }
 
+    /// Resolves only indexed current data symbols associated with a bounded set of source-name collision candidates.
+    /// @param candidates Source-safe bases and exact spellings used by one commit chunk.
+    /// @return Matching current symbols, including legacy rows that predate persisted collision metadata.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelSymbolCollisionMember>>
+    symbol_collision_members(std::span<const contracts::ProjectModelSymbolCollisionCandidate> candidates) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbol_collision_members",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.symbol_collision.candidate_count",
+                       static_cast<std::int64_t>(candidates.size()));
+        if (!connection_ || candidates.size() > contracts::maximum_project_model_symbol_collision_candidate_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol collision lookup exceeds its supported bounds");
+            span.fail(error, "validate_symbol_collision_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<contracts::ProjectModelSymbolCollisionCandidate> unique_candidates;
+        unique_candidates.reserve(candidates.size());
+        std::set<std::pair<std::string, std::string>> seen_candidates;
+        for (const auto& candidate : candidates) {
+            if (candidate.source_name_base.empty() || candidate.source_name_base.size() > 4096U ||
+                candidate.source_name.empty() || candidate.source_name.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol collision lookup contains an invalid source name");
+                span.fail(error, "validate_symbol_collision_candidate");
+                return std::unexpected(error);
+            }
+            if (seen_candidates.emplace(candidate.source_name_base, candidate.source_name).second)
+                unique_candidates.push_back(candidate);
+        }
+
+        const auto variable_limit = connection_->variable_limit();
+        const auto candidate_chunk_size =
+            std::max<std::size_t>(1U, std::min<std::size_t>(8'000U, variable_limit > 5U
+                                                                         ? (variable_limit - 5U) / 2U
+                                                                         : 1U));
+        std::vector<contracts::ProjectModelSymbolCollisionMember> result;
+        std::unordered_set<std::string> seen_members;
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_candidates.size(); offset += candidate_chunk_size) {
+            const auto count = std::min(candidate_chunk_size, unique_candidates.size() - offset);
+            std::string sql{"WITH requested(source_name_base,source_name) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 2U + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?,?)";
+                parameters.push_back(unique_candidates[offset + index].source_name_base);
+                parameters.push_back(unique_candidates[offset + index].source_name);
+            }
+            sql += ") "
+                   "SELECT requested.source_name_base,s.entity_id,s.name,"
+                   "s.source_name,s.source_name_base,CAST(s.source_name_suffix AS TEXT),s.space,"
+                   "CAST(s.address AS TEXT) "
+                   "FROM requested JOIN global_symbol_names s ON s.source_name_base=requested.source_name_base "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base<>'' "
+                   "UNION ALL "
+                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,s.source_name_base,'0',"
+                   "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
+                   "FROM requested JOIN symbols s ON s.name=requested.source_name "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
+                   "UNION ALL "
+                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,'', '0',"
+                   "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
+                   "FROM requested JOIN symbols s ON s.name=requested.source_name_base "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
+                   "UNION ALL "
+                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,'', '0',"
+                   "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
+                   "FROM requested JOIN symbols s ON s.name='$'||requested.source_name_base "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
+                   "ORDER BY 1,2 LIMIT ?;";
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(std::to_string(
+                contracts::maximum_project_model_symbol_collision_member_count - result.size() + 1U));
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "read_symbol_collision_members");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 8U || row[0].empty() || row[1].empty() || row[2].empty() ||
+                    row[3].empty() || row[5].empty() || row[6].empty() || row[7].empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol collision index returned a malformed row");
+                    span.fail(error, "validate_symbol_collision_member");
+                    return std::unexpected(error);
+                }
+                if (!seen_members.emplace(row[1]).second)
+                    continue;
+                if (result.size() >= contracts::maximum_project_model_symbol_collision_member_count) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "One symbol-name collision group exceeds the bounded repair size",
+                        "Split the migration or analysis publication into smaller operations.");
+                    span.fail(error, "bound_symbol_collision_members");
+                    return std::unexpected(error);
+                }
+                std::uint32_t suffix{};
+                const auto [end, parse_error] =
+                    std::from_chars(row[5].data(), row[5].data() + row[5].size(), suffix);
+                if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol collision index contains an invalid suffix");
+                    span.fail(error, "parse_symbol_collision_suffix");
+                    return std::unexpected(error);
+                }
+                result.push_back({row[0], row[1], row[2], row[3], row[4], suffix, row[6], row[7]});
+            }
+        }
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.source_name_base, left.symbol_id) <
+                   std::tie(right.source_name_base, right.symbol_id);
+        });
+        span.attribute("recode.storage.sqlite.symbol_collision.query_count", static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.symbol_collision.member_count",
+                       static_cast<std::int64_t>(result.size()));
+        span.result("indexed_symbol_collision_members_loaded");
+        return result;
+    }
+
+    /// Resolves exact current symbol-name owners through the existing (name, namespace, identity) index.
+    /// @param names Candidate names that one bounded commit may assign.
+    /// @return Existing owners in deterministic name and identity order.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelSymbolNameOwner>>
+    symbol_name_owners(std::span<const std::string> names) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbol_name_owners", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.symbol_name_owner.input_count",
+                       static_cast<std::int64_t>(names.size()));
+        if (!connection_ || names.size() > contracts::maximum_project_model_symbol_name_owner_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol name-owner lookup exceeds its supported bounds");
+            span.fail(error, "validate_symbol_name_owner_lookup");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> unique_names;
+        unique_names.reserve(names.size());
+        std::unordered_set<std::string> seen_names;
+        for (const auto& name : names) {
+            if (name.empty() || name.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol name-owner lookup contains an invalid name");
+                span.fail(error, "validate_symbol_name_owner");
+                return std::unexpected(error);
+            }
+            if (seen_names.emplace(name).second)
+                unique_names.push_back(name);
+        }
+        const auto variable_limit = connection_->variable_limit();
+        const auto name_chunk_size =
+            std::max<std::size_t>(1U, std::min<std::size_t>(16'000U, variable_limit > 4U
+                                                                          ? variable_limit - 4U
+                                                                          : 1U));
+        std::vector<contracts::ProjectModelSymbolNameOwner> result;
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_names.size(); offset += name_chunk_size) {
+            const auto count = std::min(name_chunk_size, unique_names.size() - offset);
+            std::string sql{"WITH requested(name) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 4U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?)";
+                parameters.push_back(unique_names[offset + index]);
+            }
+            sql += ") SELECT requested.name,s.entity_id FROM requested "
+                   "JOIN global_symbol_names s ON s.name=requested.name "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "UNION ALL "
+                   "SELECT requested.name,s.entity_id FROM requested JOIN symbols s ON s.name=requested.name "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
+                   "UNION ALL "
+                   "SELECT requested.name,s.entity_id FROM requested JOIN symbols s ON s.name='$'||requested.name "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
+                   "ORDER BY 1,2 LIMIT ?;";
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(std::to_string(
+                contracts::maximum_project_model_symbol_collision_member_count - result.size() + 1U));
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "read_symbol_name_owners");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol name-owner index returned a malformed row");
+                    span.fail(error, "validate_symbol_name_owner_row");
+                    return std::unexpected(error);
+                }
+                result.push_back({row[0], row[1]});
+                if (result.size() > contracts::maximum_project_model_symbol_collision_member_count) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "The exact symbol-name owner set exceeds the supported bounded size");
+                    span.fail(error, "bound_symbol_name_owners");
+                    return std::unexpected(error);
+                }
+            }
+        }
+        span.attribute("recode.storage.sqlite.symbol_name_owner.query_count",
+                       static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.symbol_name_owner.result_count",
+                       static_cast<std::int64_t>(result.size()));
+        span.result("indexed_symbol_name_owners_loaded");
+        return result;
+    }
+
     /// Reads selected current symbol events by stable identity through the pinned current-entity index.
     /// @param symbol_ids IDs selected from generated-source memberships that are missing from a bounded cache.
     /// @return Verified current symbol events in first-input order, omitting deleted identities.

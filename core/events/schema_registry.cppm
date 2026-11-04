@@ -40,7 +40,7 @@ inline constexpr std::uint32_t analyzer_reference_set_manifest{1U};
 /// Active schema for compact function snapshots and committed variable facts.
 inline constexpr std::uint32_t function_state_changed{3U};
 /// Active schema for complete symbol snapshots.
-inline constexpr std::uint32_t symbol_state_changed{3U};
+inline constexpr std::uint32_t symbol_state_changed{4U};
 /// Active schema for symbol removal tombstones.
 inline constexpr std::uint32_t symbol_removed{1U};
 /// Active schema for canonical data type snapshots.

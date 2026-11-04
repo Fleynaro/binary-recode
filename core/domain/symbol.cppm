@@ -10,6 +10,49 @@ import recode.core.identifiers;
 
 export namespace recode::core {
 
+/// Produces the readable C++ identifier used for project symbols and generated source.
+/// Global-name collision handling and source rendering share this helper so both surfaces agree on punctuation,
+/// leading digits, and keywords.
+[[nodiscard]] inline std::string source_symbol_identifier(std::string_view value) {
+    const auto ascii_alpha = [](unsigned char character) {
+        return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
+    };
+    const auto ascii_digit = [](unsigned char character) { return character >= '0' && character <= '9'; };
+    static const std::set<std::string_view> keywords{
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case",
+        "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
+        "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield",
+        "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+        "export", "extern", "false", "float", "for", "friend", "goto", "if", "import", "inline", "int",
+        "long", "mutable", "module", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
+        "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires", "return",
+        "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template",
+        "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
+        "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
+    std::string identifier;
+    identifier.reserve(value.size() + 2U);
+    bool previous_was_replacement{};
+    for (const auto character : value) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (ascii_alpha(byte) || ascii_digit(byte) || character == '_') {
+            identifier.push_back(character);
+            previous_was_replacement = false;
+        } else if (character == '$' || character == '\'' || character == static_cast<char>(0x60)) {
+            continue;
+        } else if (!previous_was_replacement) {
+            identifier.push_back('_');
+            previous_was_replacement = true;
+        }
+    }
+    if (identifier.empty())
+        identifier = "unnamed";
+    if (ascii_digit(static_cast<unsigned char>(identifier.front())))
+        identifier.insert(0U, "n_");
+    if (keywords.contains(identifier))
+        identifier.push_back('_');
+    return identifier;
+}
+
 /// Identifies the origin and trust level of a symbol.
 enum class SymbolSource : std::uint8_t { default_name, import, pdb, analysis, user, fid };
 
@@ -42,6 +85,12 @@ struct Symbol {
     std::optional<DataTypeId> data_type;
     /// User-authored comment attached to this symbol.
     std::string comment;
+    /// Original provider spelling used to preserve a collision assignment across retries and re-analysis.
+    std::string source_name;
+    /// Source-safe leaf shared by symbols in one collision group.
+    std::string source_name_base;
+    /// Stable one-based collision suffix; zero means the name has not collided.
+    std::uint32_t source_name_suffix{};
 };
 
 } // namespace recode::core

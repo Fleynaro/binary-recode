@@ -527,7 +527,14 @@ public:
             "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
-            "global_search_text TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '');"
+            "global_search_text TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', source_name TEXT NOT NULL DEFAULT '', "
+            "source_name_base TEXT NOT NULL DEFAULT '', source_name_suffix INTEGER NOT NULL DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS global_symbol_names(entity_id TEXT PRIMARY KEY,name TEXT NOT NULL,"
+            "source_name TEXT NOT NULL,source_name_base TEXT NOT NULL,source_name_suffix INTEGER NOT NULL,"
+            "space TEXT NOT NULL,address INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS global_symbol_names_by_base_suffix ON "
+            "global_symbol_names(source_name_base,source_name_suffix,entity_id);"
+            "CREATE INDEX IF NOT EXISTS global_symbol_names_by_name ON global_symbol_names(name,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
             "CREATE TABLE IF NOT EXISTS listing_bookmarks(project_id TEXT NOT NULL,bookmark_id TEXT NOT NULL,"
             "entry_id TEXT NOT NULL,address_space TEXT NOT NULL,address TEXT NOT NULL,color TEXT NOT NULL,"
@@ -791,14 +798,44 @@ public:
             span.fail(symbol_columns.error(), "inspect_symbol_schema");
             return std::unexpected(symbol_columns.error());
         }
-        const bool symbol_comment_column_exists = std::ranges::any_of(
-            *symbol_columns, [](const auto& row) { return row.size() > 1U && row[1] == "comment"; });
-        if (!symbol_comment_column_exists) {
+        const auto has_symbol_column = [&](std::string_view name) {
+            return std::ranges::any_of(*symbol_columns, [name](const auto& row) {
+                return row.size() > 1U && row[1] == name;
+            });
+        };
+        if (!has_symbol_column("comment")) {
             if (const auto added =
                     connection_->execute("ALTER TABLE symbols ADD COLUMN comment TEXT NOT NULL DEFAULT '';");
                 !added) {
                 static_cast<void>(connection_->execute("ROLLBACK;"));
                 span.fail(added.error(), "add_symbol_comment_column");
+                return std::unexpected(added.error());
+            }
+        }
+        if (!has_symbol_column("source_name")) {
+            if (const auto added =
+                    connection_->execute("ALTER TABLE symbols ADD COLUMN source_name TEXT NOT NULL DEFAULT '';");
+                !added) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                span.fail(added.error(), "add_symbol_source_name_column");
+                return std::unexpected(added.error());
+            }
+        }
+        if (!has_symbol_column("source_name_base")) {
+            if (const auto added = connection_->execute(
+                    "ALTER TABLE symbols ADD COLUMN source_name_base TEXT NOT NULL DEFAULT '';");
+                !added) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                span.fail(added.error(), "add_symbol_source_name_base_column");
+                return std::unexpected(added.error());
+            }
+        }
+        if (!has_symbol_column("source_name_suffix")) {
+            if (const auto added = connection_->execute(
+                    "ALTER TABLE symbols ADD COLUMN source_name_suffix INTEGER NOT NULL DEFAULT 0;");
+                !added) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                span.fail(added.error(), "add_symbol_source_name_suffix_column");
                 return std::unexpected(added.error());
             }
         }
@@ -6356,6 +6393,9 @@ private:
             std::string address;
             std::string name;
             std::string name_space;
+            std::string source_name;
+            std::string source_name_base;
+            std::string source_name_suffix;
             std::string comment;
             std::string priority;
             std::string kind;
@@ -6374,13 +6414,11 @@ private:
         for (const auto& decoded_event : events) {
             const auto* event = decoded_event.envelope;
             if (event == nullptr || event->event_type != "SymbolStateChanged" ||
-                event->schema_version != core::events::symbol_event_schema_version || event->aggregate_kind != "symbol")
+                !core::events::has_supported_symbol_event_schema(event->schema_version, decoded_event.fields) ||
+                event->aggregate_kind != "symbol")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Symbol projection batch contains a non-symbol event"));
             const auto& fields = decoded_event.fields;
-            if (!core::events::has_supported_symbol_event_fields_v3(fields))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Symbol event schema or field set is unsupported"));
             const auto field = [&fields](std::string_view key) -> std::string_view {
                 const auto found = fields.find(std::string{key});
                 return found == fields.end() ? std::string_view{} : found->second;
@@ -6391,6 +6429,24 @@ private:
             row.address = field("address");
             row.name = field("name");
             row.name_space = field("namespace");
+            row.source_name = field("source_name").empty() ? row.name : std::string{field("source_name")};
+            row.source_name_base = field("source_name_base").empty()
+                                       ? core::source_symbol_identifier(row.source_name)
+                                       : std::string{field("source_name_base")};
+            std::uint32_t name_suffix{};
+            if (!field("source_name_suffix").empty()) {
+                const auto suffix = field("source_name_suffix");
+                const auto [end, error] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), name_suffix);
+                if (error != std::errc{} || end != suffix.data() + suffix.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
+            }
+            if (row.source_name.empty() || row.source_name_base.empty() ||
+                (name_suffix != 0U &&
+                 row.name != row.source_name_base + "_" + std::to_string(name_suffix)))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol collision metadata is inconsistent with its name"));
+            row.source_name_suffix = std::to_string(name_suffix);
             row.comment = field("comment");
             row.priority = field("priority");
             row.kind = field("kind");
@@ -6461,43 +6517,90 @@ private:
 
         std::vector<SqliteParameter> symbol_rows;
         std::vector<SqliteParameter> current_event_rows;
-        symbol_rows.reserve(rows.size() * 10U);
+        std::vector<SqliteParameter> global_symbol_rows;
+        std::vector<SqliteParameter> non_global_symbol_ids;
+        symbol_rows.reserve(rows.size() * 13U);
         current_event_rows.reserve(rows.size() * 6U);
+        global_symbol_rows.reserve(rows.size() * 7U);
+        non_global_symbol_ids.reserve(rows.size());
         for (const auto& row : rows) {
             detail::append_sqlite_parameters(symbol_rows, SqliteTextView{row.id}, SqliteTextView{row.address_space},
                                      sqlite_integer_or_text(row.address), SqliteTextView{row.name},
                                      SqliteTextView{row.name_space}, sqlite_integer_or_text(row.priority),
                                      SqliteTextView{row.kind}, SqliteTextView{row.source},
-                                             SqliteTextView{row.comment}, SqliteTextView{row.global_search_text});
+                                     SqliteTextView{row.comment}, SqliteTextView{row.global_search_text},
+                                     SqliteTextView{row.source_name}, SqliteTextView{row.source_name_base},
+                                     sqlite_integer_or_text(row.source_name_suffix));
             detail::append_sqlite_parameters(
                 current_event_rows, SqliteTextView{project_->value()}, SqliteTextView{"symbol"}, SqliteTextView{row.id},
                 SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key}, SqliteTextView{row.created_key});
+            if (row.kind == "data" && !row.address.empty()) {
+                detail::append_sqlite_parameters(
+                    global_symbol_rows, SqliteTextView{row.id}, SqliteTextView{row.name},
+                    SqliteTextView{row.source_name}, SqliteTextView{row.source_name_base},
+                    sqlite_integer_or_text(row.source_name_suffix), SqliteTextView{row.address_space},
+                    sqlite_integer_or_text(row.address));
+            } else {
+                non_global_symbol_ids.emplace_back(SqliteTextView{row.id});
+            }
         }
         const auto symbol_rows_per_statement =
-            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 10U));
+            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 13U));
         for (std::size_t first{}; first < rows.size();) {
             const auto count = std::min(symbol_rows_per_statement, rows.size() - first);
             std::string sql{
                 "INSERT INTO "
-                "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text) "
+                "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text,"
+                "source_name,source_name_base,source_name_suffix) "
                 "VALUES "};
             sql.reserve(sql.size() + count * 24U + 230U);
             for (std::size_t index{}; index < count; ++index) {
                 if (index != 0U)
                     sql.push_back(',');
-                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?,?)");
+                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?)");
             }
             sql.append(
                 " ON CONFLICT(entity_id) DO UPDATE SET "
                 "space=excluded.space,address=excluded.address,name=excluded.name,"
                 "namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,source=excluded.source,"
-                "comment=excluded.comment,global_search_text=excluded.global_search_text;");
+                "comment=excluded.comment,global_search_text=excluded.global_search_text,"
+                "source_name=excluded.source_name,source_name_base=excluded.source_name_base,"
+                "source_name_suffix=excluded.source_name_suffix;");
             const auto written = connection_->execute_cached(
-                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 10U, count * 10U));
+                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 13U, count * 13U));
             if (!written)
                 return std::unexpected(written.error());
             first += count;
         }
+        const auto global_symbol_rows_per_statement =
+            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 7U));
+        for (std::size_t first{}; first < global_symbol_rows.size() / 7U;) {
+            const auto total_rows = global_symbol_rows.size() / 7U;
+            const auto count = std::min(global_symbol_rows_per_statement, total_rows - first);
+            std::string sql{
+                "INSERT INTO global_symbol_names(entity_id,name,source_name,source_name_base,source_name_suffix,space,"
+                "address) VALUES "};
+            sql.reserve(sql.size() + count * 18U + 180U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.append("(?,?,?,?,?,?,?)");
+            }
+            sql.append(
+                " ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name,source_name=excluded.source_name,"
+                "source_name_base=excluded.source_name_base,source_name_suffix=excluded.source_name_suffix,"
+                "space=excluded.space,address=excluded.address;");
+            if (const auto written = connection_->execute_cached(
+                    sql, std::span<const SqliteParameter>{global_symbol_rows}.subspan(first * 7U, count * 7U));
+                !written)
+                return std::unexpected(written.error());
+            first += count;
+        }
+        if (const auto removed = execute_rows(
+                "WITH removed(id) AS (VALUES ", ") DELETE FROM global_symbol_names WHERE entity_id IN (SELECT id FROM removed);",
+                1U, non_global_symbol_ids);
+            !removed)
+            return removed;
         if (const auto current_events = execute_rows(
             "INSERT INTO current_entity_events(project_id,aggregate_kind,entity_id,event_id,sequence_key,created_key) VALUES ",
             " ON CONFLICT(project_id,aggregate_kind,entity_id) DO UPDATE SET event_id=excluded.event_id,"
@@ -7506,6 +7609,25 @@ private:
                 const auto name = field("name");
                 // The UI searches globals by the exact hexadecimal address spelling returned by address_string().
                 const auto name_space = field("namespace");
+                const auto source_name = field("source_name").empty() ? name : field("source_name");
+                const auto source_name_base = field("source_name_base").empty()
+                                                  ? core::source_symbol_identifier(source_name)
+                                                  : field("source_name_base");
+                std::uint32_t source_name_suffix{};
+                const auto serialized_suffix = field("source_name_suffix");
+                if (!serialized_suffix.empty()) {
+                    const auto [end, error] = std::from_chars(
+                        serialized_suffix.data(), serialized_suffix.data() + serialized_suffix.size(),
+                        source_name_suffix);
+                    if (error != std::errc{} || end != serialized_suffix.data() + serialized_suffix.size())
+                        return fail(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
+                }
+                if (source_name.empty() || source_name_base.empty() ||
+                    (source_name_suffix != 0U &&
+                     name != source_name_base + "_" + std::to_string(source_name_suffix)))
+                    return fail(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol collision metadata is inconsistent with its name"));
                 const auto comment = field("comment");
                 std::string global_search_text = entity_id + " " + name + " " + name_space;
                 if (!name_space.empty())
@@ -7529,16 +7651,42 @@ private:
                                                            sqlite_integer_or_text(field("priority")),
                                                            field("kind"),
                                                            field("source"),
-                                                          comment,
-                                                           global_search_text};
+                                                           comment,
+                                                           global_search_text,
+                                                           source_name,
+                                                           source_name_base,
+                                                           sqlite_integer_or_text(std::to_string(source_name_suffix))};
                 entity_result = execute_entity(
                     "INSERT INTO "
-                    "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text) "
-                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?,?) "
+                    "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text,"
+                    "source_name,source_name_base,source_name_suffix) "
+                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                     "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
-                    "source=excluded.source,comment=excluded.comment,global_search_text=excluded.global_search_text;",
+                    "source=excluded.source,comment=excluded.comment,global_search_text=excluded.global_search_text,"
+                    "source_name=excluded.source_name,source_name_base=excluded.source_name_base,"
+                    "source_name_suffix=excluded.source_name_suffix;",
                     values);
+                if (entity_result) {
+                    if (field("kind") == "data" && !address.empty()) {
+                        const std::vector<SqliteParameter> global_symbol_values{
+                            entity_id, name, source_name, source_name_base,
+                            sqlite_integer_or_text(std::to_string(source_name_suffix)),
+                            field("address_space"), sqlite_integer_or_text(address)};
+                        entity_result = execute_entity(
+                            "INSERT INTO "
+                            "global_symbol_names(entity_id,name,source_name,source_name_base,source_name_suffix,space,"
+                            "address) VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
+                            "name=excluded.name,source_name=excluded.source_name,"
+                            "source_name_base=excluded.source_name_base,source_name_suffix=excluded.source_name_suffix,"
+                            "space=excluded.space,address=excluded.address;",
+                            global_symbol_values);
+                    } else {
+                        const std::vector<SqliteParameter> identity_values{entity_id};
+                        entity_result = execute_entity(
+                            "DELETE FROM global_symbol_names WHERE entity_id=?;", identity_values);
+                    }
+                }
             }
             if (entity_result && !defer_symbol_projection)
                 pending_symbol_fts_ids.push_back(entity_id);
@@ -7556,6 +7704,8 @@ private:
                 "DELETE FROM symbol_search_fts WHERE rowid=(SELECT rowid FROM symbols WHERE entity_id=?);", values);
             if (entity_result)
                 entity_result = execute_entity("DELETE FROM symbols WHERE entity_id=?;", values);
+            if (entity_result)
+                entity_result = execute_entity("DELETE FROM global_symbol_names WHERE entity_id=?;", values);
         } else if (event.event_type == "DataObjectStateChanged") {
             if (!defer_data_object_projection) {
                 const auto start = number("start");
@@ -7850,8 +8000,7 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Memory event schema or field set is unsupported"));
         if (event.event_type == "SymbolStateChanged" &&
-            (event.schema_version != core::events::symbol_event_schema_version ||
-             !core::events::has_supported_symbol_event_fields_v3(fields)))
+            !core::events::has_supported_symbol_event_schema(event.schema_version, fields))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Symbol event schema or field set is unsupported"));
         if (event.event_type == "TypeStateChanged" &&

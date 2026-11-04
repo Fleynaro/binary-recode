@@ -1569,6 +1569,24 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     /// Confirms clients are told to refresh the shared header after a global rename.
     EXPECT_TRUE(std::ranges::any_of(renamed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
+    const auto renamed_global_search = service().handle(
+        "search/global", object({{"query", "lol"}, {"filter", "globals"}, {"requestId", "global-rename-search"}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_global_search.at("results").array(), [&](const auto& result) {
+        return result.at("dependencyEntityId").string() == global_id && result.at("name").string().ends_with("lol");
+    })) << "Global rename must update the durable project symbol used by Global Search: "
+        << renamed_global_search.stringify();
+    const auto other_global_name = std::ranges::find_if(global_entries, [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("editTarget").string() == "name" &&
+               entry.at("entityId").string() != global_id;
+    });
+    ASSERT_NE(other_global_name, global_entries.end()) << "The fixture must contain another generated global";
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/renameSymbol",
+                                    object({{"symbolId", other_global_name->at("entityId").string()},
+                                            {"newName", "lol"}}));
+        },
+        -32602, "already exists");
     std::ifstream renamed_global_header(global_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(renamed_global_header);
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),

@@ -580,47 +580,7 @@ public:
     /// @param value Original identifier or category component from an external type manager.
     /// @return The original spelling when valid, otherwise a normalized spelling with unsafe punctuation replaced.
     [[nodiscard]] static std::string source_identifier(std::string_view value) {
-        const auto ascii_alpha = [](unsigned char character) {
-            return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
-        };
-        const auto ascii_digit = [](unsigned char character) { return character >= '0' && character <= '9'; };
-        static const std::set<std::string_view> keywords{
-            "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case",
-            "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
-            "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield",
-            "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
-            "export", "extern", "false", "float", "for", "friend", "goto", "if", "import", "inline", "int",
-            "long", "mutable", "module", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
-            "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires", "return",
-            "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template",
-            "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
-            "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
-
-        std::string identifier;
-        identifier.reserve(value.size() + 2U);
-        bool previous_was_replacement{};
-        for (const auto character : value) {
-            const auto byte = static_cast<unsigned char>(character);
-            if (ascii_alpha(byte) || ascii_digit(byte) || character == '_') {
-                identifier.push_back(character);
-                previous_was_replacement = false;
-            } else if (character == '$' || character == '\'' || character == static_cast<char>(0x60)) {
-                // Demangler adornments do not carry useful information in generated C++ identifiers.
-                continue;
-            } else if (!previous_was_replacement) {
-                // Collapse punctuation runs into one separator instead of expanding them into long encoded tokens.
-                identifier.push_back('_');
-                previous_was_replacement = true;
-            }
-        }
-
-        if (identifier.empty())
-            identifier = "unnamed";
-        if (ascii_digit(static_cast<unsigned char>(identifier.front())))
-            identifier.insert(0U, "n_");
-        if (keywords.contains(identifier))
-            identifier.push_back('_');
-        return identifier;
+        return core::source_symbol_identifier(value);
     }
     /// Computes a stable short suffix from a canonical type identity for readable generated type names.
     /// @param identity Stable project or archive identity of one data type.

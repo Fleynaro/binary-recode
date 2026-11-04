@@ -22,8 +22,7 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
     return fields.size() == 1U && fields.contains("id") && !fields.at("id").empty();
 }
 
-/// Validates the field set owned by the active SymbolStateChanged format. The trailing comment is optional so
-/// histories written before symbol comments were introduced continue to replay as empty-comment symbols.
+/// Validates the original complete symbol snapshot format, including histories written before collision metadata.
 /// @param fields Decoded key-value payload fields from one symbol event.
 /// @return True only when every active field is present and no unsupported field was added.
 [[nodiscard]] inline bool has_supported_symbol_event_fields_v3(const std::map<std::string, std::string>& fields) {
@@ -34,6 +33,32 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
             (fields.size() == required_fields.size() + 1U && fields.contains("comment"))) &&
            std::ranges::all_of(required_fields,
                                [&](std::string_view field) { return fields.contains(std::string{field}); });
+}
+
+/// Validates the current symbol snapshot format, which carries a stable source-name base and assigned suffix.
+[[nodiscard]] inline bool has_supported_symbol_event_fields_v4(const std::map<std::string, std::string>& fields) {
+    static constexpr std::array<std::string_view, 15> required_fields{
+        "id", "address", "address_space", "external_identity", "name", "namespace", "kind", "primary", "source",
+        "priority", "data_type", "supersedes", "source_name", "source_name_base", "source_name_suffix"};
+    if (!(fields.size() == required_fields.size() ||
+          (fields.size() == required_fields.size() + 1U && fields.contains("comment"))) ||
+        !std::ranges::all_of(required_fields,
+                             [&](std::string_view field) { return fields.contains(std::string{field}); }) ||
+        fields.at("source_name").empty() || fields.at("source_name_base").empty() ||
+        fields.at("source_name_suffix").empty())
+        return false;
+    std::uint32_t suffix{};
+    const auto& serialized_suffix = fields.at("source_name_suffix");
+    const auto [end, error] =
+        std::from_chars(serialized_suffix.data(), serialized_suffix.data() + serialized_suffix.size(), suffix);
+    return error == std::errc{} && end == serialized_suffix.data() + serialized_suffix.size();
+}
+
+/// Validates supported active and legacy symbol snapshots without accepting fields from unknown versions.
+[[nodiscard]] inline bool has_supported_symbol_event_schema(std::uint32_t version,
+                                                             const std::map<std::string, std::string>& fields) {
+    return (version == 3U && has_supported_symbol_event_fields_v3(fields)) ||
+           (version == symbol_event_schema_version && has_supported_symbol_event_fields_v4(fields));
 }
 
 /// Converts a symbol kind to its stable descriptive event token.
@@ -146,8 +171,13 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                      {"source", std::string{symbol_source_key(symbol.source)}},
                                      {"priority", std::to_string(symbol.source_priority)},
                                      {"data_type", symbol.data_type ? symbol.data_type->value() : ""},
-                       {"comment", symbol.comment},
-                       {"supersedes", symbol.supersedes_symbol_id ? symbol.supersedes_symbol_id->value() : ""}})};
+                                     {"comment", symbol.comment},
+                                     {"supersedes", symbol.supersedes_symbol_id ? symbol.supersedes_symbol_id->value() : ""},
+                                     {"source_name", symbol.source_name.empty() ? symbol.name : symbol.source_name},
+                                     {"source_name_base", symbol.source_name_base.empty()
+                                                                  ? source_symbol_identifier(symbol.name)
+                                                                  : symbol.source_name_base},
+                                     {"source_name_suffix", std::to_string(symbol.source_name_suffix)}})};
 }
 
 /// Creates a tombstone that removes one current symbol without erasing its history.

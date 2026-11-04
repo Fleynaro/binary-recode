@@ -6162,6 +6162,468 @@ public:
     }
 
 private:
+    /// Assigns one durable project-level name to every member of each affected global-data collision group.
+    /// @param drafts One commit frame selected by the serialized coordinator writer lane.
+    /// @return A transformed frame only when it contains address-backed data symbols, or the indexed-query diagnostic.
+    [[nodiscard]] core::Result<std::optional<std::vector<core::events::EventDraft>>>
+    normalize_global_symbol_names(std::span<const core::events::EventDraft> drafts) const {
+        struct IncomingSymbol final {
+            std::size_t draft_index{};
+            std::string id;
+            std::string name;
+            std::string source_name;
+            std::string source_name_base;
+            std::string address_space;
+            std::string address;
+            std::uint32_t source_name_suffix{};
+        };
+        struct Location final {
+            std::string source_name_base;
+            std::string location_key;
+            std::string address_space;
+            std::string address;
+            std::set<std::string, std::less<>> symbol_ids;
+            std::uint32_t suffix{};
+            bool needs_name_owner_check{};
+        };
+        struct LocationPlan final {
+            Location* location{};
+            std::string name;
+        };
+        struct SymbolAssignment final {
+            std::string source_name;
+            std::string source_name_base;
+            std::string name;
+            std::uint32_t suffix{};
+        };
+
+        telemetry::Span span{"project.global_symbol_name.normalize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.project.symbol_name.input_event_count", static_cast<std::int64_t>(drafts.size()));
+
+        std::vector<IncomingSymbol> incoming;
+        incoming.reserve(drafts.size());
+        std::vector<core::contracts::ProjectModelSymbolCollisionCandidate> candidates;
+        candidates.reserve(drafts.size());
+        std::set<std::pair<std::string, std::string>> unique_candidates;
+        for (std::size_t index{}; index < drafts.size(); ++index) {
+            const auto& draft = drafts[index];
+            if (draft.event_type != "SymbolStateChanged")
+                continue;
+            const auto fields = core::events::decode_fields(draft.payload);
+            if (!core::events::has_supported_symbol_event_schema(draft.schema_version, fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported during name assignment"));
+            const auto read = [&fields](std::string_view key) -> std::string {
+                const auto found = fields.find(std::string{key});
+                return found == fields.end() ? std::string{} : found->second;
+            };
+            const auto id = read("id");
+            const auto kind = read("kind");
+            auto name = read("name");
+            auto address = read("address");
+            auto address_space = read("address_space");
+            if (id.empty() || id != draft.aggregate_id)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol event identity is invalid during name assignment"));
+            // Only address-backed data symbols represent project globals. Function names, labels, and external names
+            // keep their existing naming policy and do not enter the collision index.
+            if (kind != "data" || address.empty())
+                continue;
+            if (name.empty() || address_space.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Global data symbol has no name or address"));
+
+            auto source_name = read("source_name");
+            if (source_name.empty())
+                source_name = name;
+            auto source_name_base = read("source_name_base");
+            if (source_name_base.empty())
+                source_name_base = core::source_symbol_identifier(source_name);
+            std::uint32_t suffix{};
+            const auto serialized_suffix = read("source_name_suffix");
+            if (!serialized_suffix.empty()) {
+                const auto [end, error] = std::from_chars(
+                    serialized_suffix.data(), serialized_suffix.data() + serialized_suffix.size(), suffix);
+                if (error != std::errc{} || end != serialized_suffix.data() + serialized_suffix.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Global data symbol has an invalid name suffix"));
+            }
+            // A symbol copied for an explicit rename can carry stale collision metadata. Detect that case before
+            // retaining its previous source-name group and let the new spelling enter its own indexed group.
+            const auto expected_name =
+                suffix == 0U ? source_name : source_name_base + "_" + std::to_string(suffix);
+            if (name != expected_name) {
+                source_name = name;
+                source_name_base = core::source_symbol_identifier(source_name);
+                suffix = 0U;
+            }
+            if (source_name_base.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Global data symbol has an empty source-name base"));
+            if (unique_candidates.emplace(source_name_base, source_name).second)
+                candidates.push_back({source_name_base, source_name});
+            incoming.push_back({index, id, std::move(name), std::move(source_name), std::move(source_name_base),
+                                std::move(address_space), std::move(address), suffix});
+        }
+        if (incoming.empty()) {
+            span.result("no_global_data_symbols");
+            return std::optional<std::vector<core::events::EventDraft>>{};
+        }
+        if (candidates.size() > core::contracts::maximum_project_model_symbol_collision_candidate_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "One commit frame contains too many distinct global symbol names to normalize",
+                "Split the symbol publication into smaller commit frames."));
+
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Cannot assign global symbol names without a pinned current project query"));
+        auto selected_members = query->symbol_collision_members_checked(candidates);
+        if (!selected_members)
+            return std::unexpected(selected_members.error());
+        span.attribute("recode.project.symbol_name.candidate_count", static_cast<std::int64_t>(candidates.size()));
+        span.attribute("recode.project.symbol_name.current_member_count",
+                       static_cast<std::int64_t>(selected_members->size()));
+
+        std::map<std::string, std::map<std::string, Location, std::less<>>, std::less<>> groups;
+        std::unordered_map<std::string, core::contracts::ProjectModelSymbolCollisionMember> current_by_id;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> current_location_by_id;
+        std::map<std::string, std::uint32_t, std::less<>> group_max_suffix;
+        const auto make_location_key = [](std::string_view address_space, std::string_view address) {
+            std::string key;
+            key.reserve(address_space.size() + address.size() + 1U);
+            key.append(address_space);
+            key.push_back('\x1f');
+            key.append(address);
+            return key;
+        };
+        for (const auto& member : *selected_members) {
+            const auto location_key = make_location_key(member.address_space, member.address);
+            auto& location = groups[member.source_name_base][location_key];
+            location.source_name_base = member.source_name_base;
+            location.location_key = location_key;
+            location.address_space = member.address_space;
+            location.address = member.address;
+            location.symbol_ids.emplace(member.symbol_id);
+            if (member.source_name_suffix != 0U &&
+                (location.suffix == 0U || member.source_name_suffix < location.suffix))
+                location.suffix = member.source_name_suffix;
+            group_max_suffix[member.source_name_base] =
+                std::max(group_max_suffix[member.source_name_base], member.source_name_suffix);
+            current_location_by_id.insert_or_assign(
+                member.symbol_id, std::pair{member.source_name_base, location_key});
+            current_by_id.insert_or_assign(member.symbol_id, member);
+        }
+
+        std::unordered_set<std::string> incoming_ids;
+        incoming_ids.reserve(incoming.size());
+        std::unordered_map<std::string, const IncomingSymbol*> incoming_by_id;
+        incoming_by_id.reserve(incoming.size());
+        for (const auto& symbol : incoming) {
+            const auto location_key = make_location_key(symbol.address_space, symbol.address);
+            if (const auto current_location = current_location_by_id.find(symbol.id);
+                current_location != current_location_by_id.end()) {
+                const auto& [old_base, old_key] = current_location->second;
+                if (old_base == symbol.source_name_base && old_key != location_key) {
+                    if (auto base = groups.find(old_base); base != groups.end()) {
+                        if (auto old = base->second.find(old_key); old != base->second.end()) {
+                            old->second.symbol_ids.erase(symbol.id);
+                            if (old->second.symbol_ids.empty())
+                                base->second.erase(old);
+                        }
+                    }
+                }
+            }
+            auto& location = groups[symbol.source_name_base][location_key];
+            location.source_name_base = symbol.source_name_base;
+            location.location_key = location_key;
+            location.address_space = symbol.address_space;
+            location.address = symbol.address;
+            location.symbol_ids.emplace(symbol.id);
+            auto suffix = symbol.source_name_suffix;
+            if (const auto current = current_by_id.find(symbol.id);
+                current != current_by_id.end() &&
+                current->second.source_name_base == symbol.source_name_base &&
+                current->second.source_name == symbol.source_name) {
+                suffix = std::max(suffix, current->second.source_name_suffix);
+            }
+            if (suffix != 0U && (location.suffix == 0U || suffix < location.suffix))
+                location.suffix = suffix;
+            group_max_suffix[symbol.source_name_base] =
+                std::max(group_max_suffix[symbol.source_name_base], suffix);
+            current_location_by_id.insert_or_assign(
+                symbol.id, std::pair{symbol.source_name_base, location_key});
+            incoming_ids.emplace(symbol.id);
+            incoming_by_id.insert_or_assign(symbol.id, &symbol);
+        }
+
+        std::vector<LocationPlan> plans;
+        std::unordered_map<std::string, SymbolAssignment> assignment_by_id;
+        assignment_by_id.reserve(selected_members->size() + incoming.size());
+        for (auto& [source_name_base, locations] : groups) {
+            const bool collides = locations.size() > 1U;
+            bool has_assigned_suffix = std::ranges::any_of(locations, [](const auto& item) {
+                return item.second.suffix != 0U;
+            });
+            auto next_suffix = group_max_suffix[source_name_base];
+            if (collides && !has_assigned_suffix) {
+                next_suffix = 0U;
+                for (auto& [location_key, location] : locations) {
+                    static_cast<void>(location_key);
+                    if (next_suffix == std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch, "Global symbol suffix space is exhausted"));
+                    location.suffix = ++next_suffix;
+                    location.needs_name_owner_check = true;
+                }
+            } else if (collides) {
+                for (auto& [location_key, location] : locations) {
+                    static_cast<void>(location_key);
+                    if (location.suffix == 0U) {
+                        if (next_suffix == std::numeric_limits<std::uint32_t>::max())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch, "Global symbol suffix space is exhausted"));
+                        location.suffix = ++next_suffix;
+                        location.needs_name_owner_check = true;
+                    }
+                }
+            }
+
+            for (auto& [location_key, location] : locations) {
+                const auto name = location.suffix == 0U
+                                      ? std::string{}
+                                      : source_name_base + "_" + std::to_string(location.suffix);
+                if (location.needs_name_owner_check)
+                    plans.push_back({&location, name});
+                for (const auto& symbol_id : location.symbol_ids) {
+                    std::string source_name;
+                    if (const auto current = current_by_id.find(symbol_id); current != current_by_id.end())
+                        source_name = current->second.source_name;
+                    if (const auto incoming_symbol = incoming_by_id.find(symbol_id);
+                        incoming_symbol != incoming_by_id.end())
+                        source_name = incoming_symbol->second->source_name;
+                    if (source_name.empty())
+                        source_name = source_name_base;
+                    const auto desired_name = location.suffix == 0U ? source_name : name;
+                    assignment_by_id.insert_or_assign(
+                        symbol_id, SymbolAssignment{std::move(source_name), source_name_base, desired_name,
+                                                    location.suffix});
+                }
+            }
+        }
+
+        // Check suffix candidates against the current name index and other names assigned in this same frame. The
+        // common case performs one set-oriented indexed lookup; retries happen only for actual occupied candidates.
+        if (plans.size() > core::contracts::maximum_project_model_symbol_name_owner_lookup_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "One global-symbol collision frame requires too many exact name checks"));
+        span.attribute("recode.project.symbol_name.owner_probe_location_count",
+                       static_cast<std::int64_t>(plans.size()));
+        std::map<std::string, std::string, std::less<>> reserved_names;
+        for (const auto& [source_name_base, locations] : groups) {
+            for (const auto& [location_key, location] : locations) {
+                if (location.suffix == 0U) {
+                    for (const auto& symbol_id : location.symbol_ids) {
+                        const auto assignment = assignment_by_id.find(symbol_id);
+                        if (assignment != assignment_by_id.end()) {
+                            const auto source_identifier =
+                                core::source_symbol_identifier(assignment->second.source_name);
+                            reserved_names.try_emplace(source_identifier,
+                                                       source_name_base + "\x1f" + location_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<LocationPlan*> pending_plans;
+        pending_plans.reserve(plans.size());
+        for (auto& plan : plans)
+            pending_plans.push_back(&plan);
+        std::map<std::string, std::vector<std::string>, std::less<>> owners_by_name;
+        std::set<std::string, std::less<>> checked_names;
+        constexpr std::size_t maximum_name_conflict_probe_rounds{64U};
+        std::size_t probe_round{};
+        while (!pending_plans.empty()) {
+            if (++probe_round > maximum_name_conflict_probe_rounds)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "Global symbol name suffix allocation encountered too many occupied candidates"));
+            std::vector<std::string> names_to_check;
+            for (const auto* plan : pending_plans) {
+                const auto name = plan->location->source_name_base + "_" +
+                                  std::to_string(plan->location->suffix);
+                if (checked_names.emplace(name).second)
+                    names_to_check.push_back(name);
+            }
+            if (!names_to_check.empty()) {
+                auto owners = query->symbol_name_owners_checked(names_to_check);
+                if (!owners)
+                    return std::unexpected(owners.error());
+                for (const auto& name : names_to_check)
+                    owners_by_name.try_emplace(name);
+                for (const auto& owner : *owners)
+                    owners_by_name[owner.name].push_back(owner.symbol_id);
+            }
+
+            std::vector<LocationPlan*> retry_plans;
+            for (auto* plan : pending_plans) {
+                const auto candidate = plan->location->source_name_base + "_" +
+                                       std::to_string(plan->location->suffix);
+                const auto location_identity =
+                    plan->location->source_name_base + "\x1f" + plan->location->location_key;
+                bool conflict{};
+                if (const auto reserved = reserved_names.find(candidate);
+                    reserved != reserved_names.end() && reserved->second != location_identity)
+                    conflict = true;
+                if (const auto owners = owners_by_name.find(candidate); owners != owners_by_name.end()) {
+                    for (const auto& owner_id : owners->second) {
+                        if (plan->location->symbol_ids.contains(owner_id))
+                            continue;
+                        const auto desired = assignment_by_id.find(owner_id);
+                        if (desired != assignment_by_id.end() && desired->second.name != candidate)
+                            continue;
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) {
+                    if (plan->location->suffix == std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch, "Global symbol suffix space is exhausted"));
+                    ++plan->location->suffix;
+                    plan->name = plan->location->source_name_base + "_" +
+                                 std::to_string(plan->location->suffix);
+                    for (const auto& symbol_id : plan->location->symbol_ids)
+                        if (auto assignment = assignment_by_id.find(symbol_id); assignment != assignment_by_id.end()) {
+                            assignment->second.suffix = plan->location->suffix;
+                            assignment->second.name = plan->name;
+                        }
+                    retry_plans.push_back(plan);
+                } else {
+                    reserved_names.insert_or_assign(candidate, location_identity);
+                }
+            }
+            pending_plans = std::move(retry_plans);
+        }
+
+        std::vector<std::string> identities_to_refresh;
+        for (const auto& member : *selected_members) {
+            if (incoming_ids.contains(member.symbol_id))
+                continue;
+            const auto assignment = assignment_by_id.find(member.symbol_id);
+            if (assignment == assignment_by_id.end())
+                continue;
+            if (member.name != assignment->second.name ||
+                member.stored_source_name_base != assignment->second.source_name_base ||
+                member.source_name_suffix != assignment->second.suffix ||
+                member.source_name != assignment->second.source_name)
+                identities_to_refresh.push_back(member.symbol_id);
+        }
+        if (identities_to_refresh.size() > core::contracts::maximum_project_model_symbol_name_owner_lookup_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "One global-symbol collision group requires too many existing symbols to rename"));
+
+        std::unordered_map<std::string, core::Symbol> current_symbols_to_rename;
+        constexpr std::size_t symbol_identity_chunk_size{4'096U};
+        current_symbols_to_rename.reserve(identities_to_refresh.size());
+        for (std::size_t offset{}; offset < identities_to_refresh.size(); offset += symbol_identity_chunk_size) {
+            const auto count = std::min(symbol_identity_chunk_size, identities_to_refresh.size() - offset);
+            auto current_symbols = query->symbols_by_identity_checked(
+                std::span<const std::string>{identities_to_refresh}.subspan(offset, count));
+            if (!current_symbols)
+                return std::unexpected(current_symbols.error());
+            for (auto& symbol : *current_symbols)
+                current_symbols_to_rename.insert_or_assign(symbol.id.value(), std::move(symbol));
+        }
+
+        std::map<std::string, const core::events::EventDraft*, std::less<>> cause_by_base;
+        for (const auto& symbol : incoming)
+            cause_by_base.try_emplace(symbol.source_name_base, &drafts[symbol.draft_index]);
+        std::vector<core::events::EventDraft> normalized;
+        normalized.reserve(drafts.size() + identities_to_refresh.size());
+        for (const auto& member : *selected_members) {
+            if (incoming_ids.contains(member.symbol_id))
+                continue;
+            const auto assignment = assignment_by_id.find(member.symbol_id);
+            const auto current_symbol = current_symbols_to_rename.find(member.symbol_id);
+            if (assignment == assignment_by_id.end() || current_symbol == current_symbols_to_rename.end())
+                continue;
+            auto symbol = current_symbol->second;
+            symbol.name = assignment->second.name;
+            symbol.source_name = assignment->second.source_name;
+            symbol.source_name_base = assignment->second.source_name_base;
+            symbol.source_name_suffix = assignment->second.suffix;
+            const auto cause = cause_by_base.find(assignment->second.source_name_base);
+            if (cause == cause_by_base.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "A global-symbol collision repair has no source commit to correlate with"));
+            auto correction = core::events::symbol_state_changed(config_.id, symbol, cause->second->correlation);
+            const auto idempotency_seed = cause->second->idempotency_key + "\x1f" + symbol.id.value() + "\x1f" +
+                                          assignment->second.source_name_base + "\x1f" +
+                                          std::to_string(assignment->second.suffix) + "\x1f" +
+                                          core::sha256_digest_hex(correction.payload);
+            correction.idempotency_key = "symbol-name-" + core::sha256_digest_hex(idempotency_seed);
+            normalized.push_back(std::move(correction));
+        }
+
+        std::unordered_map<std::size_t, SymbolAssignment> assignments_by_draft;
+        assignments_by_draft.reserve(incoming.size());
+        for (std::size_t index{}; index < incoming.size(); ++index) {
+            const auto& symbol = incoming[index];
+            const auto assignment = assignment_by_id.find(symbol.id);
+            if (assignment != assignment_by_id.end())
+                assignments_by_draft.insert_or_assign(symbol.draft_index, assignment->second);
+        }
+        for (std::size_t index{}; index < drafts.size(); ++index) {
+            const auto assignment = assignments_by_draft.find(index);
+            if (assignment == assignments_by_draft.end()) {
+                normalized.push_back(drafts[index]);
+                continue;
+            }
+            auto draft = drafts[index];
+            auto fields = core::events::decode_fields(draft.payload);
+            const auto read = [&fields](std::string_view key) -> std::string_view {
+                const auto found = fields.find(std::string{key});
+                return found == fields.end() ? std::string_view{} : std::string_view{found->second};
+            };
+            const auto assigned_suffix = std::to_string(assignment->second.suffix);
+            const bool assignment_changed =
+                draft.schema_version != core::events::symbol_event_schema_version ||
+                read("name") != std::string_view{assignment->second.name} ||
+                read("source_name") != std::string_view{assignment->second.source_name} ||
+                read("source_name_base") != std::string_view{assignment->second.source_name_base} ||
+                read("source_name_suffix") != std::string_view{assigned_suffix};
+            if (assignment_changed) {
+                fields.insert_or_assign("name", assignment->second.name);
+                fields.insert_or_assign("source_name", assignment->second.source_name);
+                fields.insert_or_assign("source_name_base", assignment->second.source_name_base);
+                fields.insert_or_assign("source_name_suffix", assigned_suffix);
+                draft.schema_version = core::events::symbol_event_schema_version;
+                draft.payload = core::events::encode_fields(fields);
+                // A replay can acquire a different durable suffix after another address joins the collision group.
+                // Namespace the normalized form by its assigned suffix so the producer's prior payload remains a
+                // valid historical idempotency entry while repeated normalization of this form stays idempotent.
+                if (!draft.idempotency_key.empty()) {
+                    const auto idempotency_seed = draft.idempotency_key + "\x1f" + assigned_suffix;
+                    draft.idempotency_key = "symbol-name-" + core::sha256_digest_hex(idempotency_seed);
+                }
+            }
+            normalized.push_back(std::move(draft));
+        }
+        span.attribute("recode.project.symbol_name.output_event_count",
+                       static_cast<std::int64_t>(normalized.size()));
+        span.result("global_symbol_names_assigned");
+        return std::optional<std::vector<core::events::EventDraft>>{std::move(normalized)};
+    }
+
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.
     /// @param drafts Event drafts to append and apply in one commit.
     /// @param expected Expected current project revision for optimistic concurrency.
@@ -6188,6 +6650,11 @@ private:
             return std::unexpected(error);
         }
         projections::ProjectionCommitHooks hooks;
+        hooks.transform_drafts = [this](core::Revision current_revision,
+                                        std::span<const core::events::EventDraft> current_drafts) {
+            static_cast<void>(current_revision);
+            return normalize_global_symbol_names(current_drafts);
+        };
         if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
             auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
             hooks.before_append =
@@ -6248,6 +6715,11 @@ private:
             return std::unexpected(error);
         }
         projections::ProjectionCommitHooks hooks;
+        hooks.transform_drafts = [this](core::Revision current_revision,
+                                        std::span<const core::events::EventDraft> current_drafts) {
+            static_cast<void>(current_revision);
+            return normalize_global_symbol_names(current_drafts);
+        };
         if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
             auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
             hooks.before_append =
@@ -6592,6 +7064,87 @@ private:
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::completed,
                                                 core::contracts::CommandResult{command.symbol.value()},
+                                                {},
+                                                committed->committed_revision,
+                                                {}};
+    }
+
+    /// Persists a global rename after checking current address-backed name owners through SQLite indexes.
+    /// @param command Stable global symbol identity and requested replacement spelling.
+    /// @param request Correlation, idempotency, and optimistic revision metadata.
+    /// @return Completed command response or an indexed duplicate-name diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::RenameSymbol& command, const core::contracts::CommandRequest& request) {
+        if (command.name.empty() || command.name.size() > 4096U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Global symbol name must contain 1 to 4096 bytes"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Cannot validate a global rename without a project query"));
+        const std::array<std::string, 1U> target_ids{command.symbol.value()};
+        const auto selected_symbols = query->symbols_by_identity_checked(target_ids);
+        if (!selected_symbols)
+            return std::unexpected(selected_symbols.error());
+        if (selected_symbols->empty() || selected_symbols->front().kind != core::SymbolKind::data ||
+            !selected_symbols->front().address)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Cannot rename an unknown address-backed global symbol"));
+        auto symbol = selected_symbols->front();
+        const auto target_space = symbol.address->space.name();
+        const auto target_address = std::to_string(symbol.address->offset);
+        const auto source_name_base = core::source_symbol_identifier(command.name);
+        const std::array<core::contracts::ProjectModelSymbolCollisionCandidate, 1U> candidates{{
+            {source_name_base, command.name}}};
+        auto same_base_members = query->symbol_collision_members_checked(candidates);
+        if (!same_base_members)
+            return std::unexpected(same_base_members.error());
+        for (const auto& member : *same_base_members) {
+            if (member.symbol_id == command.symbol.value())
+                continue;
+            if (member.address_space != target_space || member.address != target_address)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "A global variable with that name already exists"));
+        }
+
+        const std::array<std::string, 2U> requested_names{command.name, source_name_base};
+        auto exact_name_owners = query->symbol_name_owners_checked(requested_names);
+        if (!exact_name_owners)
+            return std::unexpected(exact_name_owners.error());
+        std::vector<std::string> other_owner_ids;
+        other_owner_ids.reserve(exact_name_owners->size());
+        for (const auto& owner : *exact_name_owners)
+            if (owner.symbol_id != command.symbol.value())
+                other_owner_ids.push_back(owner.symbol_id);
+        std::ranges::sort(other_owner_ids);
+        other_owner_ids.erase(std::unique(other_owner_ids.begin(), other_owner_ids.end()), other_owner_ids.end());
+        if (!other_owner_ids.empty()) {
+            const auto owner_symbols = query->symbols_by_identity_checked(other_owner_ids);
+            if (!owner_symbols)
+                return std::unexpected(owner_symbols.error());
+            for (const auto& owner : *owner_symbols) {
+                if (owner.kind == core::SymbolKind::data && owner.address &&
+                    owner.address->space.name() == target_space && owner.address->offset == symbol.address->offset)
+                    continue;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "A global variable with that name already exists"));
+            }
+        }
+
+        symbol.name = command.name;
+        symbol.source_name.clear();
+        symbol.source_name_base.clear();
+        symbol.source_name_suffix = 0U;
+        const auto draft = core::events::symbol_state_changed(config_.id, symbol, request.correlation,
+                                                               request.id.value());
+        const auto expected = request.expected_revision ? request.expected_revision
+                                                        : std::optional{query->current_revision()};
+        const auto committed = commit(std::span{&draft, 1U}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return core::contracts::CommandResponse{request.id,
+                                                core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{command.name},
                                                 {},
                                                 committed->committed_revision,
                                                 {}};

@@ -132,6 +132,10 @@ struct ProjectionRecoverySummary final {
 /// Coordinates append, projection apply, checkpoint persistence, and publication.
 /// Supplies runtime-owned work hooks at the serialized event-log durability boundary.
 struct ProjectionCommitHooks final {
+    /// Produces a bounded canonical draft set after the writer lane and revision fence are held.
+    std::function<core::Result<std::optional<std::vector<core::events::EventDraft>>>(
+        core::Revision, std::span<const core::events::EventDraft>)>
+        transform_drafts;
     /// Runs after validation and optimistic revision checking but before events.log is appended.
     std::function<core::Result<void>(core::Revision, std::span<const core::events::EventDraft>)> before_append;
     /// Runs after a known append/projection boundary; implementations may release a durable dispatch gate.
@@ -316,17 +320,33 @@ private:
                                       "revision_check", false, span));
         if (expected)
             span.attribute("recode.project.revision.expected", static_cast<std::int64_t>(expected->value));
+        std::vector<core::events::EventDraft> transformed_drafts;
+        std::span<const core::events::EventDraft> commit_drafts = drafts;
+        if (hooks.transform_drafts) {
+            auto transformed = hooks.transform_drafts(*current, drafts);
+            if (!transformed)
+                return std::unexpected(record_commit_failure(transformed.error(), "transform_drafts", false, span));
+            if (*transformed) {
+                transformed_drafts = std::move(**transformed);
+                commit_drafts = std::span<const core::events::EventDraft>{transformed_drafts};
+                span.attribute("recode.projection.commit.transformed_event_count",
+                               static_cast<std::int64_t>(commit_drafts.size()));
+                if (const auto valid = validate_active_event_drafts(commit_drafts); !valid)
+                    return std::unexpected(
+                        record_commit_failure(valid.error(), "validate_transformed_event_schema", false, span));
+            }
+        }
         // Persist runtime refresh requests before the authoritative append while the project writer lock prevents
         // another mutation from interleaving its dependency snapshot or revision with this batch.
         if (hooks.before_append) {
-            if (const auto prepared = hooks.before_append(*current, drafts); !prepared)
+            if (const auto prepared = hooks.before_append(*current, commit_drafts); !prepared)
                 return std::unexpected(record_commit_failure(prepared.error(), "before_append_hook", false, span));
         }
         const auto append_started = std::chrono::steady_clock::now();
         auto append = [&] {
             telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "projections"};
-            auto result = store_->append(project, drafts);
+            auto result = store_->append(project, commit_drafts);
             if (!result) {
                 append_span.fail(result.error().message);
                 return result;
@@ -338,7 +358,7 @@ private:
             const bool advanced = result->committed_revision.value > result->previous_revision.value;
             append_span.attribute("recode.projection.commit.history_advanced", advanced);
             append_span.attribute("recode.projection.commit.idempotent_replay",
-                                  !drafts.empty() && !advanced);
+                                  !commit_drafts.empty() && !advanced);
             append_span.result(advanced ? "appended" : "idempotent_replay_or_empty");
             return result;
         }();
@@ -362,7 +382,8 @@ private:
                        static_cast<std::int64_t>(append->batch.events.size()));
         span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(append->committed_revision.value));
         span.attribute("recode.projection.commit.history_advanced", history_advanced);
-        span.attribute("recode.projection.commit.idempotent_replay", !drafts.empty() && !history_advanced);
+        span.attribute("recode.projection.commit.idempotent_replay",
+                       !commit_drafts.empty() && !history_advanced);
 
         // Commit the replaceable SQLite projection before advancing the visible query model. The authoritative event
         // log is already flushed, and SQLite's FULL-synchronous WAL commit is durable without an extra checkpoint.

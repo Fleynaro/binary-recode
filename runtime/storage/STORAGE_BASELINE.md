@@ -58,7 +58,7 @@ The source currently defines 24 named durable project event types. The detailed 
 | `ListingChunkPublished` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Publishes one immutable listing-scope object and its active candidate identity. |
 | `ListingChunkUnpublished` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Removes one active listing-scope publication and its derived flow rows. |
 | `FunctionStateChanged` | 3 | [`function_events.cppm`](../../core/events/function_events.cppm) | Compact function row, exact body-range index, prototype identity, committed variables, and RAM function map; instruction membership vectors are derived. |
-| `SymbolStateChanged` | 3 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Compact classified `symbols` row, atomic trigram search document, and RAM symbol map; only the active schema is accepted. |
+| `SymbolStateChanged` | 4 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Compact classified `symbols` row with canonical global names, atomic trigram search document, and RAM symbol map; v3 remains readable. |
 | `SymbolRemoved` | 1 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Deletes one current symbol row and its trigram posting; the stable identity and tombstone remain in history. |
 | `AnalyzerReferenceSetStateChanged` | 2 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Producer/scope replacement in `references_projection`; reference queries read SQLite. |
 | `AnalyzerReferenceSetPart` | 1 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Hidden bounded producer/scope row staging; current XREF rows remain active until the manifest. |

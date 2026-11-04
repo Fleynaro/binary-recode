@@ -35,6 +35,15 @@ inline constexpr std::size_t maximum_project_model_symbol_name_lookup_count{4'09
 /// Maximum number of symbol IDs accepted when hydrating current symbols for one generated-source repair.
 inline constexpr std::size_t maximum_project_model_symbol_descriptor_lookup_count{4'096U};
 
+/// Maximum collision-group candidates accepted by one bounded global-symbol lookup.
+inline constexpr std::size_t maximum_project_model_symbol_collision_candidate_count{16'384U};
+
+/// Maximum current symbols returned while resolving collision groups for one commit chunk.
+inline constexpr std::size_t maximum_project_model_symbol_collision_member_count{65'536U};
+
+/// Maximum exact names checked for conflicts while assigning global-symbol suffixes.
+inline constexpr std::size_t maximum_project_model_symbol_name_owner_lookup_count{16'384U};
+
 /// Maximum number of distinct type identities accepted by one batched canonical type-descriptor lookup.
 inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{4096U};
 
@@ -126,6 +135,53 @@ struct ProjectModelSymbolName final {
 
     /// Supports deterministic value comparisons in provider tests and query adapters.
     friend bool operator==(const ProjectModelSymbolName&, const ProjectModelSymbolName&) = default;
+};
+
+/// Selects a source-name group and legacy spelling for a bounded collision lookup.
+struct ProjectModelSymbolCollisionCandidate final {
+    /// Sanitized source-safe name shared by the collision group.
+    std::string source_name_base;
+    /// Exact provider spelling used to find symbols written before collision metadata existed.
+    std::string source_name;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelSymbolCollisionCandidate&,
+                           const ProjectModelSymbolCollisionCandidate&) = default;
+};
+
+/// Carries only the indexed fields needed to resolve one current global-symbol collision group.
+struct ProjectModelSymbolCollisionMember final {
+    /// Candidate base that selected this current symbol.
+    std::string source_name_base;
+    /// Stable current symbol identity.
+    std::string symbol_id;
+    /// Project-level name currently visible in search, Listing, and generated source.
+    std::string name;
+    /// Original provider name retained for stable re-analysis assignment.
+    std::string source_name;
+    /// Persisted collision-group base; empty for a legacy row written before schema version four.
+    std::string stored_source_name_base;
+    /// Persisted suffix, or zero for a legacy or uncollided symbol.
+    std::uint32_t source_name_suffix{};
+    /// Address space of this global variable.
+    std::string address_space;
+    /// Decimal address spelling of this global variable.
+    std::string address;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelSymbolCollisionMember&,
+                           const ProjectModelSymbolCollisionMember&) = default;
+};
+
+/// Identifies a current owner of one exact project-level symbol name.
+struct ProjectModelSymbolNameOwner final {
+    /// Exact current symbol name selected from the SQLite name index.
+    std::string name;
+    /// Stable current symbol identity owning that name.
+    std::string symbol_id;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelSymbolNameOwner&, const ProjectModelSymbolNameOwner&) = default;
 };
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
@@ -2347,6 +2403,26 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve a bounded batch of symbol display names"));
+    }
+
+    /// Resolves the current address-backed data symbols that collide with a set of source-safe global names.
+    /// @param candidates Unique source-name bases and exact legacy spellings selected by one commit chunk.
+    /// @return Only matching current symbol rows from indexed collision/name lookups, or a storage/argument error.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelSymbolCollisionMember>>
+    symbol_collision_members_checked(std::span<const ProjectModelSymbolCollisionCandidate> candidates) const {
+        static_cast<void>(candidates);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot resolve indexed symbol collision groups"));
+    }
+
+    /// Resolves current owners for a bounded set of exact candidate names.
+    /// @param names Names that a collision assignment may use.
+    /// @return Existing current name owners in deterministic order, or a storage/argument error.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelSymbolNameOwner>>
+    symbol_name_owners_checked(std::span<const std::string> names) const {
+        static_cast<void>(names);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot check indexed symbol-name owners"));
     }
 
     /// Returns current mapped memory regions.

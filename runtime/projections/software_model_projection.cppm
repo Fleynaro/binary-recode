@@ -3718,6 +3718,45 @@ public:
         return std::unexpected(entity_query.error());
     }
 
+    /// Resolves current data-symbol collision members through bounded indexed SQLite queries.
+    /// @param candidates Source-safe bases and exact legacy spellings selected by one commit chunk.
+    /// @return Matching current data symbols without enumerating unrelated project globals.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelSymbolCollisionMember>>
+    symbol_collision_members_checked(
+        std::span<const core::contracts::ProjectModelSymbolCollisionCandidate> candidates) const override {
+        if (candidates.size() > core::contracts::maximum_project_model_symbol_collision_candidate_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol collision lookup exceeds its supported bounds"));
+        auto entity_query = entity_query_handle();
+        if (!entity_query) {
+            log_entity_query_failure("symbol_collision_members", entity_query.error());
+            return std::unexpected(entity_query.error());
+        }
+        auto members = (*entity_query)->symbol_collision_members(candidates);
+        if (!members)
+            log_entity_query_failure("symbol_collision_members", members.error());
+        return members;
+    }
+
+    /// Resolves exact current symbol-name owners through the indexed SQLite symbol-name key.
+    /// @param names Candidate names that one bounded commit may assign.
+    /// @return Existing owners only; absent names do not appear in the result.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelSymbolNameOwner>>
+    symbol_name_owners_checked(std::span<const std::string> names) const override {
+        if (names.size() > core::contracts::maximum_project_model_symbol_name_owner_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol name-owner lookup exceeds its supported bounds"));
+        auto entity_query = entity_query_handle();
+        if (!entity_query) {
+            log_entity_query_failure("symbol_name_owners", entity_query.error());
+            return std::unexpected(entity_query.error());
+        }
+        auto owners = (*entity_query)->symbol_name_owners(names);
+        if (!owners)
+            log_entity_query_failure("symbol_name_owners", owners.error());
+        return owners;
+    }
+
     /// Resolves one exact canonical type name from the indexed SQLite type-name projection.
     /// @param name_space Exact namespace, empty for project-global types.
     /// @param name Exact unqualified type name.
@@ -6122,8 +6161,7 @@ public:
             const auto function_id = function.key.entity;
             replace_row(functions_, function_id, std::move(function), journal);
         } else if (event.event_type == "SymbolStateChanged") {
-            if (event.schema_version != core::events::symbol_event_schema_version ||
-                !core::events::has_supported_symbol_event_fields_v3(fields))
+            if (!core::events::has_supported_symbol_event_schema(event.schema_version, fields))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported"));
             auto id = require("id");
@@ -6145,6 +6183,17 @@ public:
             core::Symbol symbol;
             symbol.id = core::EntityId{std::move(*id)};
             symbol.name = std::move(*name);
+            symbol.source_name = fields.contains("source_name") ? fields.at("source_name") : symbol.name;
+            symbol.source_name_base = fields.contains("source_name_base")
+                                          ? fields.at("source_name_base")
+                                          : core::source_symbol_identifier(symbol.name);
+            if (const auto suffix = fields.find("source_name_suffix"); suffix != fields.end()) {
+                const auto [suffix_end, suffix_error] = std::from_chars(
+                    suffix->second.data(), suffix->second.data() + suffix->second.size(), symbol.source_name_suffix);
+                if (suffix_error != std::errc{} || suffix_end != suffix->second.data() + suffix->second.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
+            }
             symbol.namespace_name = fields.at("namespace");
             if (const auto comment = fields.find("comment"); comment != fields.end())
                 symbol.comment = comment->second;
