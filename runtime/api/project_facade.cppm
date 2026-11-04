@@ -249,16 +249,17 @@ public:
     /// @param publish_generated_source Whether workers must publish the matching function `.cpp` and `.h` files.
     /// @param priority Queue scheduling priority; smaller values run before background tasks.
     /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
+    /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
     /// @return Success once the bounded task pages are durable, or a project/index/queue diagnostic.
     [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
         bool publish_generated_source, std::int32_t priority = 0,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
-        bool restart_existing_tasks = false) const {
+        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
                                                   publish_generated_source, priority, on_functions_queued,
-                                                  restart_existing_tasks);
+                                                  restart_existing_tasks, source_overlay_revision);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.

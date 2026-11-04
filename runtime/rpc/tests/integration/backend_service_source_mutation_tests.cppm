@@ -1558,6 +1558,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         previous_source_runs.emplace_back(dependent_function_id,
                                           latest_function_source_run_id(dependent_function_id));
     }
+    const auto rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count();
     const auto rename_started_at = std::chrono::steady_clock::now();
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
     const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
@@ -1586,6 +1589,42 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     renamed_global_header.close();
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
+
+    // The fan-out task is a user-visible persistent coordinator; wait until it records terminal child progress.
+    bool fanout_progress_completed{};
+    const auto fanout_progress_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!fanout_progress_completed && std::chrono::steady_clock::now() < fanout_progress_deadline) {
+        const auto current_fanout_tasks = service().handle(
+            "taskQueue/list", object({{"query", "dependency_fanout"}, {"limit", std::int64_t{100}}}));
+        for (const auto& task : current_fanout_tasks.at("tasks").array()) {
+            if (task.at("kind").string() != "dependency_fanout" ||
+                task.at("updatedAtMs").integer() < rename_requested_unix_ms ||
+                task.at("status").string() != "completed" || task.at("progressTotal").integer() == 0)
+                continue;
+            EXPECT_EQ(task.at("progressCompleted").integer(), task.at("progressTotal").integer())
+                << "Terminal fan-out progress must count both successful and failed child generations";
+            fanout_progress_completed = true;
+            break;
+        }
+        if (!fanout_progress_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(fanout_progress_completed)
+        << "The dependency coordinator must finish after its shared function tasks and persist bounded progress";
+
+    // Every dependent function row is global work, so task history must not expose a coordinator owner link.
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        const auto function_tasks = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", dependent_function_id}, {"limit", std::int64_t{100}}}));
+        const auto function_task = std::ranges::find_if(function_tasks.at("tasks").array(), [&](const auto& task) {
+            return task.at("kind").string() == "decompile_function" &&
+                   task.at("functionId").string() == dependent_function_id;
+        });
+        ASSERT_NE(function_task, function_tasks.at("tasks").array().end()) << dependent_function_id;
+        EXPECT_FALSE(function_task->find("parentTaskId"))
+            << "A fan-out coordinator must not own shared function work: " << function_task->stringify();
+    }
     const auto renamed_tree = service().handle("source/tree", object({}));
     for (const auto function_name : dependent_function_names) {
         const auto referenced_function = function_id_for_export(function_name);

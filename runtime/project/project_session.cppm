@@ -47,6 +47,7 @@ namespace project_session_detail {
 
 namespace core = recode::core;
 namespace storage = recode::runtime::storage;
+namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
 
 /// Restores SQLite's normal cache budget on every success and early-return path of a migration import.
@@ -1168,13 +1169,15 @@ private:
 /// Version of the dependency evidence extracted from each completed function snapshot.
 inline constexpr std::uint32_t dependency_extractor_version{2U};
 
-/// Carries the two project-owned task behaviors that are allowed to reuse a persisted native result.
+/// Carries project-owned output behavior that affects the current function task generation.
 struct DurableTaskOptions final {
     /// Requests generated source/header publication before the queue task is marked complete.
     bool publish_generated_source{};
     /// Forces the native provider to run even if the same input fingerprint already has a durable artifact.
     bool force_native_decompilation{};
-    /// Exclusive durable-source run watermark carried by coordinator children.
+    /// Source overlay generation used to fence stale generated-source publication without changing project revision.
+    std::uint64_t source_overlay_revision{};
+    /// Legacy exclusive durable-source watermark accepted when recovering older queued children.
     std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
 
@@ -1190,6 +1193,26 @@ struct DependencyFanoutTask final {
     std::int32_t priority{20};
     /// Forces dependent task runs when a process-local source overlay changes without advancing project revision.
     bool restart_existing_tasks{};
+    /// Project revision captured when this coordinator generation was admitted.
+    std::uint64_t project_revision{};
+    /// Number of dependent function identities discovered so far.
+    std::uint64_t discovered_functions{};
+    /// Number of discovered functions whose current task generation reached a terminal state.
+    std::uint64_t completed_functions{};
+    /// Number of terminal function generations that failed, were cancelled, or were superseded.
+    std::uint64_t terminal_error_count{};
+    /// Final dependent count, or zero until keyset enumeration reaches its end.
+    std::uint64_t total_functions{};
+    /// Identities retained for the single page currently being admitted or awaited.
+    std::vector<std::string> page_functions;
+    /// Terminal children observed in the current page during the previous bounded poll.
+    std::uint64_t page_terminal_count{};
+    /// Failed/cancelled/superseded children observed in the current page during the previous bounded poll.
+    std::uint64_t page_terminal_errors{};
+    /// Dependency index revision used when the current page was read.
+    std::uint64_t indexed_revision{};
+    /// Whether the current page's shared function tasks are durably admitted.
+    bool page_enqueued{};
 };
 
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
@@ -1220,6 +1243,8 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
         payload["publishGeneratedSource"] = true;
     if (options.force_native_decompilation)
         payload["forceNativeDecompilation"] = true;
+    if (options.source_overlay_revision > 0U)
+        payload["sourceOverlayRevision"] = options.source_overlay_revision;
     if (artifact_source_run_id_exclusive_ceiling > 0)
         payload["signatureArtifactRunCeiling"] = artifact_source_run_id_exclusive_ceiling;
     return payload.dump();
@@ -1229,6 +1254,38 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 /// Mutable project revision, function fingerprints, and output options are execution inputs, not task parameters.
 [[nodiscard]] std::string serialize_function_task_parameters(std::string_view function_identity) {
     return nlohmann::json{{"functionIdentity", function_identity}}.dump();
+}
+
+/// Builds the one canonical parentless request used by direct refreshes and both project coordinators.
+/// Queue input fingerprints remain empty because artifact builders compute the actual function-content fingerprint;
+/// the queue generation is the requested project revision plus these canonical output options.
+/// @param function_identity Stable globally shared function identity.
+/// @param requested_revision Project revision whose visible state the decompiler must read.
+/// @param options Output and source-overlay behavior included in generation comparison.
+/// @param priority Queue scheduling priority; lower values are selected sooner.
+/// @param gate_batch_id Optional mutation gate that must be released before the function becomes claimable.
+/// @param restart_if_terminal Whether a matching failed terminal generation may be retried.
+/// @param restart_payload_json Optional handler payload used by an explicit task restart action.
+/// @return Canonical function request with no parent link and an empty queue input fingerprint.
+[[nodiscard]] task_queue::TaskRequest make_decompile_function_task_request(
+    std::string_view function_identity, std::uint64_t requested_revision, DurableTaskOptions options,
+    std::int32_t priority, std::optional<std::int64_t> gate_batch_id = std::nullopt,
+    bool restart_if_terminal = false, std::string restart_payload_json = {}) {
+    return task_queue::TaskRequest{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = std::string{function_identity},
+        .function_identity = std::string{function_identity},
+        .payload_json = serialize_task_options(options),
+        .input_fingerprint = "",
+        .requested_revision = requested_revision,
+        .priority = priority,
+        .gate_batch_id = gate_batch_id,
+        .parameters_json = serialize_function_task_parameters(function_identity),
+        .parent_task_id = std::nullopt,
+        .restart_if_terminal = restart_if_terminal,
+        .retry_failed_terminal_only = true,
+        .restart_payload_json = std::move(restart_payload_json)};
 }
 
 /// Serializes the fixed task parameters that identify one persistent project-wide operation.
@@ -1319,6 +1376,11 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
             return std::nullopt;
         options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
     }
+    if (json.contains("sourceOverlayRevision")) {
+        if (!json["sourceOverlayRevision"].is_number_unsigned())
+            return std::nullopt;
+        options.source_overlay_revision = json["sourceOverlayRevision"].get<std::uint64_t>();
+    }
     const auto legacy_parent_run = json.contains("parentRunId");
     const auto artifact_ceiling = json.contains("signatureArtifactRunCeiling");
     if ((legacy_parent_run &&
@@ -1341,22 +1403,30 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 /// @param task Semantic key, continuation cursor, and output behavior for one background fan-out page.
 /// @return Versioned length-prefixed payload safe for arbitrary stable entity IDs and facets.
 [[nodiscard]] std::string serialize_dependency_fanout_task(const DependencyFanoutTask& task) {
-    std::string payload{"dependency-fanout-v2;"};
-    payload += std::to_string(static_cast<std::uint8_t>(task.key.entity_kind));
-    payload += task.options.publish_generated_source ? ";1;" : ";0;";
-    payload += task.options.force_native_decompilation ? "1;" : "0;";
-    payload += std::to_string(task.priority);
-    payload.push_back(';');
-    payload += task.restart_existing_tasks ? "1;" : "0;";
-    const auto append_field = [&payload](std::string_view field) {
-        payload += std::to_string(field.size());
-        payload.push_back(':');
-        payload.append(field);
-    };
-    append_field(task.key.entity_id);
-    append_field(task.key.facet);
-    append_field(task.cursor);
-    return payload;
+    nlohmann::json page = nlohmann::json::array();
+    for (const auto& function_identity : task.page_functions)
+        page.push_back(function_identity);
+    const nlohmann::json state{{"schemaVersion", 3},
+                               {"entityKind", static_cast<std::uint8_t>(task.key.entity_kind)},
+                               {"entityId", task.key.entity_id},
+                               {"facet", task.key.facet},
+                               {"cursor", task.cursor},
+                               {"publishGeneratedSource", task.options.publish_generated_source},
+                               {"forceNativeDecompilation", task.options.force_native_decompilation},
+                               {"sourceOverlayRevision", task.options.source_overlay_revision},
+                               {"priority", task.priority},
+                               {"restartExistingTasks", task.restart_existing_tasks},
+                               {"projectRevision", task.project_revision},
+                               {"discoveredFunctions", task.discovered_functions},
+                               {"completedFunctions", task.completed_functions},
+                               {"terminalErrorCount", task.terminal_error_count},
+                               {"totalFunctions", task.total_functions},
+                               {"pageFunctions", std::move(page)},
+                               {"pageTerminalCount", task.page_terminal_count},
+                               {"pageTerminalErrors", task.page_terminal_errors},
+                               {"indexedRevision", task.indexed_revision},
+                               {"pageEnqueued", task.page_enqueued}};
+    return "dependency-fanout-v3;" + state.dump();
 }
 
 /// Parses the versioned length-prefixed dependency fan-out payload persisted in runtime.sqlite.
@@ -1364,11 +1434,81 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 /// @return Parsed key/cursor/options or no value for malformed or unsupported task data.
 [[nodiscard]] std::optional<DependencyFanoutTask> parse_dependency_fanout_task(std::string_view payload) {
     constexpr std::string_view legacy_prefix{"dependency-fanout-v1;"};
-    constexpr std::string_view prefix{"dependency-fanout-v2;"};
-    const bool has_restart_flag = payload.starts_with(prefix);
+    constexpr std::string_view restart_prefix{"dependency-fanout-v2;"};
+    constexpr std::string_view current_prefix{"dependency-fanout-v3;"};
+    if (payload.starts_with(current_prefix)) {
+        constexpr std::size_t maximum_page_size{500U};
+        constexpr std::size_t maximum_identity_bytes{4096U};
+        const auto json = nlohmann::json::parse(payload.substr(current_prefix.size()), nullptr, false);
+        if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+            !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 3 ||
+            !json.contains("entityKind") || !json["entityKind"].is_number_unsigned() ||
+            json["entityKind"].get<std::uint64_t>() > static_cast<std::uint8_t>(
+                                                         recode::runtime::decompilation_index::DependencyEntityKind::other) ||
+            !json.contains("entityId") || !json["entityId"].is_string() ||
+            json["entityId"].get_ref<const std::string&>().empty() ||
+            json["entityId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
+            !json.contains("facet") || !json["facet"].is_string() ||
+            json["facet"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
+            !json.contains("cursor") || !json["cursor"].is_string() ||
+            json["cursor"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
+            !json.contains("publishGeneratedSource") || !json["publishGeneratedSource"].is_boolean() ||
+            !json.contains("forceNativeDecompilation") || !json["forceNativeDecompilation"].is_boolean() ||
+            !json.contains("sourceOverlayRevision") || !json["sourceOverlayRevision"].is_number_unsigned() ||
+            !json.contains("priority") || !json["priority"].is_number_integer() ||
+            json["priority"].get<std::int64_t>() < std::numeric_limits<std::int32_t>::min() ||
+            json["priority"].get<std::int64_t>() > std::numeric_limits<std::int32_t>::max() ||
+            !json.contains("restartExistingTasks") || !json["restartExistingTasks"].is_boolean() ||
+            !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
+            !json.contains("discoveredFunctions") || !json["discoveredFunctions"].is_number_unsigned() ||
+            !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
+            !json.contains("terminalErrorCount") || !json["terminalErrorCount"].is_number_unsigned() ||
+            !json.contains("totalFunctions") || !json["totalFunctions"].is_number_unsigned() ||
+            !json.contains("pageFunctions") || !json["pageFunctions"].is_array() ||
+            json["pageFunctions"].size() > maximum_page_size || !json.contains("pageTerminalCount") ||
+            !json["pageTerminalCount"].is_number_unsigned() || !json.contains("pageTerminalErrors") ||
+            !json["pageTerminalErrors"].is_number_unsigned() || !json.contains("indexedRevision") ||
+            !json["indexedRevision"].is_number_unsigned() || !json.contains("pageEnqueued") ||
+            !json["pageEnqueued"].is_boolean())
+            return std::nullopt;
+        DependencyFanoutTask task;
+        task.key = {static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(
+                        json["entityKind"].get<std::uint8_t>()),
+                    json["entityId"].get<std::string>(), json["facet"].get<std::string>()};
+        task.cursor = json["cursor"].get<std::string>();
+        task.options.publish_generated_source = json["publishGeneratedSource"].get<bool>();
+        task.options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
+        task.options.source_overlay_revision = json["sourceOverlayRevision"].get<std::uint64_t>();
+        task.priority = json["priority"].get<std::int32_t>();
+        task.restart_existing_tasks = json["restartExistingTasks"].get<bool>();
+        task.project_revision = json["projectRevision"].get<std::uint64_t>();
+        task.discovered_functions = json["discoveredFunctions"].get<std::uint64_t>();
+        task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
+        task.terminal_error_count = json["terminalErrorCount"].get<std::uint64_t>();
+        task.total_functions = json["totalFunctions"].get<std::uint64_t>();
+        task.page_terminal_count = json["pageTerminalCount"].get<std::uint64_t>();
+        task.page_terminal_errors = json["pageTerminalErrors"].get<std::uint64_t>();
+        task.indexed_revision = json["indexedRevision"].get<std::uint64_t>();
+        task.page_enqueued = json["pageEnqueued"].get<bool>();
+        task.page_functions.reserve(json["pageFunctions"].size());
+        for (const auto& identity : json["pageFunctions"]) {
+            if (!identity.is_string() || identity.get_ref<const std::string&>().empty() ||
+                identity.get_ref<const std::string&>().size() > maximum_identity_bytes)
+                return std::nullopt;
+            task.page_functions.push_back(identity.get<std::string>());
+        }
+        if ((task.page_enqueued && task.page_functions.empty()) ||
+            task.page_terminal_count > task.page_functions.size() ||
+            task.page_terminal_errors > task.page_terminal_count ||
+            task.completed_functions > task.discovered_functions ||
+            task.discovered_functions > task.total_functions && task.total_functions != 0U)
+            return std::nullopt;
+        return task;
+    }
+    const bool has_restart_flag = payload.starts_with(restart_prefix);
     if (!has_restart_flag && !payload.starts_with(legacy_prefix))
         return std::nullopt;
-    std::size_t offset = has_restart_flag ? prefix.size() : legacy_prefix.size();
+    std::size_t offset = has_restart_flag ? restart_prefix.size() : legacy_prefix.size();
     const auto read_number = [&payload, &offset](char delimiter) -> std::optional<std::uint64_t> {
         const auto end = payload.find(delimiter, offset);
         if (end == std::string_view::npos)
@@ -1408,9 +1548,23 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
         .key = {static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(*entity_kind),
                 std::move(*entity_id), std::move(*facet)},
         .cursor = std::move(*cursor),
-        .options = DurableTaskOptions{*publish_source != 0U, *force_native != 0U},
+        .options = DurableTaskOptions{.publish_generated_source = *publish_source != 0U,
+                                      .force_native_decompilation = *force_native != 0U},
         .priority = static_cast<std::int32_t>(*priority),
         .restart_existing_tasks = *restart_existing_tasks != 0U};
+}
+
+/// Hashes only fan-out generation inputs; cursor and progress are persistent run state rather than new work.
+/// @param task Fan-out source, dependency key, and function-output behavior for the requested generation.
+/// @return Stable SHA-256 fingerprint excluding cursor, counters, and worker-scheduling priority.
+[[nodiscard]] std::string dependency_fanout_generation_fingerprint(const DependencyFanoutTask& task) {
+    const auto options = serialize_task_options(task.options);
+    const auto material = std::string{"dependency-fanout-generation-v1;"} +
+                         std::to_string(static_cast<std::uint8_t>(task.key.entity_kind)) + ";" +
+                         std::to_string(task.key.entity_id.size()) + ":" + task.key.entity_id +
+                         std::to_string(task.key.facet.size()) + ":" + task.key.facet +
+                         std::to_string(options.size()) + ":" + options;
+    return recode::core::sha256_digest_hex(material);
 }
 
 /// Derives a compact stable queue key for every continuation of one dependency fan-out chain.
@@ -3995,6 +4149,9 @@ private:
     }
 
     /// Advances one bounded page of the permanent project-wide internal-function decompilation task.
+    /// @param task Claimed persistent coordinator row, including the active run and durable page state.
+    /// @param stop Cooperative shutdown signal checked before any new page work is admitted.
+    /// @return A completed scan result or one persisted yield while bounded discovery/child work continues.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_decompile_all_task(const task_queue::TaskRecord& task, std::stop_token stop) {
         telemetry::Span span{"task_queue.decompile_all_functions", telemetry::current_operation_id(),
@@ -4011,6 +4168,10 @@ private:
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project decompilation providers are unavailable"));
+        if (task.current_run_id != 0 && task.current_run_id != task.active_run_id) {
+            span.result("superseded_before_step");
+            return task_queue::TaskHandlerResult{"superseded", false};
+        }
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Project-wide decompilation stopped before its next bounded page"));
@@ -4066,18 +4227,10 @@ private:
             state.artifact_source_run_id_exclusive_ceiling = 0;
         }
 
-        if (state.artifact_source_run_id_exclusive_ceiling == 0) {
-            const auto oldest_running_function_run = task_queue_->minimum_running_function_run_id(task.task_id);
-            if (!oldest_running_function_run)
-                return std::unexpected(oldest_running_function_run.error());
-            const auto coordinator_run_id = task.active_run_id;
-            state.artifact_source_run_id_exclusive_ceiling =
-                *oldest_running_function_run > 0
-                    ? std::min(coordinator_run_id, *oldest_running_function_run)
-                    : coordinator_run_id;
-            span.attribute("recode.task.signature_artifact_run_ceiling",
-                           state.artifact_source_run_id_exclusive_ceiling);
-        }
+        // A coordinator run is discovery context, not part of a globally shared function's identity. New children
+        // therefore use the provider's ordinary zero-watermark lookup; only legacy in-flight child payloads retain
+        // their previously serialized watermark until that function row is next requested.
+        state.artifact_source_run_id_exclusive_ceiling = 0;
 
         if (state.page_functions.empty()) {
             const auto page = dependency_index_->decompilation_function_page(state.cursor, page_limit, state.force_all);
@@ -4191,27 +4344,11 @@ private:
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.page_functions.size());
             for (const auto& function : state.page_functions) {
-                const auto task_options = project_session_detail::serialize_task_options(
-                    project_session_detail::DurableTaskOptions{true, state.force_all},
-                    state.artifact_source_run_id_exclusive_ceiling);
-                requests.push_back(task_queue::TaskRequest{
-                    .queue_name = "decompilation",
-                    .task_kind = "decompile_function",
-                    .deduplication_key = function.function_identity,
-                    .function_identity = function.function_identity,
-                    .payload_json = task_options,
-                    .input_fingerprint = function.input_fingerprint,
-                    .requested_revision = current_revision,
-                    .priority = 100,
-                    .parameters_json = project_session_detail::serialize_function_task_parameters(
-                        function.function_identity),
-                    .parent_task_id = task.task_id,
-                    // The page contains only missing/stale functions unless force_all is explicitly set. Restart a
-                    // terminal per-function task in either case so an earlier failure cannot pin this child page.
-                    .restart_if_terminal = true,
-                    .restart_payload_json = project_session_detail::serialize_task_options(
-                        project_session_detail::DurableTaskOptions{true, true},
-                        state.artifact_source_run_id_exclusive_ceiling)});
+                requests.push_back(project_session_detail::make_decompile_function_task_request(
+                    function.function_identity, current_revision,
+                    project_session_detail::DurableTaskOptions{true, state.force_all}, 100, std::nullopt, true,
+                    project_session_detail::serialize_task_options(
+                        project_session_detail::DurableTaskOptions{true, true})));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -4224,16 +4361,20 @@ private:
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         }
 
-        const auto children = task_queue_->child_counts(task.task_id, state.page_start, state.page_end);
+        std::vector<std::string> page_function_identities;
+        page_function_identities.reserve(state.page_functions.size());
+        for (const auto& function : state.page_functions)
+            page_function_identities.push_back(function.function_identity);
+        const auto children = task_queue_->function_page_counts("decompilation", page_function_identities);
         if (!children)
             return std::unexpected(children.error());
-        const auto active_children = children->pending + children->running + children->retry_wait;
+        const auto active_children = children->active();
         if (active_children != 0U)
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         const auto terminal_errors = children->failed + children->cancelled + children->superseded;
         span.attribute("recode.task_queue.page_completed_functions", static_cast<std::int64_t>(children->completed));
         span.attribute("recode.task_queue.page_terminal_error_count", static_cast<std::int64_t>(terminal_errors));
-        if (children->completed + terminal_errors < state.page_functions.size())
+        if (children->total() != state.page_functions.size())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Project-wide task lost one or more child function rows"));
 
@@ -4263,10 +4404,30 @@ private:
         return task_queue::TaskHandlerResult{"decompile_all_functions_step", true, true};
     }
 
-    /// Admits one bounded page of indexed dependents and durably continues from its stable cursor.
+    /// Persists one reverse-dependency cursor/page step and releases its worker slot with bounded progress.
+    /// @param task Claimed persistent coordinator row whose run owns the cursor state.
+    /// @param state Updated bounded keyset/page state to persist before releasing the worker slot.
+    /// @param progress_completed Terminal child work observed so far, including terminal errors.
+    /// @param progress_total Known total, or zero while reverse-index enumeration is incomplete.
+    /// @param delay Minimum delay before the yielded coordinator becomes claimable again.
+    /// @return A durable yield result or a queue storage/lease diagnostic.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    yield_dependency_fanout_task(const task_queue::TaskRecord& task,
+                                 const project_session_detail::DependencyFanoutTask& state,
+                                 std::uint64_t progress_completed, std::uint64_t progress_total,
+                                 std::chrono::milliseconds delay) {
+        const auto yielded = task_queue_->yield_task(
+            task.task_id, task.active_run_id, task.lease_owner,
+            project_session_detail::serialize_dependency_fanout_task(state), progress_completed, progress_total, delay);
+        if (!yielded)
+            return std::unexpected(yielded.error());
+        return task_queue::TaskHandlerResult{"dependency_fanout_step", true, true};
+    }
+
+    /// Coordinates bounded reverse-dependency pages through the same global function rows as project-wide work.
     /// @param task Durable fan-out row claimed by the shared decompilation dispatcher.
     /// @param stop Cooperative dispatcher shutdown signal checked before SQLite or queue work.
-    /// @return One compact task result after the function page and successor page are durable.
+    /// @return A persistent yield until discovery and every admitted function generation reach a terminal state.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_dependency_fanout_task(const task_queue::TaskRecord& task, std::stop_token stop) {
         telemetry::Span span{"task_queue.dependency_fanout", telemetry::current_operation_id(),
@@ -4277,13 +4438,20 @@ private:
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Dependency fan-out stopped before its next bounded page"));
-        const auto fanout = project_session_detail::parse_dependency_fanout_task(task.payload_json);
-        if (!fanout || task.task_kind != "dependency_fanout" || task.function_identity.size() != 0U)
+        auto parsed = project_session_detail::parse_dependency_fanout_task(task.payload_json);
+        if (!parsed || task.task_kind != "dependency_fanout" || task.function_identity.size() != 0U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Dependency fan-out queue received an unsupported payload"));
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Dependency fan-out providers are unavailable"));
+        if (task.current_run_id != 0 && task.current_run_id != task.active_run_id) {
+            span.result("superseded_before_step");
+            return task_queue::TaskHandlerResult{"superseded", false};
+        }
+        auto state = std::move(*parsed);
+        if (state.project_revision == 0U)
+            state.project_revision = task.requested_revision;
         const auto backfill = dependency_index_->backfill_progress();
         if (!backfill)
             return std::unexpected(backfill.error());
@@ -4296,75 +4464,130 @@ private:
         if (!query)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "No immutable project query is available for dependency fan-out"));
-        const auto page = dependency_index_->query_dependents(fanout->key, fanout->cursor, page_limit);
-        if (!page)
-            return std::unexpected(page.error());
-        if (page->indexed_revision > query->current_revision().value)
+        const auto current_revision = query->current_revision().value;
+        if (current_revision < state.project_revision)
+            return yield_dependency_fanout_task(task, state, state.completed_functions, state.total_functions,
+                                                std::chrono::milliseconds{500});
+        if (current_revision != state.project_revision) {
+            // A newer visible projection invalidates keyset membership. Restart discovery under the latest snapshot;
+            // the stable global function rows coalesce any work already admitted by another coordinator.
+            state.project_revision = current_revision;
+            state.cursor.clear();
+            state.discovered_functions = 0U;
+            state.completed_functions = 0U;
+            state.terminal_error_count = 0U;
+            state.total_functions = 0U;
+            state.indexed_revision = 0U;
+            state.page_functions.clear();
+            state.page_terminal_count = 0U;
+            state.page_terminal_errors = 0U;
+            state.page_enqueued = false;
+        }
+        if (state.indexed_revision > current_revision)
             return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                      "Dependency index is newer than the visible project revision"));
-        if (fanout->options.publish_generated_source || config_.publish_decompilation_source_files) {
-            GeneratedSourceFunctionInvalidator invalidator;
-            {
-                std::scoped_lock lock{generated_source_task_publisher_mutex_};
-                invalidator = generated_source_function_invalidator_;
+        if (state.page_functions.empty()) {
+            const auto page = dependency_index_->query_dependents(state.key, state.cursor, page_limit);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->indexed_revision > current_revision)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Dependency index is newer than the visible project revision"));
+            state.indexed_revision = page->indexed_revision;
+            if (page->function_identities.empty()) {
+                state.total_functions = state.discovered_functions;
+                if (task.progress_completed != state.completed_functions ||
+                    task.progress_total != state.total_functions)
+                    return yield_dependency_fanout_task(task, state, state.completed_functions, state.total_functions,
+                                                        std::chrono::milliseconds{0});
+                span.attribute("recode.task_queue.dependency_fanout.discovered_functions",
+                               static_cast<std::int64_t>(state.discovered_functions));
+                span.attribute("recode.task_queue.dependency_fanout.completed_functions",
+                               static_cast<std::int64_t>(state.completed_functions));
+                span.attribute("recode.task_queue.dependency_fanout.terminal_error_count",
+                               static_cast<std::int64_t>(state.terminal_error_count));
+                span.result(state.terminal_error_count == 0U ? "complete" : "complete_with_terminal_errors");
+                return task_queue::TaskHandlerResult{
+                    state.terminal_error_count == 0U ? "dependency_fanout_complete"
+                                                     : "dependency_fanout_complete_with_errors",
+                    false};
             }
-            if (invalidator && !page->function_identities.empty())
-                invalidator(page->function_identities);
+            state.page_functions = page->function_identities;
+            state.page_terminal_count = 0U;
+            state.page_terminal_errors = 0U;
+            state.page_enqueued = false;
         }
-        if (const auto marked = dependency_index_->mark_functions_pending(page->function_identities); !marked)
-            return std::unexpected(marked.error());
 
-        std::vector<task_queue::TaskRequest> requests;
-        requests.reserve(page->function_identities.size() + (page->next_cursor ? 1U : 0U));
-        const auto options_json = project_session_detail::serialize_task_options(fanout->options);
-        for (const auto& function_identity : page->function_identities) {
-            requests.push_back(task_queue::TaskRequest{
-                .queue_name = "decompilation",
-                .task_kind = "decompile_function",
-                .deduplication_key = function_identity,
-                .function_identity = function_identity,
-                .payload_json = options_json,
-                .input_fingerprint = "",
-                .requested_revision = query->current_revision().value,
-                .priority = fanout->priority,
-                .gate_batch_id = std::nullopt,
-                .parameters_json = project_session_detail::serialize_function_task_parameters(function_identity),
-                .restart_if_terminal = fanout->restart_existing_tasks,
-            });
-        }
-        if (page->next_cursor) {
-            requests.push_back(task_queue::TaskRequest{
-                .queue_name = "decompilation",
-                .task_kind = "dependency_fanout",
-                .deduplication_key = task.deduplication_key,
-                .function_identity = "",
-                .payload_json = project_session_detail::serialize_dependency_fanout_task(
-                    project_session_detail::DependencyFanoutTask{fanout->key, *page->next_cursor, fanout->options,
-                                                                 fanout->priority, fanout->restart_existing_tasks}),
-                .input_fingerprint = "",
-                .requested_revision = query->current_revision().value,
-                .priority = fanout->priority,
-                .gate_batch_id = std::nullopt,
-            });
-        }
-        if (!requests.empty()) {
-            // Function rows and the continuation share one SQLite queue transaction, so restart recovery never loses
-            // a page cursor after admitting its dependent function work.
+        if (!state.page_enqueued) {
+            if (state.options.publish_generated_source || config_.publish_decompilation_source_files) {
+                GeneratedSourceFunctionInvalidator invalidator;
+                {
+                    std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                    invalidator = generated_source_function_invalidator_;
+                }
+                if (invalidator)
+                    invalidator(state.page_functions);
+            }
+            if (const auto marked = dependency_index_->mark_functions_pending(state.page_functions); !marked)
+                return std::unexpected(marked.error());
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(state.page_functions.size());
+            for (const auto& function_identity : state.page_functions)
+                requests.push_back(project_session_detail::make_decompile_function_task_request(
+                    function_identity, state.project_revision, state.options, state.priority, std::nullopt,
+                    state.restart_existing_tasks));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
+            state.page_enqueued = true;
             if (task_dispatcher_)
                 task_dispatcher_->wake();
+            span.attribute("recode.task_queue.dependency_fanout.page_size",
+                           static_cast<std::int64_t>(state.page_functions.size()));
+            span.attribute("recode.task_queue.dependency_fanout.indexed_revision",
+                           static_cast<std::int64_t>(state.indexed_revision));
+            span.result("page_admitted");
+            return yield_dependency_fanout_task(task, state, state.completed_functions, 0U,
+                                                std::chrono::milliseconds{500});
         }
-        span.attribute("recode.task_queue.dependency_fanout.page_limit", static_cast<std::int64_t>(page_limit));
-        span.attribute("recode.task_queue.dependency_fanout.functions_enqueued",
-                       static_cast<std::int64_t>(page->function_identities.size()));
-        span.attribute("recode.task_queue.dependency_fanout.has_next_page", page->next_cursor.has_value());
-        span.attribute("recode.task_queue.dependency_fanout.indexed_revision",
-                       static_cast<std::int64_t>(page->indexed_revision));
-        span.result(page->next_cursor ? "page_advanced" : "complete");
-        return task_queue::TaskHandlerResult{
-            page->next_cursor ? "dependency_fanout_page_admitted" : "dependency_fanout_complete", false};
+
+        const auto counts = task_queue_->function_page_counts("decompilation", state.page_functions);
+        if (!counts)
+            return std::unexpected(counts.error());
+        if (counts->total() != state.page_functions.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Dependency fan-out lost one or more globally shared function task rows"));
+        const auto terminal_count = counts->completed + counts->failed + counts->cancelled + counts->superseded;
+        const auto terminal_errors = counts->failed + counts->cancelled + counts->superseded;
+        state.page_terminal_count = terminal_count;
+        state.page_terminal_errors = terminal_errors;
+        const auto progress_completed = state.completed_functions + terminal_count;
+        span.attribute("recode.task_queue.dependency_fanout.page_terminal_count",
+                       static_cast<std::int64_t>(terminal_count));
+        span.attribute("recode.task_queue.dependency_fanout.page_terminal_errors",
+                       static_cast<std::int64_t>(terminal_errors));
+        if (counts->active() != 0U)
+            return yield_dependency_fanout_task(task, state, progress_completed, 0U,
+                                                std::chrono::milliseconds{500});
+
+        state.cursor = state.page_functions.back();
+        state.discovered_functions += state.page_functions.size();
+        state.completed_functions += terminal_count;
+        state.terminal_error_count += terminal_errors;
+        state.page_functions.clear();
+        state.page_terminal_count = 0U;
+        state.page_terminal_errors = 0U;
+        state.page_enqueued = false;
+        span.attribute("recode.task_queue.dependency_fanout.discovered_functions",
+                       static_cast<std::int64_t>(state.discovered_functions));
+        span.attribute("recode.task_queue.dependency_fanout.completed_functions",
+                       static_cast<std::int64_t>(state.completed_functions));
+        span.attribute("recode.task_queue.dependency_fanout.terminal_error_count",
+                       static_cast<std::int64_t>(state.terminal_error_count));
+        span.result("page_complete");
+        return yield_dependency_fanout_task(task, state, state.completed_functions, 0U,
+                                            std::chrono::milliseconds{0});
     }
 
     /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
@@ -5962,7 +6185,7 @@ private:
         project_session_detail::DurableTaskOptions task_options, std::int32_t priority,
         bool defer_until_initial_backfill,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
-        bool restart_existing_tasks = false) {
+        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U) {
         telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.project.id", config_.id.value());
@@ -5972,6 +6195,7 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Project runtime task storage is unavailable",
                 "Reopen the project after restoring write access to its runtime.sqlite sidecar."));
+        task_options.source_overlay_revision = source_overlay_revision;
         if (defer_until_initial_backfill && config_.defer_task_dispatch_until_callbacks_registered &&
             !initial_decompilation_backfill_ready_.load(std::memory_order_acquire)) {
             // Startup analyzer commits are already represented by the final-state backfill; queuing each transient
@@ -6047,19 +6271,9 @@ private:
             for (const auto& function_id : function_ids) {
                 if (function_id.empty())
                     continue;
-                requests.push_back(task_queue::TaskRequest{
-                    .queue_name = "decompilation",
-                    .task_kind = "decompile_function",
-                    .deduplication_key = function_id,
-                    .function_identity = function_id,
-                    .payload_json = project_session_detail::serialize_task_options(task_options),
-                    .input_fingerprint = "",
-                    .requested_revision = target_revision,
-                    .priority = priority,
-                    .gate_batch_id = **gate_batch_id,
-                    .parameters_json = project_session_detail::serialize_function_task_parameters(function_id),
-                    .restart_if_terminal = restart_existing_tasks,
-                });
+                requests.push_back(project_session_detail::make_decompile_function_task_request(
+                    function_id, target_revision, task_options, priority, **gate_batch_id,
+                    restart_existing_tasks));
             }
             if (requests.empty())
                 return {};
@@ -6086,19 +6300,26 @@ private:
                                                              "Mutation dependency key has no stable entity identity"));
                 if (const auto gated = ensure_gate(); !gated)
                     return abort_preappend(gated.error());
+                const project_session_detail::DependencyFanoutTask fanout_state{
+                    .key = key,
+                    .cursor = "",
+                    .options = task_options,
+                    .priority = priority,
+                    .restart_existing_tasks = restart_existing_tasks,
+                    .project_revision = target_revision};
                 const task_queue::TaskRequest request{
                     .queue_name = "decompilation",
                     .task_kind = "dependency_fanout",
                     .deduplication_key =
                         project_session_detail::dependency_fanout_deduplication_key(key),
                     .function_identity = "",
-                    .payload_json = project_session_detail::serialize_dependency_fanout_task(
-                        project_session_detail::DependencyFanoutTask{key, "", task_options, priority,
-                                                                     restart_existing_tasks}),
-                    .input_fingerprint = "",
+                    .payload_json = project_session_detail::serialize_dependency_fanout_task(fanout_state),
+                    .input_fingerprint =
+                        project_session_detail::dependency_fanout_generation_fingerprint(fanout_state),
                     .requested_revision = target_revision,
                     .priority = priority,
                     .gate_batch_id = **gate_batch_id,
+                    .persistent = true,
                     .restart_if_terminal = restart_existing_tasks,
                 };
                 const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
@@ -6135,7 +6356,7 @@ public:
         const std::vector<std::string>& direct_refresh_functions,
         bool force_native_decompilation, bool publish_generated_source, std::int32_t priority,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
-        bool restart_existing_tasks = false) {
+        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U) {
         if (refresh_keys.empty() && direct_refresh_functions.empty())
             return {};
         const auto query = projection_->pinned_snapshot();
@@ -6148,7 +6369,7 @@ public:
         const auto prepared = prepare_mutation_refresh(
             query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
             project_session_detail::DurableTaskOptions{publish_generated_source, force_native_decompilation}, priority,
-            false, on_functions_queued, restart_existing_tasks);
+            false, on_functions_queued, restart_existing_tasks, source_overlay_revision);
         if (!prepared)
             return std::unexpected(prepared.error());
         if (*gate_batch_id) {

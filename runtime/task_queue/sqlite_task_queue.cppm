@@ -184,12 +184,14 @@ struct TaskRequest final {
     /// Canonical explicit task parameters; mutable project/global inputs belong in payload_json or input_fingerprint.
     /// Neither mutable field participates in the stable task identity; both are incorporated into run input tracking.
     std::string parameters_json;
-    /// Optional stable parent identity; child dispatch is blocked while the parent is paused or stopped.
+    /// Optional generic parent identity; decompile_function work is globally claimable and ignores this link.
     std::optional<std::int64_t> parent_task_id;
     /// True for a durable coordinator task that can yield and be claimed repeatedly until its work is complete.
     bool persistent{};
     /// Explicit restart request; it creates a new run under the same logical task identity.
     bool restart_if_terminal{};
+    /// When set, `restart_if_terminal` retries failed/cancelled/superseded work but treats completed output as satisfied.
+    bool retry_failed_terminal_only{};
     /// Optional execution payload used when a user restarts this stable logical task.
     std::string restart_payload_json;
 };
@@ -383,15 +385,32 @@ struct QueueCounts final {
 
 /// Summarizes one bounded parent's children without loading their function task rows.
 struct TaskChildCounts final {
+    /// Function identities admitted but not yet claimed or completed.
     std::uint64_t pending{};
+    /// Function identities currently owned by a worker lease.
     std::uint64_t running{};
+    /// Function identities waiting for their retry deadline.
     std::uint64_t retry_wait{};
+    /// Function identities yielded at a paused coordinator boundary.
+    std::uint64_t paused{};
+    /// Function identities whose newest stable task row completed successfully.
     std::uint64_t completed{};
+    /// Function identities whose newest stable task row failed terminally.
     std::uint64_t failed{};
+    /// Function identities whose newest stable task row was cancelled.
     std::uint64_t cancelled{};
+    /// Function identities whose newest stable task row was superseded.
     std::uint64_t superseded{};
 
-    [[nodiscard]] constexpr std::uint64_t active() const noexcept { return pending + running + retry_wait; }
+    /// Counts work that a page coordinator must continue waiting for, including a directly paused function.
+    /// @return Number of requested rows that have not reached a terminal queue state.
+    [[nodiscard]] constexpr std::uint64_t active() const noexcept { return pending + running + retry_wait + paused; }
+
+    /// Counts every recognized lifecycle state so coordinators can detect a missing global function row.
+    /// @return Number of requested rows represented by this summary.
+    [[nodiscard]] constexpr std::uint64_t total() const noexcept {
+        return pending + running + retry_wait + paused + completed + failed + cancelled + superseded;
+    }
 };
 
 /// Reports the durable dispatch policy selected for one queue lane.
@@ -614,7 +633,12 @@ public:
                                             (request.input_fingerprint != row[4] ||
                                              request.requested_revision != *old_revision ||
                                              (!request.persistent && request.payload_json != row[3]));
-                const bool force_restart = request.restart_if_terminal;
+                // Shared function page replay retries failed terminal work but treats completed output as satisfied.
+                // Other task kinds keep the generic explicit-restart behavior used by coordinator controls.
+                const bool failed_terminal = row[6] == "failed" || row[6] == "cancelled" || row[6] == "superseded";
+                const bool terminal = failed_terminal || row[6] == "completed";
+                const bool force_restart = request.restart_if_terminal &&
+                                           (request.retry_failed_terminal_only ? failed_terminal : terminal);
                 const bool needs_new_run = force_restart || changed_inputs ||
                                            (*current_run == 0 && (row[6] == "pending" || row[6] == "retry_wait"));
                 const bool is_active = row[6] == "running" && *active_run != 0;
@@ -651,10 +675,11 @@ public:
                     "input_fingerprint=CASE WHEN requested_revision<=CAST(? AS INTEGER) THEN ? ELSE input_fingerprint END, "
                     "requested_revision=MAX(requested_revision,CAST(? AS INTEGER)),priority=MIN(priority,CAST(? AS INTEGER)), "
                     "gate_batch_id=CASE WHEN ?<>'' AND requested_revision<=CAST(? AS INTEGER) THEN ? ELSE gate_batch_id END, "
-                    "current_run_id=?,paused=?,parent_task_id=COALESCE(NULLIF(?,''),CASE WHEN "
+                    "current_run_id=?,paused=?,parent_task_id=CASE WHEN task_kind='decompile_function' THEN NULL "
+                    "ELSE COALESCE(NULLIF(?,''),CASE WHEN "
                     "runtime_tasks.parent_task_id IS NOT NULL AND EXISTS(SELECT 1 FROM runtime_tasks parent "
                     "WHERE parent.task_id=runtime_tasks.parent_task_id AND parent.status IN "
-                    "('cancelled','failed','superseded')) THEN NULL ELSE runtime_tasks.parent_task_id END),"
+                    "('cancelled','failed','superseded')) THEN NULL ELSE runtime_tasks.parent_task_id END) END,"
                     "persistent=MAX(persistent,?), "
                     "operation_id=CASE WHEN ?<>'' THEN ? ELSE operation_id END, "
                     "traceparent=CASE WHEN ?<>'' THEN ? ELSE traceparent END,updated_at_ms=?,status=? WHERE task_id=?;",
@@ -702,7 +727,9 @@ public:
                 request.payload_json, request.input_fingerprint, std::to_string(request.requested_revision),
                 std::to_string(request.priority), gate_text, now, now, operation_id.value(), traceparent,
                 identity_hash, canonical_parameters, request.payload_json,
-                request.parent_task_id ? std::to_string(*request.parent_task_id) : std::string{},
+                request.task_kind == "decompile_function"
+                    ? std::string{}
+                    : request.parent_task_id ? std::to_string(*request.parent_task_id) : std::string{},
                 request.persistent ? std::string{"1"} : std::string{"0"}, request.restart_payload_json};
             const auto inserted = connection_->execute_cached(
                 "INSERT INTO runtime_tasks(queue_name, task_kind, deduplication_key, function_identity, payload_json, "
@@ -799,20 +826,22 @@ public:
         std::scoped_lock lock{mutex_};
         const std::array<std::string, 2> readiness_values{
             std::to_string(task_queue_detail::now_milliseconds()), std::string(queue_name)};
+        // Older function rows may still carry a coordinator link. Treat that link as historical metadata in both
+        // the cheap readiness probe and the transactional candidate query so legacy children remain globally claimable.
         const auto readiness = connection_->query_text_rows(
             "SELECT q.enabled, q.concurrency_limit, "
             "(SELECT count(*) FROM runtime_tasks running WHERE running.queue_name=q.queue_name "
             "AND running.status='running'), "
             "EXISTS(SELECT 1 FROM runtime_tasks pending WHERE pending.queue_name=q.queue_name "
             "AND pending.status='pending' AND pending.paused=0 AND "
-            "(pending.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
+            "(pending.task_kind='decompile_function' OR pending.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=pending.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(pending.gate_batch_id IS NULL OR EXISTS("
             "SELECT 1 FROM queue_batches b WHERE b.batch_id=pending.gate_batch_id AND b.state='released'))), "
             "EXISTS(SELECT 1 FROM runtime_tasks retry WHERE retry.queue_name=q.queue_name "
             "AND retry.status='retry_wait' AND retry.paused=0 AND retry.retry_at_ms<=? "
-            "AND (retry.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
+            "AND (retry.task_kind='decompile_function' OR retry.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=retry.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded')))) "
             "FROM runtime_queues q WHERE q.queue_name=?;",
@@ -872,7 +901,7 @@ public:
         }
         const auto candidate = connection_->query_text_rows(
             "SELECT task_id FROM runtime_tasks t WHERE t.queue_name=? AND t.status='pending' AND "
-            "t.paused=0 AND (t.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
+            "t.paused=0 AND (t.task_kind='decompile_function' OR t.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=t.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches b WHERE b.batch_id=t.gate_batch_id "
@@ -1556,6 +1585,7 @@ public:
             if (row[0] == "pending") counts.pending = *count;
             else if (row[0] == "running") counts.running = *count;
             else if (row[0] == "retry_wait") counts.retry_wait = *count;
+            else if (row[0] == "paused") counts.paused = *count;
             else if (row[0] == "completed") counts.completed = *count;
             else if (row[0] == "failed") counts.failed = *count;
             else if (row[0] == "cancelled") counts.cancelled = *count;
@@ -1618,12 +1648,73 @@ public:
             if (row[0] == "pending") counts.pending = *count;
             else if (row[0] == "running") counts.running = *count;
             else if (row[0] == "retry_wait") counts.retry_wait = *count;
+            else if (row[0] == "paused") counts.paused = *count;
             else if (row[0] == "completed") counts.completed = *count;
             else if (row[0] == "failed") counts.failed = *count;
             else if (row[0] == "cancelled") counts.cancelled = *count;
             else if (row[0] == "superseded") counts.superseded = *count;
         }
         return counts;
+    }
+
+    /// Summarizes the newest stable task row for each identity in a bounded function page.
+    /// @param queue_name Queue lane containing the shared function tasks.
+    /// @param function_identities Explicit page membership; this query never scans unrelated function rows.
+    /// @return Lifecycle counts for the latest task per requested function, accumulated in bounded SQL batches.
+    [[nodiscard]] core::Result<TaskChildCounts>
+    function_page_counts(std::string_view queue_name, std::span<const std::string> function_identities) const {
+        constexpr std::size_t maximum_query_identities{400U};
+        constexpr std::size_t maximum_function_identity_bytes{4096U};
+        if (queue_name.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function page summary requires a queue name"));
+        for (const auto& identity : function_identities)
+            if (identity.empty() || identity.size() > maximum_function_identity_bytes)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Function page summary contains an invalid identity"));
+        TaskChildCounts total;
+        if (function_identities.empty())
+            return total;
+
+        std::scoped_lock lock{mutex_};
+        for (std::size_t offset{}; offset < function_identities.size(); offset += maximum_query_identities) {
+            const auto count = std::min(maximum_query_identities, function_identities.size() - offset);
+            std::string sql{"WITH requested(function_identity) AS (VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?)";
+                values.push_back(function_identities[offset + index]);
+            }
+            sql += "), ranked AS (SELECT t.status,ROW_NUMBER() OVER(PARTITION BY t.function_identity "
+                   "ORDER BY t.task_id DESC) AS generation_rank FROM runtime_tasks t "
+                   "JOIN requested r ON r.function_identity=t.function_identity "
+                   "WHERE t.queue_name=? AND t.task_kind='decompile_function') "
+                   "SELECT status,COUNT(*) FROM ranked WHERE generation_rank=1 GROUP BY status;";
+            values.emplace_back(queue_name);
+            const auto rows = connection_->query_text_rows(sql, values);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() != 2U)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Function page status query returned an invalid row"));
+                const auto parsed_count = task_queue_detail::parse_u64(row[1], "function page task count");
+                if (!parsed_count)
+                    return std::unexpected(parsed_count.error());
+                if (row[0] == "pending") total.pending += *parsed_count;
+                else if (row[0] == "running") total.running += *parsed_count;
+                else if (row[0] == "retry_wait") total.retry_wait += *parsed_count;
+                else if (row[0] == "paused") total.paused += *parsed_count;
+                else if (row[0] == "completed") total.completed += *parsed_count;
+                else if (row[0] == "failed") total.failed += *parsed_count;
+                else if (row[0] == "cancelled") total.cancelled += *parsed_count;
+                else if (row[0] == "superseded") total.superseded += *parsed_count;
+            }
+        }
+        return total;
     }
 
     /// Applies pause, resume, stop, or restart to one permanent task row.
@@ -1701,7 +1792,8 @@ public:
             // A stopped coordinator must also fence its unclaimed children; claimed child handlers lose their leases.
             const auto child_runs = connection_->execute_cached(
                 "UPDATE runtime_task_runs SET status='cancelled',result_key='parent_stopped',completed_at_ms=?,"
-                "updated_at_ms=? WHERE task_id IN (SELECT task_id FROM runtime_tasks WHERE parent_task_id=?) "
+                "updated_at_ms=? WHERE task_id IN (SELECT task_id FROM runtime_tasks WHERE parent_task_id=? "
+                "AND task_kind<>'decompile_function') "
                 "AND status IN ('pending','running','retry_wait','paused');",
                 std::array<std::string, 3>{now, now, std::to_string(task_id)});
             if (!child_runs)
@@ -1709,7 +1801,8 @@ public:
             const auto children = connection_->execute_cached(
                 "UPDATE runtime_tasks SET status='cancelled',paused=0,pause_requested=0,active_run_id=0,"
                 "lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,completed_at_ms=?,updated_at_ms=?,"
-                "result_key='parent_stopped' WHERE parent_task_id=? AND status IN ('pending','running','retry_wait');",
+                "result_key='parent_stopped' WHERE parent_task_id=? AND task_kind<>'decompile_function' "
+                "AND status IN ('pending','running','retry_wait');",
                 std::array<std::string, 3>{now, now, std::to_string(task_id)});
             if (!children)
                 return std::unexpected(children.error());
@@ -1748,12 +1841,15 @@ public:
             if (!run)
                 return std::unexpected(run.error());
             const bool has_active_worker = task->status == "running" && task->active_run_id > 0;
+            // Restarting a shared function is a global user action, so remove any legacy coordinator ownership as
+            // the row begins its next run without requiring a project-wide migration during open.
             const auto restarted = connection_->execute_cached(
                 "UPDATE runtime_tasks SET payload_json=?,status=?,paused=0,pause_requested=0,current_run_id=?,"
                 "active_run_id=CASE WHEN ?='1' THEN active_run_id ELSE 0 END,attempt_count=0,"
                 "retry_at_ms=NULL,completed_at_ms=NULL,result_key='',last_error='',progress_completed=0,"
                 "progress_total=0,updated_at_ms=?,"
-                "operation_id=?,traceparent=?,parent_task_id=CASE WHEN runtime_tasks.parent_task_id IS NOT NULL AND "
+                "operation_id=?,traceparent=?,parent_task_id=CASE WHEN task_kind='decompile_function' THEN NULL "
+                "WHEN runtime_tasks.parent_task_id IS NOT NULL AND "
                 "EXISTS(SELECT 1 FROM runtime_tasks parent WHERE parent.task_id=runtime_tasks.parent_task_id AND "
                 "parent.status IN ('cancelled','failed','superseded')) THEN NULL ELSE runtime_tasks.parent_task_id END "
                 "WHERE task_id=?;",

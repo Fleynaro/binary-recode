@@ -471,6 +471,201 @@ TEST(RuntimeTaskQueue, StableParametersReuseTaskAcrossPendingAndRunningInputChan
     EXPECT_EQ(next->value().input_fingerprint, "input-6");
 }
 
+/// Verifies identical function requests from separate SQLite connections share the active run and only failed work
+/// is retried when a coordinator replays its durable page after a restart.
+TEST(RuntimeTaskQueue, GlobalFunctionRequestsJoinOneRunAndRetryOnlyFailedResults) {
+    ScopedTaskQueueDirectory directory{"global-function-coalescing"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto first_store = task_queue::SqliteTaskQueue::open(database_path);
+    auto second_store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(first_store) << (first_store ? "" : first_store.error().message);
+    ASSERT_TRUE(second_store) << (second_store ? "" : second_store.error().message);
+    ASSERT_TRUE((*first_store)->configure_queue("decompilation", 2U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-global",
+        .function_identity = "function-global",
+        .payload_json = R"({"publishGeneratedSource":true})",
+        .input_fingerprint = "",
+        .requested_revision = 12U,
+        .priority = 10,
+        .parameters_json = R"({"functionIdentity":"function-global"})",
+        .restart_if_terminal = true,
+        .retry_failed_terminal_only = true};
+    const auto inserted = (*first_store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), 1U);
+    const auto claimed = (*first_store)->claim_next("decompilation", "global-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    const auto active_run_id = claimed->value().active_run_id;
+
+    std::array<std::optional<core::Result<std::vector<task_queue::EnqueueResult>>>, 2U> results;
+    std::array<task_queue::TaskRequest, 2U> duplicate_requests{request, request};
+    std::jthread first_submitter{[&] {
+        results[0].emplace((*first_store)->enqueue_page(std::span{&duplicate_requests[0], 1U}));
+    }};
+    std::jthread second_submitter{[&] {
+        results[1].emplace((*second_store)->enqueue_page(std::span{&duplicate_requests[1], 1U}));
+    }};
+    first_submitter.join();
+    second_submitter.join();
+    for (const auto& result : results) {
+        ASSERT_TRUE(result.has_value());
+        ASSERT_TRUE(*result) << (result->has_value() ? "" : result->error().message);
+        ASSERT_EQ(result->value().size(), 1U);
+        EXPECT_TRUE(result->value().front().coalesced);
+        EXPECT_FALSE(result->value().front().new_run);
+        EXPECT_EQ(result->value().front().task_id, inserted->front().task_id);
+    }
+    const auto unchanged = (*first_store)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_EQ(unchanged->active_run_id, active_run_id);
+    EXPECT_EQ(unchanged->current_run_id, active_run_id);
+    const auto no_second_claim = (*second_store)->claim_next("decompilation", "duplicate-worker",
+                                                              std::chrono::seconds{30});
+    ASSERT_TRUE(no_second_claim) << (no_second_claim ? "" : no_second_claim.error().message);
+    EXPECT_FALSE(no_second_claim->has_value());
+
+    ASSERT_TRUE((*first_store)->complete(claimed->value().task_id, active_run_id, "global-worker", "artifact:global"));
+    const auto replay_completed_page = (*second_store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(replay_completed_page) << (replay_completed_page ? "" : replay_completed_page.error().message);
+    EXPECT_FALSE(replay_completed_page->front().new_run)
+        << "A crash-replayed page must treat a matching completed function as already satisfied";
+
+    request.deduplication_key = "function-global-failed";
+    request.function_identity = "function-global-failed";
+    request.parameters_json = R"({"functionIdentity":"function-global-failed"})";
+    const auto failed_task = (*first_store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(failed_task) << (failed_task ? "" : failed_task.error().message);
+    const auto failed_claim = (*first_store)->claim_next("decompilation", "failed-worker",
+                                                          std::chrono::seconds{30});
+    ASSERT_TRUE(failed_claim) << (failed_claim ? "" : failed_claim.error().message);
+    ASSERT_TRUE(failed_claim->has_value());
+    ASSERT_TRUE((*first_store)->fail(failed_claim->value().task_id, "failed-worker", "stable failure", false,
+                                    1U, std::chrono::milliseconds::zero()));
+    const auto retry_failed_page = (*second_store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(retry_failed_page) << (retry_failed_page ? "" : retry_failed_page.error().message);
+    EXPECT_TRUE(retry_failed_page->front().new_run)
+        << "A new coordinator pass must be able to retry the same failed function generation";
+}
+
+/// Verifies legacy parent links cannot gate or cancel a globally shared function task when a coordinator pauses/stops.
+TEST(RuntimeTaskQueue, LegacyFunctionParentLinkDoesNotControlGlobalWork) {
+    ScopedTaskQueueDirectory directory{"global-function-parent-isolation"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const task_queue::TaskRequest parent_request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_all_functions",
+        .deduplication_key = "all-functions",
+        .payload_json = "{}",
+        .input_fingerprint = "project-scan",
+        .requested_revision = 1U,
+        .priority = 20,
+        .parameters_json = R"({"scope":"all"})"};
+    const auto parent = (*store)->enqueue_page(std::span{&parent_request, 1U});
+    ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
+    const task_queue::TaskRequest function_request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-parentless",
+        .function_identity = "function-parentless",
+        .payload_json = "{}",
+        .input_fingerprint = "",
+        .requested_revision = 1U,
+        .priority = 10,
+        .parameters_json = R"({"functionIdentity":"function-parentless"})",
+        .parent_task_id = parent->front().task_id};
+    const auto child = (*store)->enqueue_page(std::span{&function_request, 1U});
+    ASSERT_TRUE(child) << (child ? "" : child.error().message);
+    ASSERT_TRUE(child->front().coalesced == false);
+    auto persisted_child = (*store)->read_task(child->front().task_id);
+    ASSERT_TRUE(persisted_child) << (persisted_child ? "" : persisted_child.error().message);
+    EXPECT_FALSE(persisted_child->parent_task_id.has_value())
+        << "New global function tasks must not persist their discovering coordinator";
+
+    // Simulate a legacy sidecar row written before function work became global.
+    auto legacy_writer = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(legacy_writer) << (legacy_writer ? "" : legacy_writer.error().message);
+    ASSERT_TRUE((*legacy_writer)->execute(
+        "UPDATE runtime_tasks SET parent_task_id=" + std::to_string(parent->front().task_id) +
+        " WHERE task_id=" + std::to_string(child->front().task_id) + ";"));
+    const auto paused_parent = (*store)->control_task(parent->front().task_id, task_queue::TaskControlAction::pause);
+    ASSERT_TRUE(paused_parent) << (paused_parent ? "" : paused_parent.error().message);
+
+    const auto claimed = (*store)->claim_next("decompilation", "global-function-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value()) << "A legacy coordinator pause must not gate a global function task";
+    EXPECT_EQ(claimed->value().task_id, child->front().task_id);
+    const auto stopped_parent = (*store)->control_task(parent->front().task_id, task_queue::TaskControlAction::stop);
+    ASSERT_TRUE(stopped_parent) << (stopped_parent ? "" : stopped_parent.error().message);
+    const auto still_running = (*store)->read_task(child->front().task_id);
+    ASSERT_TRUE(still_running) << (still_running ? "" : still_running.error().message);
+    EXPECT_EQ(still_running->status, "running");
+    EXPECT_EQ(still_running->lease_owner, "global-function-worker");
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id,
+                                   "global-function-worker", "artifact:parent-independent"));
+    const auto globally_restarted = (*store)->control_task(child->front().task_id,
+                                                            task_queue::TaskControlAction::restart);
+    ASSERT_TRUE(globally_restarted) << (globally_restarted ? "" : globally_restarted.error().message);
+    EXPECT_FALSE(globally_restarted->parent_task_id.has_value())
+        << "A direct restart must detach the legacy parent instead of reviving coordinator ownership";
+}
+
+/// Verifies coordinator status aggregation is set-oriented, newest-row-aware, and capped to bounded SQL batches.
+TEST(RuntimeTaskQueue, FunctionPageStatusAggregationUsesOnlyRequestedLatestRows) {
+    ScopedTaskQueueDirectory directory{"function-page-status"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    std::vector<task_queue::TaskRequest> requests;
+    std::vector<std::string> identities;
+    requests.reserve(405U);
+    identities.reserve(405U);
+    for (std::size_t index{}; index < 405U; ++index) {
+        auto identity = "function-page-" + std::to_string(index);
+        identities.push_back(identity);
+        requests.push_back(task_queue::TaskRequest{
+            .queue_name = "decompilation",
+            .task_kind = "decompile_function",
+            .deduplication_key = identity,
+            .function_identity = identity,
+            .payload_json = "{}",
+            .input_fingerprint = "",
+            .requested_revision = 4U,
+            .priority = 10,
+            .parameters_json = R"({"functionIdentity":"")" + identity + R"("})"});
+    }
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), identities.size());
+
+    const auto claimed = (*store)->claim_next("decompilation", "function-page-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id,
+                                   "function-page-worker", "artifact:first-page"));
+    auto replacement = requests.front();
+    replacement.parameters_json = R"({"functionIdentity":"function-page-0","legacyDuplicate":true})";
+    const auto duplicate_row = (*store)->enqueue_page(std::span{&replacement, 1U});
+    ASSERT_TRUE(duplicate_row) << (duplicate_row ? "" : duplicate_row.error().message);
+    ASSERT_FALSE(duplicate_row->front().coalesced);
+
+    const auto counts = (*store)->function_page_counts("decompilation", identities);
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->pending, 405U);
+    EXPECT_EQ(counts->completed, 0U)
+        << "The oldest legacy row for function-page-0 must not inflate page membership or hide its latest status";
+    EXPECT_EQ(counts->total(), identities.size());
+}
+
 /// Verifies different explicit task parameters create different logical tasks even when execution input is identical.
 TEST(RuntimeTaskQueue, DifferentExplicitParametersHaveDifferentStableIdentities) {
     ScopedTaskQueueDirectory directory{"distinct-parameters"};
@@ -700,6 +895,83 @@ TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
     const auto tasks = (*store)->list("decompilation", 0, 10U);
     ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
     EXPECT_EQ(tasks->size(), 1U);
+}
+
+/// Verifies a persistent dependency fan-out coordinator durably advances pages without creating successor runs.
+TEST(RuntimeTaskQueue, PersistentFanoutPagesReuseOneCoordinatorRun) {
+    ScopedTaskQueueDirectory directory{"persistent-fanout-cursor"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "decompilation",
+        .task_kind = "dependency_fanout",
+        .deduplication_key = "dependency-fanout-stable-key",
+        .payload_json = R"({"cursor":"","pageFunctions":[]})",
+        .input_fingerprint = "dependency-generation-v1",
+        .requested_revision = 17U,
+        .priority = 20,
+        .persistent = true};
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), 1U);
+    const auto first_claim = (*store)->claim_next("decompilation", "fanout-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(first_claim) << (first_claim ? "" : first_claim.error().message);
+    ASSERT_TRUE(first_claim->has_value());
+    const auto coordinator_run_id = first_claim->value().active_run_id;
+
+    ASSERT_TRUE((*store)->yield_task(inserted->front().task_id, coordinator_run_id, "fanout-worker",
+                                     R"({"cursor":"function-100","pageFunctions":["function-100"]})",
+                                     1U, 0U));
+    const auto yielded = (*store)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(yielded) << (yielded ? "" : yielded.error().message);
+    EXPECT_EQ(yielded->current_run_id, coordinator_run_id);
+    EXPECT_EQ(yielded->progress_completed, 1U);
+    EXPECT_EQ(yielded->progress_total, 0U)
+        << "The coordinator must preserve unknown-total progress while reverse-index discovery continues";
+    EXPECT_NE(yielded->payload_json.find("function-100"), std::string::npos)
+        << "The page cursor and membership must survive a worker or process restart";
+
+    // Reopen the sidecar between pages to prove the saved cursor, rather than worker memory, is authoritative.
+    (*store).reset();
+    auto reopened = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto recovered_claim = (*reopened)->claim_next("decompilation", "recovered-fanout-worker",
+                                                          std::chrono::seconds{30});
+    ASSERT_TRUE(recovered_claim) << (recovered_claim ? "" : recovered_claim.error().message);
+    ASSERT_TRUE(recovered_claim->has_value());
+    ASSERT_EQ(recovered_claim->value().active_run_id, coordinator_run_id);
+    EXPECT_EQ(recovered_claim->value().payload_json, yielded->payload_json);
+
+    request.payload_json = R"({"cursor":"function-200","pageFunctions":["function-200"]})";
+    const auto duplicate = (*reopened)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(duplicate) << (duplicate ? "" : duplicate.error().message);
+    ASSERT_EQ(duplicate->size(), 1U);
+    EXPECT_TRUE(duplicate->front().coalesced);
+    EXPECT_FALSE(duplicate->front().new_run)
+        << "A repeated semantic refresh must join the durable coordinator instead of starting a page run";
+    const auto still_current = (*reopened)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(still_current) << (still_current ? "" : still_current.error().message);
+    EXPECT_EQ(still_current->current_run_id, coordinator_run_id);
+    EXPECT_EQ(still_current->payload_json, yielded->payload_json)
+        << "A duplicate initial request must not overwrite the coordinator's persisted cursor";
+
+    ASSERT_TRUE((*reopened)->yield_task(inserted->front().task_id, coordinator_run_id, "recovered-fanout-worker",
+                                        R"({"cursor":"function-200","pageFunctions":["function-200"]})",
+                                        2U, 0U));
+    const auto second_claim = (*reopened)->claim_next("decompilation", "fanout-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(second_claim) << (second_claim ? "" : second_claim.error().message);
+    ASSERT_TRUE(second_claim->has_value());
+    EXPECT_EQ(second_claim->value().current_run_id, coordinator_run_id);
+    ASSERT_TRUE((*reopened)->complete(inserted->front().task_id, coordinator_run_id, "fanout-worker",
+                                      "dependency_fanout_complete"));
+    const auto history = (*reopened)->runs(inserted->front().task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 1U);
+    EXPECT_EQ(history->front().run_id, coordinator_run_id);
+    EXPECT_EQ(history->front().status, "completed");
 }
 
 /// Verifies a targeted requeue can recover a child whose owning coordinator has already reached a terminal error.
