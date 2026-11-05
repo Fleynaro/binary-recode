@@ -6170,19 +6170,33 @@ private:
                     "An initialized GZF memory sub-block did not reconstruct its full byte range",
                     "Sub Memory Blocks", row.key));
             const auto bytes = std::span<const std::uint8_t>{owned_source_bytes};
-            Json payload{{"schema_version", 1}, {"address", *address}, {"length", *length},
-                         {"bytes_hex", hexadecimal_bytes(bytes)},
-                         {"parent_memory_block_id", std::to_string(*parent_id)},
-                         {"source_sub_block_id", row.key},
-                         {"source_file_bytes_id", *type == 4U ? std::to_string(*source_id_value) : std::string{}},
-                         {"source_kind", *type == 4U ? "file_bytes" : "database_buffer"}};
             if (const auto numeric_address = parse_default_space_address(*address)) {
                 const auto cached = source_index.insert_memory_byte_range(*numeric_address, bytes);
                 if (!cached)
                     return cached;
             }
-            return emit(MigrationEntity{"memory_bytes", source_id("memory_bytes", row.key), payload.dump()},
-                        accept, progress);
+            auto region_start = parse_reference_address(*address);
+            if (!region_start || *length - 1U > std::numeric_limits<std::uint64_t>::max() - region_start->offset)
+                return std::unexpected(record_error(
+                    "An initialized GZF memory range has an invalid address extent", "Sub Memory Blocks", row.key));
+            const auto flags = unsigned_value(field_value((**parent).fields_json, "Flags")).value_or(0U);
+            const auto parent_name = field_value((**parent).fields_json, "Name");
+            core::MemoryRegion region;
+            region.id = core::EntityId{source_id("memory_bytes", row.key)};
+            region.range = core::AddressRange{
+                *region_start,
+                core::Address{region_start->space, region_start->offset + *length - 1U}};
+            region.name = parent_name.is_string() ? parent_name.get<std::string>() : "memory";
+            region.permissions = core::MemoryPermissions{(flags & 0x4U) != 0U, (flags & 0x2U) != 0U,
+                                                         (flags & 0x1U) != 0U};
+            region.initialized = true;
+            region.file_backed = *type == 4U;
+            region.provenance = "ghidra_gzf";
+            MigrationEntity entity;
+            entity.kind = "memory_bytes";
+            entity.source_id = region.id.value();
+            entity.memory_region = contracts::MigrationMemoryRegion{std::move(region), std::move(owned_source_bytes)};
+            return emit(std::move(entity), accept, progress);
         });
         if (!streamed)
             return std::unexpected(streamed.error());

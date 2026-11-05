@@ -37,6 +37,11 @@ public:
         return session_->load_primary_binary();
     }
 
+    /// Initializes native decoding for migrated instruction snapshots without invoking a binary-format loader.
+    [[nodiscard]] core::Result<void> initialize_project_language_runtime() {
+        return session_->initialize_project_language_runtime();
+    }
+
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
@@ -359,8 +364,8 @@ public:
     /// @param address Starting preferred-image address requested by the Listing renderer.
     /// @param size Number of bytes to copy, bounded by the caller's page size.
     /// @return Exact primary-image bytes or a lifecycle/range diagnostic.
-    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
-        return session_->read_primary_image(address, size);
+    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address address, std::size_t size) const {
+        return session_->read_project_memory(std::move(address), size);
     }
 
     /// Returns the processor register name for one storage range using the project's Sleigh decoder.

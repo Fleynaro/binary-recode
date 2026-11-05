@@ -106,10 +106,8 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         {},
         {},
         {},
-        {},
-        {},
-        {},
         failed_reference_batch,
+        {},
         {},
         {},
     }};
@@ -186,9 +184,6 @@ TEST(RuntimeRpcListing, RangeResolvesFunctionOwnersThroughOneBoundedBatch) {
         {},
         {},
         {},
-        {},
-        {},
-        {},
         reference_pages,
         {},
         {},
@@ -227,25 +222,6 @@ TEST(RuntimeRpcListing, UnifiedListingUsesBoundedPagesForMetadataAndRanges) {
     std::size_t page_queries{};
     std::vector<bool> pcode_requests;
 
-    const auto read_candidate_page = [&](std::size_t offset, std::size_t limit,
-                                         core::contracts::ListingQueryDirection direction, std::stop_token)
-        -> core::Result<core::contracts::ListingQueryPage> {
-        core::contracts::ListingQueryPage page{
-            .offset = offset,
-            .total_count = 1U,
-            .direction = direction,
-            .has_more = false,
-        };
-        if (offset == 0U && limit != 0U) {
-            page.records.push_back(core::contracts::ListingQueryRecord{
-                .instruction = instruction,
-                .module_id = "module.fixture",
-                .producer_id = "producer.fixture",
-                .candidate_identity = "candidate.lazy-listing",
-            });
-        }
-        return page;
-    };
     const auto read_reference_pages = [](std::span<const core::Address> addresses, std::size_t, std::size_t)
         -> core::Result<std::vector<core::ReferencePage>> {
         return std::vector<core::ReferencePage>(addresses.size());
@@ -290,9 +266,6 @@ TEST(RuntimeRpcListing, UnifiedListingUsesBoundedPagesForMetadataAndRanges) {
                 pcode.push_back(object({{"id", "pcode.fixture.0"}, {"text", "RAX = COPY RCX"}}));
             return object({{"mnemonic", "RET"}, {"pcode", std::move(pcode)}});
         },
-        read_candidate_page,
-        {},
-        {},
         {},
         {},
         {},
@@ -407,9 +380,6 @@ TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
         {},
         {},
         {},
-        {},
-        {},
-        {},
         empty_reference_batch,
         {},
         {},
@@ -502,10 +472,9 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
         {},
         {},
         {},
-        {},
-        {},
-        {},
         failed_reference_batch,
+        {},
+        {},
         {},
     }};
     telemetry::SpanCaptureScope captured_spans;
@@ -640,9 +609,6 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
         [](const core::Address& address) { return core::format_address(address); },
         [](const core::FunctionSnapshot&) { return object({}); },
         [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
-        {},
-        {},
-        {},
         {},
         {},
         {},

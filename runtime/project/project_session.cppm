@@ -275,7 +275,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     function.name = payload["name"].get<std::string>();
     function.namespace_name = payload["namespace"].get<std::string>();
     function.source = std::string{format_id};
-    function.analysis_status = "migrated";
+    function.analysis_status = "analyzed";
     if (const auto thunk_target = payload.find("thunk_target"); thunk_target != payload.end()) {
         if (!thunk_target->is_string() || thunk_target->get_ref<const std::string&>().empty())
             return std::unexpected(migration_entity_error("A normalized function thunk target is invalid"));
@@ -703,6 +703,8 @@ struct PreparedMigrationEntity final {
     bool typed_reference_batch{};
     /// Typed instructions stay in the bounded input envelope until ordered chunk publication.
     bool typed_instruction_batch{};
+    /// Typed initialized memory ranges remain in the bounded source batch until object publication.
+    bool typed_memory_region{};
 };
 
 /// Serializes one promoted function while it is still on the bounded normalization worker set.
@@ -747,6 +749,23 @@ struct PreparedMigrationEntity final {
     PreparedMigrationEntity prepared;
     prepared.kind = source.kind;
     prepared.source_index = source_index;
+    if (source.memory_region) {
+        const auto& imported = *source.memory_region;
+        const auto& region = imported.region;
+        if (source.kind != "memory_bytes" || source.source_id.empty() || !source.payload_json.empty() ||
+            !source.reference_batch.empty() || !source.instruction_batch.empty() || region.id.empty() ||
+            region.range.start.space.empty() || region.range.start.space != region.range.end.space ||
+            region.range.end.offset < region.range.start.offset || !region.initialized || imported.bytes.empty() ||
+            region.range.end.offset - region.range.start.offset == std::numeric_limits<std::uint64_t>::max() ||
+            region.range.end.offset - region.range.start.offset + 1U != imported.bytes.size()) {
+            prepared.error = migration_entity_error(
+                "A typed migration memory region has an invalid identity, range, or byte extent");
+            prepared.failure_stage = "validate_memory_region";
+            return prepared;
+        }
+        prepared.typed_memory_region = true;
+        return prepared;
+    }
     if (!source.instruction_batch.empty()) {
         if (source.kind != "instruction" || !source.reference_batch.empty() || !source.source_id.empty() ||
             !source.payload_json.empty() ||
@@ -1623,6 +1642,131 @@ namespace decompiler_service = recode::services::decompiler;
 namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
 namespace storage_objects = recode::runtime::storage::objects;
+
+/// Reads bounded initialized bytes from the canonical project memory-region projection.
+///
+/// Binary loading and archive import publish the same region descriptors and content-addressed byte objects. Runtime
+/// consumers therefore use one address index and one immutable object format without retaining loader- or importer-
+/// specific read paths.
+class ProjectMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    ProjectMemoryProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                          std::shared_ptr<storage_objects::ObjectStore> object_store)
+        : query_(std::move(query)), object_store_(std::move(object_store)) {}
+
+    [[nodiscard]] core::Result<std::string> content_fingerprint() const override {
+        if (!query_ || !object_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project memory storage is unavailable"));
+        return "project-memory-revision-v1-" + std::to_string(query_->current_revision().value);
+    }
+
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        if (!query_ || !object_store_ || address.space.empty() || size > maximum_read_size ||
+            (size > 0U && size - 1U > std::numeric_limits<std::uint64_t>::max() - address.offset))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project memory read is outside its bounded contract"));
+        if (size == 0U)
+            return core::Bytes{};
+        const auto region = find_region(address);
+        if (!region)
+            return std::unexpected(region.error());
+        if (!*region)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Requested address is not in mapped project memory"));
+        const auto& selected = **region;
+        if (selected.range.end.offset < selected.range.start.offset ||
+            selected.range.end.offset - selected.range.start.offset == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Mapped project memory has an invalid range"));
+        const auto available_after_address = selected.range.end.offset - address.offset;
+        if (!selected.initialized || selected.content_object_id.empty() ||
+            selected.content_object_namespace.empty() || selected.content_object_schema_version == 0U ||
+            selected.content_object_byte_length != selected.range.end.offset - selected.range.start.offset + 1U ||
+            size - 1U > available_after_address)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Requested project memory range has no complete initialized byte object"));
+        const storage_objects::ObjectReference reference{
+            storage_objects::ObjectId{selected.content_object_id}, selected.content_object_namespace,
+            selected.content_object_schema_version, selected.content_object_byte_length};
+        const auto bytes = object_store_->read_range(reference, address.offset - selected.range.start.offset, size);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        std::vector<std::uint8_t> values(bytes->size());
+        std::ranges::transform(*bytes, values.begin(), [](char value) {
+            return static_cast<std::uint8_t>(static_cast<unsigned char>(value));
+        });
+        return core::Bytes{std::move(values)};
+    }
+
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        const auto region = find_region(std::move(address));
+        if (!region || !*region)
+            return std::nullopt;
+        return std::optional<core::MemoryRegion>{**region};
+    }
+
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override {
+        if (!query_)
+            return {};
+        std::scoped_lock lock{region_mutex_};
+        if (region_catalog_loaded_)
+            return region_catalog_;
+        constexpr std::size_t maximum_cached_region_count{512U};
+        const core::contracts::ProjectModelEnumeration enumeration{
+            core::contracts::ProjectModelEnumerationKind::memory_regions};
+        const auto page = query_->project_model_enumeration_page(enumeration, 0U, maximum_cached_region_count);
+        if (!page || page->total_count > maximum_cached_region_count)
+            return {};
+        const auto* rows = std::get_if<std::vector<core::MemoryRegion>>(&page->rows);
+        if (rows == nullptr)
+            return {};
+        region_catalog_ = *rows;
+        region_catalog_loaded_ = true;
+        return region_catalog_;
+    }
+
+private:
+    [[nodiscard]] core::Result<std::optional<core::MemoryRegion>> find_region(core::Address address) const {
+        if (!query_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Project memory query is unavailable"));
+        {
+            std::scoped_lock lock{region_mutex_};
+            const auto cached = std::ranges::find_if(region_address_cache_, [&](const auto& region) {
+                return region.range.contains(address);
+            });
+            if (cached != region_address_cache_.end()) {
+                auto result = *cached;
+                if (cached != region_address_cache_.begin())
+                    std::rotate(region_address_cache_.begin(), cached, std::next(cached));
+                return std::optional<core::MemoryRegion>{std::move(result)};
+            }
+        }
+        auto selected = query_->memory_region_at(address);
+        if (!selected || !*selected)
+            return selected;
+        {
+            std::scoped_lock lock{region_mutex_};
+            std::erase_if(region_address_cache_, [&](const auto& region) { return region.id == (**selected).id; });
+            region_address_cache_.insert(region_address_cache_.begin(), **selected);
+            if (region_address_cache_.size() > maximum_cached_address_regions)
+                region_address_cache_.resize(maximum_cached_address_regions);
+        }
+        return selected;
+    }
+
+    static constexpr std::size_t maximum_read_size{64U * 1024U * 1024U};
+    static constexpr std::size_t maximum_cached_address_regions{32U};
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    std::shared_ptr<storage_objects::ObjectStore> object_store_;
+    mutable std::mutex region_mutex_;
+    mutable std::vector<core::MemoryRegion> region_address_cache_;
+    mutable bool region_catalog_loaded_{};
+    mutable std::vector<core::MemoryRegion> region_catalog_;
+};
+
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
 namespace listing = recode::runtime::storage::listing;
@@ -1966,7 +2110,7 @@ public:
         // Decoder lookups can be nested under pinned SQLite readers, so close revokes the separate read handle without
         // waiting for the session mutex from those callers.
         decoder_read_handle_.store({}, std::memory_order_release);
-        image_read_handle_.store({}, std::memory_order_release);
+        memory_read_handle_.store({}, std::memory_order_release);
         // Keep the journal writable until an in-flight coordinator can persist its cancelled terminal marker.
         if (active_analysis_operation_)
             active_analysis_operation_->request_cancel();
@@ -2892,9 +3036,8 @@ public:
             const auto end = start + listing::instruction_chunk_scope_size - 1U;
             const auto input_digest = core::sha256_digest_hex(source_snapshot_id);
             const auto decoder_fingerprint = core::sha256_digest_hex(format_id + ":listing-snapshot-v1");
-            // Migration follows the ordinary primary-binary listing owner. Project open has already published a
-            // bounded Sleigh seed for this same binary; replace that bootstrap candidate with the saved Ghidra
-            // instructions instead of exposing a second, identical candidate beside it.
+            // Publish the normalized instruction stream through the same immutable scope format used by other
+            // producers. Import ordering guarantees exactly one instruction row at each address.
             const auto module_id = config_.primary_artifact.id.value();
             listing::InstructionChunkHeader header{instruction_scope.front().key.address.space, module_id, start, end,
                                                     "sleigh", "primary-binary", input_digest, decoder_fingerprint};
@@ -3191,6 +3334,36 @@ public:
                                 return std::unexpected(appended.error());
                             }
                         }
+                    } else if (entity.kind == "memory_bytes") {
+                        if (!entity.typed_memory_region || entity.source_index >= entity_batch.size() ||
+                            !entity_batch[entity.source_index].memory_region) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A normalized memory region lost its bounded source bytes");
+                            materialize_span.fail(error, "publish_memory_region");
+                            return std::unexpected(error);
+                        }
+                        auto imported = std::move(*entity_batch[entity.source_index].memory_region);
+                        if (imported.bytes.size() != imported.region.range.end.offset -
+                                                         imported.region.range.start.offset + 1U) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A normalized memory region byte count disagrees with its address range");
+                            materialize_span.fail(error, "validate_memory_region_bytes");
+                            return std::unexpected(error);
+                        }
+                        const auto stored = object_store_->write_bytes("project-memory", 1U, imported.bytes);
+                        if (!stored) {
+                            materialize_span.fail(stored.error(), "store_memory_region_bytes");
+                            return std::unexpected(stored.error());
+                        }
+                        imported.region.content_object_id = stored->reference.object_id.value();
+                        imported.region.content_object_namespace = stored->reference.object_namespace;
+                        imported.region.content_object_schema_version = stored->reference.schema_version;
+                        imported.region.content_object_byte_length = stored->reference.byte_length;
+                        promoted = queue_event(
+                            core::events::memory_state_changed(config_.id, imported.region, correlation, "ghidra_gzf"),
+                            entity.kind, 1U);
                     } else if (entity.kind == "function") {
                         if (!entity.prepared_function_event) {
                             const auto error = core::Error::make(
@@ -3258,7 +3431,7 @@ public:
                     }
                     if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
                         entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
-                        entity.kind == "reference" || entity.kind == "bookmark")
+                        entity.kind == "reference" || entity.kind == "bookmark" || entity.kind == "memory_bytes")
                         materialized_entity_count = source_record_count >
                                                            std::numeric_limits<std::uint64_t>::max() -
                                                                materialized_entity_count
@@ -3266,7 +3439,8 @@ public:
                                                        : materialized_entity_count + source_record_count;
                     if (entity.kind != "instruction" && entity.kind != "reference" &&
                         entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
-                        entity.kind != "data_type_file" && entity.kind != "bookmark" && !string_materialized) {
+                        entity.kind != "data_type_file" && entity.kind != "bookmark" &&
+                        entity.kind != "memory_bytes" && !string_materialized) {
                         const auto family = projection_entity_indices.find(entity.kind);
                         if (family != projection_entity_indices.end())
                             ++pending_projection_counts[family->second];
@@ -4411,81 +4585,6 @@ private:
             return task_queue::TaskHandlerResult{"obsolete:function_unavailable", false};
         }
 
-        const auto& selected_function = selected->value();
-        const auto selected_ranges = selected_function.body.ranges();
-        const bool migrated_one_byte_body = selected_function.analysis_status == "migrated" &&
-                                            selected_ranges.size() == 1U &&
-                                            selected_ranges.front().start == selected_function.key.entry &&
-                                            selected_ranges.front().end == selected_function.key.entry;
-        std::optional<std::uint64_t> overlapping_migrated_body_end_exclusive;
-        if (migrated_one_byte_body && !query_snapshot->instruction_at(selected_function.key.entry)) {
-            // GZF can preserve a one-byte formal range for an entry whose x86 instruction overlaps the next exact
-            // function entry. Keep ordinary one-byte instructions eligible and only consider a bounded adjacent
-            // body when the entry decode proves that the imported range truncates an instruction.
-            bool decoded_instruction_exceeds_body{};
-            if (image_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
-                const auto region = image_->region_at(selected_function.key.entry);
-                if (region && region->range.end.space == selected_function.key.entry.space &&
-                    region->range.end.offset >= selected_function.key.entry.offset) {
-                    const auto available = region->range.end.offset - selected_function.key.entry.offset + 1U;
-                    const auto decode_size = static_cast<std::size_t>(std::min<std::uint64_t>(available, 15U));
-                    const auto bytes = image_->read(selected_function.key.entry, decode_size);
-                    if (bytes && !bytes->empty()) {
-                        core::ProcessorContext context;
-                        if (architecture_->language_id == "x86:LE:64:default")
-                            context = decompiler_service::x86_64_processor_context();
-                        else if (architecture_->language_id == "x86:LE:32:default")
-                            context = core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1},
-                                                              {"rexprefix", 0}, {"longMode", 0}}};
-                        const core::contracts::DecodeRequest request{selected_function.key.entry, *bytes,
-                                                                     std::move(context)};
-                        const auto decoded = decoder_->decode(request);
-                        decoded_instruction_exceeds_body = decoded && decoded->length > 1U;
-                        if (decoded_instruction_exceeds_body &&
-                            selected_function.key.entry.offset < std::numeric_limits<std::uint64_t>::max()) {
-                            const std::uint64_t adjacent_entry_offset = selected_function.key.entry.offset + 1U;
-                            const auto adjacent = query_snapshot->function_at(
-                                core::Address{selected_function.key.entry.space, adjacent_entry_offset});
-                            if (adjacent)
-                                overlapping_migrated_body_end_exclusive =
-                                    decompiler_service::migrated_overlapping_entry_body_end(
-                                        selected_function, *adjacent, decoded->length, region->range.end.offset);
-                        }
-                    }
-                }
-            }
-            span.attribute("recode.task.migrated_entry_instruction_overrun",
-                           decoded_instruction_exceeds_body);
-            span.attribute("recode.task.migrated_entry_overlap_recovered",
-                           overlapping_migrated_body_end_exclusive.has_value());
-            if (overlapping_migrated_body_end_exclusive) {
-                span.attribute("recode.task.migrated_entry_overlap_body_bytes",
-                               static_cast<std::int64_t>(*overlapping_migrated_body_end_exclusive -
-                                                         selected_function.key.entry.offset));
-            }
-            if (decoded_instruction_exceeds_body && !overlapping_migrated_body_end_exclusive) {
-                constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
-                const auto completed = dependency_index_->complete_no_code_task(
-                    static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
-                    task.function_identity,
-                    task.input_fingerprint,
-                    decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected_function),
-                    query_snapshot->current_revision().value, task.lease_owner, no_code_result);
-                if (!completed)
-                    return std::unexpected(completed.error());
-                const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
-                                         ? std::string_view{"no_code"}
-                                         : std::string_view{"superseded"};
-                span.attribute("recode.task.decompilation_outcome", "instruction_exceeds_function_body");
-                span.result(outcome);
-                return task_queue::TaskHandlerResult{
-                    std::string{*completed == decompilation_index::ArtifactPublicationStatus::published
-                                    ? no_code_result
-                                    : std::string_view{"superseded"}},
-                    true};
-            }
-        }
-
         const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact,
                                                      const core::Decompilation* native_decompilation)
             -> core::Result<task_queue::TaskHandlerResult> {
@@ -4560,22 +4659,11 @@ private:
 
         core::contracts::DecompileRequest request;
         request.function = selected->value();
-        if (overlapping_migrated_body_end_exclusive) {
-            // Preserve the imported fingerprint and publication identity, but let the native decoder follow the
-            // exact adjacent function body that Ghidra uses to complete this overlapping entry instruction.
-            request.function.body = core::AddressRangeSet{};
-            request.function.body.add(core::AddressRange{
-                request.function.key.entry,
-                core::Address{request.function.key.entry.space, *overlapping_migrated_body_end_exclusive - 1U}});
-            request.function.instruction_starts.clear();
-            request.function.blocks.clear();
-            span.attribute("recode.task.migrated_entry_overlap_native_range_end_exclusive",
-                           static_cast<std::int64_t>(*overlapping_migrated_body_end_exclusive));
-        }
         request.read_revision = query_snapshot->current_revision();
+        const auto request_memory = memory_read_handle_.load(std::memory_order_acquire);
         request.providers = core::contracts::ProviderContext{
             std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-            image_, query_snapshot, architecture_};
+            std::move(request_memory), query_snapshot, architecture_};
         request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
         request.providers.artifact_source_run_id_exclusive_ceiling =
             static_cast<std::uint64_t>(task_options->artifact_source_run_id_exclusive_ceiling);
@@ -4741,12 +4829,12 @@ public:
     /// @param address Starting preferred-image address supplied by a bounded listing page.
     /// @param size Number of bytes requested; listing pages keep this at or below 512.
     /// @return Exact bytes from the retained primary image, or a checked lifecycle/range diagnostic.
-    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
-        const auto image = image_read_handle_.load(std::memory_order_acquire);
-        if (!image)
+    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address address, std::size_t size) const {
+        const auto memory = memory_read_handle_.load(std::memory_order_acquire);
+        if (!memory)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Primary image bytes are unavailable"));
-        return image->read(address, size);
+                                                     "Project memory bytes are unavailable"));
+        return memory->read(std::move(address), size);
     }
 
     /// Decodes one instruction using the project-scoped decoder.
@@ -5122,8 +5210,59 @@ public:
         return committed->committed_revision;
     }
 
+    /// Initializes migration decoding without opening or analyzing its archived executable.
+    ///
+    /// Initializes the analysis runtime from the project's resolved language metadata.
+    [[nodiscard]] core::Result<void> initialize_project_language_runtime() {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project is closed or closing"));
+        if (decoder_ && decompiler_)
+            return {};
+
+        const auto& language_id = config_.primary_artifact.architecture_hint;
+        if (!language_id.starts_with("x86:LE:64:")) {
+            // Keep archives for other languages open and editable. Native lifting is enabled only when this runtime
+            // has the matching compiled Sleigh resource; imported project data remains available regardless.
+            telemetry::log(telemetry::Severity::warning, "migration",
+                           "Native migration decompilation is unavailable for the imported language",
+                           std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                      telemetry::Field{"recode.migration.language_id", language_id.substr(0U, 128U)}});
+            state_.status = ProjectStatus::ready;
+            return {};
+        }
+        if (config_.sleigh_specification.empty())
+            config_.sleigh_specification =
+                std::filesystem::path(SLEIGH_RUNTIME_SPECIFICATION_DIR) / "x86-64.sla";
+        auto decoder = sleigh_service::SleighService::open(config_.sleigh_specification);
+        if (!decoder)
+            return std::unexpected(decoder.error());
+
+        auto architecture = std::make_shared<core::ArchitectureDescription>();
+        architecture->language_id = language_id;
+        architecture->compiler_spec_id = config_.compiler_spec_hint;
+        architecture->architecture_id = language_id;
+        architecture->pointer_size = 8U;
+        architecture->code_space = core::AddressSpaceId{"ram"};
+        architecture->data_space = core::AddressSpaceId{"ram"};
+
+        decoder_ = std::move(*decoder);
+        architecture_ = std::move(architecture);
+        decompiler_ = std::make_shared<decompiler_service::DecompilerService>(
+            config_.sleigh_specification, std::static_pointer_cast<const core::contracts::IProjectQuery>(projection_),
+            memory_read_handle_.load(std::memory_order_acquire));
+        decoder_read_handle_.store(decoder_, std::memory_order_release);
+        state_.status = ProjectStatus::ready;
+        return {};
+    }
+
     /// Loads the primary PE, materializes regions, decodes the entry body, and commits all state changes.
     [[nodiscard]] core::Result<LoadSummary> load_primary_binary() {
+        if (config_.primary_artifact.format != "PE")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Migrated project inputs are authoritative and cannot be loaded through the PE loader"));
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.load", operation_id, telemetry::SpanKind::internal, "project"};
@@ -5145,8 +5284,6 @@ public:
         // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
         if (loaded)
             decoder_read_handle_.store(decoder_, std::memory_order_release);
-        if (loaded)
-            image_read_handle_.store(image_, std::memory_order_release);
         return loaded;
     }
 
@@ -5331,9 +5468,10 @@ public:
         request.function = *current;
         apply_local_variable_overrides(request.function, std::move(local_variable_overrides));
         request.read_revision = read_revision;
-        request.providers =
-            core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, query_snapshot, architecture_};
+        const auto request_memory = memory_read_handle_.load(std::memory_order_acquire);
+        request.providers = core::contracts::ProviderContext{
+            std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
+            std::move(request_memory), query_snapshot, architecture_};
         request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
@@ -5714,6 +5852,10 @@ private:
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
           scheduler_(analyzer_registry_, workers_) {
+        memory_read_handle_.store(
+            std::make_shared<ProjectMemoryProvider>(
+                std::static_pointer_cast<const core::contracts::IProjectQuery>(projection_), object_store_),
+            std::memory_order_release);
         automatic_analysis_enabled_ = config_.automatic_analysis_enabled;
     }
 
@@ -7330,11 +7472,11 @@ private:
                                                          "Undo and redo require a target override identity of at most 256 bytes"));
         } else {
             if (value.module_identity.empty() || value.base_producer_identity.empty() ||
-                value.base_candidate_identity.empty() || value.candidate_identity.empty())
+                value.base_candidate_identity.empty() || value.candidate_identity.empty() ||
+                value.candidate_identity != value.base_candidate_identity)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Instruction overrides require a complete candidate scope"));
-            if (value.operation == core::events::InstructionOverrideOperation::replace ||
-                value.operation == core::events::InstructionOverrideOperation::alternative) {
+                                                         "Instruction overrides require the sole publication identity"));
+            if (value.operation == core::events::InstructionOverrideOperation::replace) {
                 if (!value.instruction || value.instruction->key.address != value.address ||
                     value.instruction->length == 0U || value.instruction->bytes.size() != value.instruction->length)
                     return std::unexpected(core::Error::make(
@@ -7353,42 +7495,37 @@ private:
             auto lookup = projection_->lookup_listing_address(value.address);
             if (!lookup)
                 return std::unexpected(lookup.error());
-            const auto base = std::ranges::find_if(lookup->candidates, [&](const auto& candidate) {
-                const auto candidate_base = candidate.base_candidate_identity.empty()
-                                                ? candidate.candidate_identity
-                                                : candidate.base_candidate_identity;
-                const auto candidate_publication = candidate.base_publication_identity.empty()
-                                                       ? candidate.publication_identity
-                                                       : candidate.base_publication_identity;
-                const auto candidate_producer = candidate.base_producer_identity.empty()
-                                                    ? candidate.producer_id
-                                                    : candidate.base_producer_identity;
-                return candidate.instruction.key.address == value.address &&
-                       candidate.module_id == value.module_identity &&
-                       candidate_base == value.base_candidate_identity &&
-                       (value.operation == core::events::InstructionOverrideOperation::alternative
-                            ? candidate.candidate_identity == candidate_base
-                            : candidate.candidate_identity == value.candidate_identity) &&
-                       candidate_producer == value.base_producer_identity &&
-                       (value.base_publication_identity.empty() ||
-                        candidate_publication == value.base_publication_identity);
-            });
-            if (base == lookup->candidates.end())
+            const auto* base = lookup->instruction && lookup->instruction->instruction.key.address == value.address
+                                   ? std::addressof(*lookup->instruction)
+                                   : nullptr;
+            if (base == nullptr)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
-                    "Instruction override base candidate or publication is no longer active",
-                    "Refresh the candidate list and retry the edit against its current base publication."));
+                    "Instruction override base publication is no longer active",
+                    "Refresh the Listing and retry the edit against its current publication."));
+            const auto candidate_base = base->base_candidate_identity.empty()
+                                            ? base->candidate_identity
+                                            : base->base_candidate_identity;
+            const auto candidate_publication = base->base_publication_identity.empty()
+                                                   ? base->publication_identity
+                                                   : base->base_publication_identity;
+            const auto candidate_producer = base->base_producer_identity.empty()
+                                                ? base->producer_id
+                                                : base->base_producer_identity;
+            if (base->module_id != value.module_identity || candidate_base != value.base_candidate_identity ||
+                base->candidate_identity != value.candidate_identity ||
+                candidate_producer != value.base_producer_identity ||
+                (!value.base_publication_identity.empty() &&
+                 candidate_publication != value.base_publication_identity))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Instruction override base publication is no longer active",
+                    "Refresh the Listing and retry the edit against its current publication."));
             if (value.operation == core::events::InstructionOverrideOperation::set_mask &&
                 value.instruction_mask.size() != base->instruction.length)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "Instruction mask length must match the selected instruction boundary"));
-            if (value.operation == core::events::InstructionOverrideOperation::alternative &&
-                std::ranges::any_of(lookup->candidates, [&](const auto& candidate) {
-                    return candidate.candidate_identity == value.candidate_identity;
-                }))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                         "Instruction alternative identity is already active"));
         }
 
         // A fresh checkpoint is captured when a caller omitted its fence; commit_locked still serializes competing edits.
@@ -7464,9 +7601,9 @@ private:
     mutable std::mutex mutex_;
     /// Atomic decoder ownership for read-only requests that cannot wait on the session commit mutex.
     std::atomic<std::shared_ptr<sleigh_service::SleighService>> decoder_read_handle_;
-    /// Read-only primary-image handle revoked before project teardown so bounded listing pages never pin the session
-    /// lock.
-    std::atomic<std::shared_ptr<pe_service::PeImage>> image_read_handle_;
+    /// Read-only canonical project-memory provider revoked before teardown; SQLite region lookup and object reads
+    /// remain bounded and do not pin the session commit lock.
+    std::atomic<std::shared_ptr<const core::contracts::IMemoryProvider>> memory_read_handle_;
     /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
     std::condition_variable analysis_finished_;
     /// True from coordinator entry until analyze_impl has reacquired the session lock after every exit.
@@ -7554,7 +7691,6 @@ private:
     pe_service::PeLoaderService loader_;
     /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
-    /// Memory provider consumed by decompilation; migrated sessions layer saved memory over the original PE image.
     /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
     /// Decompiler service used to lift analyzed functions.

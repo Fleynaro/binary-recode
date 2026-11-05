@@ -658,8 +658,7 @@ inline constexpr std::uint32_t listing_chunk_unpublished_event_schema_version{
 
 /// Identifies the two supported scope publication contracts for durable instruction chunks.
 enum class ListingChunkReplacementSemantics : std::uint8_t {
-    replace_producer_scope, ///< Replace all current records previously claimed by this producer in the scope.
-    add_candidate,           ///< Add this candidate while retaining other candidate claims in the scope.
+    replace_producer_scope ///< Replace the current instruction stream owned by this producer in the scope.
 };
 
 /// Selects the durable operation applied by one sparse user-owned instruction overlay.
@@ -668,8 +667,6 @@ enum class InstructionOverrideOperation : std::uint8_t {
     replace,
     /// Hide one candidate from the current view without deleting its base publication or history.
     undefine,
-    /// Add a stable user-authored candidate alongside existing analyzer or loader interpretations.
-    alternative,
     /// Replace only the instruction mask while retaining decoded bytes and flow.
     set_mask,
     /// Add or replace named processor context values used by a later decode at this location.
@@ -694,11 +691,11 @@ struct InstructionOverride final {
     std::string base_producer_identity;
     /// Candidate identity in the immutable publication that the edit is based on.
     std::string base_candidate_identity;
-    /// Candidate identity produced or changed by the overlay; alternatives use a new stable identity.
+    /// Candidate identity in the sole immutable publication owning this address.
     std::string candidate_identity;
     /// Immutable publication identity required for the edit to apply; empty disables this precondition.
     std::string base_publication_identity;
-    /// Complete decoded snapshot for replacement or alternative operations.
+    /// Complete decoded snapshot for a replacement operation.
     std::optional<Instruction> instruction;
     /// Replacement instruction mask for a mask-only operation.
     std::vector<std::uint8_t> instruction_mask;
@@ -717,8 +714,6 @@ struct InstructionOverride final {
             return "replace";
         case InstructionOverrideOperation::undefine:
             return "undefine";
-        case InstructionOverrideOperation::alternative:
-            return "alternative";
         case InstructionOverrideOperation::set_mask:
             return "set_mask";
         case InstructionOverrideOperation::set_context:
@@ -803,9 +798,8 @@ struct InstructionOverride final {
     std::string_view input_digest, std::string_view decoder_fingerprint, std::string_view object_id,
     std::string_view object_namespace, std::uint32_t object_schema, std::uint64_t object_byte_length,
     std::uint32_t entry_count, ListingChunkReplacementSemantics semantics, const CorrelationId& correlation) {
-    const auto semantics_name = semantics == ListingChunkReplacementSemantics::replace_producer_scope
-                                    ? std::string_view{"replace_producer_scope"}
-                                    : std::string_view{"add_candidate"};
+    static_cast<void>(semantics);
+    constexpr std::string_view semantics_name{"replace_producer_scope"};
     const auto scope_identity = encode_fields({{"space", std::string{address_space}},
                                                {"module", std::string{module_id}},
                                                {"scope_start", std::to_string(scope_start)},

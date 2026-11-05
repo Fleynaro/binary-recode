@@ -388,6 +388,23 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     auto image = pe::PeLoader::load_file(image_path);
     ASSERT_TRUE(image) << image.error().message;
 
+    const auto engine_state = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return !symbol.function && symbol.name == "engine_state";
+    });
+    ASSERT_NE(engine_state, parsed->symbols.end());
+    EXPECT_EQ(engine_state->kind, "data");
+    EXPECT_EQ(engine_state->type_index, 0x1132U);
+    const auto engine_state_export = std::ranges::find_if(image->exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "engine_state";
+    });
+    ASSERT_NE(engine_state_export, image->exported_symbols().end());
+    ASSERT_NE(engine_state->section, 0U);
+    ASSERT_LE(engine_state->section, image->sections().size());
+    const auto engine_state_rva = static_cast<std::uint64_t>(
+                                      image->sections()[engine_state->section - 1U].virtual_address) +
+                                  engine_state->offset;
+    EXPECT_EQ(engine_state_rva, engine_state_export->address_rva);
+
     const auto procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
         return symbol.function && symbol.name == "construct_ptd_array";
     });

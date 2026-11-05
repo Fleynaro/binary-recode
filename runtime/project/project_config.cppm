@@ -21,6 +21,8 @@ struct ProjectConfig {
     bool sqlite_projection_uses_wal{true};
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
+    /// Compiler specification captured from a migration provider when no native image loader runs.
+    std::string compiler_spec_hint;
     /// Project-local verified materialization used to read the pinned input during this session.
     std::filesystem::path primary_artifact_content_location;
     /// Options used to map and materialize the primary binary.

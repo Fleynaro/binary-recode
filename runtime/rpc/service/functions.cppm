@@ -647,7 +647,7 @@ public:
 
     /// Returns one bounded instruction address range from the revision-pinned lazy listing query.
     /// @param params JSON-RPC parameter object containing image ID, inclusive address bounds, and an optional cap.
-    /// @return First active candidate per instruction boundary, with an accurate continuation flag.
+    /// @return Unique active instruction per address, with an accurate continuation flag.
     /// @throws RpcError when the image, address range, cap, or pinned project listing is invalid.
     [[nodiscard]] JsonValue instructions_get(const JsonValue& params) const {
         if (required_string(params, "imageId") != context_.image_id)
@@ -664,7 +664,7 @@ public:
                 throw RpcError{-32602, "maxInstructions must be positive"};
             limit = std::min<std::size_t>(static_cast<std::size_t>(max->integer()), 512U);
         }
-        std::map<core::Address, core::Instruction> instructions_by_address;
+        std::vector<core::Instruction> instructions;
         bool has_more_after{};
         bool lazy_listing_available = static_cast<bool>(context_.project_query);
         if (context_.project_query) {
@@ -688,11 +688,14 @@ public:
                 }
                 if (!page)
                     throw RpcError{-32001, "Unable to read the active instruction range: " + page.error().message};
-                // Candidate pages retain alternatives; this compatibility endpoint presents one deterministic row per
-                // instruction boundary and keeps the first active candidate returned by the ordered query.
-                for (const auto& candidate : page->records)
-                    instructions_by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
-                if (instructions_by_address.size() > limit) {
+                for (const auto& record : page->records) {
+                    if (!instructions.empty() &&
+                        instructions.back().key.address == record.instruction.key.address)
+                        throw RpcError{-32001,
+                                       "The active Listing contains more than one instruction at the same address"};
+                    instructions.push_back(record.instruction);
+                }
+                if (instructions.size() > limit) {
                     has_more_after = true;
                     break;
                 }
@@ -702,17 +705,26 @@ public:
             }
         }
         // Direct snapshots remain a fallback for project query providers that only implement the earlier row contract.
-        if (!lazy_listing_available || !context_.project_query)
+        if (!lazy_listing_available || !context_.project_query) {
+            std::set<core::Address> seen_addresses;
             for (const auto& instruction : context_.instructions)
                 if (instruction.key.address.space == start.space && instruction.key.address.offset >= start.offset &&
-                    instruction.key.address.offset <= end.offset)
-                    instructions_by_address.try_emplace(instruction.key.address, instruction);
-        has_more_after = has_more_after || instructions_by_address.size() > limit;
+                    instruction.key.address.offset <= end.offset) {
+                    if (!seen_addresses.insert(instruction.key.address).second)
+                        throw RpcError{-32001,
+                                       "The active Listing contains more than one instruction at the same address"};
+                    instructions.push_back(instruction);
+                    if (instructions.size() > limit) {
+                        has_more_after = true;
+                        break;
+                    }
+                }
+        }
+        has_more_after = has_more_after || instructions.size() > limit;
 
         JsonValue::Array values;
-        values.reserve(std::min(limit, instructions_by_address.size()));
-        for (const auto& [address, instruction] : instructions_by_address) {
-            static_cast<void>(address);
+        values.reserve(std::min(limit, instructions.size()));
+        for (const auto& instruction : instructions) {
             if (values.size() == limit)
                 break;
             values.push_back(context_.instruction_dto(instruction));
@@ -727,16 +739,16 @@ public:
              {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Deletes one selected instruction interpretation by appending an undefinition overlay event.
-    /// @param params JSON-RPC request containing image, optional function/candidate identity, and address.
+    /// Deletes the sole instruction at an address by appending an undefinition overlay event.
+    /// @param params JSON-RPC request containing image, function, and address.
     /// @return Existing delete response shape refreshed from the committed project revision.
     [[nodiscard]] JsonValue instruction_delete(const JsonValue& params) const {
         return instruction_override_impl(params, std::string_view{"undefine"}, true);
     }
 
-    /// Applies a replacement, alternative, mask, context, undefinition, or history toggle to one listing candidate.
-    /// @param params JSON-RPC request containing the candidate's base publication precondition and operation fields.
-    /// @return Stable override identity, candidate identity, and committed project revision.
+    /// Applies a replacement, mask, context, undefinition, or history toggle to the sole instruction at an address.
+    /// @param params JSON-RPC request containing the instruction's base publication precondition and operation fields.
+    /// @return Stable override identity and committed project revision.
     [[nodiscard]] JsonValue instruction_override(const JsonValue& params) const {
         return instruction_override_impl(params, std::nullopt, false);
     }
@@ -1148,7 +1160,7 @@ private:
         return result;
     }
 
-    /// Resolves an overlay request against the selected base candidate and commits one typed project command.
+    /// Resolves the sole instruction at an address and commits one typed project command.
     /// @param params JSON-RPC request containing image, address, scope, and operation-specific fields.
     /// @param forced_operation Optional operation name used by the legacy delete endpoint.
     /// @param legacy_delete True when the response must preserve DeleteInstructionResponse compatibility.
@@ -1169,8 +1181,6 @@ private:
             operation = core::events::InstructionOverrideOperation::replace;
         else if (operation_name == "undefine")
             operation = core::events::InstructionOverrideOperation::undefine;
-        else if (operation_name == "alternative")
-            operation = core::events::InstructionOverrideOperation::alternative;
         else if (operation_name == "set_mask")
             operation = core::events::InstructionOverrideOperation::set_mask;
         else if (operation_name == "set_context")
@@ -1195,7 +1205,7 @@ private:
                 throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
             return core::Revision{static_cast<std::uint64_t>(value->integer())};
         }();
-        // Reverts and restores address an earlier stable event; edits address a currently visible candidate.
+        // Reverts and restores address an earlier stable event; edits address the sole visible instruction.
         const bool toggles_history = operation == core::events::InstructionOverrideOperation::revert ||
                                      operation == core::events::InstructionOverrideOperation::restore;
         std::vector<std::string> affected_function_ids;
@@ -1215,61 +1225,32 @@ private:
             const auto lookup = project_query->lookup_listing_address(edited_address);
             if (!lookup)
                 throw RpcError{-32001, lookup.error().message};
-            const bool alternative_edit = operation == core::events::InstructionOverrideOperation::alternative;
-            auto requested_candidate = descriptor_string(params, "targetCandidateId");
-            if (requested_candidate.empty() && !alternative_edit)
-                requested_candidate = descriptor_string(params, "candidateId");
-            const auto requested_base_candidate = descriptor_string(params, "baseCandidateId");
-            const auto matches_selection = [&](const auto& candidate) {
-                const auto base_id = candidate.base_candidate_identity.empty() ? candidate.candidate_identity
-                                                                               : candidate.base_candidate_identity;
-                return candidate.instruction.key.address == edited_address &&
-                       candidate.candidate_identity == (requested_candidate.empty() ? base_id : requested_candidate) &&
-                       (requested_base_candidate.empty() || base_id == requested_base_candidate);
-            };
-            auto selected = lookup->candidates.end();
-            if (requested_candidate.empty() && requested_base_candidate.empty()) {
-                // The legacy delete contract has no candidate identity, so permit it only for an unambiguous start.
-                for (auto candidate = lookup->candidates.begin(); candidate != lookup->candidates.end(); ++candidate) {
-                    if (candidate->instruction.key.address != edited_address)
-                        continue;
-                    if (selected != lookup->candidates.end())
-                        throw RpcError{-32602, "candidateId is required when an address has multiple candidates"};
-                    selected = candidate;
-                }
-            } else {
-                selected = std::ranges::find_if(lookup->candidates, matches_selection);
-            }
-            if (selected == lookup->candidates.end())
-                throw RpcError{-32009, "Instruction candidate or its base publication is stale"};
+            const auto* selected = lookup->instruction && lookup->instruction->instruction.key.address == edited_address
+                                       ? std::addressof(*lookup->instruction)
+                                       : nullptr;
+            if (selected == nullptr)
+                throw RpcError{-32009, "No active instruction exists at the requested address"};
 
             edit.address = edited_address;
-            edit.module_identity = descriptor_string(params, "moduleId", selected->module_id);
-            edit.base_candidate_identity = requested_base_candidate.empty()
-                                               ? (selected->base_candidate_identity.empty()
-                                                      ? selected->candidate_identity
-                                                      : selected->base_candidate_identity)
-                                               : requested_base_candidate;
-            edit.candidate_identity = operation == core::events::InstructionOverrideOperation::alternative
-                                          ? descriptor_string(params, "candidateId")
-                                          : selected->candidate_identity;
-            edit.base_producer_identity = descriptor_string(
-                params, "baseProducerId",
-                selected->base_producer_identity.empty() ? selected->producer_id : selected->base_producer_identity);
-            edit.base_publication_identity = descriptor_string(
-                params, "basePublicationId",
-                selected->base_publication_identity.empty() ? selected->publication_identity
-                                                            : selected->base_publication_identity);
-            if (edit.base_candidate_identity.empty() ||
-                (edit.candidate_identity.empty() && !alternative_edit) ||
+            edit.module_identity = selected->module_id;
+            edit.base_candidate_identity = selected->base_candidate_identity.empty()
+                                               ? selected->candidate_identity
+                                               : selected->base_candidate_identity;
+            edit.candidate_identity = selected->candidate_identity;
+            edit.base_producer_identity = selected->base_producer_identity.empty()
+                                              ? selected->producer_id
+                                              : selected->base_producer_identity;
+            edit.base_publication_identity = selected->base_publication_identity.empty()
+                                                 ? selected->publication_identity
+                                                 : selected->base_publication_identity;
+            if (edit.base_candidate_identity.empty() || edit.candidate_identity.empty() ||
                 edit.base_producer_identity.empty() || edit.module_identity.empty())
-                throw RpcError{-32602, "Instruction override requires complete candidate publication metadata"};
+                throw RpcError{-32001, "The active instruction has incomplete publication metadata"};
             if (!selected->base_publication_identity.empty() &&
                 selected->base_publication_identity != edit.base_publication_identity)
                 throw RpcError{-32009, "Instruction candidate base publication has changed"};
 
-            if (operation == core::events::InstructionOverrideOperation::replace ||
-                operation == core::events::InstructionOverrideOperation::alternative) {
+            if (operation == core::events::InstructionOverrideOperation::replace) {
                 const auto bytes = parse_instruction_bytes(required_string(params, "bytes"));
                 core::ProcessorContext processor_context;
                 if (const auto* context = params.find("context"); context != nullptr) {
@@ -1309,9 +1290,6 @@ private:
                 edit.override_identity = "instruction-override-" + std::to_string(current_revision.value) + "-" +
                                          std::to_string(edited_address.offset) + "-" + edit.candidate_identity + "-" +
                                          operation_name;
-            if (operation == core::events::InstructionOverrideOperation::alternative &&
-                (edit.candidate_identity.empty() || edit.candidate_identity == edit.base_candidate_identity))
-                edit.candidate_identity = edit.override_identity + "-candidate";
             const auto affected_functions = project_query->function_candidates_containing(edited_address);
             if (affected_functions) {
                 for (const auto& function : *affected_functions)
@@ -1350,7 +1328,7 @@ private:
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Instruction override did not complete"};
 
-        // History toggles can change candidate membership globally; ordinary overrides only invalidate one address.
+        // History toggles can change instruction visibility; ordinary overrides only invalidate one address.
         if (toggles_history) {
             context_.refresh_model();
         } else {
@@ -1363,7 +1341,6 @@ private:
         if (!legacy_delete) {
             auto response = object({{"overrideId", edit.override_identity},
                                     {"operation", operation_name},
-                                    {"candidateId", edit.candidate_identity},
                                     {"revision", static_cast<std::int64_t>(committed_revision.value)}});
             if (!toggles_history)
                 response.object().emplace("address", context_.address_string(edited_address));
@@ -1500,7 +1477,7 @@ private:
     /// the indexed SQLite/chunk query instead of silently treating an empty RAM cache as an empty function.
     /// @param function Function whose body ranges bound the indexed instruction rows.
     /// @param function_index Function's positional index in the immutable snapshot vector.
-    /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
+    /// @return Unique address-ordered instructions, or an invariant error for duplicate boundaries.
     [[nodiscard]] FunctionListingInstructionView
     function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
         FunctionListingInstructionView result;
@@ -1530,7 +1507,7 @@ private:
             std::optional<core::Address> previous_address;
             for (const auto& instruction : result.owned_instructions) {
                 if (previous_address && *previous_address == instruction.key.address)
-                    continue;
+                    throw RpcError{-32001, "The active Listing contains more than one instruction at the same address"};
                 previous_address = instruction.key.address;
                 result.instructions.push_back(std::addressof(instruction));
             }
@@ -1546,7 +1523,7 @@ private:
                 continue;
             const auto* instruction = std::addressof(context_.instructions[instruction_index]);
             if (previous_address && *previous_address == instruction->key.address)
-                continue;
+                throw RpcError{-32001, "The active Listing contains more than one instruction at the same address"};
             previous_address = instruction->key.address;
             result.instructions.push_back(instruction);
         }

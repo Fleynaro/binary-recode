@@ -1032,14 +1032,14 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
     return {};
 }
 
-/// Maximum number of instruction candidates a lazy listing query may return in one page.
+/// Maximum number of instructions a lazy listing query may return in one page.
 inline constexpr std::size_t maximum_listing_query_page_size{512U};
 
-/// Selects the traversal order for lazy instruction-candidate pages.
+/// Selects the traversal order for lazy instruction pages.
 enum class ListingQueryDirection : std::uint8_t {
-    /// Visit candidates in ascending address, publication, and candidate order.
+    /// Visit instructions in ascending address order.
     forward,
-    /// Visit candidates in descending address, publication, and candidate order.
+    /// Visit instructions in descending address order.
     reverse
 };
 
@@ -1053,35 +1053,35 @@ enum class QueryAccessPattern : std::uint8_t {
     sequential_scan
 };
 
-/// Retains the publication identity needed to distinguish alternative decodes at one address.
+/// Retains the source publication identity needed to fence sparse edits to one instruction.
 struct ListingQueryRecord final {
-    /// Complete decoded compatibility value for this one candidate boundary.
+    /// Complete decoded compatibility value for the unique boundary at this address.
     Instruction instruction;
-    /// Module whose bytes were decoded for this candidate.
+    /// Module whose bytes were decoded for this instruction.
     std::string module_id;
-    /// Producer that owns the candidate's logical scope.
+    /// Producer that owns the instruction's logical scope.
     std::string producer_id;
-    /// Stable candidate identity retained when multiple decodes share one address.
+    /// Stable scope-owner identity used to fence edits; it does not distinguish alternative decodes.
     std::string candidate_identity;
-    /// Immutable publication identity that supplied this candidate's chunk object.
+    /// Immutable publication identity that supplied this instruction's chunk object.
     std::string publication_identity;
-    /// Event sequence at which this candidate publication became visible.
+    /// Event sequence at which this instruction publication became visible.
     std::uint64_t publication_sequence{};
-    /// Immutable candidate identity that the active user overlay was based on.
+    /// Scope-owner identity that the active user overlay was based on.
     std::string base_candidate_identity;
-    /// Immutable publication identity required to preserve edit preconditions across alternatives.
+    /// Immutable publication identity required to preserve the edit precondition.
     std::string base_publication_identity;
-    /// Latest active user override that changed this effective candidate, when one exists.
+    /// Latest active user override that changed this instruction, when one exists.
     std::string override_identity;
-    /// Producer owning the immutable candidate publication used as the edit precondition.
+    /// Producer owning the immutable publication used as the edit precondition.
     std::string base_producer_identity;
-    /// Processor context layered on this candidate for subsequent decode operations.
+    /// Processor context layered on this instruction for subsequent decode operations.
     ProcessorContext processor_context;
 };
 
 /// Identifies the semantic kind of one row in the complete virtualized Listing document.
 enum class ListingViewRowKind : std::uint8_t {
-    /// Executable instruction candidate, including its P-Code/source provenance snapshot.
+    /// Executable instruction, including its P-Code/source provenance snapshot.
     instruction,
     /// Function entry header positioned immediately before its first instruction.
     function_header,
@@ -1103,8 +1103,6 @@ struct ListingViewRow final {
     std::uint64_t byte_length{};
     /// One typed source fact for entity rows; unknown-byte rows use `std::monostate`.
     std::variant<std::monostate, ListingQueryRecord, FunctionSnapshot, Symbol, MemoryRegion> payload;
-    /// True when this instruction address has multiple candidate rows and its stable identity needs a candidate ID.
-    bool identity_disambiguated{};
 };
 
 /// One bounded positional page from the complete mixed-row Listing document.
@@ -1147,62 +1145,52 @@ struct ListingViewSegment final {
     return {};
 }
 
-/// Holds one bounded positional page from the chunk-backed instruction-candidate stream.
+/// Holds one bounded positional page from the chunk-backed instruction stream.
 struct ListingQueryPage final {
-    /// Zero-based candidate offset represented by the first returned row in forward order.
+    /// Zero-based instruction offset represented by the first returned row in forward order.
     std::size_t offset{};
-    /// Total active candidate boundaries in the pinned query revision.
+    /// Total unique instruction boundaries in the pinned query revision.
     std::size_t total_count{};
     /// Traversal direction used to select and order this page.
     ListingQueryDirection direction{ListingQueryDirection::forward};
-    /// Owned candidate rows, always capped by `maximum_listing_query_page_size`.
+    /// Owned instruction rows, always capped by `maximum_listing_query_page_size`.
     std::vector<ListingQueryRecord> records;
-    /// True when another candidate exists in the requested traversal direction.
+    /// True when another instruction exists in the requested traversal direction.
     bool has_more{};
 };
 
-/// Stable keyset cursor for resuming a listing walk without a project-wide positional rank.
+/// Stable address-only keyset cursor for resuming a listing walk without a project-wide positional rank.
 struct ListingQueryCursor final {
-    /// Address of the candidate boundary that ended the preceding page.
+    /// Unique address of the instruction that ended the preceding page.
     Address address;
-    /// Candidate identity that disambiguates alternatives at the same address.
-    std::string candidate_identity;
-    /// Publication sequence used to preserve deterministic ordering for repeated identities.
-    std::uint64_t publication_sequence{};
-    /// Producer tie-breaker used by the canonical candidate ordering.
-    std::string producer_id;
-    /// Module tie-breaker used by the canonical candidate ordering.
-    std::string module_id;
-    /// Provenance tie-breaker used by the canonical candidate ordering.
-    std::string provenance;
 };
 
-/// Holds one bounded keyset page from the chunk-backed candidate stream.
+/// Holds one bounded keyset page from the chunk-backed instruction stream.
 struct ListingQueryCursorPage final {
     /// Traversal order used to select and order this page.
     ListingQueryDirection direction{ListingQueryDirection::forward};
-    /// Owned candidate rows, always capped by `maximum_listing_query_page_size`.
+    /// Owned instruction rows, always capped by `maximum_listing_query_page_size`.
     std::vector<ListingQueryRecord> records;
     /// Exclusive continuation point for the next request, when at least one row was returned.
     std::optional<ListingQueryCursor> next_cursor;
-    /// True when another candidate exists after this page in the requested direction.
+    /// True when another instruction exists after this page in the requested direction.
     bool has_more{};
 };
 
-/// Holds all instruction boundaries overlapping one point and an exact undecoded gap when the point is uncovered.
+/// Holds the sole instruction covering one point, or an exact undecoded gap when the point is uncovered.
 struct ListingAddressLookup final {
     /// Address whose instruction coverage was inspected.
     Address address;
-    /// Every active candidate whose byte interval contains `address`, including alternatives.
-    std::vector<ListingQueryRecord> candidates;
-    /// Gap bounds when the address lies in a known chunk scope but no candidate covers it.
+    /// The single active instruction whose byte interval contains `address`.
+    std::optional<ListingQueryRecord> instruction;
+    /// Gap bounds when the address lies in a known chunk scope but no instruction covers it.
     std::optional<AddressRange> undecoded_gap;
 };
 
 /// Validates the exact shape and bounded row count of a lazy listing query page.
 /// @param page Provider result to validate.
-/// @param requested_offset Zero-based candidate offset passed to the provider.
-/// @param requested_limit Maximum candidate count passed to the provider.
+/// @param requested_offset Zero-based instruction offset passed to the provider.
+/// @param requested_limit Maximum instruction count passed to the provider.
 /// @param expected_total Optional total established by an earlier page from the same snapshot.
 /// @return Success for a complete bounded page, or a diagnostic for an invalid page identity or shape.
 [[nodiscard]] inline Result<void> validate_listing_query_page(const ListingQueryPage& page,
@@ -1229,15 +1217,15 @@ struct ListingQueryRange final {
     std::uint64_t start_offset{};
     /// Inclusive highest byte address to include.
     std::uint64_t end_offset_inclusive{};
-    /// Zero-based offset into the sorted matching candidate boundaries.
+    /// Zero-based offset into the sorted matching instruction boundaries.
     std::size_t offset{};
-    /// Maximum candidates to return, bounded by `maximum_listing_query_page_size`.
+    /// Maximum instructions to return, bounded by `maximum_listing_query_page_size`.
     std::size_t limit{};
     /// Direction that controls page selection and result ordering.
     ListingQueryDirection direction{ListingQueryDirection::forward};
     /// Includes records that begin before `start_offset` but whose bytes overlap it. Disable only when the caller
     /// already supplies a known record boundary, such as an exact function body range.
-    bool include_candidates_overlapping_start{true};
+    bool include_instructions_overlapping_start{true};
 };
 
 /// Holds one bounded page from an exact range or source-address project-model query.
@@ -1967,13 +1955,13 @@ public:
                                            "This project query provider cannot resolve mixed Listing segments"));
     }
 
-    /// Returns a bounded page from the immutable chunk-backed candidate listing.
-    /// @param offset Zero-based candidate offset in the complete address-ordered listing.
-    /// @param limit Maximum candidate count; must be from 1 through 512.
-    /// @param direction Ascending or descending address/candidate traversal.
+    /// Returns a bounded page from the immutable chunk-backed instruction listing.
+    /// @param offset Zero-based instruction offset in the complete address-ordered listing.
+    /// @param limit Maximum instruction count; must be from 1 through 512.
+    /// @param direction Ascending or descending address traversal.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
     /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
-    /// @return Stable total and bounded alternatives, or unsupported, cancellation, or storage diagnostics.
+    /// @return Stable instruction total and bounded rows, or unsupported, cancellation, or storage diagnostics.
     [[nodiscard]] virtual Result<ListingQueryPage> listing_page(std::size_t offset, std::size_t limit,
                                                                  ListingQueryDirection direction,
                                                                  std::stop_token cancellation = {},
@@ -1984,18 +1972,18 @@ public:
         static_cast<void>(cancellation);
         static_cast<void>(access);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
-                                           "This project query provider cannot page chunk-backed listing candidates"));
+                                           "This project query provider cannot page chunk-backed instructions"));
     }
 
-    /// Returns a bounded keyset page without counting or decoding candidates outside the requested chunk groups.
+    /// Returns a bounded keyset page without counting or decoding instructions outside the requested chunk groups.
     /// @param start_address Optional inclusive address anchor for the first page; omitted starts at the traversal edge.
-    /// @param cursor Optional exclusive candidate cursor from the preceding page; mutually exclusive with
+    /// @param cursor Optional exclusive address cursor from the preceding page; mutually exclusive with
     /// start_address.
-    /// @param limit Maximum candidate count; must be from 1 through 512.
-    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param limit Maximum instruction count; must be from 1 through 512.
+    /// @param direction Ascending or descending address traversal.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
     /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
-    /// @return At most `limit` candidates, a continuation key, and a bounded has-more result.
+    /// @return At most `limit` instructions, an address continuation key, and a bounded has-more result.
     [[nodiscard]] virtual Result<ListingQueryCursorPage>
     listing_cursor_page(std::optional<Address> start_address, std::optional<ListingQueryCursor> cursor,
                         std::size_t limit, ListingQueryDirection direction, std::stop_token cancellation = {},
@@ -2008,14 +1996,14 @@ public:
         static_cast<void>(access);
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
-            "This project query provider cannot page chunk-backed listing candidates by keyset cursor"));
+            "This project query provider cannot page chunk-backed instructions by keyset cursor"));
     }
 
-    /// Reads a bounded address-space-specific interval without collapsing alternative boundaries.
+    /// Reads a bounded address-space-specific interval of unique instruction boundaries.
     /// @param range Inclusive address and page selection contract; `start_offset` must not exceed its end.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
     /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
-    /// @return Stable matching count and bounded candidates, or unsupported, cancellation, or storage diagnostics.
+    /// @return Stable matching count and bounded instructions, or unsupported, cancellation, or storage diagnostics.
     [[nodiscard]] virtual Result<ListingQueryPage> listing_range_page(const ListingQueryRange& range,
                                                                        std::stop_token cancellation = {},
                                                                        QueryAccessPattern access = QueryAccessPattern::interactive) const {
@@ -2026,11 +2014,11 @@ public:
                                            "This project query provider cannot page chunk-backed address ranges"));
     }
 
-    /// Finds every active instruction candidate covering one byte or reports its known undecoded gap.
+    /// Finds the unique active instruction covering one byte or reports its known undecoded gap.
     /// @param address Exact address to inspect, including its address-space identity.
     /// @param cancellation Cooperative stop request checked before object reads and while inspecting records.
     /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
-    /// @return All overlapping candidate boundaries or a gap within a known scope, or a storage diagnostic.
+    /// @return One covering instruction or a gap within a known scope; multiple covering instructions are corruption.
     [[nodiscard]] virtual Result<ListingAddressLookup> lookup_listing_address(Address address,
                                                                                 std::stop_token cancellation = {},
                                                                                 QueryAccessPattern access = QueryAccessPattern::interactive) const {
@@ -2437,6 +2425,27 @@ public:
 
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;
+
+    /// Returns the unique mapped memory region containing an address through its persistent address index.
+    /// @param address Address selected by one bounded memory read.
+    /// @return The containing region, no value when unmapped, or an integrity/query diagnostic.
+    [[nodiscard]] virtual Result<std::optional<MemoryRegion>> memory_region_at(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot resolve mapped memory by address"));
+    }
+
+    /// Returns mapped regions intersecting one bounded address interval through the persistent region index.
+    /// @param range Inclusive address range used by one Listing scope or memory read batch.
+    /// @param limit Maximum number of intersecting regions to return, capped at 512.
+    /// @return Matching regions in address order, or a validation/storage diagnostic when the range is too broad.
+    [[nodiscard]] virtual Result<std::vector<MemoryRegion>>
+    memory_regions_in_range(AddressRange range, std::size_t limit = 512U) const {
+        static_cast<void>(range);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot resolve memory regions by range"));
+    }
 
     /// Returns all current canonical data-type descriptors in stable ID order.
     [[nodiscard]] virtual std::vector<DataTypeDescriptor> data_types() const = 0;

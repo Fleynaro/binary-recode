@@ -672,14 +672,6 @@ public:
             return listing_range(params);
         if (method == "listing/data/setType")
             return listing_data_type_set(params);
-        if (method == "listing/candidatePage")
-            return listing_rpc_service().listing_candidate_page(params);
-        if (method == "listing/cursorPage")
-            return listing_rpc_service().listing_cursor_page(params);
-        if (method == "listing/candidateRange")
-            return listing_rpc_service().listing_candidate_range(params);
-        if (method == "listing/candidateAddress")
-            return listing_rpc_service().listing_candidate_address(params);
         if (method == "listing/xrefs")
             return listing_rpc_service().listing_xrefs(params);
         if (method == "listing/resolvePosition")
@@ -2349,12 +2341,13 @@ private:
         span.result("closed");
     }
 
-    /// Validates one project descriptor, opens its binary, and initializes ordinary or explicitly selected fixture types.
+    /// Validates one project descriptor, opens ordinary PE projects, and initializes migrated projects without loading
+    /// their archived executable bytes.
     /// @param descriptor Untrusted JSON descriptor from project/create or workspace/initialize.
     /// @param state_lock Backend-state lock that protects the active-project transition and worker drain.
     /// @param defer_model_refresh True only while a new migration project is awaiting its first committed import event.
-    /// @throws RpcError when a required field, optional fixture profile, binary, native open, load, or seed write fails.
-    /// @post The descriptor and loaded image agree, and only an explicit profile may seed analyzer fixture types.
+    /// @throws RpcError when a required field, optional fixture profile, native open, load, or seed write fails.
+    /// @post Ordinary descriptors and loaded PE images agree; migrated projects use only their archived entities.
     void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock,
                          bool defer_model_refresh = false) {
         service::BackendProjectDescriptor next;
@@ -2407,9 +2400,7 @@ private:
         artifact.id = core::ArtifactId{project_state_.descriptor.id + ".binary"};
         artifact.display_name = project_state_.descriptor.name;
         const bool migrated_project = !project_state_.descriptor.migrationFormat.empty();
-        artifact.format = migrated_project && !migration_has_primary_binary
-                              ? project_state_.descriptor.migrationFormat
-                              : "PE";
+        artifact.format = migrated_project ? project_state_.descriptor.migrationFormat : "PE";
         artifact.locator = migrated_project && !migration_has_primary_binary
                                ? project_state_.descriptor.migrationSourcePath
                                : project_state_.descriptor.binaryPath;
@@ -2436,9 +2427,10 @@ private:
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
-        // This call can create a project or reopen one whose canonical listing is already persisted. The native
-        // loader's bounded entry/export seed pass cannot replace all those existing scopes, so keep them on open.
-        config.preserve_existing_listing_scopes = !defer_model_refresh;
+        config.compiler_spec_hint = project_state_.descriptor.compiler;
+        // Migrated projects never run the native loader, so their imported instruction chunks are the only Listing
+        // publications. Ordinary PE projects preserve persisted scopes across the loader's bounded seed pass.
+        config.preserve_existing_listing_scopes = !defer_model_refresh && !migrated_project;
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
@@ -2465,30 +2457,21 @@ private:
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
         project_state_.facade = std::move(*opened);
-        if (!migrated_project || migration_has_primary_binary) {
+        if (!migrated_project) {
             const auto loaded = project_state_.facade->load();
             if (!loaded) {
-                if (!migrated_project) {
-                    project_state_.facade->close();
-                    project_state_.facade.reset();
-                    throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
-                }
-                // A GZF can wrap formats outside the native PE loader's scope. Keep its canonical imported model
-                // available; native decompilation is enabled only when the usual project loader accepted the input.
-                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
-                                          "Imported primary input could not be opened by the native PE loader",
-                                          loaded.error());
-                query_state_.preferred_image_base = 0U;
-                project_state_.analyzed = project_state_.descriptor.analysisComplete;
-            } else {
-                query_state_.preferred_image_base = loaded->preferred_image_base;
-                // A persisted descriptor records completion for both imported and ordinary PE projects. Preserve that
-                // durable state so reopening does not need a project-wide analysis pass merely to restore readiness.
-                project_state_.analyzed = project_state_.descriptor.analysisComplete;
-                if (!migrated_project)
-                    ensure_builtin_type_projection();
+                project_state_.facade->close();
+                project_state_.facade.reset();
+                throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
             }
+            query_state_.preferred_image_base = loaded->preferred_image_base;
+            project_state_.analyzed = project_state_.descriptor.analysisComplete;
+            ensure_builtin_type_projection();
         } else {
+            const auto initialized = project_state_.facade->initialize_project_language_runtime();
+            if (!initialized)
+                throw RpcError{-32001, "Unable to initialize the migrated language runtime: " +
+                                           initialized.error().message};
             query_state_.preferred_image_base = 0U;
             query_state_.image_id = "migration:" + project_state_.descriptor.id;
             project_state_.analyzed = project_state_.descriptor.analysisComplete;
@@ -3881,28 +3864,6 @@ private:
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner, bool include_pcode) {
                 return instruction_value(instruction, owner, false, include_pcode);
             },
-            [project_query](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
-                   std::stop_token cancellation) {
-                if (!project_query)
-                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return project_query->listing_page(offset, limit, direction, cancellation);
-            },
-            [project_query](std::optional<core::Address> start_address,
-                            std::optional<core::contracts::ListingQueryCursor> cursor, std::size_t limit,
-                            core::contracts::ListingQueryDirection direction, std::stop_token cancellation) {
-                if (!project_query)
-                    return core::Result<core::contracts::ListingQueryCursorPage>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return project_query->listing_cursor_page(std::move(start_address), std::move(cursor), limit,
-                                                          direction, cancellation);
-            },
-            [project_query](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
-                if (!project_query)
-                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return project_query->listing_range_page(range, cancellation);
-            },
             [project_query](core::Address address, std::stop_token cancellation) {
                 if (!project_query)
                     return core::Result<core::contracts::ListingAddressLookup>{std::unexpected(core::Error::make(
@@ -3939,8 +3900,8 @@ private:
             [this](core::Address address, std::size_t size) {
                 if (!project_state_.facade)
                     return core::Result<core::Bytes>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable, "Project primary image is unavailable"))};
-                return project_state_.facade->read_primary_image(std::move(address), size);
+                        core::DiagnosticCode::resource_unavailable, "Project memory is unavailable"))};
+                return project_state_.facade->read_project_memory(std::move(address), size);
             },
             [project_query](std::span<const core::Address> addresses) {
                 if (!project_query)
@@ -4547,6 +4508,21 @@ private:
         if (requested_addresses.empty())
             return;
 
+        // Resolve the mapped regions touched by this bounded Listing page with one indexed range query per address
+        // space, then reuse those rows while decorating data entries. The page never hydrates the project region set.
+        std::map<std::string, std::vector<core::MemoryRegion>, std::less<>> page_memory_regions;
+        for (auto first = requested_addresses.begin(); first != requested_addresses.end();) {
+            auto last = std::find_if(first, requested_addresses.end(), [&](const auto& address) {
+                return address.space != first->space;
+            });
+            const core::AddressRange range{*first, *std::prev(last)};
+            const auto regions = project_query->memory_regions_in_range(
+                range, core::contracts::maximum_project_model_enumeration_page_size);
+            if (regions)
+                page_memory_regions.emplace(std::string{first->space.name()}, std::move(*regions));
+            first = last;
+        }
+
         // The page cap is 512 rows; one indexed batch resolves typed and untyped roots visible on this page.
         const auto root_objects = project_query->data_objects_starting_at(requested_addresses, true);
         if (!root_objects) {
@@ -4891,10 +4867,13 @@ private:
                 // Preserve their semantic label even though no bounded memory object can be decoded.
                 continue;
             }
-            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+            const auto scoped_regions = page_memory_regions.find(std::string{address.space.name()});
+            if (scoped_regions == page_memory_regions.end())
+                continue;
+            const auto region = std::ranges::find_if(scoped_regions->second, [&](const auto& candidate) {
                 return candidate.range.contains(address);
             });
-            if (region == query_state_.memory_regions.end() || region->permissions.executable)
+            if (region == scoped_regions->second.end() || region->permissions.executable)
                 continue;
 
             const auto bytes_after_address = region->range.end.offset - address.offset;
@@ -4914,7 +4893,7 @@ private:
             core::Bytes image_bytes;
             if (read_size > 0U) {
                 remaining_image_read_bytes -= read_size;
-                const auto raw = project_state_.facade->read_primary_image(address, read_size);
+                const auto raw = project_state_.facade->read_project_memory(address, read_size);
                 if (raw)
                     image_bytes = *raw;
             }
@@ -5077,15 +5056,6 @@ private:
         if (!facade)
             throw RpcError{-32001, "Typed Listing data requires an open project query."};
 
-        const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
-            return candidate.range.contains(address);
-        });
-        if (region == query_state_.memory_regions.end())
-            throw RpcError{-32602, "The selected address is outside the loaded PE image."};
-        if (region->permissions.executable)
-            throw RpcError{-32602, "Change Type from Listing is available only for mapped data addresses."};
-        const auto remaining_after_start = region->range.end.offset - address.offset;
-
         const auto data_object_id = "listing.data." + address.space.name() + "." +
                                     std::format("{:x}", address.offset);
         constexpr std::size_t maximum_commit_attempts = 3U;
@@ -5097,12 +5067,21 @@ private:
             const auto project_query = live_query ? live_query->pinned_snapshot() : nullptr;
             if (!project_query)
                 throw RpcError{-32001, "Typed Listing data requires an open project query."};
+            const auto mapped_region = project_query->memory_region_at(address);
+            if (!mapped_region)
+                throw RpcError{-32001, "Mapped project memory could not be queried."};
+            if (!*mapped_region)
+                throw RpcError{-32602, "The selected address is outside mapped project memory."};
+            const auto& region = **mapped_region;
+            if (region.permissions.executable)
+                throw RpcError{-32602, "Change Type from Listing is available only for mapped data addresses."};
+            const auto remaining_after_start = region.range.end.offset - address.offset;
             const auto type = project_query->data_type(type_id);
             if (!type || type->size == 0U || type->kind == core::DataTypeKind::void_type ||
                 type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
                 throw RpcError{-32602, "The selected Listing type must have a concrete object size."};
             if (type->size - 1U > remaining_after_start)
-                throw RpcError{-32602, "The selected data type does not fit inside the mapped PE region."};
+                throw RpcError{-32602, "The selected data type does not fit inside the mapped memory region."};
             if (const auto layout_error = core::validate_data_type_layout(*type))
                 throw RpcError{-32602, "The selected data type has an invalid layout: " + *layout_error};
 
@@ -5116,7 +5095,7 @@ private:
             data.type = core::DataTypeId{type_id};
             data.display = source_rpc_.type_name_for_id(type_id, project_query);
             data.selection = core::CandidateSelectionState::selected;
-            data.read_only = !region->permissions.writable;
+            data.read_only = !region.permissions.writable;
             data.aligned = type->alignment == 0U || address.offset % type->alignment == 0U;
             data.provenance = "User-assigned from the Code/Data Listing";
 

@@ -61,7 +61,7 @@ struct ListingChunkEventMetadata final {
     std::string input_digest;
     /// Versioned decoder/adapter identity recorded when this scope was produced.
     std::string decoder_fingerprint;
-    /// Explicit replacement or additive-candidate contract.
+    /// The sole supported scope publication contract.
     events::ListingChunkReplacementSemantics semantics{events::ListingChunkReplacementSemantics::replace_producer_scope};
     /// Deterministic event publication or invalidation identity.
     std::string publication_identity;
@@ -348,8 +348,9 @@ decode_listing_chunk_event(const core::events::EventEnvelope& event) {
     result.scope_end_inclusive = *end;
     result.input_digest = *input;
     result.decoder_fingerprint = *decoder;
-    result.semantics = *semantics == "add_candidate" ? events::ListingChunkReplacementSemantics::add_candidate
-                                                      : events::ListingChunkReplacementSemantics::replace_producer_scope;
+    // Normalize old additive publications as ordinary scope replacement during event decoding. New publishers only
+    // emit replace_producer_scope, so candidate accumulation is never part of the live Listing model.
+    result.semantics = events::ListingChunkReplacementSemantics::replace_producer_scope;
     result.publication_identity = *publication;
     if (event.event_type == "ListingChunkPublished") {
         const auto object_id = required("object_id");

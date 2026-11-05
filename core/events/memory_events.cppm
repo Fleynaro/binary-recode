@@ -41,12 +41,48 @@ inline constexpr std::uint32_t memory_event_schema_version{event_schema_versions
             (fields.at("artifact_range_start").empty() && fields.at("artifact_range_length").empty()));
 }
 
-/// Creates a loader-owned mapped-memory state event.
+/// Validates the active mapped-memory schema, including an optional content-addressed byte object.
+[[nodiscard]] inline bool has_supported_memory_event_fields_v3(const std::map<std::string, std::string>& fields) {
+    static constexpr std::array<std::string_view, 19> required{
+        "id", "space", "start", "end", "name", "r", "w", "x", "initialized", "headers", "file_backed",
+        "artifact_range_state", "artifact_range_start", "artifact_range_length", "provenance",
+        "content_object_id", "content_object_namespace", "content_object_schema_version",
+        "content_object_byte_length"};
+    if (fields.size() != required.size() ||
+        !std::ranges::all_of(required, [&](std::string_view key) { return fields.contains(std::string{key}); }))
+        return false;
+    auto parsed = [](std::string_view text) -> std::optional<std::uint64_t> {
+        std::uint64_t value{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return std::nullopt;
+        return value;
+    };
+    const auto content_schema = parsed(fields.at("content_object_schema_version"));
+    const auto content_length = parsed(fields.at("content_object_byte_length"));
+    const bool has_content = !fields.at("content_object_id").empty() &&
+                             !fields.at("content_object_namespace").empty() && content_schema &&
+                             *content_schema > 0U && content_length && *content_length > 0U;
+    const bool no_content = fields.at("content_object_id").empty() &&
+                            fields.at("content_object_namespace").empty() && content_schema &&
+                            *content_schema == 0U && content_length && *content_length == 0U;
+    return (has_content || no_content) && has_supported_memory_event_fields_v2([&] {
+        std::map<std::string, std::string> legacy;
+        for (const auto key : {"id", "space", "start", "end", "name", "r", "w", "x", "initialized",
+                               "headers", "file_backed", "artifact_range_state", "artifact_range_start",
+                               "artifact_range_length", "provenance"})
+            legacy.emplace(key, fields.at(key));
+        return legacy;
+    }());
+}
+
+/// Creates a mapped-memory state event for the generic project memory model.
 /// @param project Project identity that scopes this operation.
 /// @param region Memory region whose state is being recorded.
 /// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft memory_state_changed(const ProjectId& project, const MemoryRegion& region,
-                                                     const CorrelationId& correlation) {
+                                                     const CorrelationId& correlation,
+                                                     std::string source = "project_memory") {
     const auto artifact_range_state = region.artifact_range ? FactState::present : region.artifact_range_state;
     return EventDraft{project,
                       "memory",
@@ -55,7 +91,7 @@ inline constexpr std::uint32_t memory_event_schema_version{event_schema_versions
                       memory_event_schema_version,
                       correlation,
                       std::nullopt,
-                      "pe_loader",
+                      std::move(source),
                       "memory-" + region.id.value(),
                       encode_fields({{"id", region.id.value()},
                                      {"space", region.range.start.space.name()},
@@ -75,7 +111,13 @@ inline constexpr std::uint32_t memory_event_schema_version{event_schema_versions
                                      {"artifact_range_length", region.artifact_range
                                                                        ? std::to_string(region.artifact_range->second)
                                                                        : std::string{}},
-                                     {"provenance", region.provenance}})};
+                                     {"provenance", region.provenance},
+                                     {"content_object_id", region.content_object_id},
+                                     {"content_object_namespace", region.content_object_namespace},
+                                     {"content_object_schema_version",
+                                      std::to_string(region.content_object_schema_version)},
+                                     {"content_object_byte_length",
+                                      std::to_string(region.content_object_byte_length)}})};
 }
 
 } // namespace recode::core::events

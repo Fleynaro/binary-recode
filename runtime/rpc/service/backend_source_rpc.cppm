@@ -2392,69 +2392,123 @@ public:
             std::size_t rendered_type_count{};
             std::size_t written_type_file_count{};
             std::size_t scanned_binding_count{};
+            std::size_t layout_lookup_batch_count{};
             std::uint64_t type_file_bytes{};
+            std::chrono::microseconds type_membership_selection_elapsed{};
+            std::chrono::microseconds layout_lookup_elapsed{};
+            std::chrono::microseconds directory_prepare_elapsed{};
+            std::chrono::microseconds type_render_elapsed{};
+            std::chrono::microseconds type_write_elapsed{};
             constexpr std::size_t binding_progress_interval{8'192U};
-            for (const auto& binding : metadata->data_type_files) {
-                ++scanned_binding_count;
-                std::vector<core::DataTypeDescriptor> bound_types;
-                bound_types.reserve(binding.type_ids.size());
-                std::unordered_set<std::string_view> inserted_type_ids;
-                inserted_type_ids.reserve(binding.type_ids.size());
-                for (const auto& type_id : binding.type_ids) {
-                    const auto found = metadata->type_indices.find(type_id);
-                    if (found == metadata->type_indices.end() || !inserted_type_ids.emplace(type_id).second)
+            constexpr std::size_t layout_batch_size =
+                core::contracts::maximum_generated_source_file_identity_batch_size;
+            for (std::size_t batch_offset{}; batch_offset < metadata->data_type_files.size();
+                 batch_offset += layout_batch_size) {
+                const auto batch_count =
+                    std::min(layout_batch_size, metadata->data_type_files.size() - batch_offset);
+                std::vector<std::string> file_ids;
+                file_ids.reserve(batch_count);
+                for (std::size_t index{}; index < batch_count; ++index)
+                    file_ids.push_back(metadata->data_type_files[batch_offset + index].id);
+
+                const auto layout_lookup_started_at = std::chrono::steady_clock::now();
+                auto layouts_result = query->generated_source_files_by_identity(file_ids);
+                if (!layouts_result)
+                    return std::unexpected(layouts_result.error());
+                std::unordered_map<std::string, core::GeneratedSourceFile> layouts_by_id;
+                layouts_by_id.reserve(layouts_result->size());
+                for (auto& layout : *layouts_result)
+                    layouts_by_id.emplace(layout.id, std::move(layout));
+                layout_lookup_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - layout_lookup_started_at);
+                ++layout_lookup_batch_count;
+
+                // Batch size is capped by the query API at 250 files and 50,000 total members. Drop this bounded
+                // layout working set before loading the next batch; do not retain project-wide layout payloads.
+                for (std::size_t index{}; index < batch_count; ++index) {
+                    const auto& binding = metadata->data_type_files[batch_offset + index];
+                    ++scanned_binding_count;
+                    const auto membership_selection_started_at = std::chrono::steady_clock::now();
+                    std::vector<core::DataTypeDescriptor> bound_types;
+                    bound_types.reserve(binding.type_ids.size());
+                    std::unordered_set<std::string_view> inserted_type_ids;
+                    inserted_type_ids.reserve(binding.type_ids.size());
+                    for (const auto& type_id : binding.type_ids) {
+                        const auto found = metadata->type_indices.find(type_id);
+                        if (found == metadata->type_indices.end() || !inserted_type_ids.emplace(type_id).second)
+                            continue;
+                        const auto& descriptor = metadata->data_types[found->second];
+                        if (descriptor.kind == core::DataTypeKind::pointer ||
+                            descriptor.kind == core::DataTypeKind::array)
+                            continue;
+                        bound_types.push_back(descriptor);
+                    }
+                    type_membership_selection_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - membership_selection_started_at);
+                    if (bound_types.empty())
                         continue;
-                    const auto& descriptor = metadata->data_types[found->second];
-                    if (descriptor.kind == core::DataTypeKind::pointer || descriptor.kind == core::DataTypeKind::array)
-                        continue;
-                    bound_types.push_back(descriptor);
-                }
-                if (bound_types.empty())
-                    continue;
-                const auto target = root / binding.relative_path;
-                std::error_code error;
-                std::filesystem::create_directories(target.parent_path(), error);
-                if (error) {
-                    const auto diagnostic = core::Error::make(
-                        core::DiagnosticCode::io_failure, "Unable to create a generated type-header directory",
-                        error.message());
-                    span.fail(diagnostic, "type_directory");
-                    return std::unexpected(diagnostic);
-                }
-                const auto generic_layout_result = query->generated_source_file_by_path(binding.relative_path);
-                if (!generic_layout_result)
-                    return std::unexpected(generic_layout_result.error());
-                const auto generic_layout = std::move(*generic_layout_result);
-                const auto source_text = source::GeneratedSourceTextBuilder::render_type_file(
-                    bound_types, binding.relative_path, text_context,
-                    generic_layout ? std::addressof(*generic_layout) : nullptr);
-                source::GeneratedSourceRepository::write_generated(target, source_text, error);
-                if (error) {
-                    const auto diagnostic = core::Error::make(
-                        core::DiagnosticCode::io_failure, "Unable to publish an initial generated type header",
-                        error.message());
-                    span.fail(diagnostic, "type_write");
-                    return std::unexpected(diagnostic);
-                }
-                rendered_type_count += bound_types.size();
-                ++written_type_file_count;
-                type_file_bytes += source_text.size();
-                if (scanned_binding_count % binding_progress_interval == 0U) {
-                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                             std::chrono::steady_clock::now() - type_render_started_at)
-                                             .count();
-                    telemetry::log(telemetry::Severity::info, "source",
-                                   "Generated type-header publication is progressing",
-                                   std::array{telemetry::Field{"recode.source.headers.scanned_binding_count",
-                                                               static_cast<std::int64_t>(scanned_binding_count)},
-                                              telemetry::Field{"recode.source.headers.input_binding_count",
-                                                               static_cast<std::int64_t>(
-                                                                   metadata->data_type_files.size())},
-                                              telemetry::Field{"recode.source.headers.written_file_count",
-                                                               static_cast<std::int64_t>(written_type_file_count)},
-                                              telemetry::Field{"recode.source.headers.elapsed_ms", elapsed}});
+                    const auto target = root / binding.relative_path;
+                    std::error_code error;
+                    const auto directory_started_at = std::chrono::steady_clock::now();
+                    std::filesystem::create_directories(target.parent_path(), error);
+                    directory_prepare_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - directory_started_at);
+                    if (error) {
+                        const auto diagnostic = core::Error::make(
+                            core::DiagnosticCode::io_failure, "Unable to create a generated type-header directory",
+                            error.message());
+                        span.fail(diagnostic, "type_directory");
+                        return std::unexpected(diagnostic);
+                    }
+                    const auto layout = layouts_by_id.find(binding.id);
+                    const auto* generic_layout =
+                        layout == layouts_by_id.end() ? nullptr : std::addressof(layout->second);
+                    const auto type_render_started_at = std::chrono::steady_clock::now();
+                    const auto source_text = source::GeneratedSourceTextBuilder::render_type_file(
+                        bound_types, binding.relative_path, text_context, generic_layout);
+                    type_render_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - type_render_started_at);
+                    const auto type_write_started_at = std::chrono::steady_clock::now();
+                    source::GeneratedSourceRepository::write_generated(target, source_text, error);
+                    type_write_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - type_write_started_at);
+                    if (error) {
+                        const auto diagnostic = core::Error::make(
+                            core::DiagnosticCode::io_failure, "Unable to publish an initial generated type header",
+                            error.message());
+                        span.fail(diagnostic, "type_write");
+                        return std::unexpected(diagnostic);
+                    }
+                    rendered_type_count += bound_types.size();
+                    ++written_type_file_count;
+                    type_file_bytes += source_text.size();
+                    if (scanned_binding_count % binding_progress_interval == 0U) {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - type_render_started_at)
+                                                 .count();
+                        telemetry::log(telemetry::Severity::info, "source",
+                                       "Generated type-header publication is progressing",
+                                       std::array{telemetry::Field{"recode.source.headers.scanned_binding_count",
+                                                                   static_cast<std::int64_t>(scanned_binding_count)},
+                                                  telemetry::Field{"recode.source.headers.input_binding_count",
+                                                                   static_cast<std::int64_t>(
+                                                                       metadata->data_type_files.size())},
+                                                  telemetry::Field{"recode.source.headers.written_file_count",
+                                                                   static_cast<std::int64_t>(written_type_file_count)},
+                                                  telemetry::Field{"recode.source.headers.elapsed_ms", elapsed}});
+                    }
                 }
             }
+            type_render_span.attribute("recode.source.headers.layout_lookup_batch_count",
+                                       static_cast<std::int64_t>(layout_lookup_batch_count));
+            type_render_span.attribute("recode.source.headers.layout_lookup_elapsed_us",
+                                       layout_lookup_elapsed.count());
+            type_render_span.attribute("recode.source.headers.type_membership_selection_elapsed_us",
+                                       type_membership_selection_elapsed.count());
+            type_render_span.attribute("recode.source.headers.directory_prepare_elapsed_us",
+                                       directory_prepare_elapsed.count());
+            type_render_span.attribute("recode.source.headers.type_render_elapsed_us", type_render_elapsed.count());
+            type_render_span.attribute("recode.source.headers.type_write_elapsed_us", type_write_elapsed.count());
             type_render_span.attribute("recode.source.headers.scanned_binding_count",
                                        static_cast<std::int64_t>(scanned_binding_count));
             type_render_span.attribute("recode.source.headers.written_file_count",

@@ -524,7 +524,9 @@ public:
             "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL, initialized INTEGER NOT NULL, headers "
             "INTEGER "
             "NOT NULL, file_backed INTEGER NOT NULL, artifact_range_state INTEGER NOT NULL, artifact_range_start TEXT "
-            "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL);"
+            "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL, content_object_id TEXT NOT NULL "
+            "DEFAULT '', content_object_namespace TEXT NOT NULL DEFAULT '', content_object_schema_version INTEGER NOT "
+            "NULL DEFAULT 0, content_object_byte_length TEXT NOT NULL DEFAULT '0');"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
             "global_search_text TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', source_name TEXT NOT NULL DEFAULT '', "
@@ -2948,7 +2950,7 @@ private:
             result.regions, [](std::size_t limit) {
                 return "SELECT CAST(t.target_index AS TEXT),CAST(r.start_address AS TEXT),CAST(r.end_address AS TEXT),"
                        "CAST(r.executable AS TEXT) FROM targets t JOIN memory_regions r ON r.space=t.space "
-                       "AND r.provenance='pe_loader' AND r.start_address<=t.scope_end "
+                       "AND r.start_address<=t.scope_end "
                        "AND r.end_address>=t.scope_start ORDER BY CAST(t.target_index AS INTEGER),r.start_address,r.entity_id LIMIT " +
                        std::to_string(limit) + ";";
             });
@@ -3835,7 +3837,7 @@ private:
         const auto region_scopes = connection_->execute_cached(
             "WITH RECURSIVE scopes(space,scope_start,region_end) AS ("
             "SELECT space,(start_address/16384)*16384,end_address FROM memory_regions "
-            "WHERE provenance='pe_loader' AND start_address<=end_address UNION ALL "
+            "WHERE start_address<=end_address UNION ALL "
             "SELECT space,scope_start+16384,region_end FROM scopes "
             "WHERE scope_start+16384<=(region_end/16384)*16384) "
             "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
@@ -3901,7 +3903,7 @@ private:
                                                          scope_start_text};
             const auto selected = connection_->query_text_rows(
                 "SELECT CAST(start_address AS TEXT),CAST(end_address AS TEXT),executable FROM memory_regions "
-                "WHERE space=? AND provenance='pe_loader' AND start_address<=? AND end_address>=? "
+                "WHERE space=? AND start_address<=? AND end_address>=? "
                 "ORDER BY start_address,entity_id;",
                 region_values);
             if (!selected)
@@ -4057,13 +4059,16 @@ private:
             symbol_addresses.emplace_back(*address, *imported != 0U);
         }
 
+        const bool has_mapped_regions = !regions.empty();
         const auto executable_address = [&](std::uint64_t address) {
+            if (!has_mapped_regions)
+                return true;
             return std::ranges::any_of(regions, [&](const Region& region) {
                 return region.executable && region.start <= address && address <= region.end;
             });
         };
-        // Interactive Listing drops instruction rows whose starts are outside executable PE regions before
-        // calculating symbol visibility and unknown-byte runs. Their byte intervals must not hide rows in the rank.
+        // PE mappings constrain executable rows when present. Portable migrated Listings have no PE memory map, so
+        // their imported chunk stream and function entries define the visible code rows directly.
         std::erase_if(instruction_intervals, [&](const AddressInterval& interval) {
             return !executable_address(interval.start);
         });
@@ -4106,8 +4111,7 @@ private:
             symbol_coverage.push_back(address);
             const auto entry = std::ranges::lower_bound(
                 function_entries, address, {}, [](const auto& value) { return value.first; });
-            // Listing removes function headers whose entry is outside executable PE memory before deciding whether
-            // a same-address symbol is its separate data row. Keep the persisted count on the same visibility rule.
+            // Keep data-row suppression aligned with the visible function-header rule for this scope.
             const bool function_entry = entry != function_entries.end() && entry->first == address &&
                                         executable_address(address);
             if ((!function_entry || has_imported_external) && !instruction_covers(address))
@@ -5141,7 +5145,7 @@ private:
                                               event.global_sequence);
     }
 
-    /// Removes current rows owned by one listing producer in an aligned scope and deletes their derived flow facts.
+    /// Removes direct snapshots owned by one listing producer in an aligned scope and deletes their flow facts.
     /// @param owner Producer and address-space identity recorded by the chunk event.
     /// @param scope_start Inclusive aligned scope start.
     /// @param scope_end_inclusive Inclusive aligned scope end.
@@ -5248,8 +5252,7 @@ private:
             auto metadata = listing::decode_listing_chunk_event(*event);
             if (!metadata)
                 return std::unexpected(metadata.error());
-            if (metadata->semantics != core::events::ListingChunkReplacementSemantics::replace_producer_scope ||
-                !metadata->object)
+            if (!metadata->object)
                 return std::optional<std::vector<const core::events::EventEnvelope*>>{};
             const auto added_bytes = metadata->owner.address_space.size() + metadata->owner.module_id.size() +
                                      metadata->owner.producer_id.size() + metadata->owner.candidate_identity.size() +
@@ -5622,24 +5625,16 @@ private:
         if (!metadata)
             return std::unexpected(metadata.error());
         const bool unpublish = event.event_type == "ListingChunkUnpublished";
-        const bool replace_producer_scope =
-            metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope;
-        if (replace_producer_scope || unpublish) {
-            if (const auto cleared = clear_listing_producer_scope(metadata->owner, metadata->scope_start,
-                                                                  metadata->scope_end_inclusive);
-                !cleared)
-                return cleared;
-        }
+        if (const auto cleared = clear_listing_producer_scope(metadata->owner, metadata->scope_start,
+                                                              metadata->scope_end_inclusive);
+            !cleared)
+            return cleared;
         std::string prior_publication_sql =
             "SELECT publication_id FROM listing_active_publications WHERE project_id=? AND space=? AND module_id=? "
             "AND producer_id=? AND scope_start_key=?";
         std::vector<std::string> prior_publication_values{
             project_->value(), metadata->owner.address_space, metadata->owner.module_id,
             metadata->owner.producer_id, padded_decimal(metadata->scope_start)};
-        if (!replace_producer_scope && !unpublish) {
-            prior_publication_sql += " AND candidate_id=?";
-            prior_publication_values.emplace_back(metadata->owner.candidate_identity);
-        }
         const auto prior_publications = connection_->query_text_rows(prior_publication_sql, prior_publication_values);
         if (!prior_publications)
             return std::unexpected(prior_publications.error());
@@ -5662,10 +5657,6 @@ private:
         std::vector<SqliteParameter> active_delete_values{
             project_->value(), metadata->owner.address_space, metadata->owner.module_id, metadata->owner.producer_id,
             padded_decimal(metadata->scope_start), padded_decimal(metadata->scope_end_inclusive)};
-        if (!replace_producer_scope && !unpublish) {
-            active_delete_sql += " AND candidate_id=?";
-            active_delete_values.emplace_back(metadata->owner.candidate_identity);
-        }
         if (const auto removed = connection_->execute_cached(active_delete_sql, active_delete_values); !removed)
             return std::unexpected(removed.error());
         const std::vector<SqliteParameter> scope_visibility_values{
@@ -5687,11 +5678,7 @@ private:
         const std::vector<SqliteParameter> delete_values_base{
             project_->value(), metadata->owner.address_space, metadata->owner.module_id,
             metadata->owner.producer_id, std::to_string(metadata->scope_start)};
-        std::vector<SqliteParameter> delete_values = delete_values_base;
-        if (!replace_producer_scope && !unpublish) {
-            delete_sql += " AND candidate_id=?";
-            delete_values.emplace_back(metadata->owner.candidate_identity);
-        }
+        const std::vector<SqliteParameter>& delete_values = delete_values_base;
         if (const auto removed = connection_->execute_cached(delete_sql, delete_values); !removed)
             return std::unexpected(removed.error());
         // Retire only publication rows detached by this exact scope transition. A project-wide anti-join here made
@@ -5903,8 +5890,7 @@ private:
                     update_values);
                 !updated)
                 return std::unexpected(updated.error());
-            if (targets->front()[5] == "replace" || targets->front()[5] == "undefine" ||
-                targets->front()[5] == "alternative")
+            if (targets->front()[5] == "replace" || targets->front()[5] == "undefine")
                 return persist_selected_overlay_flow(
                     targets->front()[0], targets->front()[1], targets->front()[3], targets->front()[7],
                     targets->front()[8], targets->front()[9], event.global_sequence);
@@ -5930,8 +5916,8 @@ private:
         const auto base_publication_id = field("base_publication_id");
         if (!address || !context_count || space.empty() || module_id.empty() || base_producer_id.empty() ||
             base_candidate_id.empty() || candidate_id.empty() ||
-            (operation != "replace" && operation != "undefine" && operation != "alternative" &&
-             operation != "set_mask" && operation != "set_context"))
+            (operation != "replace" && operation != "undefine" && operation != "set_mask" &&
+             operation != "set_context") || candidate_id != base_candidate_id)
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Instruction override event has malformed target metadata"));
 
@@ -5952,13 +5938,8 @@ private:
                 "Instruction override base publication is no longer active",
                 "Refresh the candidate list and retry the edit against its current base publication."));
 
-        const bool alternative = operation == "alternative";
-        if (alternative && candidate_id == base_candidate_id)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Instruction alternative identity does not match its operation"));
-
         const auto instruction_payload = field("instruction");
-        if (operation == "replace" || alternative) {
+        if (operation == "replace") {
             auto instruction = listing::decode_listing_snapshot(instruction_payload, "user");
             if (!instruction || instruction->key.address.space.name() != space || instruction->key.address.offset != *address ||
                 instruction->length == 0U || instruction->bytes.size() != instruction->length)
@@ -5995,7 +5976,7 @@ private:
         const std::vector<SqliteParameter> insert_values{
             project_->value(), space, module_id, std::to_string(*address), address_key, candidate_id,
             base_producer_id, base_candidate_id, base_rows->front().front(), override_id, operation,
-            std::int64_t{1}, static_cast<std::int64_t>(alternative),
+            std::int64_t{1}, std::int64_t{0},
             sqlite_integer_or_text(std::to_string(event.global_sequence)), event.payload};
         const auto inserted = connection_->execute_cached(
                 "INSERT INTO listing_instruction_overlays(project_id,space,module_id,address,address_key,candidate_id,"
@@ -6011,22 +5992,22 @@ private:
                 core::DiagnosticCode::conflict,
                 "Instruction override identity is already assigned to a different event payload"));
 
-        if (operation == "replace" || operation == "undefine" || alternative)
+        if (operation == "replace" || operation == "undefine")
             return persist_selected_overlay_flow(space, std::to_string(*address), module_id, base_producer_id,
                                                  base_candidate_id, base_rows->front().front(),
                                                  event.global_sequence);
         return {};
     }
 
-    /// Rebuilds one deterministic selected direct-flow fact from an immutable base and its active sparse edits.
+    /// Rebuilds the direct-flow fact from one immutable base instruction and its active sparse edits.
     /// @param space Exact address-space name containing the instruction candidate.
     /// @param address Unsigned decimal instruction start used by the listing and reference indexes.
     /// @param module_id Module whose candidate publication is the overlay's base.
     /// @param producer_id Immutable producer owning the base candidate.
-    /// @param candidate_id Immutable candidate identity that owns the edited address.
+    /// @param candidate_id Immutable identity of the sole publication that owns the edited address.
     /// @param publication_id Exact base publication identity validated for the overlay.
     /// @param sequence Event sequence recorded on the derived direct-flow fact.
-    /// @return Success after restoring the selected flow row, or an object, SQLite, or corruption diagnostic.
+    /// @return Success after restoring the flow row, or an object, SQLite, or corruption diagnostic.
     [[nodiscard]] core::Result<void> persist_selected_overlay_flow(std::string_view space, std::string_view address,
                                                                    std::string_view module_id,
                                                                    std::string_view producer_id,
@@ -6087,19 +6068,15 @@ private:
         if (!base_instruction)
             return std::unexpected(base_instruction.error());
 
-        struct FlowCandidate final {
-            /// Whether this logical candidate is part of the active deterministic view.
+        struct FlowState final {
+            /// Whether the sole instruction is visible.
             bool visible{};
-            /// Whether an alternative's append-only creation event remains active.
-            bool created{};
-            /// Decoded instruction flow selected by the latest active replacement.
+            /// Decoded instruction flow from the latest active replacement.
             core::FlowInfo flow;
-            /// Source service preserved by the base record or assigned by the user override.
+            /// Source service preserved by the base record or assigned by the user replacement.
             std::string provenance;
         };
-        std::map<std::string, FlowCandidate> candidates;
-        candidates.emplace(std::string{candidate_id},
-                           FlowCandidate{true, true, base_instruction->flow, base_record->provenance});
+        FlowState state{true, base_instruction->flow, base_record->provenance};
         const std::vector<std::string> overlay_values{project_->value(), std::string{space}, std::string{module_id},
                                                       std::string{address}, std::string{producer_id},
                                                       std::string{candidate_id}, std::string{publication_id}};
@@ -6114,8 +6091,10 @@ private:
             if (row.size() != 4U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Instruction overlay flow row has an unexpected shape"));
-            auto& state = candidates[row[0]];
-            if (row[1] == "replace" || row[1] == "alternative") {
+            if (row[0] != candidate_id)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction overlay changed its publication identity"));
+            if (row[1] == "replace") {
                 const auto fields = core::events::decode_fields(row[3]);
                 const auto instruction = fields.find("instruction");
                 if (instruction == fields.end())
@@ -6124,13 +6103,9 @@ private:
                 auto decoded = listing::decode_listing_snapshot(instruction->second, "user");
                 if (!decoded)
                     return std::unexpected(decoded.error());
-                if (row[1] == "alternative")
-                    state.created = true;
-                if (row[0] == candidate_id || state.created) {
-                    state.flow = decoded->flow;
-                    state.provenance = "user";
-                    state.visible = true;
-                }
+                state.flow = decoded->flow;
+                state.provenance = "user";
+                state.visible = true;
             } else if (row[1] == "undefine") {
                 state.visible = false;
             } else if (row[1] != "set_mask" && row[1] != "set_context") {
@@ -6139,17 +6114,14 @@ private:
             }
         }
 
-        auto selected = candidates.find(std::string{candidate_id});
-        if (selected == candidates.end() || !selected->second.visible)
-            selected = std::ranges::find_if(candidates, [](const auto& item) { return item.second.visible; });
-        if (selected == candidates.end())
+        if (!state.visible)
             return persist_listing_flow_reference(*connection_, space, address, "0", {}, {}, "user", sequence);
-        const auto& flow = selected->second.flow;
+        const auto& flow = state.flow;
         const auto kind = std::to_string(std::to_underlying(flow.kind));
         const auto target_space = flow.target ? std::string{flow.target->space.name()} : std::string{};
         const auto target = flow.target ? std::to_string(flow.target->offset) : std::string{};
         return persist_listing_flow_reference(*connection_, space, address, kind, target_space, target,
-                                              selected->second.provenance, sequence);
+                                              state.provenance, sequence);
     }
 
     /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
@@ -7458,6 +7430,12 @@ private:
                 (!prior_region_rows->empty() && prior_region_rows->front().size() != 3U))
                 return fail(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Prior Listing memory region row is malformed"));
+            const auto content_object_schema = field("content_object_schema_version").empty()
+                                                   ? std::string{"0"}
+                                                   : field("content_object_schema_version");
+            const auto content_object_length = field("content_object_byte_length").empty()
+                                                   ? std::string{"0"}
+                                                   : field("content_object_byte_length");
             const std::vector<SqliteParameter> values{
                 field("id"), field("space"), sqlite_integer_or_text(*start), sqlite_integer_or_text(*end), field("name"),
                 sqlite_integer_or_text(field("r") == "1" ? "1" : "0"),
@@ -7465,17 +7443,23 @@ private:
                 sqlite_integer_or_text(field("x") == "1" ? "1" : "0"),
                 sqlite_integer_or_text(field("initialized")), sqlite_integer_or_text(field("headers")),
                 sqlite_integer_or_text(field("file_backed")), sqlite_integer_or_text(field("artifact_range_state")),
-                field("artifact_range_start"), field("artifact_range_length"), field("provenance")};
+                field("artifact_range_start"), field("artifact_range_length"), field("provenance"),
+                field("content_object_id"), field("content_object_namespace"),
+                sqlite_integer_or_text(content_object_schema), content_object_length};
             entity_result = execute_entity(
                 "INSERT INTO memory_regions(entity_id,space,start_address,end_address,name,readable,writable,"
                 "executable,initialized,headers,file_backed,artifact_range_state,artifact_range_start,"
-                "artifact_range_length,provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "artifact_range_length,provenance,content_object_id,content_object_namespace,"
+                "content_object_schema_version,content_object_byte_length) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
                 "start_address=excluded.start_address,end_address=excluded.end_address,name=excluded.name,"
                 "readable=excluded.readable,writable=excluded.writable,executable=excluded.executable,"
                 "initialized=excluded.initialized,headers=excluded.headers,file_backed=excluded.file_backed,"
                 "artifact_range_state=excluded.artifact_range_state,artifact_range_start=excluded.artifact_range_start,"
-                "artifact_range_length=excluded.artifact_range_length,provenance=excluded.provenance;",
+                "artifact_range_length=excluded.artifact_range_length,provenance=excluded.provenance,"
+                "content_object_id=excluded.content_object_id,content_object_namespace=excluded.content_object_namespace,"
+                "content_object_schema_version=excluded.content_object_schema_version,"
+                "content_object_byte_length=excluded.content_object_byte_length;",
                 values);
             if (entity_result) {
                 // Preserve only already-materialized ranks for an updated/mapped range. Newly inserted scope rows
@@ -8003,8 +7987,9 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Typed-data event schema or field set is unsupported"));
         if (event.event_type == "MemoryStateChanged" &&
-            (event.schema_version != core::events::memory_event_schema_version ||
-             !core::events::has_supported_memory_event_fields_v2(fields)))
+            !((event.schema_version == 2U && core::events::has_supported_memory_event_fields_v2(fields)) ||
+              (event.schema_version == core::events::memory_event_schema_version &&
+               core::events::has_supported_memory_event_fields_v3(fields))))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Memory event schema or field set is unsupported"));
         if (event.event_type == "SymbolStateChanged" &&
@@ -8390,6 +8375,153 @@ private:
     }
 
 public:
+    /// Reads one exact mapped-memory region through the persistent address index.
+    /// Query cost is one indexed region lookup and remains independent of instruction or symbol cardinality.
+    [[nodiscard]] core::Result<std::optional<core::MemoryRegion>> memory_region_at(
+        core::Address address) const {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite project memory is not open"));
+        const auto rows = connection_->query_parameter_rows(
+            "SELECT entity_id,space,CAST(start_address AS TEXT),CAST(end_address AS TEXT),name,readable,writable,"
+            "executable,initialized,headers,file_backed,artifact_range_state,artifact_range_start,"
+            "artifact_range_length,provenance,content_object_id,content_object_namespace,"
+            "CAST(content_object_schema_version AS TEXT),content_object_byte_length FROM memory_regions "
+            "WHERE space=? AND start_address<=? AND end_address>=? "
+            "ORDER BY start_address DESC LIMIT 2;",
+            std::array<SqliteParameter, 3>{address.space.name(), sqlite_integer_or_text(address.offset),
+                                           sqlite_integer_or_text(address.offset)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::MemoryRegion>{};
+        if (rows->size() != 1U || rows->front().size() != 19U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "More than one mapped memory region contains the requested address"));
+        const auto& row = rows->front();
+        const auto start = parse_decimal(row[2]);
+        const auto end = parse_decimal(row[3]);
+        const auto artifact_state = parse_decimal(row[11]);
+        const auto schema = parse_decimal(row[17]);
+        const auto object_length = parse_decimal(row[18]);
+        if (!start || !end || !artifact_state || !schema || !object_length || *start > *end ||
+            *artifact_state > std::to_underlying(core::FactState::present) ||
+            *schema > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite mapped memory row is malformed"));
+        core::MemoryRegion region;
+        region.id = core::EntityId{row[0]};
+        const core::AddressSpaceId space{row[1]};
+        region.range = core::AddressRange{core::Address{space, *start}, core::Address{space, *end}};
+        region.name = row[4];
+        region.permissions = core::MemoryPermissions{row[5] == "1", row[6] == "1", row[7] == "1"};
+        region.initialized = row[8] == "1";
+        region.headers = row[9] == "1";
+        region.file_backed = row[10] == "1";
+        region.artifact_range_state = static_cast<core::FactState>(*artifact_state);
+        if (region.artifact_range_state == core::FactState::present) {
+            const auto artifact_start = parse_decimal(row[12]);
+            const auto artifact_length = parse_decimal(row[13]);
+            if (!artifact_start || !artifact_length)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "SQLite memory artifact range is malformed"));
+            region.artifact_range = std::pair{*artifact_start, *artifact_length};
+        }
+        region.provenance = row[14];
+        region.content_object_id = row[15];
+        region.content_object_namespace = row[16];
+        region.content_object_schema_version = static_cast<std::uint32_t>(*schema);
+        region.content_object_byte_length = *object_length;
+        return std::optional<core::MemoryRegion>{std::move(region)};
+    }
+
+    /// Reads only memory-region rows whose starts fall inside one scope plus the region containing its first byte.
+    /// The address index bounds the query to the selected scope; result memory is capped at 512 regions.
+    [[nodiscard]] core::Result<std::vector<core::MemoryRegion>>
+    memory_regions_in_range(core::AddressRange range, std::size_t limit = 512U) const {
+        constexpr std::size_t maximum_region_range_page_size{512U};
+        if (range.start.space.empty() || range.start.space != range.end.space ||
+            range.end.offset < range.start.offset || limit == 0U || limit > maximum_region_range_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Mapped memory query requires one valid bounded address range"));
+        std::vector<core::MemoryRegion> regions;
+        const auto first_region = memory_region_at(range.start);
+        if (!first_region)
+            return std::unexpected(first_region.error());
+        if (*first_region)
+            regions.push_back(std::move(**first_region));
+        if (range.start.offset < range.end.offset) {
+            const auto rows = connection_->query_parameter_rows(
+                "SELECT entity_id,space,CAST(start_address AS TEXT),CAST(end_address AS TEXT),name,readable,writable,"
+                "executable,initialized,headers,file_backed,artifact_range_state,artifact_range_start,"
+                "artifact_range_length,provenance,content_object_id,content_object_namespace,"
+                "CAST(content_object_schema_version AS TEXT),content_object_byte_length FROM memory_regions "
+                "WHERE space=? AND start_address>? AND start_address<=? ORDER BY start_address LIMIT ?;",
+                std::array<SqliteParameter, 4>{range.start.space.name(),
+                                               sqlite_integer_or_text(range.start.offset),
+                                               sqlite_integer_or_text(range.end.offset),
+                                               static_cast<std::int64_t>(limit + 1U)});
+            if (!rows)
+                return std::unexpected(rows.error());
+            const auto decode_region = [](const std::vector<std::string>& row)
+                -> core::Result<core::MemoryRegion> {
+                if (row.size() != 19U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "SQLite mapped memory row has the wrong shape"));
+                const auto start = parse_decimal(row[2]);
+                const auto end = parse_decimal(row[3]);
+                const auto artifact_state = parse_decimal(row[11]);
+                const auto schema = parse_decimal(row[17]);
+                const auto object_length = parse_decimal(row[18]);
+                if (!start || !end || !artifact_state || !schema || !object_length || *start > *end ||
+                    *artifact_state > std::to_underlying(core::FactState::present) ||
+                    *schema > std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "SQLite mapped memory row is malformed"));
+                core::MemoryRegion region;
+                region.id = core::EntityId{row[0]};
+                const core::AddressSpaceId space{row[1]};
+                region.range = core::AddressRange{core::Address{space, *start}, core::Address{space, *end}};
+                region.name = row[4];
+                region.permissions = core::MemoryPermissions{row[5] == "1", row[6] == "1", row[7] == "1"};
+                region.initialized = row[8] == "1";
+                region.headers = row[9] == "1";
+                region.file_backed = row[10] == "1";
+                region.artifact_range_state = static_cast<core::FactState>(*artifact_state);
+                if (region.artifact_range_state == core::FactState::present) {
+                    const auto artifact_start = parse_decimal(row[12]);
+                    const auto artifact_length = parse_decimal(row[13]);
+                    if (!artifact_start || !artifact_length)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::projection_failure, "SQLite memory artifact range is malformed"));
+                    region.artifact_range = std::pair{*artifact_start, *artifact_length};
+                }
+                region.provenance = row[14];
+                region.content_object_id = row[15];
+                region.content_object_namespace = row[16];
+                region.content_object_schema_version = static_cast<std::uint32_t>(*schema);
+                region.content_object_byte_length = *object_length;
+                return region;
+            };
+            for (const auto& row : *rows) {
+                auto region = decode_region(row);
+                if (!region)
+                    return std::unexpected(region.error());
+                regions.push_back(std::move(*region));
+            }
+        }
+        std::ranges::sort(regions, {}, [](const core::MemoryRegion& region) { return region.range.start; });
+        regions.erase(std::unique(regions.begin(), regions.end(), [](const auto& left, const auto& right) {
+                          return left.id == right.id;
+                      }), regions.end());
+        if (regions.size() > limit)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One mapped-memory scope contains more than 512 overlapping regions"));
+        return regions;
+    }
+
     /// Reads one bounded, newest-first page from the project history index using an immutable sequence watermark.
     /// @param filter Validated server-side query and exact facet/cursor constraints.
     /// @return Matching summary rows and the next exclusive sequence, or an SQLite/history validation error.
@@ -10005,13 +10137,7 @@ private:
                 description += " containing " + count;
             if (!space.empty() && !start.empty() && !end.empty())
                 description += " for " + space + " address scope " + start + " through " + end;
-            const auto semantics = field("replacement_semantics");
-            if (semantics == "replace_producer_scope")
-                description += ". This replaces the producer's prior visible candidate claims in that scope.";
-            else if (semantics == "add_candidate")
-                description += ". This adds a visible candidate while retaining other candidate claims.";
-            else
-            description += ". The recorded replacement semantics are unsupported by this presenter.";
+            description += ". This replaces the producer's prior visible instruction stream in that scope.";
             description += " Chunk records stay in the immutable object store instead of being duplicated as individual "
                            "instruction rows; direct call and jump facts remain in the reference projection.";
         } else if (event.event_type == "ListingChunkUnpublished") {

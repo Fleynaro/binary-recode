@@ -1470,10 +1470,21 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     }
     const auto decoded_symbol_count = symbols.size();
     std::sort(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
-        // PDBs can contain both an S_PUB32 record and an S_GPROC32 record for one address; retain procedure flags
-        // before deduplication so the public name alias cannot erase `function` or `no_return` semantics.
-        return std::tuple{left.section, left.offset, left.name, !left.function, !left.no_return, !left.global} <
-               std::tuple{right.section, right.offset, right.name, !right.function, !right.no_return, !right.global};
+        // PDBs can contain both an S_PUB32 record and a typed S_GDATA32/S_GPROC32 record for one address. Keep the
+        // typed record before its public alias so deduplication cannot discard the type index or procedure flags.
+        const auto kind_priority = [](const PdbSymbol& symbol) {
+            if (symbol.function)
+                return 0U;
+            if (symbol.kind == "data")
+                return 1U;
+            if (symbol.kind == "public")
+                return 2U;
+            return 3U;
+        };
+        return std::tuple{left.section, left.offset, left.name, !left.function, !left.no_return,
+                          kind_priority(left), !left.global} <
+               std::tuple{right.section, right.offset, right.name, !right.function, !right.no_return,
+                          kind_priority(right), !right.global};
     });
     symbols.erase(std::unique(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
                       return left.section == right.section && left.offset == right.offset && left.name == right.name;

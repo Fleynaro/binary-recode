@@ -1661,7 +1661,6 @@ public:
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
         std::optional<core::Instruction> legacy;
-        std::uint64_t legacy_sequence{};
         if (auto entity_query = entity_query_handle(); entity_query) {
             auto selected = (*entity_query)->instruction_at(address);
             if (!selected) {
@@ -1676,16 +1675,11 @@ public:
                     if (pinned_entity_query_ || uses_durable_read_head())
                         return std::nullopt;
                 } else {
-                    legacy_sequence = (**selected).global_sequence;
                     legacy = std::move(*decoded);
                 }
             }
         } else if (!pinned_entity_query_ && !uses_durable_read_head()) {
             legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
-            std::shared_lock lock(mutex_);
-            const auto found = instruction_sequences_.find(address);
-            if (found != instruction_sequences_.end())
-                legacy_sequence = found->second;
         }
         if (!reference_store_)
             return legacy;
@@ -1699,13 +1693,16 @@ public:
             log_listing_query_failure("instruction_at", lookup.error());
             return legacy;
         }
-        if (lookup->candidates.empty())
+        if (!lookup->instruction)
             return legacy;
-        const auto selected = std::ranges::max_element(
-            lookup->candidates, {}, &core::contracts::ListingQueryRecord::publication_sequence);
-        return legacy && legacy_sequence >= selected->publication_sequence
-                   ? legacy
-                   : std::optional<core::Instruction>{selected->instruction};
+        if (legacy) {
+            log_listing_query_failure(
+                "instruction_at", core::Error::make(
+                                      core::DiagnosticCode::event_corrupt,
+                                      "A legacy instruction snapshot duplicates the active chunk instruction"));
+            return std::nullopt;
+        }
+        return lookup->instruction->instruction;
     }
 
     /// Returns reusable legacy p-code only when no newer active chunk publication shadows that address.
@@ -2061,12 +2058,24 @@ public:
             if (snapshot && snapshot.get() != this)
                 return snapshot->listing_view_segments(expand_unknown_bytes);
         }
-        auto regions = memory_regions();
-        std::erase_if(regions, [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        const auto region_page = project_model_enumeration_page(
+            {core::contracts::ProjectModelEnumerationKind::memory_regions}, 0U,
+            core::contracts::maximum_project_model_enumeration_page_size);
+        if (!region_page)
+            return std::unexpected(region_page.error());
+        if (region_page->total_count > core::contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Listing segment metadata exceeds the 512-region page bound"));
+        const auto* region_rows = std::get_if<std::vector<core::MemoryRegion>>(&region_page->rows);
+        if (region_rows == nullptr)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Mapped-memory query returned the wrong row family"));
+        auto regions = *region_rows;
         std::ranges::sort(regions, {}, [](const core::MemoryRegion& region) { return region.range.start; });
         if (regions.size() > core::contracts::maximum_listing_query_page_size)
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "Listing section metadata exceeds 512 PE regions"));
+                core::DiagnosticCode::resource_unavailable, "Listing section metadata exceeds 512 mapped regions"));
         std::vector<core::contracts::ListingViewSegment> segments;
         segments.reserve(regions.size());
         if (regions.empty())
@@ -2115,7 +2124,7 @@ public:
             if (!(*ranks)[start_index])
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
-                    "PE section header has no row in the mixed Listing rank index"));
+                    "Mapped-region header has no row in the mixed Listing rank index"));
             const auto& start_rank = *(*ranks)[start_index];
             auto start_rows = rows_for_scope(start_key);
             if (!start_rows)
@@ -2140,7 +2149,7 @@ public:
                 });
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
-                    "PE section header scope disagrees with its persisted Listing rank (space=" + start_key.first +
+                    "Mapped-region header scope disagrees with its persisted Listing rank (space=" + start_key.first +
                         ", start=" + std::to_string(start_key.second) + ", expected=" +
                         std::to_string(start_expected) + ", actual=" + std::to_string((*start_rows)->size()) +
                         ", expanded=" + std::to_string(expand_unknown_bytes) + ", instruction_rows=" +
@@ -2156,13 +2165,13 @@ public:
             });
             if (header == (*start_rows)->end())
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure, "PE section has no canonical mixed Listing header"));
+                    core::DiagnosticCode::projection_failure, "Mapped region has no canonical mixed Listing header"));
             const auto header_offset = static_cast<std::size_t>(header - (*start_rows)->begin());
             const auto header_local = listing_view_expanded_prefix(**start_rows, header_offset, expand_unknown_bytes);
             const auto header_position = start_rank.prefix_rows + header_local;
             if (header_position > std::numeric_limits<std::size_t>::max())
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable, "PE section header position overflows size_t"));
+                    core::DiagnosticCode::resource_unavailable, "Mapped-region header position overflows size_t"));
 
             const auto end_scope = region.range.end.offset -
                                    (region.range.end.offset % listing::instruction_chunk_scope_size);
@@ -2206,7 +2215,7 @@ public:
                     }
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
-                        "PE section end scope disagrees with its persisted Listing rank (space=" + end_key.first +
+                        "Mapped-region end scope disagrees with its persisted Listing rank (space=" + end_key.first +
                             ", start=" + std::to_string(end_key.second) + ", expected=" +
                             std::to_string(end_expected) + ", actual=" + std::to_string((*end_rows)->size()) +
                             ", expanded=" + std::to_string(expand_unknown_bytes) + ", instruction_rows=" +
@@ -2223,12 +2232,12 @@ public:
                 if (!local)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
-                        "PE section end has no exact or containing mixed Listing row"));
+                        "Mapped-region end has no exact or containing mixed Listing row"));
                 const auto absolute = end_rank.prefix_rows + *local;
                 if (absolute > std::numeric_limits<std::size_t>::max())
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_unavailable,
-                        "PE section end row position overflows size_t"));
+                        "Mapped-region end row position overflows size_t"));
                 end_position = static_cast<std::size_t>(absolute);
                 end_row_address = listing_view_expanded_row_address(
                     **end_rows, *compact_local, region.range.end, expand_unknown_bytes);
@@ -2253,9 +2262,9 @@ public:
             result.address = address;
             const auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
             if (legacy) {
-                result.candidates.push_back(core::contracts::ListingQueryRecord{
+                result.instruction = core::contracts::ListingQueryRecord{
                     *legacy, {}, legacy->provenance, legacy->provenance, legacy->key.entity.value(),
-                    current_revision().value});
+                    current_revision().value};
             }
             return result;
         }
@@ -2814,20 +2823,20 @@ public:
             ++direct_instruction_count;
         };
 
-        const auto candidate_count = query ? (*query)->candidate_count() : core::Result<std::size_t>{std::size_t{0U}};
-        if (query && !candidate_count)
+        const auto instruction_count = query ? (*query)->instruction_count()
+                                             : core::Result<std::size_t>{std::size_t{0U}};
+        if (query && !instruction_count)
             span.attribute("recode.projection.listing.count_prefetch_failed", true);
-        const auto candidate_total = candidate_count.value_or(0U);
-        span.attribute("recode.projection.listing.candidate_count",
+        span.attribute("recode.projection.listing.instruction_count",
                        static_cast<std::int64_t>(std::min<std::size_t>(
-                           candidate_total, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+                           instruction_count.value_or(0U),
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
 
-        bool has_pending_candidate{};
+        bool has_pending_instruction{};
         core::Address pending_address{};
-        std::uint64_t pending_sequence{};
         std::optional<core::Instruction> pending_instruction;
-        const auto flush_candidate = [&] {
-            if (!has_pending_candidate || !pending_instruction)
+        const auto flush_instruction = [&] {
+            if (!has_pending_instruction || !pending_instruction)
                 return;
             const auto* direct = direct_instruction();
             while (direct != nullptr && direct->key.address < pending_address) {
@@ -2835,45 +2844,37 @@ public:
                 advance_direct();
                 direct = direct_instruction();
             }
-            if (direct != nullptr && direct->key.address == pending_address) {
-                const auto direct_sequence = direct_page->row_sequences[direct_index];
-                if (pending_sequence >= direct_sequence)
-                    result.push_back(std::move(*pending_instruction));
-                else
-                    result.push_back(std::move(direct_page->instructions[direct_index]));
-                advance_direct();
-            } else {
-                result.push_back(std::move(*pending_instruction));
-            }
+            if (direct != nullptr && direct->key.address == pending_address)
+                throw std::logic_error("A legacy instruction snapshot duplicates the active chunk instruction");
+            result.push_back(std::move(*pending_instruction));
             pending_instruction.reset();
-            has_pending_candidate = false;
+            has_pending_instruction = false;
         };
 
         if (query) {
-            // Pull direct SQL rows and object-backed listing candidates in address order. Only one 512-row SQL page,
-            // one pending candidate, and the final compatibility vector are retained; no address-keyed tree is built.
-            const auto scanned = (*query)->for_each_candidate(
+            // Pull direct SQL rows and chunk-backed instructions in address order. Only one 512-row SQL page,
+            // one pending instruction, and the final compatibility vector are retained.
+            const auto scanned = (*query)->for_each_instruction(
                 [&](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
                     const auto& address = record.instruction.key.address;
-                    if (has_pending_candidate && address < pending_address)
+                    if (has_pending_instruction && address < pending_address)
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::event_corrupt,
-                            "SQLite listing candidate scan violated its ordered-address contract"));
-                    if (has_pending_candidate && address != pending_address)
-                        flush_candidate();
-                    if (!has_pending_candidate) {
+                            "SQLite instruction query violated its ordered-address contract"));
+                    if (has_pending_instruction && address == pending_address)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The active Listing contains more than one instruction at the same address"));
+                    if (has_pending_instruction)
+                        flush_instruction();
+                    if (!has_pending_instruction) {
                         pending_address = address;
-                        pending_sequence = record.publication_sequence;
                         pending_instruction.emplace(std::move(record.instruction));
-                        has_pending_candidate = true;
-                    } else if (record.publication_sequence >= pending_sequence) {
-                        // Match the former address map's last-writer selection for equal or newer publications.
-                        pending_sequence = record.publication_sequence;
-                        pending_instruction.emplace(std::move(record.instruction));
+                        has_pending_instruction = true;
                     }
                     return {};
                 });
-            flush_candidate();
+            flush_instruction();
             if (!scanned) {
                 log_listing_query_failure("instructions", scanned.error());
                 query_succeeded = false;
@@ -2898,7 +2899,7 @@ public:
     [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
         if (!reference_store_)
             return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
-        std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
+        std::map<core::Address, core::Instruction> selected;
         bool entity_query_failed{};
         if (auto entity_query = entity_query_handle(); entity_query) {
             if (!ranges.ranges().empty()) {
@@ -2919,7 +2920,8 @@ public:
                             entity_query_failed = true;
                             break;
                         }
-                        selected[decoded->key.address] = {event.global_sequence, std::move(*decoded)};
+                        if (!selected.emplace(decoded->key.address, std::move(*decoded)).second)
+                            throw std::logic_error("Multiple direct instruction snapshots share one address");
                     }
                     if (entity_query_failed)
                         break;
@@ -2936,10 +2938,7 @@ public:
                 auto instruction = instructions_.lower_bound(range.start);
                 while (instruction != instructions_.end() && instruction->first.space == range.start.space &&
                        instruction->first.offset <= range.end.offset) {
-                    const auto sequence = instruction_sequences_.find(instruction->first);
-                    selected.emplace(instruction->first,
-                                     std::pair{sequence == instruction_sequences_.end() ? 0U : sequence->second,
-                                               instruction->second});
+                    selected.emplace(instruction->first, instruction->second);
                     ++instruction;
                 }
             }
@@ -2966,9 +2965,9 @@ public:
                         break;
                     }
                     for (auto& record : page->records) {
-                        auto& current = selected[record.instruction.key.address];
-                        if (record.publication_sequence >= current.first)
-                            current = {record.publication_sequence, std::move(record.instruction)};
+                        if (!selected.emplace(record.instruction.key.address, std::move(record.instruction)).second)
+                            throw std::logic_error(
+                                "A legacy instruction snapshot duplicates the active chunk instruction");
                     }
                     request.offset += page->records.size();
                     if (!page->has_more || page->records.empty())
@@ -2978,9 +2977,9 @@ public:
         }
         std::vector<core::Instruction> result;
         result.reserve(selected.size());
-        for (auto& [address, value] : selected) {
+        for (auto& [address, instruction] : selected) {
             static_cast<void>(address);
-            result.push_back(std::move(value.second));
+            result.push_back(std::move(instruction));
         }
         return result;
     }
@@ -3504,6 +3503,53 @@ public:
     [[nodiscard]] std::vector<core::MemoryRegion> memory_regions() const override {
         return read_all_enumeration_rows<core::MemoryRegion>(
             core::contracts::ProjectModelEnumerationKind::memory_regions, "memory_regions");
+    }
+
+    /// Reads one mapped region through SQLite's address index instead of hydrating the complete region catalog.
+    [[nodiscard]] core::Result<std::optional<core::MemoryRegion>>
+    memory_region_at(core::Address address) const override {
+        if (reference_store_)
+            return reference_store_->memory_region_at(std::move(address));
+        std::shared_lock lock(mutex_);
+        std::optional<core::MemoryRegion> selected;
+        for (const auto& [id, region] : regions_) {
+            static_cast<void>(id);
+            if (!region.range.contains(address))
+                continue;
+            if (selected)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "More than one mapped memory region contains the address"));
+            selected = region;
+        }
+        return selected;
+    }
+
+    /// Reads only mapped regions intersecting one bounded address scope.
+    [[nodiscard]] core::Result<std::vector<core::MemoryRegion>>
+    memory_regions_in_range(core::AddressRange range, std::size_t limit) const override {
+        if (reference_store_)
+            return reference_store_->memory_regions_in_range(std::move(range), limit);
+        if (range.start.space.empty() || range.start.space != range.end.space ||
+            range.end.offset < range.start.offset || limit == 0U ||
+            limit > core::contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Mapped-memory query requires one valid bounded address range"));
+        std::shared_lock lock(mutex_);
+        std::vector<core::MemoryRegion> result;
+        for (const auto& [id, region] : regions_) {
+            static_cast<void>(id);
+            if (region.range.start.space != range.start.space || region.range.end.offset < range.start.offset ||
+                region.range.start.offset > range.end.offset)
+                continue;
+            if (result.size() == limit)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "One mapped-memory scope contains more regions than its bounded query allows"));
+            result.push_back(region);
+        }
+        std::ranges::sort(result, {}, [](const core::MemoryRegion& region) { return region.range.start; });
+        return result;
     }
 
     /// Returns all canonical data types in deterministic stable-ID order.
@@ -4330,9 +4376,10 @@ public:
         std::vector<const core::MemoryRegion*> regions;
         regions.reserve(known_regions.size());
         for (const auto& region : known_regions)
-            if (region.provenance == "pe_loader" && region.range.start.space.name() == address_space &&
+            if (region.range.start.space.name() == address_space &&
                 region.range.end.offset >= scope_start && region.range.start.offset <= scope_end)
                 regions.push_back(std::addressof(region));
+        const bool has_mapped_regions = !regions.empty();
         const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
             const auto found = std::ranges::find_if(regions, [&](const auto* region) {
                 return region->range.contains(address);
@@ -4370,10 +4417,10 @@ public:
         for (const auto& fact : *facts) {
             const core::Address address{core::AddressSpaceId{std::string{address_space}}, fact.address};
             if (fact.kind == AddressRow::Kind::instruction) {
-                if (!chunked_instructions && executable_address(address))
+                if (!chunked_instructions && (!has_mapped_regions || executable_address(address)))
                     instructions.push_back(fact);
             } else if (fact.kind == AddressRow::Kind::function_entry) {
-                if (executable_address(address))
+                if (!has_mapped_regions || executable_address(address))
                     function_entries.push_back(fact.address);
             } else {
                 symbols.push_back(fact);
@@ -4383,10 +4430,11 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "One Listing scope exceeds the bounded section-position working set"));
-        std::erase_if(instructions, [&](const AddressRow& instruction) {
-            return !executable_address(
-                core::Address{core::AddressSpaceId{std::string{address_space}}, instruction.address});
-        });
+        if (has_mapped_regions)
+            std::erase_if(instructions, [&](const AddressRow& instruction) {
+                return !executable_address(
+                    core::Address{core::AddressSpaceId{std::string{address_space}}, instruction.address});
+            });
         std::ranges::sort(function_entries);
 
         struct AddressInterval final {
@@ -4512,12 +4560,10 @@ public:
             auto last = first + 1;
             while (last != rows.end() && last->address == first->address)
                 ++last;
-            if (std::ranges::count_if(first, last, [](const Row& row) {
-                    return row.kind == Kind::instruction;
-                }) > 1U)
-                for (auto row = first; row != last; ++row)
-                    if (row->kind == Kind::instruction)
-                        row->identity_disambiguated = true;
+            if (std::ranges::count_if(first, last, [](const Row& row) { return row.kind == Kind::instruction; }) > 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The active Listing contains more than one instruction at the same address"));
             first = last;
         }
         if (rows.size() > maximum_scope_fact_count)
@@ -4697,12 +4743,28 @@ public:
                 core::DiagnosticCode::resource_unavailable,
                 "One Listing scope exceeds the combined bounded entity working set"));
 
-        auto regions = known_regions == nullptr ? memory_regions() : *known_regions;
-        std::erase_if(regions, [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
-        std::erase_if(regions, [&](const core::MemoryRegion& region) {
-            return region.range.start.space.name() != address_space || region.range.end.offset < scope_start ||
-                   region.range.start.offset > scope_end;
-        });
+        std::vector<core::MemoryRegion> regions;
+        if (known_regions != nullptr) {
+            regions = *known_regions;
+            std::erase_if(regions, [&](const core::MemoryRegion& region) {
+                return region.range.start.space.name() != address_space || region.range.end.offset < scope_start ||
+                       region.range.start.offset > scope_end;
+            });
+        } else {
+            const auto scope_size = static_cast<std::uint64_t>(listing::instruction_chunk_scope_size);
+            const auto scope_end_address = scope_start > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                                               ? std::numeric_limits<std::uint64_t>::max()
+                                               : scope_start + scope_size - 1U;
+            auto scoped_regions = memory_regions_in_range(
+                core::AddressRange{core::Address{core::AddressSpaceId{std::string{address_space}}, scope_start},
+                                   core::Address{core::AddressSpaceId{std::string{address_space}},
+                                                 scope_end_address}},
+                core::contracts::maximum_project_model_enumeration_page_size);
+            if (!scoped_regions)
+                return std::unexpected(scoped_regions.error());
+            regions = std::move(*scoped_regions);
+        }
+        const bool has_mapped_regions = !regions.empty();
         const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
             const auto region = std::ranges::find_if(regions, [&](const core::MemoryRegion& candidate) {
                 return candidate.range.contains(address);
@@ -4713,12 +4775,14 @@ public:
             const auto* region = region_for_address(address);
             return region != nullptr && region->permissions.executable;
         };
-        std::erase_if(instructions, [&](const Record& record) {
-            return !executable_address(record.instruction.key.address);
-        });
-        std::erase_if(functions, [&](const core::FunctionSnapshot& function) {
-            return !executable_address(function.key.entry);
-        });
+        if (has_mapped_regions) {
+            std::erase_if(instructions, [&](const Record& record) {
+                return !executable_address(record.instruction.key.address);
+            });
+            std::erase_if(functions, [&](const core::FunctionSnapshot& function) {
+                return !executable_address(function.key.entry);
+            });
+        }
 
         std::vector<Row> rows;
         rows.reserve(instructions.size() + functions.size() + symbols.size() + regions.size() + 16U);
@@ -4883,13 +4947,10 @@ public:
             auto last = first + 1;
             while (last != rows.end() && last->address == first->address)
                 ++last;
-            const auto candidate_count = std::ranges::count_if(first, last, [](const Row& row) {
-                return row.kind == Kind::instruction;
-            });
-            if (candidate_count > 1U)
-                for (auto row = first; row != last; ++row)
-                    if (row->kind == Kind::instruction)
-                        row->identity_disambiguated = true;
+            if (std::ranges::count_if(first, last, [](const Row& row) { return row.kind == Kind::instruction; }) > 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The active Listing contains more than one instruction at the same address"));
             first = last;
         }
         std::uint64_t expanded_row_count{};
@@ -5006,10 +5067,6 @@ public:
                 const auto length = std::max<std::uint64_t>(row->byte_length, 1U);
                 if (address.offset >= start && address.offset - start < length)
                     return static_cast<std::size_t>(row - rows.begin());
-                // Instructions at the same address are adjacent; the first canonical candidate is the owner.
-                const auto previous = row;
-                while (row != rows.begin() && std::prev(row)->address == previous->address)
-                    --row;
                 if (row->address.space == address.space && row->address.offset < address.offset)
                     break;
             }
@@ -5280,7 +5337,7 @@ public:
         return durable_checkpoint_only_;
     }
 
-    /// Applies one publisher's replacement or invalidation without changing other producer-owned instruction rows.
+    /// Applies one publisher's replacement or invalidation as the sole instruction source for its address scope.
     /// @param event Committed version-one listing publication or invalidation.
     /// @param journal Batch rollback journal, or null while rebuilding a private projection.
     /// @return Success after the exact scope transition, or a validation/object diagnostic.
@@ -5290,8 +5347,8 @@ public:
         if (!metadata)
             return std::unexpected(metadata.error());
         const auto address_space = core::AddressSpaceId{metadata->owner.address_space};
-        // Remove only visible rows still attributed to this producer; later legacy point events remain authoritative.
-        const auto erase_owned_rows = [&] {
+        // Replace direct point rows from this same producer so its chunk publication is the only stream for the scope.
+        const auto erase_producer_instruction_rows = [&] {
             const auto first = instructions_.lower_bound(core::Address{address_space, metadata->scope_start});
             for (auto current = first; current != instructions_.end() && current->first.space == address_space &&
                                        current->first.offset <= metadata->scope_end_inclusive;) {
@@ -5327,7 +5384,7 @@ public:
         };
 
         if (event.event_type == "ListingChunkUnpublished") {
-            erase_owned_rows();
+            erase_producer_instruction_rows();
             erase_scope_ownership();
             return {};
         }
@@ -5357,10 +5414,8 @@ public:
                 instructions.push_back(std::move(*instruction));
             }
         }
-        if (metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope) {
-            erase_owned_rows();
-            erase_scope_ownership();
-        }
+        erase_producer_instruction_rows();
+        erase_scope_ownership();
         // SQLite has already loaded and validated this immutable chunk in the same durable event transaction.
         // Persistent projects query it on demand, so repeating that full record walk here only duplicates the work;
         // detached reducers still decode into their bounded local view below.
@@ -5722,8 +5777,11 @@ public:
             const core::EntityId id{fields.at("id")};
             erase_row(data_objects_, id, journal);
         } else if (event.event_type == "MemoryStateChanged") {
-            if (event.schema_version != core::events::memory_event_schema_version ||
-                !core::events::has_supported_memory_event_fields_v2(fields))
+            const bool supported =
+                (event.schema_version == 2U && core::events::has_supported_memory_event_fields_v2(fields)) ||
+                (event.schema_version == core::events::memory_event_schema_version &&
+                 core::events::has_supported_memory_event_fields_v3(fields));
+            if (!supported)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Memory event schema or field set is unsupported"));
             auto id = require("id");
@@ -5760,6 +5818,21 @@ public:
                 region.artifact_range = std::pair{*artifact_start, *artifact_length};
             }
             region.provenance = fields.at("provenance");
+            if (event.schema_version >= 3U) {
+                region.content_object_id = fields.at("content_object_id");
+                region.content_object_namespace = fields.at("content_object_namespace");
+                const auto content_schema = number("content_object_schema_version");
+                const auto content_length = number("content_object_byte_length");
+                if (!content_schema || !content_length ||
+                    *content_schema > std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(!content_schema ? content_schema.error()
+                                                           : !content_length ? content_length.error()
+                                                                             : core::Error::make(
+                                                                                   core::DiagnosticCode::event_corrupt,
+                                                                                   "Memory content object schema is invalid"));
+                region.content_object_schema_version = static_cast<std::uint32_t>(*content_schema);
+                region.content_object_byte_length = *content_length;
+            }
             const auto region_id = region.id;
             replace_row(regions_, region_id, std::move(region), journal);
         } else if (event.event_type == "InstructionOverrideChanged") {

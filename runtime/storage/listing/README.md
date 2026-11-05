@@ -19,12 +19,12 @@ input to publish the current scope layout.
 - [`instruction_chunk_publisher.cppm`](instruction_chunk_publisher.cppm) converts one bounded typed listing scope to
   the deterministic chunk format, publishes and verifies its immutable object before returning the event, and
   validates object/event/header identity during replay. Each record carries the exact schema-2 typed listing facts
-  used by current candidate queries; decoder-derived p-code operations remain derived from pinned input and decoder
+  used by current instruction queries; decoder-derived p-code operations remain derived from pinned input and decoder
   identity.
 - [`../objects/`](../objects/README.md) provides physical immutable object packs, checksums, bounded reads, and
   raw/LZ4/Zstandard codec implementations used by serialized chunks.
 - [`../../tests/instruction_chunk_tests.cppm`](../../tests/instruction_chunk_tests.cppm) covers empty, singleton,
-  maximum-capacity, 64-bit address, candidate overlap, context, mask, extension, cross-scope, deterministic wire,
+  maximum-capacity, 64-bit address, unique-address, context, mask, extension, cross-scope, deterministic wire,
   malformed input, replacement, partial repair, and real-PE decoder-oracle behavior.
 - [`../../../tests/storage_scaling/instruction_chunk_benchmark.cpp`](../../../tests/storage_scaling/instruction_chunk_benchmark.cpp)
   compares delta/fixed-width and AoS/SoA record layouts and complete chunk object packs on synthetic and real PE data.
@@ -32,14 +32,15 @@ input to publish the current scope layout.
 ## Wire and behavior boundaries
 
 Version two uses canonical little-endian fixed fields, minimal unsigned LEB128 deltas and lengths, a sorted string
-dictionary, candidate-specific context intervals, tagged optional/required extensions, and a SHA-256 trailer. The
+dictionary, scope-owner context intervals, tagged optional/required extensions, and a SHA-256 trailer. The
 record limit is 16,384 entries, matching the maximum number of one-byte instruction starts in one 16 KiB scope;
 context values are bounded at 100,000 per chunk, dictionary and expanded owned text each have a 16 MiB limit, and
 each instruction length is bounded at 1 MiB. A record belongs to the scope containing its start and may extend past
 that scope's end. Directory overlap selection looks back by the maximum instruction length before selecting scopes.
 
-The logical chunk retains full 64-bit offsets, instruction existence and length, producer provenance, alternative
-decode identity, non-default masks, processor context intervals, and tagged operand/flow/user-edit payloads. Its
+The logical chunk retains full 64-bit offsets, exactly one instruction per start address, producer provenance,
+non-default masks, processor context intervals, and tagged operand/flow/user-edit payloads. Creation and deserialization
+reject duplicate starts and alternative-decode metadata. Its
 required `listing_projection_snapshot` extension stores the current schema-2 instruction projection, including
 architecture, typed operands, address/register/scalar details, masks, objects, and direct or indirect flow targets.
 P-code operation records are decoder-derived and are not duplicated in the snapshot. Producer input digests and
@@ -52,15 +53,15 @@ extensions remain round-trippable.
 
 The directory currently models the logical map in memory. Project persistence uses producer-scoped publication and
 replay through the immutable object store; the directory itself does not persist a separate manifest envelope.
-`ListingChunkPublished` replaces records owned by the event's producer, candidate, and scope. `ListingStateChanged`
-updates the current address-level instruction projection and direct-flow references. Candidate listing reads retain
-overlapping identities instead of collapsing them, while compact software-model instruction pages expose one
-deterministic row per address.
+`ListingChunkPublished` replaces records owned by the event's producer, scope identity, and address scope.
+`ListingStateChanged` updates the current address-level instruction projection and direct-flow references. Active
+chunks are ordered by address; if two active publications claim the same start, the query fails with an integrity
+error instead of selecting or resolving one. The listing cursor therefore needs only an address.
 
 User edits live in the runtime projection's sparse `listing_instruction_overlays` table rather than rewriting chunk
-objects. Candidate reads apply ordered replacement, undefinition, mask, context, alternative, and history-toggle
-events to only the loaded scope; overlaps remain visible as separate candidate identities. Each new edit is fenced by
-the active base publication, and an undo restores the prior candidate from the immutable chunk. See
+objects. Reads apply ordered replacement, undefinition, mask, context, and history-toggle events to only the loaded
+scope. Alternative instruction creation is unsupported. Each edit is fenced by the active base publication, and an
+undo restores the instruction from the immutable chunk. See
 [`../EVENTS_AND_SQLITE_PROJECTION.md`](../EVENTS_AND_SQLITE_PROJECTION.md#56-instructionoverridechanged) for the
 durable event and conflict rules.
 

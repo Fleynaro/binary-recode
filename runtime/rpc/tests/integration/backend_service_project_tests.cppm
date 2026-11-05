@@ -139,7 +139,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         -32602, "fixtureProfile");
 }
 
-/// Verifies GZF migration writes canonical entities and ordinary listing chunks without a migration-only projection.
+/// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndListingProjections) {
     const auto project_root = std::filesystem::temp_directory_path() /
                               ("recode-runtime-rpc-gzf-canonical-projection-" +
@@ -150,11 +150,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     migration_service.set_migration_progress_publisher(
         [&](recode::runtime::rpc::JsonValue snapshot) { progress.push_back(std::move(snapshot)); });
 
+    telemetry::SpanCaptureScope migration_pe_load_spans{"pe_loader.load"};
+    telemetry::SpanCaptureScope migration_primary_load_spans{"project.load"};
     const auto imported = migration_service.handle(
         "project/migrate", object({{"formatId", "ghidra.gzf"},
                                    {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
                                    {"destinationPath", project_root.string()},
                                    {"projectName", "GZF canonical projection integration"}}));
+    EXPECT_TRUE(migration_pe_load_spans.spans().empty())
+        << "Migration must not invoke the PE loader even when the archive carries original file bytes";
+    EXPECT_TRUE(migration_primary_load_spans.spans().empty())
+        << "Migration must not run the primary PE load-and-seed path";
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     const auto& counts = imported.at("manifest").at("entityCounts");
     EXPECT_EQ(counts.at("function").integer(), 408);
@@ -188,6 +194,30 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     const auto symbols = (*database)->scalar_u64("SELECT COUNT(*) FROM symbols;");
     ASSERT_TRUE(symbols.has_value()) << (symbols ? "" : symbols.error().message);
     EXPECT_GE(*symbols, static_cast<std::uint64_t>(counts.at("symbol").integer()));
+    const auto exported_pe_symbols =
+        (*database)->scalar_u64("SELECT COUNT(*) FROM symbols WHERE entity_id LIKE 'export-%';");
+    ASSERT_TRUE(exported_pe_symbols.has_value()) << (exported_pe_symbols ? "" : exported_pe_symbols.error().message);
+    EXPECT_EQ(*exported_pe_symbols, 0U)
+        << "Migration globals must keep their one GZF Symbols identity without PE export identities";
+    const auto imported_memory_regions = (*database)->scalar_u64("SELECT COUNT(*) FROM memory_regions;");
+    ASSERT_TRUE(imported_memory_regions.has_value())
+        << (imported_memory_regions ? "" : imported_memory_regions.error().message);
+    EXPECT_GT(*imported_memory_regions, 0U)
+        << "Initialized GZF memory blocks must be normalized into the generic project memory model";
+    const auto pe_memory_regions = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM memory_regions WHERE provenance='pe_loader';");
+    ASSERT_TRUE(pe_memory_regions.has_value()) << (pe_memory_regions ? "" : pe_memory_regions.error().message);
+    EXPECT_EQ(*pe_memory_regions, 0U) << "Migration must not publish PE-loader regions";
+    const auto byte_backed_memory_regions = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM memory_regions WHERE content_object_id<>'' AND content_object_namespace='project-memory';");
+    ASSERT_TRUE(byte_backed_memory_regions.has_value())
+        << (byte_backed_memory_regions ? "" : byte_backed_memory_regions.error().message);
+    EXPECT_GT(*byte_backed_memory_regions, 0U)
+        << "Imported memory bytes must be available through the generic project-memory object references";
+    const auto pe_input_events = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ProjectInputsChanged';", project_id);
+    ASSERT_TRUE(pe_input_events.has_value()) << (pe_input_events ? "" : pe_input_events.error().message);
+    EXPECT_EQ(*pe_input_events, 0U) << "Migration must not publish PE loader input events";
     const auto repeated_global_names = (*database)->query_text_rows(
         "SELECT name,COUNT(DISTINCT space||':'||CAST(address AS TEXT)) FROM symbols "
         "WHERE kind='data' AND address IS NOT NULL GROUP BY name "
@@ -223,8 +253,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_TRUE(listing_instruction_count.has_value())
         << (listing_instruction_count ? "" : listing_instruction_count.error().message);
     EXPECT_EQ(*listing_instruction_count, static_cast<std::uint64_t>(counts.at("instruction").integer()))
-        << "The migrated Listing replaces the PE loader's temporary seed candidate instead of publishing the same "
-           "instruction stream under a second owner";
+        << "The migrated Listing must contain exactly the imported instruction stream";
+    const auto active_listing_candidates = (*database)->scalar_u64(
+        "SELECT COUNT(DISTINCT candidate_id) FROM listing_active_publications WHERE project_id=?;", project_id);
+    ASSERT_TRUE(active_listing_candidates.has_value())
+        << (active_listing_candidates ? "" : active_listing_candidates.error().message);
+    EXPECT_EQ(*active_listing_candidates, 1U)
+        << "A migrated project must publish one instruction candidate identity";
 
     const auto migration_events = (*database)->scalar_u64(
         "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ProjectMigrationImported';", project_id);
@@ -365,6 +400,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     const auto closed = migration_service.handle("project/close", object({}));
     ASSERT_EQ(closed.at("state").string(), "closed");
     const auto& project = imported.at("project");
+    telemetry::SpanCaptureScope reopened_pe_load_spans{"pe_loader.load"};
+    telemetry::SpanCaptureScope reopened_primary_load_spans{"project.load"};
     const auto reopened = migration_service.handle(
         "project/create", object({{"project", object({{"id", project.at("id")},
                                                       {"name", project.at("name")},
@@ -376,6 +413,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
                                                       {"analysisComplete", true},
                                                       {"migrationFormat", "ghidra.gzf"},
                                                       {"migrationSourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH}})}}));
+    EXPECT_TRUE(reopened_pe_load_spans.spans().empty())
+        << "Reopening a migrated project must not invoke the PE loader";
+    EXPECT_TRUE(reopened_primary_load_spans.spans().empty())
+        << "Reopening a migrated project must not enter the primary PE load path";
     ASSERT_EQ(reopened.at("state").string(), "open");
     const auto bookmarks_after_reopen =
         migration_service.handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}));
@@ -608,9 +649,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         engine_state_declaration = std::move(line);
     }
     EXPECT_EQ(engine_state_declaration_count, 1U)
-        << "The imported Ghidra data symbol and same-address PE export must share one generated declaration";
+        << "One imported Ghidra global identity must produce one generated declaration";
     EXPECT_NE(engine_state_declaration.find("uint4 engine_state"), std::string::npos)
-        << "The saved typed data symbol must win over the one-byte export fallback: " << engine_state_declaration;
+        << "The generated declaration must use the imported Ghidra data type: " << engine_state_declaration;
     EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
         << "A string-backed symbol remains addressable in the project but is not a generated global variable";
     const auto global_header_manifest_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
@@ -640,7 +681,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(initial_source_generation.at("totalFunctions").integer(), 0)
         << "Functions without a saved body remain searchable but are not decompilation candidates";
     EXPECT_LE(initial_source_generation.at("totalFunctions").integer(), counts.at("function").integer())
-        << "Source generation also includes ordinary primary-loader discoveries";
+        << "Source generation is bounded by imported function records";
     EXPECT_TRUE(initial_source_generation.at("errors").array().empty())
         << initial_source_generation.stringify();
     std::size_t materialized_type_headers{};
@@ -755,7 +796,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         "listing/info", object({{"imageId", workspace.at("image").at("imageId")}}));
     cache_pressure_leases.clear();
     EXPECT_GT(migrated_listing_info.at("entryCount").integer(), 11'178)
-        << "The imported memory map must expose saved instructions through the normal Listing model";
+        << "Imported instruction chunks must be visible without adding a PE memory map";
     const auto migrated_function_position = migration_service.handle(
         "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
                                            {"address", "0x140001000"}}));
@@ -788,6 +829,28 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             return result.at("name").string() == "c_exit_complete";
         });
     ASSERT_NE(c_exit_global, c_exit_search.at("results").array().end()) << c_exit_search.stringify();
+    const auto c_exit_memory_rows = (*global_projection)->query_text_rows(
+        "SELECT entity_id,space,CAST(start_address AS TEXT),CAST(end_address AS TEXT),initialized,"
+        "content_object_id,content_object_namespace,CAST(content_object_byte_length AS TEXT) "
+        "FROM memory_regions WHERE start_address<=0x140017AF8 AND end_address>=0x140017AF8;");
+    ASSERT_TRUE(c_exit_memory_rows.has_value())
+        << (c_exit_memory_rows ? "" : c_exit_memory_rows.error().message);
+    ASSERT_EQ(c_exit_memory_rows->size(), 1U) << testing::PrintToString(*c_exit_memory_rows);
+    ASSERT_EQ(c_exit_memory_rows->front().size(), 8U);
+    EXPECT_EQ(c_exit_memory_rows->front()[4], "1") << testing::PrintToString(c_exit_memory_rows->front());
+    EXPECT_EQ(c_exit_memory_rows->front()[6], "project-memory")
+        << testing::PrintToString(c_exit_memory_rows->front());
+    const auto ctrlc_memory_rows = (*global_projection)->query_text_rows(
+        "SELECT entity_id,space,CAST(start_address AS TEXT),CAST(end_address AS TEXT),initialized,"
+        "content_object_id,content_object_namespace,CAST(content_object_byte_length AS TEXT) "
+        "FROM memory_regions WHERE start_address<=0x140017B00 AND end_address>=0x140017B00;");
+    ASSERT_TRUE(ctrlc_memory_rows.has_value())
+        << (ctrlc_memory_rows ? "" : ctrlc_memory_rows.error().message);
+    ASSERT_EQ(ctrlc_memory_rows->size(), 1U) << testing::PrintToString(*ctrlc_memory_rows);
+    ASSERT_EQ(ctrlc_memory_rows->front().size(), 8U);
+    EXPECT_EQ(ctrlc_memory_rows->front()[4], "1") << testing::PrintToString(ctrlc_memory_rows->front());
+    EXPECT_EQ(ctrlc_memory_rows->front()[6], "project-memory")
+        << testing::PrintToString(ctrlc_memory_rows->front());
     const auto c_exit_position = migration_service.handle(
         "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
                                             {"address", "0x140017AF8"}}));
@@ -2135,6 +2198,45 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(reopened_source->is_string()) << reopened_decompilation.stringify();
     EXPECT_NE(reopened_source->string().find(first_function_result->at("name").string()),
               std::string::npos);
+
+    const auto engine_state_search = reopened_service.handle(
+        "search/global", object({{"query", "engine_state"}, {"filter", "globals"},
+                                 {"requestId", "migration-global-mutation"}}));
+    const auto engine_state_global = std::ranges::find_if(
+        engine_state_search.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine_state";
+        });
+    ASSERT_NE(engine_state_global, engine_state_search.at("results").array().end())
+        << engine_state_search.stringify();
+    const auto global_id = engine_state_global->at("id").string();
+    EXPECT_TRUE(global_id.starts_with("Symbols:")) << global_id;
+    const auto renamed_global = reopened_service.handle(
+        "source/renameSymbol", object({{"symbolId", global_id}, {"newName", "migration_engine_state"}}));
+    EXPECT_EQ(renamed_global.at("entityId").string(), global_id);
+    const auto typed_global = reopened_service.handle(
+        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", c_exit_entry->at("dataTypeId")},
+                                         {"targetKind", "global"}}));
+    EXPECT_EQ(typed_global.at("entityId").string(), global_id);
+    const auto renamed_search = reopened_service.handle(
+        "search/global", object({{"query", "migration_engine_state"}, {"filter", "globals"},
+                                 {"requestId", "migration-global-mutation-result"}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id && result.at("name").string() == "migration_engine_state";
+    })) << renamed_search.stringify();
+    std::string mutated_global_headers;
+    for (const auto& entry : std::filesystem::directory_iterator(project_root / "recode" / "globals")) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".h")
+            continue;
+        const auto filename = entry.path().filename().string();
+        if (filename != "default.h" && !filename.starts_with("default_"))
+            continue;
+        std::ifstream header{entry.path(), std::ios::binary};
+        ASSERT_TRUE(header.is_open()) << entry.path().string();
+        mutated_global_headers.append(std::istreambuf_iterator<char>{header},
+                                      std::istreambuf_iterator<char>{});
+    }
+    EXPECT_NE(mutated_global_headers.find("extern bool migration_engine_state"), std::string::npos)
+        << mutated_global_headers;
 
     const auto reopened_close = reopened_service.handle("project/close", object({}));
     EXPECT_EQ(reopened_close.at("state").string(), "closed");

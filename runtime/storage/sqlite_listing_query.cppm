@@ -1,6 +1,6 @@
 // Module purpose: This module resolves active listing chunk publications from SQLite and reads only the scope groups
-// needed for bounded, revision-pinned instruction queries. It keeps candidate alternatives in immutable chunk objects
-// and supports one-pass compatibility materialization without a second project-wide candidate vector.
+// needed for bounded, revision-pinned instruction queries. Immutable objects retain one instruction per start address
+// and support one-pass compatibility materialization without a second project-wide instruction vector.
 // High-level RPC, projection-materialization, and decompiler callers own spans; this hot provider avoids one span per
 // range page because analyzers and function decompilers issue many such reads within one already traced operation.
 export module recode.runtime.storage.sqlite_listing_query;
@@ -661,12 +661,12 @@ public:
 
     /// Returns one bounded keyset page, stopping as soon as the requested rows and one continuation fact are known.
     /// @param start_address Optional inclusive address anchor for the first page.
-    /// @param cursor Optional exclusive candidate cursor from the preceding page.
+    /// @param cursor Optional exclusive address cursor from the preceding page.
     /// @param limit Maximum candidate rows to return; must be between 1 and 512.
-    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param direction Ascending or descending address traversal.
     /// @param cancellation Cooperative stop request checked between scopes and records.
     /// @param access Interactive reads may populate the bounded cache; sequential reads do not promote entries.
-    /// @return At most `limit` rows, the last-row cursor, and whether another candidate exists without a full count.
+    /// @return At most `limit` rows, the last-row cursor, and whether another instruction exists without a full count.
     [[nodiscard]] core::Result<contracts::ListingQueryCursorPage>
     cursor_page(std::optional<core::Address> start_address,
                 std::optional<contracts::ListingQueryCursor> cursor, std::size_t limit,
@@ -677,9 +677,7 @@ public:
             -> core::Result<contracts::ListingQueryCursorPage> { return std::unexpected(error); };
         if ((start_address && cursor) || limit == 0U || limit > contracts::maximum_listing_query_page_size ||
             (start_address && start_address->space.empty()) ||
-            (cursor && (cursor->address.space.empty() || cursor->candidate_identity.empty() ||
-                        cursor->candidate_identity.size() > 4096U || cursor->producer_id.size() > 4096U ||
-                        cursor->module_id.size() > 4096U || cursor->provenance.size() > 4096U)))
+            (cursor && cursor->address.space.empty()))
             return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
                                           "A listing cursor page requires one valid anchor and a limit from 1 through 512"),
                         "validate_request");
@@ -704,36 +702,15 @@ public:
         const auto location_key = [](std::string_view space, std::uint64_t address) {
             return std::tuple{space, address};
         };
-        const auto cursor_key = [&] {
-            return std::tuple{cursor->address.space.name(), cursor->address.offset,
-                              std::string_view{cursor->candidate_identity}, cursor->publication_sequence,
-                              std::string_view{cursor->producer_id}, std::string_view{cursor->module_id},
-                              std::string_view{cursor->provenance}};
-        };
         const auto record_location_key = [&](const CachedGroup& group, const RecordReference& reference) {
             return location_key(group.address_space, record_address(group, reference));
         };
-        const auto record_key = [&](const CachedGroup& group, const RecordReference& reference) {
-            const auto& metadata = group.chunks[reference.chunk_index].first;
-            const auto& record = group.chunks[reference.chunk_index].second.records()[reference.record_index];
-            const auto producer = reference.effective_record
-                                      ? std::string_view{reference.effective_record->producer_id}
-                                      : std::string_view{metadata.producer_id};
-            const auto module = reference.effective_record
-                                   ? std::string_view{reference.effective_record->module_id}
-                                   : std::string_view{metadata.module_id};
-            const auto provenance = reference.effective_record
-                                        ? std::string_view{reference.effective_record->instruction.provenance}
-                                        : std::string_view{record.provenance};
-            return std::tuple{std::string_view{group.address_space}, record_address(group, reference),
-                              record_candidate_identity(group, reference),
-                              record_publication_sequence(group, reference), producer, module, provenance};
-        };
         const auto matching_begin = [&](const CachedGroup& group) {
             if (cursor)
-                return std::upper_bound(group.records.begin(), group.records.end(), cursor_key(),
+                return std::upper_bound(group.records.begin(), group.records.end(),
+                                        location_key(cursor->address.space.name(), cursor->address.offset),
                                         [&](const auto& key, const RecordReference& reference) {
-                                            return key < record_key(group, reference);
+                                            return key < record_location_key(group, reference);
                                         });
             if (start_address)
                 return std::lower_bound(group.records.begin(), group.records.end(),
@@ -745,9 +722,10 @@ public:
         };
         const auto matching_end = [&](const CachedGroup& group) {
             if (cursor)
-                return std::lower_bound(group.records.begin(), group.records.end(), cursor_key(),
+                return std::lower_bound(group.records.begin(), group.records.end(),
+                                        location_key(cursor->address.space.name(), cursor->address.offset),
                                         [&](const RecordReference& reference, const auto& key) {
-                                            return record_key(group, reference) < key;
+                                            return record_location_key(group, reference) < key;
                                         });
             if (start_address)
                 return std::upper_bound(group.records.begin(), group.records.end(),
@@ -838,20 +816,15 @@ public:
 
         if (!result.records.empty()) {
             const auto& last = result.records.back();
-            result.next_cursor = contracts::ListingQueryCursor{last.instruction.key.address,
-                                                               last.candidate_identity,
-                                                               last.publication_sequence,
-                                                               last.producer_id,
-                                                               last.module_id,
-                                                               last.instruction.provenance};
+            result.next_cursor = contracts::ListingQueryCursor{last.instruction.key.address};
         }
         return result;
     }
 
-    /// Returns the active candidate total without loading or deserializing any instruction object.
+    /// Returns the active instruction total without loading or deserializing any object.
     /// @param cancellation Cooperative stop request checked before reading the manifest and counts.
-    /// @return Exact candidate count for this pinned listing revision, or a storage/cancellation diagnostic.
-    [[nodiscard]] core::Result<std::size_t> candidate_count(std::stop_token cancellation = {}) const {
+    /// @return Exact instruction count for this pinned listing revision, or a storage/cancellation diagnostic.
+    [[nodiscard]] core::Result<std::size_t> instruction_count(std::stop_token cancellation = {}) const {
         std::scoped_lock lock(cache_mutex_);
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
@@ -922,18 +895,18 @@ public:
         return scopes;
     }
 
-    /// Visits the complete active candidate stream while loading each scope group only once.
-    /// @param visitor Callback receiving each resolved candidate by rvalue; it may update a caller-owned address map.
-    /// @param cancellation Cooperative stop request checked before scopes and individual candidates are processed.
-    /// @return Success after every active candidate is visited, or the first storage, validation, callback, or
-    /// cancellation diagnostic. No candidate group survives the call through this scan path.
-    [[nodiscard]] core::Result<void> for_each_candidate(
+    /// Visits the complete active instruction stream while loading each scope group only once.
+    /// @param visitor Callback receiving each unique instruction by rvalue.
+    /// @param cancellation Cooperative stop request checked before scopes and individual instructions are processed.
+    /// @return Success after every active instruction is visited, or the first storage, validation, callback, or
+    /// cancellation diagnostic. No scope group survives the call through this scan path.
+    [[nodiscard]] core::Result<void> for_each_instruction(
         const std::function<core::Result<void>(contracts::ListingQueryRecord&&)>& visitor,
         std::stop_token cancellation = {}) const {
         std::scoped_lock lock(cache_mutex_);
         if (!visitor)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A full Listing scan requires a candidate visitor"));
+                                                     "A full Listing scan requires an instruction visitor"));
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
         if (const auto ready = require_rank_index_ready(); !ready)
@@ -1027,7 +1000,7 @@ public:
         const bool reverse = range.direction == contracts::ListingQueryDirection::reverse;
         constexpr auto maximum_record_lookahead = static_cast<std::uint64_t>(
             listing::instruction_chunk_maximum_instruction_length - 1U);
-        const auto maximum_lookahead = range.include_candidates_overlapping_start ? maximum_record_lookahead : 0U;
+        const auto maximum_lookahead = range.include_instructions_overlapping_start ? maximum_record_lookahead : 0U;
         const auto earliest_relevant_address = range.start_offset > maximum_lookahead
                                                    ? range.start_offset - maximum_lookahead
                                                    : 0U;
@@ -1140,11 +1113,11 @@ public:
         return result;
     }
 
-    /// Resolves every candidate whose instruction bytes cover one address and identifies known undecoded gaps.
+    /// Finds the sole instruction whose bytes cover one address and identifies known undecoded gaps.
     /// @param address Full address-space identity and unsigned offset being queried.
     /// @param cancellation Cooperative stop request checked before scope reads and while scanning candidates.
     /// @param access Interactive reads may populate the LRU; sequential scans keep cache entries cold and transient.
-    /// @return Overlapping boundaries or a scope-local gap, or a cancellation, storage, or decode error.
+    /// @return One covering instruction or a scope-local gap, or an invariant, cancellation, storage, or decode error.
     [[nodiscard]] core::Result<contracts::ListingAddressLookup>
     lookup(core::Address address, std::stop_token cancellation = {},
            contracts::QueryAccessPattern access = contracts::QueryAccessPattern::interactive) const {
@@ -1196,24 +1169,15 @@ public:
                 const auto before_address = std::lower_bound(
                     (*cached)->records.begin(), (*cached)->records.end(), address.offset,
                     [&](const RecordReference& reference, std::uint64_t offset) { return record_address(reference) < offset; });
-                // The nearest prior instruction start carries the best gap boundary; only its alternatives need a scan.
+                // With one instruction per start, the nearest prior boundary carries the exact gap boundary.
                 if (before_address != (*cached)->records.begin()) {
-                    auto previous = before_address;
-                    --previous;
+                    const auto previous = std::prev(before_address);
                     const auto previous_start = record_address(*previous);
-                    std::optional<std::uint64_t> local_previous_end;
-                    do {
-                        const auto start = SqliteListingQuery::record_address(**cached, *previous);
-                        const auto record_end = start + static_cast<std::uint64_t>(
-                                                             SqliteListingQuery::record_length(**cached, *previous) - 1U);
-                        local_previous_end = local_previous_end ? std::max(*local_previous_end, record_end) : record_end;
-                        if (previous == (*cached)->records.begin())
-                            break;
-                        --previous;
-                    } while (record_address(*previous) == previous_start);
-                    if (*local_previous_end < address.offset &&
-                        (!previous_end || *local_previous_end > *previous_end))
-                        previous_end = *local_previous_end;
+                    const auto previous_end_offset = previous_start + static_cast<std::uint64_t>(
+                        SqliteListingQuery::record_length(**cached, *previous) - 1U);
+                    if (previous_end_offset < address.offset &&
+                        (!previous_end || previous_end_offset > *previous_end))
+                        previous_end = previous_end_offset;
                 }
                 const auto after_address = std::upper_bound(
                     before_address, (*cached)->records.end(), address.offset,
@@ -1222,21 +1186,26 @@ public:
                     const auto next = record_address(*after_address);
                     next_start = next_start ? std::min(*next_start, next) : next;
                 }
-                const auto candidates_begin = std::lower_bound(
+                const auto records_begin = std::lower_bound(
                     (*cached)->records.begin(), after_address, earliest_scope_end,
                     [&](const RecordReference& reference, std::uint64_t offset) { return record_address(reference) < offset; });
                 // Instruction length is bounded by the chunk contract, so an earlier start cannot cover this address.
-                for (auto candidate = candidates_begin; candidate != after_address; ++candidate) {
+                for (auto record = records_begin; record != after_address; ++record) {
                     if (cancellation.stop_requested())
                         return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_scanning_scope");
-                    const auto start = SqliteListingQuery::record_address(**cached, *candidate);
+                    const auto start = SqliteListingQuery::record_address(**cached, *record);
                     const auto end = start + static_cast<std::uint64_t>(
-                                                         SqliteListingQuery::record_length(**cached, *candidate) - 1U);
+                                                         SqliteListingQuery::record_length(**cached, *record) - 1U);
                     if (start <= address.offset && end >= address.offset) {
-                        auto decoded = decode_record(**cached, *candidate, access);
+                        if (result.instruction)
+                            return fail(core::Error::make(
+                                            core::DiagnosticCode::event_corrupt,
+                                            "The active Listing has multiple instructions covering the requested address"),
+                                        "validate_unique_instruction_coverage");
+                        auto decoded = decode_record(**cached, *record, access);
                         if (!decoded)
-                            return fail(decoded.error(), "decode_lookup_candidate");
-                        result.candidates.push_back(std::move(*decoded));
+                            return fail(decoded.error(), "decode_lookup_instruction");
+                        result.instruction = std::move(*decoded);
                     } else if (end < address.offset && (!previous_end || end > *previous_end)) {
                         previous_end = end;
                     }
@@ -1253,7 +1222,7 @@ public:
             if (!scope)
                 return fail(scope.error(), "select_next_lookup_scope");
         }
-        if (result.candidates.empty() && known_scope_start && known_scope_end) {
+        if (!result.instruction && known_scope_start && known_scope_end) {
             const auto gap_start = previous_end && *previous_end < std::numeric_limits<std::uint64_t>::max()
                                        ? *previous_end + 1U
                                        : *known_scope_start;
@@ -1283,7 +1252,7 @@ public:
                                           contracts::ListingQueryDirection::forward, true);
         if (!scope)
             return std::unexpected(scope.error());
-        std::optional<std::uint64_t> latest_sequence;
+        std::optional<std::uint64_t> covering_sequence;
         while (*scope && (**scope).address_space == address.space.name() &&
                (**scope).scope_start <= last_relevant_scope) {
             const auto& selected_scope = **scope;
@@ -1321,12 +1290,13 @@ public:
                         return std::unexpected(sqlite_listing_query_detail::cancelled_error());
                     const auto& record = (*cached)->chunks[candidate->chunk_index].second.records()[candidate->record_index];
                     const auto end = record.address_offset + static_cast<std::uint64_t>(record.length - 1U);
-                    if (record.address_offset <= address.offset && end >= address.offset)
-                        latest_sequence = latest_sequence ? std::max(*latest_sequence,
-                                                                    (*cached)->chunks[candidate->chunk_index]
-                                                                        .first.publication_sequence)
-                                                          : (*cached)->chunks[candidate->chunk_index]
-                                                                .first.publication_sequence;
+                    if (record.address_offset <= address.offset && end >= address.offset) {
+                        if (covering_sequence)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The active Listing has multiple instructions covering the requested address"));
+                        covering_sequence = (*cached)->chunks[candidate->chunk_index].first.publication_sequence;
+                    }
                 }
             }
             scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
@@ -1334,7 +1304,7 @@ public:
             if (!scope)
                 return std::unexpected(scope.error());
         }
-        return latest_sequence;
+        return covering_sequence;
     }
 
 private:
@@ -1785,17 +1755,16 @@ private:
         return {};
     }
 
-    /// Replays active sparse edits over one base candidate and inserts or removes its effective reference.
-    /// @param group Scope candidate data whose compact base references and chunk objects are already verified.
-    /// @param base_reference Immutable reference identifying the candidate's originating chunk record.
-    /// @param operations Ordered active operations for one candidate identity.
-    /// @param base_candidate_id Immutable identity that all sibling alternatives preserve as their edit precondition.
-    /// @param candidate_id Effective candidate identity changed by this operation list.
-    /// @return Success after updating the sorted candidate set, or a corruption/decode diagnostic.
-    [[nodiscard]] core::Result<void> apply_candidate_overlays(CachedGroup& group, const RecordReference& base_reference,
-                                                               const std::vector<OverlayRecord>& operations,
-                                                               std::string_view base_candidate_id,
-                                                               std::string_view candidate_id) const {
+    /// Replays active sparse edits over one instruction and inserts or removes its effective reference.
+    /// @param group Scope data whose compact base references and chunk objects are already verified.
+    /// @param base_reference Immutable reference identifying the instruction's originating chunk record.
+    /// @param operations Ordered active operations for the one base identity.
+    /// @param base_candidate_id Immutable identity of the sole instruction publication.
+    /// @return Success after updating or removing the instruction, or a corruption/decode diagnostic.
+    [[nodiscard]] core::Result<void> apply_instruction_overlays(CachedGroup& group,
+                                                                 const RecordReference& base_reference,
+                                                                 const std::vector<OverlayRecord>& operations,
+                                                                 std::string_view base_candidate_id) const {
         auto base_record = decode_record(group, base_reference);
         if (!base_record)
             return std::unexpected(base_record.error());
@@ -1803,25 +1772,21 @@ private:
         effective.base_candidate_identity = std::string{base_candidate_id};
         effective.base_publication_identity = effective.publication_identity;
         effective.base_producer_identity = effective.producer_id;
-        bool visible = candidate_id == base_candidate_id;
-        bool created_alternative = visible;
+        bool visible = true;
         for (const auto& operation : operations) {
             const auto field = [&](std::string_view name) -> std::string_view {
                 const auto found = operation.payload_fields.find(std::string{name});
                 return found == operation.payload_fields.end() ? std::string_view{} : found->second;
             };
-            if (operation.operation == "replace" || operation.operation == "alternative") {
+            if (operation.operation == "replace") {
                 auto replacement = listing::decode_listing_snapshot(field("instruction"), "user");
                 if (!replacement || replacement->key.address.space.name() != operation.address_space ||
-                    replacement->key.address.offset != operation.address || replacement->length == 0U ||
+                    replacement->key.address.offset != operation.address ||
+                    operation.candidate_id != base_candidate_id || replacement->length == 0U ||
                     replacement->bytes.size() != replacement->length)
                     return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                              "Sparse instruction replacement disagrees with its address"));
-                if (operation.operation == "alternative" && operation.candidate_id != base_candidate_id)
-                    created_alternative = true;
                 effective.instruction = std::move(*replacement);
-                effective.candidate_identity = operation.candidate_id;
-                effective.producer_id = operation.operation == "alternative" ? "user" : effective.producer_id;
                 effective.publication_sequence = operation.event_sequence;
                 effective.override_identity = operation.override_id;
                 visible = true;
@@ -1848,26 +1813,18 @@ private:
                                                          "Sparse instruction overlay has an unknown operation"));
             }
         }
-        // A reverted alternative's remaining later edit rows cannot recreate it without its active creation event.
-        if (candidate_id != base_candidate_id && !created_alternative)
-            visible = false;
         const auto existing = std::ranges::find_if(group.records, [&](const RecordReference& reference) {
             return !reference.effective_record && record_address(group, reference) == operation_address(operations) &&
                    record_candidate_identity(group, reference) == base_candidate_id &&
                    group.chunks[reference.chunk_index].first.publication_identity == effective.base_publication_identity;
         });
-        if (candidate_id == base_candidate_id) {
-            if (existing == group.records.end())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Sparse instruction overlay refers to a missing base candidate"));
-            if (visible)
-                existing->effective_record = std::move(effective);
-            else
-                group.records.erase(existing);
-        } else if (visible) {
-            group.records.push_back(RecordReference{base_reference.chunk_index, base_reference.record_index,
-                                                    std::move(effective)});
-        }
+        if (existing == group.records.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Sparse instruction overlay refers to a missing base instruction"));
+        if (visible)
+            existing->effective_record = std::move(effective);
+        else
+            group.records.erase(existing);
         return {};
     }
 
@@ -1878,25 +1835,29 @@ private:
         return operations.empty() ? 0U : operations.front().address;
     }
 
-    /// Applies all sparse edits associated with one loaded scope to its verified immutable candidates.
+    /// Applies all sparse edits associated with one loaded scope to its verified immutable instructions.
     /// @param group Decoded scope group whose original boundary references are already indexed.
-    /// @return Success after replacements, deletions, and alternatives are materialized, or a corrupt-state error.
+    /// @return Success after replacements and deletions are materialized, or a corrupt-state error.
     [[nodiscard]] core::Result<void> apply_scope_overlays(
         CachedGroup& group, std::span<const OverlayRecord> scope_records) const {
         if (scope_records.empty())
             return {};
         using BaseKey = std::tuple<std::string, std::string, std::uint64_t, std::string, std::string, std::string>;
-        using CandidateOperations = std::map<std::string, std::vector<OverlayRecord>>;
-        std::map<BaseKey, CandidateOperations> grouped;
+        std::map<BaseKey, std::vector<OverlayRecord>> grouped;
         for (const auto& operation : scope_records) {
             grouped[BaseKey{operation.address_space, operation.module_id, operation.address,
                             operation.base_producer_id, operation.base_candidate_id,
-                            operation.base_publication_id}][operation.candidate_id]
+                            operation.base_publication_id}]
                 .push_back(operation);
         }
         std::map<BaseKey, RecordReference> immutable_references;
-        for (const auto& [base_key, candidates] : grouped) {
-            (void)candidates;
+        for (const auto& [base_key, operations] : grouped) {
+            if (std::ranges::any_of(operations, [&](const OverlayRecord& operation) {
+                    return operation.candidate_id != std::get<4>(base_key);
+                }))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Instruction overlay changed its immutable publication identity"));
             const auto& address_space = std::get<0>(base_key);
             const auto& module_id = std::get<1>(base_key);
             const auto address = std::get<2>(base_key);
@@ -1917,15 +1878,13 @@ private:
                     "Active instruction overlay has no matching candidate in its base publication"));
             immutable_references.emplace(base_key, *base_reference);
         }
-        for (const auto& [base_key, candidates] : grouped) {
+        for (const auto& [base_key, operations] : grouped) {
             const auto& base_candidate_id = std::get<4>(base_key);
             const auto& immutable_reference = immutable_references.at(base_key);
-            for (const auto& [candidate_id, operations] : candidates) {
-                if (const auto applied = apply_candidate_overlays(group, immutable_reference, operations,
-                                                                  base_candidate_id, candidate_id);
-                    !applied)
-                    return applied;
-            }
+            if (const auto applied = apply_instruction_overlays(group, immutable_reference, operations,
+                                                                 base_candidate_id);
+                !applied)
+                return applied;
         }
         return {};
     }
@@ -2215,33 +2174,10 @@ private:
             replacement.chunks.emplace_back(metadata, std::move(*chunk));
         }
         const auto record_less = [&](const RecordReference& left, const RecordReference& right) {
-            const auto& left_chunk = replacement.chunks[left.chunk_index];
-            const auto& right_chunk = replacement.chunks[right.chunk_index];
-            const auto& left_record = left_chunk.second.records()[left.record_index];
-            const auto& right_record = right_chunk.second.records()[right.record_index];
-            const auto left_producer = left.effective_record ? std::string_view{left.effective_record->producer_id}
-                                                              : std::string_view{left_chunk.first.producer_id};
-            const auto right_producer = right.effective_record ? std::string_view{right.effective_record->producer_id}
-                                                                : std::string_view{right_chunk.first.producer_id};
-            const auto left_module = left.effective_record ? std::string_view{left.effective_record->module_id}
-                                                            : std::string_view{left_chunk.first.module_id};
-            const auto right_module = right.effective_record ? std::string_view{right.effective_record->module_id}
-                                                              : std::string_view{right_chunk.first.module_id};
-            const auto left_provenance = left.effective_record
-                                             ? std::string_view{left.effective_record->instruction.provenance}
-                                             : std::string_view{left_record.provenance};
-            const auto right_provenance = right.effective_record
-                                              ? std::string_view{right.effective_record->instruction.provenance}
-                                              : std::string_view{right_record.provenance};
-            return std::tuple{record_address(replacement, left), record_candidate_identity(replacement, left),
-                              record_publication_sequence(replacement, left), left_producer, left_module,
-                              left_provenance} <
-                   std::tuple{record_address(replacement, right), record_candidate_identity(replacement, right),
-                              record_publication_sequence(replacement, right), right_producer, right_module,
-                              right_provenance};
+            return record_address(replacement, left) < record_address(replacement, right);
         };
-        // Sparse overlays locate their base candidates by identity and address, not vector position. Defer ordering
-        // until overlays are applied so a newly decoded scope pays at most one full candidate-order pass.
+        // Sparse overlays locate their immutable base publication by identity and address, not vector position.
+        // Defer the one required address-order pass until overlays are applied.
         const auto overlays_applied = apply_scope_overlays(replacement, *scope_overlay_records);
         if (!overlays_applied)
             return std::unexpected(overlays_applied.error());
@@ -2255,6 +2191,16 @@ private:
                             static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                           sort_elapsed)
                                                           .count()));
+        for (auto current = replacement.records.begin(); current != replacement.records.end();) {
+            const auto next = std::next(current);
+            if (next == replacement.records.end())
+                break;
+            if (record_address(replacement, *current) == record_address(replacement, *next))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The active Listing contains more than one instruction at the same address"));
+            current = next;
+        }
         replacement.encoded_byte_length = total_bytes;
         auto loaded_group = std::make_shared<CachedGroup>(std::move(replacement));
         if (eligible_for_local_cache && retain_interactive_cache) {

@@ -385,88 +385,6 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     EXPECT_EQ(first_page.at("startPosition").integer(), 0);
     EXPECT_LE(first_page.at("entries").array().size(), 4U);
 
-    // Chunk queries must expose bounded candidate pages while retaining alternatives that the canonical Listing
-    // presentation intentionally collapses to one selected row per address.
-    stage = "reading the first candidate page";
-    const auto candidate_page = service().handle(
-        "listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
-                                           {"limit", std::int64_t{4}}}));
-    EXPECT_EQ(candidate_page.at("direction").string(), "forward");
-    EXPECT_EQ(candidate_page.at("offset").integer(), 0);
-    EXPECT_LE(candidate_page.at("candidates").array().size(), 4U);
-    ASSERT_GT(candidate_page.at("totalCount").integer(), 0)
-        << "the fresh PE project must expose its chunk-backed candidates to lazy listing RPCs";
-    EXPECT_GE(candidate_page.at("totalCount").integer(),
-              static_cast<std::int64_t>(candidate_page.at("candidates").array().size()));
-    stage = "reading the first keyset candidate page";
-    const auto cursor_page = service().handle(
-        "listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{1}}}));
-    EXPECT_EQ(cursor_page.at("direction").string(), "forward");
-    EXPECT_LE(cursor_page.at("candidates").array().size(), 1U);
-    ASSERT_FALSE(cursor_page.at("candidates").array().empty()) << cursor_page.stringify();
-    ASSERT_TRUE(cursor_page.at("nextCursor").is_object()) << cursor_page.stringify();
-    EXPECT_TRUE(cursor_page.at("hasMore").boolean());
-    const auto cursor_continuation = service().handle(
-        "listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{1}},
-                                      {"cursor", cursor_page.at("nextCursor")}}));
-    EXPECT_LE(cursor_continuation.at("candidates").array().size(), 1U);
-    ASSERT_FALSE(cursor_continuation.at("candidates").array().empty()) << cursor_continuation.stringify();
-    EXPECT_EQ(cursor_continuation.at("candidates").array().front().at("instruction").at("address").string(),
-              cursor_page.at("candidates").array().back().at("instruction").at("address").string());
-    EXPECT_NE(cursor_continuation.at("candidates").array().front().at("candidateId").string(),
-              cursor_page.at("candidates").array().back().at("candidateId").string())
-        << "a candidate cursor must preserve alternative decodes at the same instruction address";
-    if (!candidate_page.at("candidates").array().empty()) {
-        const auto& candidate = candidate_page.at("candidates").array().front();
-        ASSERT_FALSE(candidate.at("candidateId").string().empty());
-        ASSERT_TRUE(candidate.at("instruction").is_object());
-        const auto instruction_address = candidate.at("instruction").at("address").string();
-        stage = "seeking a candidate page from an address";
-        const auto anchored_page = service().handle(
-            "listing/cursorPage",
-            object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", instruction_address},
-                    {"limit", std::int64_t{2}}}));
-        ASSERT_FALSE(anchored_page.at("candidates").array().empty()) << anchored_page.stringify();
-        EXPECT_EQ(anchored_page.at("candidates").array().front().at("instruction").at("address").string(),
-                  instruction_address);
-        stage = "reading the candidate instruction range";
-        auto candidate_range = service().handle(
-            "listing/candidateRange",
-            object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", instruction_address},
-                    {"endOffset", instruction_address}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{8}}}));
-        EXPECT_GE(candidate_range.at("totalCount").integer(), 1);
-        stage = "resolving the candidate by address";
-        const auto candidate_lookup = service().handle(
-            "listing/candidateAddress",
-            object({{"imageId", image}, {"addressSpace", "ram"}, {"offset", instruction_address}}));
-        EXPECT_FALSE(candidate_lookup.at("candidates").array().empty());
-        stage = "reading the reverse candidate page";
-        const auto reverse_candidates = service().handle(
-            "listing/candidatePage",
-            object({{"imageId", image}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{2}},
-                    {"direction", "reverse"}}));
-        EXPECT_EQ(reverse_candidates.at("direction").string(), "reverse");
-        EXPECT_LE(reverse_candidates.at("candidates").array().size(), 2U);
-    }
-    expect_rpc_error(
-        [&] {
-            return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
-                                                                       {"limit", std::int64_t{513}}}));
-        },
-        -32602, "must not exceed 512");
-    // RPC page indexes must reject fractional JSON numbers rather than silently truncating them to another query.
-    expect_rpc_error(
-        [&] { return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", 1.5},
-                                                                          {"limit", std::int64_t{1}}})); },
-        -32602, "offset must be a non-negative integer");
-    expect_rpc_error(
-        [&] { return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
-                                                                          {"limit", 1.5}})); },
-        -32602, "limit must be a positive integer");
-    expect_rpc_error(
-        [&] { return service().handle("listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{513}}})); },
-        -32602, "must not exceed 512");
-
     stage = "finding the first instruction row in the Listing";
     JsonValue first;
     {
@@ -883,7 +801,7 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
 }
 
 /// Verifies the project snapshot materializes dense chunk-backed instructions and Listing reads do not rescan them.
-TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromChunkCandidates) {
+TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromCanonicalChunks) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto image = image_id();
     recode::observability::telemetry::SpanCaptureScope captured_listing_info;
@@ -892,7 +810,7 @@ TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromCh
         << "dense full-fixture instruction rows were lost from the materialized Listing";
     EXPECT_EQ(info.find("instructionCoverage"), nullptr);
     const auto listing_scan_count = std::ranges::count_if(captured_listing_info.spans(), [](const auto& span) {
-        return span.name == "rpc.listing.candidate_materialize";
+        return span.name == "rpc.listing.instruction_materialize";
     });
     EXPECT_EQ(listing_scan_count, 0) << "Listing metadata must not launch an incremental candidate scan";
 

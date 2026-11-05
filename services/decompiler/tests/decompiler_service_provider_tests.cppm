@@ -1575,51 +1575,6 @@ TEST(DecompilerServiceProvider, ShortFallthroughIntoAdjacentFunctionDoesNotEmitM
     }
 }
 
-/// Allows only exact one-byte migrated overlaps to borrow one small contiguous adjacent function body.
-TEST(DecompilerServiceProvider, BoundsMigratedOverlappingEntryBodyExpansion) {
-    const core::AddressSpaceId ram{"ram"};
-    constexpr std::uint64_t entry = 0x4000U;
-    core::FunctionSnapshot root;
-    root.key.entry = core::Address{ram, entry};
-    root.analysis_status = "migrated";
-    root.body.add(core::AddressRange{root.key.entry, root.key.entry});
-
-    core::FunctionSnapshot adjacent;
-    adjacent.key.entry = core::Address{ram, entry + 1U};
-    adjacent.body.add(core::AddressRange{adjacent.key.entry, core::Address{ram, entry + 0x100U}});
-    EXPECT_EQ(migrated_overlapping_entry_body_end(root, adjacent, 5U, entry + 0x200U),
-              std::optional<std::uint64_t>{entry + 0x101U});
-
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, adjacent, 1U, entry + 0x200U));
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, adjacent, 16U, entry + 0x200U));
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, adjacent, 5U, entry + 0x80U));
-
-    auto non_migrated_root = root;
-    non_migrated_root.analysis_status = "ready";
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(non_migrated_root, adjacent, 5U, entry + 0x200U));
-
-    auto non_adjacent = adjacent;
-    non_adjacent.key.entry.offset += 1U;
-    non_adjacent.body = {};
-    non_adjacent.body.add(core::AddressRange{non_adjacent.key.entry,
-                                             core::Address{ram, entry + 0x100U}});
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, non_adjacent, 5U, entry + 0x200U));
-
-    auto oversized = adjacent;
-    oversized.body = {};
-    oversized.body.add(core::AddressRange{oversized.key.entry,
-                                          core::Address{ram, entry + 4096U}});
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, oversized, 5U, entry + 8192U));
-
-    auto discontiguous = adjacent;
-    discontiguous.body = {};
-    discontiguous.body.add(core::AddressRange{discontiguous.key.entry,
-                                              core::Address{ram, entry + 0x20U}});
-    discontiguous.body.add(core::AddressRange{core::Address{ram, entry + 0x30U},
-                                              core::Address{ram, entry + 0x40U}});
-    EXPECT_FALSE(migrated_overlapping_entry_body_end(root, discontiguous, 5U, entry + 0x200U));
-}
-
 /// Recovers conditional/interior, conditional/exact-function, and short-direct out-of-body branches.
 TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMissingHalt) {
     struct TemporaryDirectory final {
@@ -2114,12 +2069,12 @@ TEST(DecompilerServiceProvider, PreservesExactChildCallAcrossTailStubs) {
         "tail-stub-migrated-partial-root", "tail_stub_migrated_partial_root",
         TailStubChainMemoryProvider::migrated_partial_root_entry,
         TailStubChainMemoryProvider::migrated_partial_root_entry + 4U, {});
-    migrated_partial_root.analysis_status = "migrated";
+    migrated_partial_root.analysis_status = "analyzed";
     auto migrated_stack_relay_root = make_function(
         "tail-stub-migrated-stack-relay-root", "tail_stub_migrated_stack_relay_root",
         TailStubChainMemoryProvider::migrated_stack_relay_root_entry,
         TailStubChainMemoryProvider::migrated_stack_relay_root_entry + 8U, {});
-    migrated_stack_relay_root.analysis_status = "migrated";
+    migrated_stack_relay_root.analysis_status = "analyzed";
     const auto stack_relay_root = make_function("tail-stub-stack-relay-root", "tail_stub_stack_relay_root",
                                                 stack_relay_root_entry, stack_relay_root_entry + 4U,
                                                 {stack_relay_root_entry});
@@ -5697,7 +5652,7 @@ TEST(DecompilerServiceFlowProvider, AppliesSmallIndirectTailOverrideToRecoveredC
         core::Address{ram, AdjacentFallthroughMemoryProvider::entry}};
     migrated_non_returning_root.name = "migrated_nonreturning_indirect_tail_root";
     migrated_non_returning_root.source = "fixture";
-    migrated_non_returning_root.analysis_status = "migrated";
+    migrated_non_returning_root.analysis_status = "analyzed";
     migrated_non_returning_root.no_return = true;
     migrated_non_returning_root.body.add(core::AddressRange{
         migrated_non_returning_root.key.entry,
@@ -5737,7 +5692,7 @@ TEST(DecompilerServiceFlowProvider, FallbackScanRetainsSmallBodyForIndirectTailC
     constexpr std::uint64_t entry = AdjacentFallthroughMemoryProvider::entry;
     core::FunctionSnapshot root;
     root.key.entry = core::Address{code_space, entry};
-    root.analysis_status = "migrated";
+    root.analysis_status = "analyzed";
     root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, entry + 19U}});
 
     auto memory = std::make_shared<AdjacentFallthroughMemoryProvider>(32U);
@@ -5760,7 +5715,7 @@ TEST(DecompilerServiceFlowProvider, UsesFallbackFlowForListedSmallIndirectTailWr
     constexpr std::uint64_t entry = AdjacentFallthroughMemoryProvider::entry;
     core::FunctionSnapshot root;
     root.key.entry = core::Address{code_space, entry};
-    root.analysis_status = "migrated";
+    root.analysis_status = "analyzed";
     root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, entry + 19U}});
 
     auto memory = std::make_shared<AdjacentFallthroughMemoryProvider>(32U);

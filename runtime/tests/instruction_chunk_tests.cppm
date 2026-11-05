@@ -165,50 +165,42 @@ TEST(InstructionChunkTest, SupportsZeroOneAndMaximumScopeRecordCount) {
               1U);
 }
 
-/// Checks sparse masks, changed processor context, same-start alternatives, overlap lookups, and scope crossing.
-TEST(InstructionChunkTest, PreservesContextAlternativesMasksAndBoundaryCrossingLengths) {
+/// Checks sparse masks, processor context, unique starts, overlap lookups, and scope crossing.
+TEST(InstructionChunkTest, PreservesContextMasksAndBoundaryCrossingLengths) {
     const auto header = chunk_header();
     std::vector<listing::InstructionChunkContextInterval> contexts{
-        {header.scope_start + 8U, header.scope_start + 20U, "decode-b", core::ProcessorContext{{{"mode", 2U}}}},
-        {header.scope_start, header.scope_start + 20U, "decode-a", core::ProcessorContext{{{"thumb", 1U}, {"mode", 1U}}}},
+        {header.scope_start, header.scope_start + 20U, header.candidate_identity,
+         core::ProcessorContext{{{"thumb", 1U}, {"mode", 1U}}}},
     };
     auto first = chunk_record(header.scope_start + 9U, 300U, "analysis:decoder-a");
-    first.flags = std::to_underlying(listing::InstructionChunkRecordFlag::ambiguous);
-    first.context_interval_index = 1U;
-    first.candidate_identity = "decode-a";
-    first.ambiguity_group_identity = "alternatives-4";
+    first.context_interval_index = 0U;
+    first.candidate_identity = header.candidate_identity;
     first.instruction_mask_override.assign(first.length, 0xffU);
     first.instruction_mask_override[17U] = 0x7fU;
     first.extensions.emplace_back(std::to_underlying(listing::InstructionChunkExtensionKind::flow_override),
                                   std::vector<std::byte>{std::byte{0x11}, std::byte{0x02}});
     first.required_extension_tags.push_back(
         std::to_underlying(listing::InstructionChunkExtensionKind::flow_override));
-    auto second = chunk_record(header.scope_start + 9U, 2U, "analysis:decoder-b");
-    second.flags = std::to_underlying(listing::InstructionChunkRecordFlag::ambiguous);
-    second.context_interval_index = 0U;
-    second.candidate_identity = "decode-b";
-    second.ambiguity_group_identity = "alternatives-4";
     auto crossing = chunk_record(header.scope_end_inclusive, 300U, "user-boundary");
     crossing.flags = std::to_underlying(listing::InstructionChunkRecordFlag::user_defined);
 
     auto chunk = listing::InstructionChunk::create(header, std::move(contexts),
-                                                   {std::move(crossing), std::move(second), std::move(first)});
+                                                   {std::move(crossing), std::move(first)});
     ASSERT_TRUE(chunk);
-    ASSERT_EQ(chunk->contexts().size(), 2U);
-    EXPECT_EQ(chunk->contexts().front().candidate_identity, "decode-a");
+    ASSERT_EQ(chunk->contexts().size(), 1U);
+    EXPECT_EQ(chunk->contexts().front().candidate_identity, header.candidate_identity);
     const auto at_start = chunk->lookup_exact(header.scope_start + 9U);
-    ASSERT_EQ(at_start.size(), 2U);
-    EXPECT_EQ(at_start[0].candidate_identity, "decode-a");
-    EXPECT_EQ(at_start[1].candidate_identity, "decode-b");
-    EXPECT_EQ(chunk->iterate_range(header.scope_start + 9U, header.scope_start + 9U).size(), 2U);
-    EXPECT_EQ(chunk->lookup_overlaps(header.scope_start + 10U, header.scope_start + 11U).size(), 2U);
+    ASSERT_EQ(at_start.size(), 1U);
+    EXPECT_EQ(at_start[0].candidate_identity, header.candidate_identity);
+    EXPECT_EQ(chunk->iterate_range(header.scope_start + 9U, header.scope_start + 9U).size(), 1U);
+    EXPECT_EQ(chunk->lookup_overlaps(header.scope_start + 10U, header.scope_start + 11U).size(), 1U);
     ASSERT_EQ(chunk->lookup_exact(header.scope_end_inclusive).size(), 1U);
 
     const auto bytes = chunk->serialize();
     ASSERT_TRUE(bytes);
     const auto reopened = listing::InstructionChunk::deserialize(*bytes);
     ASSERT_TRUE(reopened);
-    ASSERT_EQ(reopened->lookup_exact(header.scope_start + 9U).size(), 2U);
+    ASSERT_EQ(reopened->lookup_exact(header.scope_start + 9U).size(), 1U);
     EXPECT_EQ(reopened->lookup_exact(header.scope_start + 9U)[0].instruction_mask_override.size(), 300U);
     EXPECT_EQ(reopened->lookup_exact(header.scope_start + 9U)[0].extensions.front().first,
               std::to_underlying(listing::InstructionChunkExtensionKind::flow_override));
@@ -217,13 +209,55 @@ TEST(InstructionChunkTest, PreservesContextAlternativesMasksAndBoundaryCrossingL
               header.scope_end_inclusive);
 }
 
-/// Rejects a nested interval when another candidate sorts between two ranges owned by the same decode candidate.
-TEST(InstructionChunkTest, RejectsInterleavedOverlapsWithinOneCandidateContext) {
+/// Rejects a second interpretation beginning at an instruction address.
+TEST(InstructionChunkTest, RejectsMultipleInstructionsAtOneAddress) {
+    const auto header = chunk_header();
+    auto first = chunk_record(header.scope_start + 8U, 5U);
+    auto second = chunk_record(header.scope_start + 8U, 2U);
+    const auto chunk = listing::InstructionChunk::create(header, {}, {std::move(first), std::move(second)});
+    ASSERT_FALSE(chunk);
+    EXPECT_EQ(chunk.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_NE(chunk.error().message.find("more than one instruction"), std::string::npos);
+}
+
+/// Rejects the legacy wire fields that used to describe alternative instruction decodes.
+TEST(InstructionChunkTest, RejectsAlternativeDecodeMetadata) {
+    const auto header = chunk_header();
+    auto record = chunk_record(header.scope_start + 8U);
+    record.candidate_identity = "alternate-decode";
+    const auto chunk = listing::InstructionChunk::create(header, {}, {std::move(record)});
+    ASSERT_FALSE(chunk);
+    EXPECT_EQ(chunk.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+/// Rejects an older or externally produced wire chunk that encodes two instructions at one address.
+TEST(InstructionChunkTest, DeserializerRejectsMultipleInstructionsAtOneAddress) {
+    const auto header = chunk_header();
+    auto chunk = listing::InstructionChunk::create(
+        header, {}, {chunk_record(header.scope_start + 8U), chunk_record(header.scope_start + 9U)});
+    ASSERT_TRUE(chunk);
+    auto bytes = chunk->serialize();
+    ASSERT_TRUE(bytes);
+
+    // These minimal records each encode a one-byte delta/length, two-byte flags, and six one-byte fields.
+    const auto second_address_delta = first_record_offset(*bytes) + 10U;
+    ASSERT_LT(second_address_delta, bytes->size() - 64U);
+    (*bytes)[second_address_delta] = std::byte{0U};
+    resign_chunk(*bytes);
+
+    const auto reopened = listing::InstructionChunk::deserialize(*bytes);
+    ASSERT_FALSE(reopened);
+    EXPECT_EQ(reopened.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_NE(reopened.error().message.find("uniquely ordered by address"), std::string::npos);
+}
+
+/// Rejects overlapping processor-context intervals instead of allowing competing decode contexts at one address.
+TEST(InstructionChunkTest, RejectsOverlappingInstructionContexts) {
     const auto header = chunk_header();
     std::vector<listing::InstructionChunkContextInterval> contexts{
-        {header.scope_start, header.scope_start + 100U, "primary", {}},
-        {header.scope_start + 10U, header.scope_start + 20U, "alternate", {}},
-        {header.scope_start + 30U, header.scope_start + 40U, "primary", {}},
+        {header.scope_start, header.scope_start + 100U, {}, {}},
+        {header.scope_start + 10U, header.scope_start + 20U, {}, {}},
+        {header.scope_start + 110U, header.scope_start + 120U, {}, {}},
     };
     const auto chunk = listing::InstructionChunk::create(header, std::move(contexts), {});
     ASSERT_FALSE(chunk);

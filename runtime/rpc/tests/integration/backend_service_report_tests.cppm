@@ -71,12 +71,6 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     ASSERT_NE(import_symbol, import_results.at("results").array().end()) << import_results.stringify();
     EXPECT_EQ(import_symbol->at("navigation").at("address").string(), "0x14000C0D8");
     const auto image = service().handle("workspace/load", object({})).at("image").at("imageId").string();
-    // This point check distinguishes missing chunk publication visibility from a failure in the compatibility range RPC.
-    const auto wrapper_candidate_range = service().handle(
-        "listing/candidateRange",
-        object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", "0x140003C8C"},
-                {"endOffset", "0x140003C8C"}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{8}}}));
-    ASSERT_EQ(wrapper_candidate_range.at("totalCount").integer(), 1) << wrapper_candidate_range.stringify();
     const auto wrapper_instruction = service().handle(
         "instructions/get", object({{"imageId", image}, {"startAddress", "0x140003C8C"},
                                     {"endAddress", "0x140003C8C"}}));

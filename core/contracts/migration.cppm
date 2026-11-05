@@ -6,6 +6,7 @@ export module recode.core.contracts.migration;
 import std;
 import recode.core.diagnostics;
 import recode.core.instruction;
+import recode.core.memory_region;
 import recode.core.operand;
 import recode.core.pcode;
 import recode.core.reference;
@@ -65,6 +66,14 @@ struct MigrationSourceInspection final {
 };
 
 /// Represents one normalized entity extracted from any supported migration source.
+struct MigrationMemoryRegion final {
+    /// Generic mapped-memory facts emitted by a source importer.
+    MemoryRegion region;
+    /// Initialized bytes covering the complete inclusive region range.
+    std::vector<std::uint8_t> bytes;
+};
+
+/// Represents one normalized entity extracted from any supported migration source.
 struct MigrationEntity final {
     /// Stable entity family such as `function`, `symbol`, `memory_block`, or `bookmark`.
     std::string kind;
@@ -78,6 +87,8 @@ struct MigrationEntity final {
     /// Optional bounded typed instruction batch, avoiding per-instruction JSON encode/decode round trips.
     /// Ordinary single-record providers leave this empty and continue to use `payload_json`.
     std::vector<Instruction> instruction_batch;
+    /// Optional initialized memory range that avoids hex expansion and JSON parsing in high-volume imports.
+    std::optional<MigrationMemoryRegion> memory_region;
 
     /// Returns the logical source records represented by this envelope.
     [[nodiscard]] std::size_t record_count() const noexcept {
@@ -113,6 +124,14 @@ struct MigrationEntity final {
         if (instruction_batch.capacity() > std::numeric_limits<std::size_t>::max() / sizeof(Instruction))
             return std::numeric_limits<std::size_t>::max();
         add(instruction_batch.capacity() * sizeof(Instruction));
+        if (memory_region) {
+            add(memory_region->region.id.value().capacity());
+            add(memory_region->region.range.start.space.name().capacity());
+            add(memory_region->region.range.end.space.name().capacity());
+            add(memory_region->region.name.capacity());
+            add(memory_region->region.provenance.capacity());
+            add(memory_region->bytes.capacity());
+        }
         const auto add_product = [&add](std::size_t count, std::size_t item_size) {
             if (item_size != 0U && count > std::numeric_limits<std::size_t>::max() / item_size) {
                 add(std::numeric_limits<std::size_t>::max());

@@ -681,12 +681,20 @@ public:
             };
 
             std::map<legacy::Address, core::DataTypeId> pdb_data_type_ids_by_address;
-            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
-                if (!pdb_symbol.function && pdb_symbol.type_index != 0U)
-                    if (const auto type = pdb_type_graph.type_ids_by_index.find(pdb_symbol.type_index);
-                        type != pdb_type_graph.type_ids_by_index.end())
-                        pdb_data_type_ids_by_address.insert_or_assign(pdb_symbol.address,
-                                                                      core::DataTypeId{type->second});
+            std::set<legacy::Address> ambiguous_pdb_data_type_addresses;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
+                if (pdb_symbol.function || pdb_symbol.type_index == 0U)
+                    continue;
+                const auto type = pdb_type_graph.type_ids_by_index.find(pdb_symbol.type_index);
+                if (type == pdb_type_graph.type_ids_by_index.end())
+                    continue;
+                const core::DataTypeId type_id{type->second};
+                const auto [existing, inserted] = pdb_data_type_ids_by_address.try_emplace(pdb_symbol.address, type_id);
+                if (!inserted && existing->second != type_id)
+                    ambiguous_pdb_data_type_addresses.insert(pdb_symbol.address);
+            }
+            for (const auto address : ambiguous_pdb_data_type_addresses)
+                pdb_data_type_ids_by_address.erase(address);
 
             std::size_t promoted_data_object_count{};
             std::vector<core::DataObject> promoted_data_objects;
@@ -745,6 +753,25 @@ public:
                                     : std::format("data.analysis.object.0x{:X}", legacy_data.address);
                 if (const auto promoted = promote_data_object(legacy_data, id); !promoted) {
                     span.fail(promoted.error(), "promote_legacy_data_object");
+                    return std::unexpected(promoted.error());
+                }
+            }
+            // PE exports provide a stable name/address identity but no declared type. When PDB publishes a typed
+            // global at that address and no other analyzer supplied a data object, materialize the PDB type as the
+            // canonical typed-data fact so global lookup and generated declarations retain it across providers.
+            for (const auto& [address, type_id] : pdb_data_type_ids_by_address) {
+                if (legacy_context.data().contains(address))
+                    continue;
+                const auto type = signature_types.find(type_id.value());
+                if (type == signature_types.end() || type->second.size == 0U ||
+                    type->second.size > std::numeric_limits<std::uint32_t>::max())
+                    continue;
+                legacy::DataObject pdb_data{address, static_cast<std::uint32_t>(type->second.size), type->second.name,
+                                            {}, false, false, false};
+                pdb_data.producer = "pdb-universal";
+                const auto id = std::format("data.analysis.pdb.0x{:X}", address);
+                if (const auto promoted = promote_data_object(pdb_data, id); !promoted) {
+                    span.fail(promoted.error(), "promote_pdb_global_data_object");
                     return std::unexpected(promoted.error());
                 }
             }
@@ -1189,6 +1216,50 @@ public:
                                                 static_cast<std::int64_t>(unsupported_signature_count)},
                                telemetry::Field{"recode.analysis.pdb_signature_type_count",
                                                 static_cast<std::int64_t>(emitted_signature_type_ids.size())}});
+            // A matching PDB data record is authoritative for a global's identity, name, and type. Remove the PE
+            // export row at that address before publishing the PDB row so later search and source generation never
+            // have to choose between two global symbols. The address working set is bounded by this PDB pass; PE
+            // export identities are read in indexed pages rather than hydrating the project symbol catalog.
+            std::vector<legacy::Address> pdb_global_addresses;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
+                if (!pdb_symbol.function)
+                    pdb_global_addresses.push_back(pdb_symbol.address);
+            std::ranges::sort(pdb_global_addresses);
+            pdb_global_addresses.erase(std::unique(pdb_global_addresses.begin(), pdb_global_addresses.end()),
+                                       pdb_global_addresses.end());
+            if (snapshot.query && !pdb_global_addresses.empty()) {
+                constexpr std::size_t symbol_page_size{core::contracts::maximum_project_model_enumeration_page_size};
+                std::string symbol_cursor;
+                while (true) {
+                    const auto export_ids = snapshot.query->symbol_ids_with_prefix_page("export-", symbol_cursor,
+                                                                                         symbol_page_size);
+                    if (!export_ids) {
+                        span.fail(export_ids.error(), "read_pdb_global_export_conflicts");
+                        return std::unexpected(export_ids.error());
+                    }
+                    if (export_ids->empty())
+                        break;
+                    const auto exports = snapshot.query->symbols_by_identity_checked(*export_ids);
+                    if (!exports) {
+                        span.fail(exports.error(), "read_pdb_global_export_rows");
+                        return std::unexpected(exports.error());
+                    }
+                    for (const auto& symbol : *exports) {
+                        if (!symbol.address ||
+                            (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label) ||
+                            symbol.source == core::SymbolSource::user || symbol.source_priority >= 3 ||
+                            !std::ranges::binary_search(pdb_global_addresses, symbol.address->offset))
+                            continue;
+                        const auto id = symbol.id.value();
+                        promoted_mutations.push_back(core::events::symbol_removed(
+                            config.id, symbol.id, correlation,
+                            "pdb-global-export-remove-" + id + "-" + correlation.value(), "pdb-universal"));
+                    }
+                    symbol_cursor = export_ids->back();
+                    if (export_ids->size() < symbol_page_size)
+                        break;
+                }
+            }
             // Function state is promoted above, while global PDB names require independent symbol events to survive
             // the temporary legacy analysis context and remain address-searchable after the project commit.
             for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
@@ -1411,14 +1482,11 @@ public:
             constexpr std::string_view sleigh_listing_producer{"sleigh"};
             constexpr std::string_view primary_binary_candidate{"primary-binary"};
             const auto module_id = config.primary_artifact.id.value();
-            // The full compatibility profile reads the same pinned PE and compiled SLA as PrimaryBinaryLoader.
-            // Publish its completed decode into the existing canonical listing owner so identical instructions do
-            // not become a second visible candidate. A caller-selected partial profile remains isolated because it
-            // cannot replace a complete canonical scope safely.
-            const std::string_view listing_producer = complete_profile ? sleigh_listing_producer
-                                                                        : legacy_listing_producer;
-            const std::string_view listing_candidate = complete_profile ? primary_binary_candidate
-                                                                         : legacy_listing_candidate;
+            // Every decoder contributes to the same address-ordered instruction stream. The PE loader's bounded
+            // seed and analyzer output therefore replace one canonical scope instead of creating competing
+            // producer/candidate rows that Listing must resolve later.
+            constexpr std::string_view listing_producer{sleigh_listing_producer};
+            constexpr std::string_view listing_candidate{primary_binary_candidate};
             const listing::ListingChunkScopeOwner legacy_owner{"ram", module_id,
                                                                 std::string{legacy_listing_producer},
                                                                 std::string{legacy_listing_candidate}};
@@ -1428,9 +1496,7 @@ public:
             const auto& previous_legacy_scopes = *previous_legacy_scopes_result;
             const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{listing_producer},
                                                          std::string{listing_candidate}};
-            const auto replacement_semantics =
-                complete_profile ? core::events::ListingChunkReplacementSemantics::add_candidate
-                                  : core::events::ListingChunkReplacementSemantics::replace_producer_scope;
+            constexpr auto replacement_semantics = core::events::ListingChunkReplacementSemantics::replace_producer_scope;
             std::set<std::uint64_t> published_scopes;
             std::vector<core::Instruction> scope_instructions;
             std::optional<std::uint64_t> active_scope;
@@ -1482,10 +1548,8 @@ public:
                 return std::unexpected(flushed.error());
             }
             for (const auto old_scope : previous_legacy_scopes) {
-                // Full-profile output has moved to the canonical owner, so withdraw every prior compatibility
-                // candidate. Partial-profile output still owns legacy_owner and only withdraws scopes it omitted.
-                if (!complete_profile && published_scopes.contains(old_scope))
-                    continue;
+                // Retire any rows emitted by older builds that stored partial-profile instructions as a second
+                // candidate. New output always owns the canonical producer/candidate scope above.
                 promoted_mutations.push_back(core::events::listing_chunk_unpublished(
                     config.id, "ram", module_id, old_scope,
                     old_scope + listing::instruction_chunk_scope_size - 1U, legacy_listing_candidate,

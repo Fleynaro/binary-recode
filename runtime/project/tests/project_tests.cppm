@@ -735,9 +735,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_FALSE(initial_listing_instructions->empty());
     const auto initial_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
     ASSERT_TRUE(initial_entry_listing) << (initial_entry_listing ? "" : initial_entry_listing.error().message);
-    ASSERT_EQ(initial_entry_listing->candidates.size(), 1U)
+    ASSERT_TRUE(initial_entry_listing->instruction)
         << "PrimaryBinaryLoader should publish one canonical entry instruction before the full profile runs";
-    const auto initial_entry_instruction = initial_entry_listing->candidates.front().instruction;
+    const auto initial_entry_instruction = initial_entry_listing->instruction->instruction;
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
 
@@ -754,13 +754,13 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const auto first_analysis_bookmark_count = analyzer_bookmarks->items.size();
     const auto promoted_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
     ASSERT_TRUE(promoted_entry_listing) << (promoted_entry_listing ? "" : promoted_entry_listing.error().message);
-    ASSERT_EQ(promoted_entry_listing->candidates.size(), 1U)
+    ASSERT_TRUE(promoted_entry_listing->instruction)
         << "The completed compatibility profile must update the canonical decode, not add a duplicate candidate";
-    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.key.address,
+    EXPECT_EQ(promoted_entry_listing->instruction->instruction.key.address,
               initial_entry_instruction.key.address);
-    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.length, initial_entry_instruction.length);
-    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.mnemonic, initial_entry_instruction.mnemonic);
-    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.bytes.values(),
+    EXPECT_EQ(promoted_entry_listing->instruction->instruction.length, initial_entry_instruction.length);
+    EXPECT_EQ(promoted_entry_listing->instruction->instruction.mnemonic, initial_entry_instruction.mnemonic);
+    EXPECT_EQ(promoted_entry_listing->instruction->instruction.bytes.values(),
               initial_entry_instruction.bytes.values());
     const auto promoted_listing_instructions = collect_listing_instructions(facade->query());
     ASSERT_TRUE(promoted_listing_instructions)
@@ -770,13 +770,18 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         promoted_by_address[instruction.key.address.offset].push_back(&instruction);
     for (const auto& initial : *initial_listing_instructions) {
         const auto at_address = promoted_by_address.find(initial.key.address.offset);
+        ASSERT_NE(at_address, promoted_by_address.end())
+            << "The canonical analysis stream must retain the initial loader address "
+            << core::format_address(initial.key.address);
+        EXPECT_EQ(at_address->second.size(), 1U)
+            << "Listing must expose one instruction candidate per address after analysis at "
+            << core::format_address(initial.key.address);
         std::size_t identical_rows{};
-        if (at_address != promoted_by_address.end())
-            identical_rows = static_cast<std::size_t>(std::ranges::count_if(
-                at_address->second, [&](const auto* current) {
-                    return current->key.address.space == initial.key.address.space && current->length == initial.length &&
-                           current->mnemonic == initial.mnemonic && current->bytes == initial.bytes;
-                }));
+        identical_rows = static_cast<std::size_t>(std::ranges::count_if(
+            at_address->second, [&](const auto* current) {
+                return current->key.address.space == initial.key.address.space && current->length == initial.length &&
+                       current->mnemonic == initial.mnemonic && current->bytes == initial.bytes;
+            }));
         EXPECT_EQ(identical_rows, 1U)
             << "Initial loader instruction at " << core::format_address(initial.key.address)
             << " must survive once after the complete profile";
@@ -794,7 +799,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         << "Stable analyzer bookmark identities must update existing rows instead of duplicating them";
     const auto repeated_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
     ASSERT_TRUE(repeated_entry_listing) << (repeated_entry_listing ? "" : repeated_entry_listing.error().message);
-    ASSERT_EQ(repeated_entry_listing->candidates.size(), 1U)
+    ASSERT_TRUE(repeated_entry_listing->instruction)
         << "Repeated full profiles must keep reusing the canonical candidate owner";
     const auto analysis_end = facade->state().revision;
     const auto repeated_functions = facade->query()->functions();

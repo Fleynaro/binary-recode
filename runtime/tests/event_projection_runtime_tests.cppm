@@ -1788,7 +1788,7 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     ASSERT_EQ(overlapping_range_page->records.size(), 1U);
     EXPECT_EQ(overlapping_range_page->records.front().instruction.key.address.offset, instruction_address);
     auto strict_start_range = overlapping_range;
-    strict_start_range.include_candidates_overlapping_start = false;
+    strict_start_range.include_instructions_overlapping_start = false;
     const auto strict_start_page = projection->listing_range_page(strict_start_range);
     ASSERT_TRUE(strict_start_page) << strict_start_page.error().message;
     EXPECT_TRUE(strict_start_page->records.empty());
@@ -1806,12 +1806,12 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto overlapping = projection->lookup_listing_address(
         core::Address{core::AddressSpaceId{"ram"}, instruction_address + 2U});
     ASSERT_TRUE(overlapping) << (overlapping ? "" : overlapping.error().message);
-    ASSERT_EQ(overlapping->candidates.size(), 1U);
-    EXPECT_EQ(overlapping->candidates.front().instruction.key.address.offset, instruction_address);
+    ASSERT_TRUE(overlapping->instruction);
+    EXPECT_EQ(overlapping->instruction->instruction.key.address.offset, instruction_address);
     auto gap = projection->lookup_listing_address(
         core::Address{core::AddressSpaceId{"ram"}, instruction_address + 7U});
     ASSERT_TRUE(gap) << (gap ? "" : gap.error().message);
-    EXPECT_TRUE(gap->candidates.empty());
+    EXPECT_FALSE(gap->instruction);
     ASSERT_TRUE(gap->undecoded_gap);
     EXPECT_EQ(gap->undecoded_gap->start.offset, instruction_address + 7U);
 
@@ -2039,8 +2039,8 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     const auto next_scope_lookup = projection->lookup_listing_address(
         core::Address{core::AddressSpaceId{"ram"}, next_scope_start + 9U});
     ASSERT_TRUE(next_scope_lookup) << (next_scope_lookup ? "" : next_scope_lookup.error().message);
-    ASSERT_EQ(next_scope_lookup->candidates.size(), 1U);
-    EXPECT_EQ(next_scope_lookup->candidates.front().instruction.key.address.offset, next_scope_start + 9U);
+    ASSERT_TRUE(next_scope_lookup->instruction);
+    EXPECT_EQ(next_scope_lookup->instruction->instruction.key.address.offset, next_scope_start + 9U);
     const core::contracts::ListingQueryRange next_scope_range{
         core::AddressSpaceId{"ram"}, next_scope_start, next_scope_end, 0U, 1U,
         core::contracts::ListingQueryDirection::forward};
@@ -2087,7 +2087,7 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
               (std::vector<std::uint64_t>{next_scope_start, third_scope_start}));
 }
 
-/// Verifies sparse listing edits preserve the base chunk, compose with alternatives, and replay undo state.
+/// Verifies sparse listing edits preserve the base chunk, keep one instruction identity, and replay undo state.
 TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithoutRewritingChunks) {
     const auto directory = temporary_project_path("sparse-instruction-overlays");
     const core::ProjectId project{"sparse-instruction-overlays-project"};
@@ -2149,8 +2149,8 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
 
     auto base_lookup = projection->lookup_listing_address(base_instruction.key.address);
     ASSERT_TRUE(base_lookup) << (base_lookup ? "" : base_lookup.error().message);
-    ASSERT_EQ(base_lookup->candidates.size(), 1U);
-    const auto& base_candidate = base_lookup->candidates.front();
+    ASSERT_TRUE(base_lookup->instruction);
+    const auto& base_candidate = *base_lookup->instruction;
     EXPECT_EQ(base_candidate.base_candidate_identity, candidate_id);
     EXPECT_EQ(base_candidate.base_publication_identity, base_candidate.publication_identity);
 
@@ -2203,8 +2203,8 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(coordinator.commit(project, std::span{&mask_draft, 1U}));
     auto masked_lookup = projection->lookup_listing_address(base_instruction.key.address);
     ASSERT_TRUE(masked_lookup) << (masked_lookup ? "" : masked_lookup.error().message);
-    ASSERT_EQ(masked_lookup->candidates.size(), 1U);
-    EXPECT_EQ(masked_lookup->candidates.front().instruction.instruction_mask.size(), 5U);
+    ASSERT_TRUE(masked_lookup->instruction);
+    EXPECT_EQ(masked_lookup->instruction->instruction.instruction_mask.size(), 5U);
 
     core::events::InstructionOverride context_edit;
     context_edit.override_identity = "overlay-context-edit";
@@ -2220,9 +2220,9 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(coordinator.commit(project, std::span{&context_draft, 1U}));
     auto contextual_lookup = projection->lookup_listing_address(base_instruction.key.address);
     ASSERT_TRUE(contextual_lookup) << (contextual_lookup ? "" : contextual_lookup.error().message);
-    ASSERT_EQ(contextual_lookup->candidates.size(), 1U);
-    ASSERT_EQ(contextual_lookup->candidates.front().processor_context.values.size(), 1U);
-    EXPECT_EQ(contextual_lookup->candidates.front().processor_context.values.front(),
+    ASSERT_TRUE(contextual_lookup->instruction);
+    ASSERT_EQ(contextual_lookup->instruction->processor_context.values.size(), 1U);
+    EXPECT_EQ(contextual_lookup->instruction->processor_context.values.front(),
               (std::pair<std::string, std::uint64_t>{"mode", 1U}));
 
     auto replacement = base_instruction;
@@ -2259,16 +2259,16 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(coordinator.commit(project, std::span{&replacement_draft, 1U}));
     auto replaced_lookup = projection->lookup_listing_address(base_instruction.key.address);
     ASSERT_TRUE(replaced_lookup) << (replaced_lookup ? "" : replaced_lookup.error().message);
-    ASSERT_EQ(replaced_lookup->candidates.size(), 1U);
-    EXPECT_EQ(replaced_lookup->candidates.front().instruction.mnemonic, "ret");
-    EXPECT_EQ(replaced_lookup->candidates.front().override_identity, replacement_edit.override_identity);
-    EXPECT_TRUE(replaced_lookup->candidates.front().instruction.instruction_mask.empty());
-    EXPECT_EQ(replaced_lookup->candidates.front().instruction.architecture, "x86-64");
-    ASSERT_TRUE(replaced_lookup->candidates.front().instruction.flow.target);
-    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->space.name(), "overlay");
-    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->offset, 0x90U);
-    ASSERT_EQ(replaced_lookup->candidates.front().instruction.operands.size(), 1U);
-    const auto& replaced_operand = replaced_lookup->candidates.front().instruction.operands.front();
+    ASSERT_TRUE(replaced_lookup->instruction);
+    EXPECT_EQ(replaced_lookup->instruction->instruction.mnemonic, "ret");
+    EXPECT_EQ(replaced_lookup->instruction->override_identity, replacement_edit.override_identity);
+    EXPECT_TRUE(replaced_lookup->instruction->instruction.instruction_mask.empty());
+    EXPECT_EQ(replaced_lookup->instruction->instruction.architecture, "x86-64");
+    ASSERT_TRUE(replaced_lookup->instruction->instruction.flow.target);
+    EXPECT_EQ(replaced_lookup->instruction->instruction.flow.target->space.name(), "overlay");
+    EXPECT_EQ(replaced_lookup->instruction->instruction.flow.target->offset, 0x90U);
+    ASSERT_EQ(replaced_lookup->instruction->instruction.operands.size(), 1U);
+    const auto& replaced_operand = replaced_lookup->instruction->instruction.operands.front();
     EXPECT_EQ(replaced_operand.text, "rax+4");
     EXPECT_EQ(replaced_operand.scalar, replacement_operand.scalar);
     EXPECT_EQ(replaced_operand.address, replacement_operand.address);
@@ -2315,34 +2315,18 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     EXPECT_EQ(cross_space_flow->front()[0], "overlay");
     EXPECT_EQ(cross_space_flow->front()[1], std::to_string(0x90U));
 
-    core::Instruction alternative = replacement;
-    alternative.key.entity = core::EntityId{"overlay-user-alternative"};
-    alternative.length = 6U;
-    alternative.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U, 0x90U, 0x90U, 0x90U, 0x90U, 0x90U}};
-    alternative.mnemonic = "alt_nop";
-    alternative.assembly = "alt_nop";
-    core::events::InstructionOverride alternative_edit = replacement_edit;
-    alternative_edit.override_identity = "overlay-alternative-edit";
-    alternative_edit.operation = core::events::InstructionOverrideOperation::alternative;
-    alternative_edit.candidate_identity = "user-alternative-1";
-    alternative_edit.instruction = alternative;
-    const auto alternative_draft = core::events::instruction_override_changed(project, alternative_edit, correlation);
-    ASSERT_TRUE(coordinator.commit(project, std::span{&alternative_draft, 1U}));
     const core::contracts::ListingQueryRange all_scope{
         core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 8U,
         core::contracts::ListingQueryDirection::forward};
-    auto alternatives_page = projection->listing_range_page(all_scope);
-    ASSERT_TRUE(alternatives_page) << (alternatives_page ? "" : alternatives_page.error().message);
-    EXPECT_EQ(alternatives_page->total_count, 3U);
-    const auto overlap = projection->lookup_listing_address(
-        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 5U});
-    ASSERT_TRUE(overlap) << (overlap ? "" : overlap.error().message);
-    ASSERT_EQ(overlap->candidates.size(), 2U);
-    EXPECT_TRUE(std::ranges::any_of(overlap->candidates, [](const auto& item) {
-        return item.candidate_identity == "user-alternative-1" && item.instruction.length == 6U;
-    }));
+    auto single_instruction_page = projection->listing_range_page(all_scope);
+    ASSERT_TRUE(single_instruction_page) << (single_instruction_page ? "" : single_instruction_page.error().message);
+    EXPECT_EQ(single_instruction_page->total_count, 2U);
+    const auto exact_address = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(exact_address) << (exact_address ? "" : exact_address.error().message);
+    ASSERT_TRUE(exact_address->instruction);
+    EXPECT_EQ(exact_address->instruction->instruction.key.address, base_instruction.key.address);
 
-    // Undefining the base and toggling the alternative changes only visibility rows, preserving all candidate IDs.
+    // Undefining the sole instruction only changes its visibility row.
     core::events::InstructionOverride undefine_edit = replacement_edit;
     undefine_edit.override_identity = "overlay-undefine-edit";
     undefine_edit.operation = core::events::InstructionOverrideOperation::undefine;
@@ -2351,34 +2335,17 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(coordinator.commit(project, std::span{&undefine_draft, 1U}));
     auto hidden_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
     ASSERT_TRUE(hidden_page) << (hidden_page ? "" : hidden_page.error().message);
-    EXPECT_EQ(hidden_page->total_count, 2U);
+    EXPECT_EQ(hidden_page->total_count, 1U);
 
-    core::events::InstructionOverride revert_alternative;
-    revert_alternative.override_identity = "overlay-revert-alternative";
-    revert_alternative.operation = core::events::InstructionOverrideOperation::revert;
-    revert_alternative.target_override_identity = alternative_edit.override_identity;
-    const auto revert_alternative_draft =
-        core::events::instruction_override_changed(project, revert_alternative, correlation);
-    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_alternative_draft, 1U}));
-    auto reverted_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
-    ASSERT_TRUE(reverted_page) << (reverted_page ? "" : reverted_page.error().message);
-    EXPECT_EQ(reverted_page->total_count, 1U);
-
-    core::events::InstructionOverride restore_alternative = revert_alternative;
-    restore_alternative.override_identity = "overlay-restore-alternative";
-    restore_alternative.operation = core::events::InstructionOverrideOperation::restore;
-    const auto restore_alternative_draft =
-        core::events::instruction_override_changed(project, restore_alternative, correlation);
-    ASSERT_TRUE(coordinator.commit(project, std::span{&restore_alternative_draft, 1U}));
-
-    core::events::InstructionOverride revert_undefine = revert_alternative;
+    core::events::InstructionOverride revert_undefine;
     revert_undefine.override_identity = "overlay-revert-undefine";
+    revert_undefine.operation = core::events::InstructionOverrideOperation::revert;
     revert_undefine.target_override_identity = undefine_edit.override_identity;
     const auto revert_undefine_draft = core::events::instruction_override_changed(project, revert_undefine, correlation);
     ASSERT_TRUE(coordinator.commit(project, std::span{&revert_undefine_draft, 1U}));
 
     // Reverting the replacement restores the immutable original boundary while retaining later sparse mask/context edits.
-    core::events::InstructionOverride revert_replacement = revert_alternative;
+    core::events::InstructionOverride revert_replacement = revert_undefine;
     revert_replacement.override_identity = "overlay-revert-replacement";
     revert_replacement.target_override_identity = replacement_edit.override_identity;
     const auto revert_replacement_draft =
@@ -2386,12 +2353,11 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(coordinator.commit(project, std::span{&revert_replacement_draft, 1U}));
     const auto restored_base = projection->lookup_listing_address(base_instruction.key.address);
     ASSERT_TRUE(restored_base) << (restored_base ? "" : restored_base.error().message);
-    const auto restored_original = std::ranges::find(restored_base->candidates, candidate_id,
-                                                    &core::contracts::ListingQueryRecord::candidate_identity);
-    ASSERT_NE(restored_original, restored_base->candidates.end());
-    EXPECT_EQ(restored_original->instruction.mnemonic, "jmp");
-    EXPECT_EQ(restored_original->instruction.instruction_mask.size(), 5U);
-    EXPECT_EQ(restored_original->processor_context.value("mode"), 1U);
+    ASSERT_TRUE(restored_base->instruction);
+    EXPECT_EQ(restored_base->instruction->candidate_identity, candidate_id);
+    EXPECT_EQ(restored_base->instruction->instruction.mnemonic, "jmp");
+    EXPECT_EQ(restored_base->instruction->instruction.instruction_mask.size(), 5U);
+    EXPECT_EQ(restored_base->instruction->processor_context.value("mode"), 1U);
     const auto restored_base_flow_rows = (*flow_connection)->scalar_u64(
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection' "
         "AND source_space_id=(SELECT space_id FROM reference_address_spaces WHERE name='ram') "
@@ -2419,7 +2385,7 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(overlay_row_count);
     ASSERT_TRUE(materialized_instruction_rows);
     EXPECT_EQ(*base_chunk_count, 1U);
-    EXPECT_EQ(*overlay_row_count, 5U);
+    EXPECT_EQ(*overlay_row_count, 4U);
     EXPECT_EQ(*materialized_instruction_rows, 0U);
 
     const auto replayed = coordinator.rebuild(project);
@@ -2429,7 +2395,7 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     EXPECT_TRUE(rank_progress->ready);
     const auto replayed_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
     ASSERT_TRUE(replayed_page) << (replayed_page ? "" : replayed_page.error().message);
-    EXPECT_EQ(replayed_page->total_count, 3U);
+    EXPECT_EQ(replayed_page->total_count, 2U);
     const auto replayed_function = projection->function_at(function.key.entry);
     ASSERT_TRUE(replayed_function);
     EXPECT_TRUE(replayed_function->listing_state_stale);
@@ -2503,8 +2469,8 @@ TEST(RuntimeInfrastructureTest, ListingChunkRangeAndPointQueriesKeepAddressSpace
     EXPECT_EQ(register_page->records.front().instruction.key.address.space.name(), "register");
     auto point = projection->lookup_listing_address(core::Address{core::AddressSpaceId{"register"}, instruction_address});
     ASSERT_TRUE(point) << (point ? "" : point.error().message);
-    ASSERT_EQ(point->candidates.size(), 1U);
-    EXPECT_EQ(point->candidates.front().instruction.key.entity.value(), "listing-register-wide-address");
+    ASSERT_TRUE(point->instruction);
+    EXPECT_EQ(point->instruction->instruction.key.entity.value(), "listing-register-wide-address");
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);
@@ -2954,7 +2920,7 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationDefersListingRanksUntilFinali
         "EXPLAIN QUERY PLAN WITH targets(target_index,space,scope_start,scope_end) AS (VALUES (?,?,?,?)) "
         "SELECT CAST(t.target_index AS TEXT),CAST(r.start_address AS TEXT),CAST(r.end_address AS TEXT),"
         "CAST(r.executable AS TEXT) FROM targets t JOIN memory_regions r ON r.space=t.space "
-        "AND r.provenance='pe_loader' AND r.start_address<=t.scope_end AND r.end_address>=t.scope_start "
+        "AND r.start_address<=t.scope_end AND r.end_address>=t.scope_start "
         "ORDER BY CAST(t.target_index AS INTEGER),r.start_address,r.entity_id LIMIT 65537;",
         rank_query_values);
     ASSERT_TRUE(region_plan) << region_plan.error().message;

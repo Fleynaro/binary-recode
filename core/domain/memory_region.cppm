@@ -42,6 +42,14 @@ struct MemoryRegion {
     std::string provenance;
     /// Knowledge state for the optional file-artifact range, appended so existing loader initializers still end at provenance.
     FactState artifact_range_state{FactState::unknown};
+    /// Content-addressed bytes backing this range when initialized memory is retained by the project.
+    std::string content_object_id;
+    /// Object-store namespace required to verify and read the range content.
+    std::string content_object_namespace;
+    /// Object payload schema version required to read the range content.
+    std::uint32_t content_object_schema_version{};
+    /// Exact byte length of the referenced content object.
+    std::uint64_t content_object_byte_length{};
 };
 
 } // namespace recode::core

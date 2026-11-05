@@ -56,13 +56,9 @@ void BackendService::refresh_model() {
     for (auto& function : query_state_.functions)
         apply_function_source_overlays(function);
 
-    // PE section metadata is explicitly bounded by the PE section-count field and supports non-Listing services.
-    // The Listing itself reads section headers and image extents through its bounded SQLite callbacks.
-    query_state_.memory_regions = query->memory_regions();
-    std::erase_if(query_state_.memory_regions,
-                  [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
-    std::ranges::sort(query_state_.memory_regions,
-                      [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
+    // Mapped-memory rows are resolved through the SQLite address index on demand; opening a project must not hydrate
+    // the complete region collection into the RPC working set.
+    query_state_.memory_regions.clear();
 
     source_state_.repository.clear_artifacts();
     source_state_.recovered_function_signatures.clear();
@@ -77,7 +73,6 @@ void BackendService::refresh_model() {
                    static_cast<std::int64_t>(function_working_set_page_size_));
     span.attribute("recode.project.instruction_snapshot_loaded_count", std::int64_t{0});
     span.attribute("recode.project.symbol_snapshot_loaded_count", std::int64_t{0});
-    span.attribute("recode.project.memory_region_count", static_cast<std::int64_t>(query_state_.memory_regions.size()));
     span.attribute("recode.listing.row_snapshot_loaded_count", std::int64_t{0});
     span.attribute("recode.listing.unknown_span_snapshot_loaded_count", std::int64_t{0});
     span.result("bounded_query_ready");

@@ -14,7 +14,7 @@ inline constexpr std::uint32_t project_created{1U};
 /// Active schema for primary binary identity events.
 inline constexpr std::uint32_t project_inputs_changed{1U};
 /// Active schema for mapped memory-region snapshots.
-inline constexpr std::uint32_t memory_state_changed{2U};
+inline constexpr std::uint32_t memory_state_changed{3U};
 /// Active schema for typed data candidate snapshots.
 inline constexpr std::uint32_t data_object_state_changed{1U};
 /// Active schema for typed data candidate removal tombstones.
@@ -124,7 +124,8 @@ inline constexpr std::array active_event_schemas{
             DiagnosticCode::unsupported, "The event type is not registered by the active runtime: " +
                                               std::string{event_type},
             "Recreate the project from its primary inputs with the current runtime."));
-    if (schema_version != *active_version)
+    const bool supported_legacy_memory_snapshot = event_type == "MemoryStateChanged" && schema_version == 2U;
+    if (schema_version != *active_version && !supported_legacy_memory_snapshot)
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "Event " + std::string{event_type} + " uses unsupported schema version " +

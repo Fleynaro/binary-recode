@@ -1,6 +1,6 @@
 // Module purpose: This module defines a deterministic, address-scoped instruction listing format that stores only
 // facts the pinned input and decoder cannot reproduce. Immutable object-store pages provide physical compression and
-// random reads, while this logical format preserves exact instruction boundaries, candidate identity, and overrides.
+// random reads, while this logical format preserves one instruction boundary per address and sparse overrides.
 export module recode.runtime.storage.listing.instruction_chunk;
 
 import std;
@@ -51,7 +51,7 @@ enum class InstructionChunkRecordFlag : std::uint16_t {
     none = 0U,           ///< No caller-defined record flag is set.
     user_defined = 1U,   ///< The record boundary or a listing fact was created or changed by a user.
     disassembly_only = 2U, ///< The boundary is retained although the active decoder cannot recreate its meaning.
-    ambiguous = 4U,      ///< This record belongs to an explicitly identified alternative decode group.
+    ambiguous = 4U,      ///< Reserved for wire compatibility; version-two writers reject ambiguous records.
     unusual_flow = 8U,   ///< The record carries a non-standard flow extension that must be preserved.
 };
 
@@ -67,7 +67,7 @@ struct InstructionChunkHeader final {
     std::uint64_t scope_end_inclusive{};
     /// Decoder or analysis producer identity used when the chunk was formed.
     std::string producer_id;
-    /// Candidate identity shared by records that do not specify an alternative identity of their own.
+    /// Stable owner identity for the source publication; it never identifies an alternate decode.
     std::string candidate_identity;
     /// SHA-256 of the exact immutable input revision from which ordinary decoder output can be regenerated.
     std::string input_digest;
@@ -83,7 +83,7 @@ struct InstructionChunkContextInterval final {
     std::uint64_t start_offset{};
     /// Last address whose decoder interpretation uses `context`.
     std::uint64_t end_offset_inclusive{};
-    /// Candidate identity for an alternative decode; empty applies to the header's candidate identity.
+    /// Legacy wire field; writers accept only the header owner identity or an empty value.
     std::string candidate_identity;
     /// Named processor values required to reproduce decoder output over this interval.
     core::ProcessorContext context;
@@ -97,11 +97,11 @@ struct InstructionChunkRecord final {
     std::uint32_t length{};
     /// Meaningful record flags, with all currently reserved bits required to remain zero.
     std::uint16_t flags{};
-    /// Processor-context interval used by this candidate, or `instruction_chunk_no_context` for default state.
+    /// Processor-context interval used by this instruction, or `instruction_chunk_no_context` for default state.
     std::uint32_t context_interval_index{instruction_chunk_no_context};
-    /// Candidate identity for this alternative decode; empty inherits the chunk header's candidate identity.
+    /// Legacy wire field; writers accept only the header owner identity or an empty value.
     std::string candidate_identity;
-    /// Stable ambiguity group identity shared by overlapping alternative decodes; empty means unambiguous.
+    /// Legacy wire field; it must be empty because alternate instruction decodes are unsupported.
     std::string ambiguity_group_identity;
     /// Analysis or user provenance that cannot be recovered from an ordinary decoder result.
     std::string provenance;
@@ -311,17 +311,12 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
 }
 
-/// Orders records canonically so equal starts keep alternatives deterministic across producer iteration order.
-/// @param left First candidate record.
-/// @param right Second candidate record.
-/// @return True when `left` precedes `right` in the version-two record order.
+/// Orders the sole instruction at each start address in the version-two record order.
+/// @param left First instruction record.
+/// @param right Second instruction record.
+/// @return True when `left` has a lower address than `right`.
 [[nodiscard]] bool record_less(const InstructionChunkRecord& left, const InstructionChunkRecord& right) {
-    return std::tie(left.address_offset, left.candidate_identity, left.ambiguity_group_identity, left.provenance,
-                    left.flags, left.context_interval_index, left.instruction_mask_override, left.extensions,
-                    left.required_extension_tags) <
-           std::tie(right.address_offset, right.candidate_identity, right.ambiguity_group_identity, right.provenance,
-                    right.flags, right.context_interval_index, right.instruction_mask_override, right.extensions,
-                    right.required_extension_tags);
+    return left.address_offset < right.address_offset;
 }
 
 /// Checks stable identity, scope arithmetic, and bounded field sizes before serialization or lookup.
@@ -347,35 +342,29 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// Validates exact context interval ordering and values after canonicalization.
 /// @param header Scope identity that bounds every interval.
 /// @param intervals Context intervals supplied for this chunk.
-/// @return Success when intervals are bounded, ordered, and unambiguous for each candidate.
+/// @return Success when intervals are bounded, ordered, and non-overlapping for the scope owner.
 [[nodiscard]] core::Result<void> validate_contexts(
     const InstructionChunkHeader& header, const std::vector<InstructionChunkContextInterval>& intervals) {
     if (intervals.size() > instruction_chunk_scope_size)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Instruction chunk has too many processor-context intervals"));
-    std::map<std::string_view, std::uint64_t, std::less<>> last_end_by_candidate;
     std::uint64_t total_context_values{};
     for (std::size_t index{}; index < intervals.size(); ++index) {
         const auto& interval = intervals[index];
         if (interval.start_offset < header.scope_start || interval.end_offset_inclusive > header.scope_end_inclusive ||
             interval.start_offset > interval.end_offset_inclusive || interval.context.values.size() > 4096U ||
-            interval.candidate_identity.size() > 4096U)
+            interval.candidate_identity.size() > 4096U ||
+            (!interval.candidate_identity.empty() && interval.candidate_identity != header.candidate_identity))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Instruction context interval exceeds its aligned scope"));
+                                                     "Instruction context interval disagrees with its sole scope owner"));
         if (index != 0U) {
             const auto& previous = intervals[index - 1U];
-            if (std::tie(previous.start_offset, previous.end_offset_inclusive, previous.candidate_identity) >=
-                std::tie(interval.start_offset, interval.end_offset_inclusive, interval.candidate_identity))
+            if (std::tie(previous.start_offset, previous.end_offset_inclusive) >=
+                    std::tie(interval.start_offset, interval.end_offset_inclusive) ||
+                interval.start_offset <= previous.end_offset_inclusive)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Instruction context intervals are not uniquely sorted"));
+                                                         "Instruction context intervals overlap or are not uniquely sorted"));
         }
-        const std::string_view candidate = interval.candidate_identity.empty() ? header.candidate_identity
-                                                                                : interval.candidate_identity;
-        const auto prior = last_end_by_candidate.find(candidate);
-        if (prior != last_end_by_candidate.end() && interval.start_offset <= prior->second)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Context intervals overlap for the same decode candidate"));
-        last_end_by_candidate.insert_or_assign(candidate, interval.end_offset_inclusive);
         if (interval.context.values.size() > instruction_chunk_maximum_context_value_count - total_context_values)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Instruction chunk exceeds its total processor-context value limit"));
@@ -394,8 +383,8 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 
 /// Bounds expanded text copied into one in-memory chunk independently from its dictionary wire size.
 /// @param header Shared address, producer, source, and decoder identity strings.
-/// @param contexts Candidate-specific processor intervals and register names.
-/// @param records Per-boundary candidate identities, provenance, and ambiguity labels.
+/// @param contexts Processor intervals and register names for the one scope owner.
+/// @param records Per-boundary provenance and sparse facts; addresses must be unique.
 /// @return Success when all owned text remains within the 16 MiB version-two expansion budget.
 [[nodiscard]] core::Result<void> validate_owned_text_budget(
     const InstructionChunkHeader& header, const std::vector<InstructionChunkContextInterval>& contexts,
@@ -435,13 +424,15 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// @return Success when lengths, indices, flags, masks, and extension tags are valid.
 [[nodiscard]] core::Result<void> validate_record(const InstructionChunkHeader& header, std::size_t context_count,
                                                  const InstructionChunkRecord& record) {
-    constexpr std::uint16_t allowed_flags{0x0fU};
+    constexpr std::uint16_t allowed_flags{0x0bU};
     if (record.address_offset < header.scope_start || record.address_offset > header.scope_end_inclusive ||
         record.length == 0U || record.length > instruction_chunk_maximum_instruction_length ||
         static_cast<std::uint64_t>(record.length - 1U) > std::numeric_limits<std::uint64_t>::max() - record.address_offset ||
         (record.context_interval_index != instruction_chunk_no_context &&
          record.context_interval_index >= context_count) ||
         record.candidate_identity.size() > 4096U || record.ambiguity_group_identity.size() > 4096U ||
+        (!record.candidate_identity.empty() && record.candidate_identity != header.candidate_identity) ||
+        !record.ambiguity_group_identity.empty() ||
         record.provenance.empty() || record.provenance.size() > 4096U || (record.flags & ~allowed_flags) != 0U ||
         record.extensions.size() > 16U || record.required_extension_tags.size() > record.extensions.size())
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -469,14 +460,9 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
             }))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Required instruction extension is absent from its record"));
-    if (!record.ambiguity_group_identity.empty() &&
-        (record.flags & std::to_underlying(InstructionChunkRecordFlag::ambiguous)) == 0U)
+    if ((record.flags & std::to_underlying(InstructionChunkRecordFlag::ambiguous)) != 0U)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Alternative decode identity requires the ambiguous-record flag"));
-    if ((record.flags & std::to_underlying(InstructionChunkRecordFlag::ambiguous)) != 0U &&
-        record.ambiguity_group_identity.empty())
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Ambiguous instruction records require a stable group identity"));
+                                                 "Alternate instruction decodes are not supported"));
     return {};
 }
 
@@ -485,9 +471,9 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// Owns one immutable compact listing scope with checked lookup, overlap, range, and deterministic wire operations.
 class InstructionChunk final {
 public:
-    /// Canonicalizes and validates one scope while remapping context indices and sorting candidate records.
-    /// @param header Full address-space, module, input, decoder, producer, candidate, and aligned-scope identity.
-    /// @param contexts Processor-context intervals used to reproduce candidate-specific decodes.
+    /// Canonicalizes and validates one scope while remapping context indices and sorting instruction records.
+    /// @param header Full address-space, module, input, decoder, producer, scope-owner, and aligned-scope identity.
+    /// @param contexts Processor-context intervals used to reproduce the sole decode at each address.
     /// @param records Established boundaries plus only non-derivable provenance, masks, and tagged overrides.
     /// @return Immutable queryable chunk, or a bound/order/identity diagnostic with no partial output.
     [[nodiscard]] static core::Result<InstructionChunk>
@@ -523,8 +509,8 @@ public:
         std::ranges::sort(context_order, [&](std::size_t left, std::size_t right) {
             const auto& first = contexts[left];
             const auto& second = contexts[right];
-            return std::tie(first.start_offset, first.end_offset_inclusive, first.candidate_identity) <
-                   std::tie(second.start_offset, second.end_offset_inclusive, second.candidate_identity);
+            return std::tie(first.start_offset, first.end_offset_inclusive) <
+                   std::tie(second.start_offset, second.end_offset_inclusive);
         });
         std::vector<InstructionChunkContextInterval> sorted_contexts;
         sorted_contexts.reserve(contexts.size());
@@ -554,19 +540,25 @@ public:
                 span.fail(valid.error(), "validate_record");
                 return std::unexpected(valid.error());
             }
+            if (index != 0U && records[index - 1U].address_offset == records[index].address_offset) {
+                auto error = core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Instruction chunk contains more than one instruction at the same address");
+                span.fail(error, "validate_unique_instruction_address");
+                return std::unexpected(std::move(error));
+            }
             if (index != 0U && !detail::record_less(records[index - 1U], records[index])) {
                 auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                               "Instruction chunk contains duplicate candidate records");
+                                               "Instruction chunk contains duplicate records");
                 span.fail(error, "validate_record_order");
                 return std::unexpected(std::move(error));
             }
             const auto& record = records[index];
             if (record.context_interval_index != instruction_chunk_no_context) {
                 const auto& interval = sorted_contexts[record.context_interval_index];
-                const auto& candidate = record.candidate_identity.empty() ? header.candidate_identity
-                                                                           : record.candidate_identity;
                 if (record.address_offset < interval.start_offset || record.address_offset > interval.end_offset_inclusive ||
-                    (!interval.candidate_identity.empty() && interval.candidate_identity != candidate)) {
+                    (!interval.candidate_identity.empty() &&
+                     interval.candidate_identity != header.candidate_identity)) {
                     auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                    "Instruction record is outside its selected processor-context interval");
                     span.fail(error, "validate_record_context");
@@ -984,7 +976,7 @@ public:
                 return fail("Instruction chunk has trailing bytes or unused dictionary entries");
             for (std::size_t index{}; index < records.size(); ++index)
                 if (index != 0U && !detail::record_less(records[index - 1U], records[index]))
-                    return fail("Instruction chunk records are not unique canonical address/candidate values");
+                    return fail("Instruction chunk records are not uniquely ordered by address");
             const auto header_valid = detail::validate_header(header);
             if (!header_valid)
                 return fail(header_valid.error().message);
@@ -999,10 +991,9 @@ public:
                     return fail(valid.error().message);
                 if (record.context_interval_index != instruction_chunk_no_context) {
                     const auto& interval = contexts[record.context_interval_index];
-                    const auto& candidate = record.candidate_identity.empty() ? header.candidate_identity
-                                                                               : record.candidate_identity;
                     if (record.address_offset < interval.start_offset || record.address_offset > interval.end_offset_inclusive ||
-                        (!interval.candidate_identity.empty() && interval.candidate_identity != candidate))
+                        (!interval.candidate_identity.empty() &&
+                         interval.candidate_identity != header.candidate_identity))
                         return fail("Instruction chunk record is outside its selected processor context");
                 }
             }
@@ -1028,15 +1019,15 @@ public:
         return contexts_;
     }
 
-    /// Returns all candidate boundaries in deterministic address order.
+    /// Returns all unique instruction boundaries in deterministic address order.
     /// @return Borrowed immutable record sequence.
     [[nodiscard]] const std::vector<InstructionChunkRecord>& records() const noexcept {
         return records_;
     }
 
-    /// Finds all alternative records beginning at one offset without collapsing duplicate-start candidates.
+    /// Finds the unique instruction record beginning at one offset.
     /// @param address_offset Full address-space offset to search.
-    /// @return Contiguous candidates at that start, or an empty span when no boundary exists.
+    /// @return A one-record span at that start, or an empty span when no boundary exists.
     [[nodiscard]] std::span<const InstructionChunkRecord> lookup_exact(std::uint64_t address_offset) const noexcept {
         const auto first = std::ranges::lower_bound(records_, address_offset, {}, &InstructionChunkRecord::address_offset);
         const auto last = std::ranges::upper_bound(first, records_.end(), address_offset, {},
@@ -1044,7 +1035,7 @@ public:
         return {first, last};
     }
 
-    /// Returns every instruction start in a closed address interval while preserving candidate alternatives.
+    /// Returns every unique instruction start in a closed address interval.
     /// @param start_offset Lowest address offset included.
     /// @param end_offset_inclusive Highest address offset included.
     /// @return Ordered record pointers; malformed or reversed query intervals return an empty result.
@@ -1062,7 +1053,7 @@ public:
     /// Returns all records whose instruction-byte interval intersects a closed query interval.
     /// @param start_offset Lowest byte address included in the query.
     /// @param end_offset_inclusive Highest byte address included in the query.
-    /// @return Ordered overlapping record pointers, including alternative decodes and boundary-crossing instructions.
+    /// @return Ordered overlapping record pointers, including boundary-crossing instructions.
     [[nodiscard]] std::vector<const InstructionChunkRecord*> lookup_overlaps(std::uint64_t start_offset,
                                                                             std::uint64_t end_offset_inclusive) const {
         std::vector<const InstructionChunkRecord*> result;
@@ -1103,7 +1094,7 @@ private:
     InstructionChunkHeader header_;
     /// Canonical context intervals referenced by each record's small index.
     std::vector<InstructionChunkContextInterval> contexts_;
-    /// Sorted immutable starts; multiple entries at one start remain distinct candidates.
+    /// Sorted immutable starts, unique by address.
     std::vector<InstructionChunkRecord> records_;
 };
 

@@ -490,6 +490,19 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(global->at("navigation").at("address").string(),
               std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)))
         << global->stringify();
+    EXPECT_EQ(std::ranges::count_if(global_results.at("results").array(), [](const auto& result) {
+                  return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+              }),
+              1U) << global_results.stringify();
+    EXPECT_TRUE(global->at("id").string().starts_with("pdb-")) << global->stringify();
+    const auto typed_global = pdb_service.handle("global/get", object({{"globalId", global->at("id")}}));
+    ASSERT_FALSE(typed_global.at("typeId").string().empty()) << typed_global.stringify();
+    const auto global_type = pdb_service.handle("type/get", object({{"typeId", typed_global.at("typeId")}}));
+    EXPECT_EQ(global_type.at("id").string(), "type.uint4") << global_type.stringify();
+    EXPECT_EQ(global_type.at("name").string(), "uint4") << global_type.stringify();
+    EXPECT_EQ(global_type.at("size").integer(), 4) << global_type.stringify();
+    EXPECT_EQ(global_type.at("kind").string(), "primitive") << global_type.stringify();
+    EXPECT_FALSE(global_type.at("signed").boolean()) << global_type.stringify();
 
     const auto filtered_global_results = pdb_service.handle(
         "search/global",

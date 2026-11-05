@@ -112,6 +112,15 @@ inline constexpr std::uint64_t maximum_object_read_range_bytes{256ULL * 1024ULL 
 
 namespace detail {
 
+/// Presents an immutable byte view as a synchronous input stream without copying the complete object.
+class SpanInputBuffer final : public std::streambuf {
+public:
+    explicit SpanInputBuffer(std::span<const std::uint8_t> bytes) {
+        auto* begin = reinterpret_cast<char*>(const_cast<std::uint8_t*>(bytes.data()));
+        setg(begin, begin, begin + bytes.size());
+    }
+};
+
 /// Holds one segment's explicit offsets and integrity metadata; no raw C++ structure is serialized to disk.
 struct SegmentIndexEntry final {
     /// Offset of the canonical plaintext segment inside the complete object.
@@ -529,6 +538,19 @@ public:
                                   telemetry::Field{"recode.storage.object.reused_existing",
                                                    write_result->reused_existing}});
         return write_result;
+    }
+
+    /// Writes one immutable object directly from a borrowed byte range without a second full-size buffer.
+    /// @param object_namespace Validated lower-case namespace identifying the domain format.
+    /// @param schema_version Positive version of the namespace-specific object payload schema.
+    /// @param bytes Canonical immutable bytes whose lifetime covers this synchronous call.
+    /// @return Immutable object identity and storage metadata, or the same bounded write diagnostic as write_stream.
+    [[nodiscard]] core::Result<ObjectWriteResult> write_bytes(std::string_view object_namespace,
+                                                              std::uint32_t schema_version,
+                                                              std::span<const std::uint8_t> bytes) {
+        detail::SpanInputBuffer buffer{bytes};
+        std::istream input{&buffer};
+        return write_stream(object_namespace, schema_version, input);
     }
 
     /// Reads a bounded plaintext range after validating each touched segment's CRC before returning it.

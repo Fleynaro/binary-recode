@@ -126,8 +126,50 @@ public:
         span.attribute("recode.pe.processor.big_endian", architecture->big_endian);
         std::vector<core::events::EventDraft> drafts;
         drafts.push_back(core::events::project_inputs_changed(config.id, config.primary_artifact, correlation));
-        for (const auto& region : image_output->regions())
+        for (auto region : image_output->regions()) {
+            if (region.initialized) {
+                if (region.range.end.offset < region.range.start.offset ||
+                    region.range.end.offset - region.range.start.offset ==
+                        std::numeric_limits<std::uint64_t>::max()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Mapped PE memory region length is not representable");
+                    state.status = ProjectStatus::failed;
+                    span.fail(error, "validate_memory_region_length");
+                    return std::unexpected(error);
+                }
+                const auto length = region.range.end.offset - region.range.start.offset + 1U;
+                if (length > std::numeric_limits<std::size_t>::max()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Mapped PE memory region exceeds the addressable object range");
+                    state.status = ProjectStatus::failed;
+                    span.fail(error, "validate_memory_region_length");
+                    return std::unexpected(error);
+                }
+                const auto bytes = image_output->parsed_image().read_memory_window(region.range.start.offset, length);
+                if (!bytes || bytes->size() != static_cast<std::size_t>(length)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        bytes ? "Mapped PE region returned an incomplete memory window" : bytes.error().message);
+                    state.status = ProjectStatus::failed;
+                    span.fail(error, "read_memory_region_bytes");
+                    return std::unexpected(error);
+                }
+                const auto stored = object_store->write_bytes("project-memory", 1U,
+                                                              std::span<const std::uint8_t>{*bytes});
+                if (!stored) {
+                    state.status = ProjectStatus::failed;
+                    span.fail(stored.error(), "store_memory_region_bytes");
+                    return std::unexpected(stored.error());
+                }
+                region.content_object_id = stored->reference.object_id.value();
+                region.content_object_namespace = stored->reference.object_namespace;
+                region.content_object_schema_version = stored->reference.schema_version;
+                region.content_object_byte_length = stored->reference.byte_length;
+            }
             drafts.push_back(core::events::memory_state_changed(config.id, region, correlation));
+        }
         telemetry::Span initial_commit_span{"project.load.initial_commit", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "project"};
         initial_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));

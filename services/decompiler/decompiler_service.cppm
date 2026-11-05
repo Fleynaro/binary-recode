@@ -185,7 +185,7 @@ query_instructions_in(const std::shared_ptr<const core::contracts::IProjectQuery
                 .direction = core::contracts::ListingQueryDirection::forward,
                 // Function body ranges begin at instruction boundaries. Looking for a maximum-sized data record that
                 // starts before the function would scan up to 1 MiB of unrelated scopes for every small function.
-                .include_candidates_overlapping_start = false,
+                .include_instructions_overlapping_start = false,
             };
             const auto page = query->listing_range_page(request, {}, access);
             if (!page)
@@ -889,39 +889,6 @@ template <typename ListingLookup, typename DecodeFunction>
     return scope;
 }
 
-/// Returns a bounded synthetic end for a migrated one-byte entry instruction completed by the adjacent body.
-/// @param root Imported function whose authoritative body contains only its entry byte.
-/// @param adjacent Exact next function whose single contiguous body may complete the overlapping instruction.
-/// @param decoded_instruction_length Length proven by the x86 decoder at the root entry.
-/// @param mapped_region_end_inclusive Last byte available in the same executable memory region.
-/// @return Exclusive end of the adjacent body when every range and size check passes.
-[[nodiscard]] std::optional<std::uint64_t> migrated_overlapping_entry_body_end(
-    const core::FunctionSnapshot& root, const core::FunctionSnapshot& adjacent,
-    std::uint32_t decoded_instruction_length, std::uint64_t mapped_region_end_inclusive) noexcept {
-    constexpr std::uint64_t maximum_overlapping_body_bytes{4096U};
-    const auto& root_ranges = root.body.ranges();
-    const auto& adjacent_ranges = adjacent.body.ranges();
-    if (root.analysis_status != "migrated" || root_ranges.size() != 1U ||
-        root_ranges.front().start != root.key.entry || root_ranges.front().end != root.key.entry ||
-        root.key.entry.offset == std::numeric_limits<std::uint64_t>::max() ||
-        decoded_instruction_length <= 1U || decoded_instruction_length > 15U ||
-        root.key.entry.offset > std::numeric_limits<std::uint64_t>::max() - decoded_instruction_length ||
-        adjacent.key.entry.space != root.key.entry.space ||
-        adjacent.key.entry.offset != root.key.entry.offset + 1U || adjacent_ranges.size() != 1U ||
-        adjacent_ranges.front().start != adjacent.key.entry ||
-        adjacent_ranges.front().end.offset == std::numeric_limits<std::uint64_t>::max() ||
-        adjacent_ranges.front().end.offset < adjacent.key.entry.offset ||
-        adjacent_ranges.front().end.offset > mapped_region_end_inclusive)
-        return std::nullopt;
-
-    const std::uint64_t adjacent_end_exclusive = adjacent_ranges.front().end.offset + 1U;
-    const std::uint64_t instruction_end_exclusive = root.key.entry.offset + decoded_instruction_length;
-    if (adjacent_end_exclusive < instruction_end_exclusive ||
-        adjacent_end_exclusive - root.key.entry.offset > maximum_overlapping_body_bytes)
-        return std::nullopt;
-    return adjacent_end_exclusive;
-}
-
 /// Bridges canonical memory reads to the native decompiler LoadImage contract.
 class LegacyMemoryProvider final : public recode::decompiler::MemoryProvider {
 public:
@@ -1375,7 +1342,7 @@ struct FunctionTransferCandidateScan final {
     /// Decoded branch and call instructions needed by project-derived decompiler providers.
     std::vector<core::Instruction> candidates;
     /// Complete instructions for one fully decoded body no larger than 80 bytes and 16 instructions.
-    /// Retained only to classify small migrated wrappers whose listing rows are absent.
+    /// Retained only to classify small wrappers whose listing rows are absent.
     std::vector<core::Instruction> small_body_instructions;
     /// Total body instructions decoded before completion or a safety bound stopped the scan.
     std::size_t decoded_instruction_count{};
@@ -1426,7 +1393,7 @@ decode_function_transfer_candidates(const core::FunctionSnapshot& function,
                 return operation.opcode == core::PcodeOpcode::branch_ind ||
                        operation.opcode == core::PcodeOpcode::call_ind;
             });
-            // Conditional direct branches must reach function discovery too: migrated snapshots may lack listing
+            // Conditional direct branches must reach function discovery too: sparse snapshots may lack listing
             // rows, and a Jcc into a known local tail helper needs its exact body for the native flow builder. Calls
             // are kept here for symbol/prototype recovery, but QueryFunctionProvider does not load their bodies.
             const bool has_direct_transfer = decoded->flow.kind == core::FlowKind::branch ||
@@ -1435,7 +1402,7 @@ decode_function_transfer_candidates(const core::FunctionSnapshot& function,
                                              decoded->flow.kind == core::FlowKind::conditional_call;
             core::Instruction instruction = core::materialize_decoded_instruction(
                 *decoded, core::Address{range.start.space, address});
-            // Some migrated-project SLEIGH decodes retain the exact terminal P-code operation while leaving
+            // Some SLEIGH decodes retain the exact terminal P-code operation while leaving
             // DecodedInstruction::flow at its default. Restore only an absent indirect-flow classification from
             // that authoritative operation; never replace an explicit listing/decoder classification.
             if (instruction.flow.kind == core::FlowKind::none) {
@@ -1489,7 +1456,7 @@ struct FunctionDiscoveryStatistics final {
     std::uint64_t child_body_empty_count{};
     /// Number of control-flow targets withheld because they resolve to an interior address, not a function entry.
     std::uint64_t non_entry_target_body_skipped_count{};
-    /// Number of one-byte migrated children whose entry decode cannot fit the authoritative body.
+    /// Number of one-byte children whose entry decode cannot fit the authoritative body.
     std::uint64_t child_without_complete_instruction_count{};
     /// Number of child bodies rejected because they conflict with candidate instruction evidence.
     std::uint64_t conflicting_evidence_skipped_count{};
@@ -1582,7 +1549,7 @@ struct FlowProviderStatistics final {
 /// Supplies directly reached function bodies while keeping indirect child dispatchers opaque.
 class QueryFunctionProvider final : public recode::decompiler::FunctionProvider {
 public:
-    /// Captures immutable project facts and the decoder used when migrated instructions are not native listing rows.
+    /// Captures immutable project facts and the decoder used when instructions are absent from the Listing rows.
     /// @param query Project view used to resolve child functions and instructions.
     /// @param pcode Provider that decodes bounded function bytes when the query has no native listing rows.
     /// @param root Function snapshot whose body defines this decompilation's call-discovery boundary.
@@ -1611,10 +1578,8 @@ public:
         const std::vector<core::Instruction>* instructions = std::addressof(cached_root_instructions);
         const FunctionInstructionStartLookup root_instruction_starts{root_.instruction_starts};
         std::set<core::Address> queried_targets;
-        if (pcode_ &&
-            (cached_root_instructions.empty() ||
-             (root_.analysis_status == "migrated" && root_.instruction_starts.empty()))) {
-            // Migrated records can preserve a body without native instruction rows; recover only bounded transfer facts.
+        if (pcode_ && (cached_root_instructions.empty() || root_.instruction_starts.empty())) {
+            // A body without authoritative instruction boundaries uses only bounded decoded transfer facts.
             fallback_instructions = decode_function_transfer_candidates(root_, pcode_).candidates;
             if (!fallback_instructions.empty())
                 instructions = std::addressof(fallback_instructions);
@@ -1686,19 +1651,17 @@ public:
                     throw_listing_query_error("Unable to query decompiler child instructions", child_instructions.error());
                 }
                 const auto child_ranges = child->body.ranges();
-                const bool child_is_one_byte_migrated_record =
-                    child->analysis_status == "migrated" && child_ranges.size() == 1U &&
-                    child_ranges.front().start == child->key.entry &&
-                    child_ranges.front().end == child->key.entry;
+                const bool child_is_one_byte_body = child_ranges.size() == 1U &&
+                                                    child_ranges.front().start == child->key.entry &&
+                                                    child_ranges.front().end == child->key.entry;
                 bool child_instruction_fits_body{};
-                if (child_is_one_byte_migrated_record && (**child_instructions).empty() && pcode_) {
-                    // An imported function may omit a listing row while executable bytes remain. Accept a complete
-                    // one-byte instruction, but never use the next function's bytes to complete a truncated opcode.
+                if (child_is_one_byte_body && (**child_instructions).empty() && pcode_) {
+                    // Accept a complete one-byte instruction when a sparse listing omits its row, but never use the
+                    // next function's bytes to complete a truncated opcode.
                     const auto decoded_entry = pcode_->decode_from_memory(child->key.entry.offset);
                     child_instruction_fits_body = decoded_entry && decoded_entry->length == 1U;
                 }
-                if (child_is_one_byte_migrated_record && (**child_instructions).empty() &&
-                    !child_instruction_fits_body) {
+                if (child_is_one_byte_body && (**child_instructions).empty() && !child_instruction_fits_body) {
                     child_without_complete_instruction_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
@@ -3000,8 +2963,7 @@ public:
             }
             root_instruction_count = scoped_instructions.size();
             const auto short_body_length = small_function_body_length(root);
-            const bool migrated_instruction_boundaries_missing =
-                root.analysis_status == "migrated" && root.instruction_starts.empty();
+            const bool instruction_boundaries_missing = root.instruction_starts.empty();
             const bool transient_starts_are_missing = !root.instruction_starts.empty() &&
                 !contains_all_instruction_starts(root.instruction_starts, scoped_instructions);
             const bool listing_has_control_transfer = std::ranges::any_of(
@@ -3010,7 +2972,7 @@ public:
                 });
             // A short body with only an ordinary instruction can be a partial cache-backed listing; decode its bounded
             // immutable bytes so an omitted import jump is not mistaken for a complete root.
-            if (pcode && (scoped_instructions.empty() || migrated_instruction_boundaries_missing ||
+            if (pcode && (scoped_instructions.empty() || instruction_boundaries_missing ||
                           transient_starts_are_missing ||
                           (short_body_length && !listing_has_control_transfer))) {
                 exception_stage = "imported_root_transfer_scan_fallback";
@@ -5029,7 +4991,7 @@ private:
             direct_tail_prototype_status_ = "not_unconditional_jump";
             return std::nullopt;
         }
-        // Some migrated/native listing snapshots retain the exact JMP mnemonic and target evidence but omit the
+        // Some imported/native listing snapshots retain the exact JMP mnemonic and target evidence but omit the
         // FlowKind classification. Accept that bounded case; direct_transfer_target still requires an exact direct
         // target from the listing or a decoded BRANCH P-code op, so an indirect JMP cannot inherit an ABI.
         if (entry_instruction->flow.kind != core::FlowKind::branch &&
@@ -5525,11 +5487,11 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
     const auto& ranges = root.body.ranges();
     const bool persisted_indirect_jump = branch.flow.kind == core::FlowKind::indirect_branch &&
                                          !branch.flow.has_fallthrough;
-    const bool migrated_unclassified_indirect_jump =
+    const bool unclassified_indirect_jump =
         (branch.flow.kind == core::FlowKind::none || branch.flow.kind == core::FlowKind::branch) &&
         !branch.flow.target && is_unconditional_jump_mnemonic(branch.mnemonic);
     if (ranges.empty() || root.no_return || (root.signature && root.signature->no_return) || instructions.size() < 2U ||
-        (!persisted_indirect_jump && !migrated_unclassified_indirect_jump) ||
+        (!persisted_indirect_jump && !unclassified_indirect_jump) ||
         !is_unconditional_jump_mnemonic(branch.mnemonic) || branch.length == 0U ||
         branch.key.address.space != root.key.entry.space ||
         branch.key.address.offset > std::numeric_limits<std::uint64_t>::max() - (branch.length - 1U))
@@ -6272,7 +6234,7 @@ struct IndexedTailDispatchEvidence {
 /// @param root Function whose first pass emitted the table-consuming indirect jump.
 /// @param instructions First-pass root instructions used to establish table base, index mask, and data flow.
 /// @param code_space Address space containing both the table destinations and function bodies.
-/// @param fallback_transfer_candidates Bounded decoded transfers used when migrated snapshots have no listing rows.
+/// @param fallback_transfer_candidates Bounded decoded transfers used when a snapshot has no listing rows.
 /// @param pointer_size Pointer width in bytes; table decoding rejects widths unsupported by this reader.
 /// @param evidence Bounded recognition and resolution stages recorded for request telemetry.
 /// @return Complete compatible target functions, or an empty set when any table fact is incomplete or unsafe.
@@ -6551,7 +6513,7 @@ struct IndexedTailDispatchEvidence {
                                                  include_non_returning_root) ||
         is_epilogue_restored_conditional_indirect_tail_transfer(root, listed_instructions, branch))
         return true;
-    // A fallback scan may fill an absent classification, or repair a migrated direct-branch label that has no
+    // A fallback scan may fill an absent classification, or repair a direct-branch label that has no
     // concrete target even though the operand is memory-indirect. Do not let it override a conditional/call edge or
     // a direct jump with an exact target.
     const bool missing_flow_classification = branch.flow.kind == core::FlowKind::none;
@@ -6783,15 +6745,14 @@ public:
                 description.jump_tables.push_back(recode::decompiler::JumpTableDescription{
                     instruction.key.address.offset, std::move(target_offsets), std::nullopt, 0U, 0U});
             };
-            const bool migrated_root_has_fallback_transfers =
-                is_request_root && imported_tail_calls_ && root->analysis_status == "migrated" &&
+            const bool root_has_fallback_transfers =
+                is_request_root && imported_tail_calls_ &&
                 root->instruction_starts.empty() &&
                 !imported_tail_calls_->fallback_transfer_candidates().empty();
-            std::vector<std::uint64_t> migrated_root_stack_relay_call_sites;
-            if (migrated_root_has_fallback_transfers && root_instructions && !(*root_instructions)->empty()) {
-                // Migrated roots with an empty instruction-start index still have a persisted listing snapshot.
-                // The byte-backed fallback scan below supplements that snapshot, but must not bypass exact
-                // terminal stack-relay classification already proven by adjacent persisted instruction bytes.
+            std::vector<std::uint64_t> root_stack_relay_call_sites;
+            if (root_has_fallback_transfers && root_instructions && !(*root_instructions)->empty()) {
+                // The byte-backed fallback scan supplements a sparse listing, but must not bypass exact terminal
+                // stack-relay classification already proven by adjacent persisted instruction bytes.
                 const FunctionInstructionStartLookup root_instruction_starts{root->instruction_starts};
                 for (const auto& instruction : **root_instructions) {
                     if (!root->instruction_starts.empty() &&
@@ -6801,12 +6762,12 @@ public:
                         continue;
                     description.flow_overrides.push_back(
                         recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
-                    migrated_root_stack_relay_call_sites.push_back(instruction.key.address.offset);
+                    root_stack_relay_call_sites.push_back(instruction.key.address.offset);
                     root_stack_relay_callreturn_count_.fetch_add(1U, std::memory_order_relaxed);
                 }
-                std::ranges::sort(migrated_root_stack_relay_call_sites);
+                std::ranges::sort(root_stack_relay_call_sites);
             }
-            if (root_instructions && !(*root_instructions)->empty() && !migrated_root_has_fallback_transfers) {
+            if (root_instructions && !(*root_instructions)->empty() && !root_has_fallback_transfers) {
                 const FunctionInstructionStartLookup root_instruction_starts{root->instruction_starts};
                 for (const auto& instruction : **root_instructions) {
                     if (!root->instruction_starts.empty() &&
@@ -6841,13 +6802,13 @@ public:
                     append_computed_branch(instruction, *targets);
                 }
             } else if (is_request_root && imported_tail_calls_) {
-                // Reuse the import provider's bounded byte scan when GZF listing scopes are empty or migrated
-                // instruction boundaries are missing. A non-empty partial listing is not authoritative: a
+                // Reuse the bounded byte scan when Listing scopes are empty or instruction boundaries are missing.
+                // A non-empty partial listing is not authoritative: a
                 // truncated UNKNOWN row can hide the exact branch that the bounded byte scan decoded.
                 for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates())
                     consider_direct_tail(instruction);
                 for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates()) {
-                    if (std::ranges::binary_search(migrated_root_stack_relay_call_sites,
+                    if (std::ranges::binary_search(root_stack_relay_call_sites,
                                                    instruction.key.address.offset))
                         continue;
                     if (instruction.flow.kind != core::FlowKind::indirect_branch &&
@@ -6855,10 +6816,10 @@ public:
                         continue;
                     const auto targets = project_computed_branch_targets(*query_, instruction, address_space_);
                     if (!targets)
-                        throw_listing_query_error("Unable to query migrated computed branch targets", targets.error());
+                        throw_listing_query_error("Unable to query fallback computed branch targets", targets.error());
                     if (targets->empty()) {
                         if (is_small_indirect_tail(instruction)) {
-                            // A migrated no-return wrapper still needs CALLIND semantics, but it must not gain a
+                            // A no-return wrapper still needs CALLIND semantics, but it must not gain a
                             // synthetic return edge from CALL_RETURN.
                             description.flow_overrides.push_back(recode::decompiler::FlowOverrideDescription{
                                 instruction.key.address.offset, std::string{small_indirect_tail_flow_override}});
@@ -7520,9 +7481,8 @@ public:
             IndexedTailDispatchEvidence indexed_tail_evidence;
             tail_dispatch_functions = recovered_tail_dispatch_functions(
                 provider_project, request.function, result.recovered_jump_tables, address_space);
-            const bool migrated_without_instruction_boundaries =
-                request.function.analysis_status == "migrated" && request.function.instruction_starts.empty();
-            if (tail_dispatch_functions.empty() || migrated_without_instruction_boundaries) {
+            const bool without_instruction_boundaries = request.function.instruction_starts.empty();
+            if (tail_dispatch_functions.empty() || without_instruction_boundaries) {
                 const std::span<const core::Instruction> fallback_transfers =
                     imported_tail_calls ? imported_tail_calls->fallback_transfer_candidates()
                                         : std::span<const core::Instruction>{};
