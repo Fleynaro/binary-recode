@@ -1255,6 +1255,13 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
 
     ASSERT_TRUE(wait_for_parent("scan_complete_with_incomplete_functions"))
         << "The parent scan must finish successfully after child tasks become terminal";
+    const auto function_task_page = session->runtime_task_page(0, 500U, std::nullopt, std::nullopt, std::nullopt,
+                                                               "decompile_function");
+    ASSERT_TRUE(function_task_page) << (function_task_page ? "" : function_task_page.error().message);
+    ASSERT_FALSE(function_task_page->empty());
+    for (const auto& function_task : *function_task_page)
+        EXPECT_FALSE(function_task.parent_task_id.has_value())
+            << "Project-wide discovery must enqueue globally shared function work without coordinator ownership";
     EXPECT_EQ(failed_target_publications.load(std::memory_order_acquire), 5U);
     const auto incomplete = session->runtime_decompilation_work_summary();
     ASSERT_TRUE(incomplete) << (incomplete ? "" : incomplete.error().message);

@@ -11243,7 +11243,7 @@ public:
                             // only the indexed users so the durable publisher cannot reuse their old cached text.
                             for (const auto& function_id : function_ids)
                                 context_.invalidate_function_source_artifacts(function_id);
-                        }, true);
+                        }, true, context_.source_state.source_revision);
                     if (!queued)
                         throw RpcError{-32001, "Global symbol dependents could not be queued: " + queued.error().message};
                 },
