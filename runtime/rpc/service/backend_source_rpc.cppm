@@ -8359,18 +8359,23 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
     /// @param project_query Optional caller query reused by nested source metadata reads.
+    /// @param supplied_function_instructions Optional bounded function-body rows already owned by report generation.
     /// @param supplied_durable_envelope Optional envelope owned by the current queue lease; using it avoids waiting
     /// for the same task to finish before its publisher can write the source output.
     /// @param queue_missing_when_unavailable Whether a cache/durable miss should admit asynchronous native work.
     /// @return Cached or rebuilt presentation for an existing native result; throws a pending RPC diagnostic after
     /// queueing required native work, or returns an empty handle when queueing is disabled and no artifact exists.
-    [[nodiscard]] source::GeneratedArtifactHandle generated_function_artifact(
-        const core::FunctionSnapshot& function, const core::Decompilation* supplied_decompilation = nullptr,
-        bool* cache_hit = nullptr, std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
-        const JsonValue* supplied_durable_envelope = nullptr, bool queue_missing_when_unavailable = true,
-        bool force_rebuild_from_durable_input = false,
-        source::GeneratedFunctionArtifactBuildMode build_mode =
-            source::GeneratedFunctionArtifactBuildMode::complete) const {
+    [[nodiscard]] source::GeneratedArtifactHandle
+    generated_function_artifact(const core::FunctionSnapshot& function,
+                                const core::Decompilation* supplied_decompilation = nullptr,
+                                bool* cache_hit = nullptr,
+                                std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+                                const JsonValue* supplied_durable_envelope = nullptr,
+                                bool queue_missing_when_unavailable = true,
+                                bool force_rebuild_from_durable_input = false,
+                                source::GeneratedFunctionArtifactBuildMode build_mode =
+                                    source::GeneratedFunctionArtifactBuildMode::complete,
+                                std::span<const core::Instruction> supplied_function_instructions = {}) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
@@ -8430,9 +8435,11 @@ public:
                             if (!signature)
                                 signature = durable_inferred_signature;
                             const auto durable_call_targets = durable_pcode_call_targets(envelope);
-                            auto dependency_query = context_.project_state.facade->query();
-                            const auto current_dependencies = current_callee_source_dependencies(
-                                function, std::move(dependency_query), durable_call_targets);
+                            auto dependency_query = project_query ? project_query
+                                                                  : context_.project_state.facade->query();
+                            const auto current_dependencies =
+                                current_callee_source_dependencies(function, std::move(dependency_query),
+                                                                   durable_call_targets);
                             if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
                                 // Compare only the compact callee dependency list before taking the source-only fast
                                 // path. A changed/missing dependency forces a rebuild from durable native input while
@@ -8687,8 +8694,12 @@ public:
             telemetry::Span source_map_span{"source.function.instruction_snapshot", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "source"};
             const bool reused_decompiler_snapshot = result != nullptr && !result->raw_instructions.empty();
+            const bool reused_report_snapshot = !reused_decompiler_snapshot &&
+                                                !supplied_function_instructions.empty();
             if (reused_decompiler_snapshot) {
                 source_map_instructions = result->raw_instructions;
+            } else if (reused_report_snapshot) {
+                source_map_instructions = supplied_function_instructions;
             } else {
                 source_map_owned_instructions = query->instructions_in(function.body);
                 source_map_instructions = source_map_owned_instructions;
@@ -8697,6 +8708,8 @@ public:
                                       static_cast<std::int64_t>(source_map_instructions.size()));
             source_map_span.attribute("recode.source.function.instructions_reused_from_decompiler",
                                       reused_decompiler_snapshot);
+            source_map_span.attribute("recode.source.function.instructions_reused_from_report",
+                                      reused_report_snapshot);
             source_map_span.result("function_instruction_snapshot_ready");
         }
         std::vector<core::Address> pcode_call_targets;
@@ -8841,18 +8854,16 @@ public:
                 const auto owner = generated_global_file_owner(query, global_id, canonical_id, owner_member_id);
                 return owner ? std::optional<std::string>{owner->relative_path} : std::nullopt;
             },
-            .register_name =
-                [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
-                    // A missing project context can only occur while a stale artifact is being assembled; leave the
-                    // optional name absent so the client can retain the raw storage coordinates for diagnostics.
-                    if (!context_.project_state.facade)
-                        return std::string{};
-                    return context_.project_state.facade->register_name(space, offset, size);
-                },
-            .called_functions =
-                [this, source_map_instructions, pcode_call_targets](const auto& target) {
-                    return called_functions(target, source_map_instructions, {}, pcode_call_targets);
-                },
+            .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
+                // A missing project context can only occur while a stale artifact is being assembled; leave the
+                // optional name absent so the client can retain the raw storage coordinates for diagnostics.
+                if (!context_.project_state.facade)
+                    return std::string{};
+                return context_.project_state.facade->register_name(space, offset, size);
+            },
+            .called_functions = [this, query, source_map_instructions, pcode_call_targets](const auto& target) {
+                return called_functions(target, source_map_instructions, query, pcode_call_targets);
+            },
             .function_source_relative_path =
                 [this, query](const auto& target, std::string_view extension) {
                     const auto role = extension == ".h" ? core::GeneratedSourceEntityRole::declaration

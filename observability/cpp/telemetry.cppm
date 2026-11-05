@@ -161,6 +161,28 @@ private:
     std::shared_ptr<void> state_;
 };
 
+/// Enables per-statement SQLite spans only inside one diagnostic or test scope.
+/// The process-wide query-span setting remains off by default; this scope keeps focused captures precise without
+/// generating statement spans for the rest of a long-running test process.
+class SqliteQuerySpanCaptureScope final {
+public:
+    /// Enables detailed SQLite statement spans for the current thread until this scope leaves.
+    SqliteQuerySpanCaptureScope() noexcept;
+
+    /// Restores the previous scoped behavior, including correctly nested captures.
+    ~SqliteQuerySpanCaptureScope();
+
+    /// Prevents one thread-local scope from being shared across unrelated lifetimes.
+    SqliteQuerySpanCaptureScope(const SqliteQuerySpanCaptureScope&) = delete;
+
+    /// Prevents reassignment from detaching a live scope out of stack order.
+    SqliteQuerySpanCaptureScope& operator=(const SqliteQuerySpanCaptureScope&) = delete;
+
+private:
+    /// Whether construction incremented the current thread's scoped detail depth.
+    bool active_{};
+};
+
 /// Captures mandatory logs and typed events on this thread and propagated queued work for deterministic tests.
 class DiagnosticCaptureScope final {
 public:
@@ -334,8 +356,9 @@ public:
     /// @param kind Telemetry span kind assigned when the span is created.
     /// @param component Component name; the view needs to remain valid only until construction returns.
     /// @param parent Captured parent telemetry context for the new span.
+    /// @param enabled False creates a no-op span without initializing or touching the OTel provider.
     explicit Span(std::string_view name, const core::OperationId& operation_id = {}, SpanKind kind = SpanKind::internal,
-                  std::string_view component = {}, const ContextSnapshot* parent = nullptr);
+                  std::string_view component = {}, const ContextSnapshot* parent = nullptr, bool enabled = true);
 
     /// Ends the span after restoring its parent context.
     ~Span();
@@ -431,6 +454,11 @@ private:
 /// `RECODE_DISABLE_TELEMETRY` value leaves all providers uninitialized.
 void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
 
+/// Reports whether detailed spans are enabled for individual SQLite statements.
+/// @return True when RECODE_SQLITE_QUERY_SPANS or a scoped diagnostic capture is enabled; operation-level storage
+/// spans remain available otherwise.
+[[nodiscard]] bool sqlite_query_spans_enabled() noexcept;
+
 /// Flushes and shuts down configured exporters before process exit.
 void shutdown() noexcept;
 
@@ -512,6 +540,12 @@ void log_diagnostic(Severity severity, std::string_view component, std::string_v
 /// @param severity Minimum log severity or severity assigned to this record.
 /// @param component Telemetry component name used for filtering and attribution.
 [[nodiscard]] bool enabled(Severity severity, std::string_view component) noexcept;
+
+/// Reports whether a high-volume detail span is enabled by TRACE logging or an exact test capture.
+/// @param name Stable instrumentation span name.
+/// @param component Component name used for TRACE-level overrides.
+/// @return Whether the span should be created; ordinary detail spans stay off at INFO and above.
+[[nodiscard]] bool detailed_span_enabled(std::string_view name, std::string_view component) noexcept;
 
 } // namespace recode::observability::telemetry
 
@@ -596,8 +630,8 @@ public:
             level != otel::sdk::common::internal_log::LogLevel::Warning)
             return;
         const auto occurrence = diagnostic_count_.fetch_add(1U, std::memory_order_relaxed) + 1U;
-        // Print the first event and each hundredth repeat so background export retries remain visible but bounded.
-        if (occurrence == 1U || occurrence % 100U == 0U)
+        // Keep stderr strictly bounded under queue saturation; shutdown prints the complete count once.
+        if (occurrence == 1U)
             std::cerr << "OpenTelemetry SDK warning/error observed; level="
                       << otel::sdk::common::internal_log::LevelToString(level) << " occurrences=" << occurrence
                       << ".\n";
@@ -621,6 +655,8 @@ struct DotEnvTelemetryConfiguration {
     std::optional<std::string> global_level;
     /// Optional per-component severity overrides parsed from the local dotenv file.
     std::optional<std::string> component_levels;
+    /// Optional switch for high-volume per-statement SQLite client spans.
+    std::optional<std::string> sqlite_query_spans;
 };
 
 /// Removes surrounding ASCII whitespace without modifying the source buffer.
@@ -683,7 +719,8 @@ read_dotenv_telemetry_configuration(const std::filesystem::path& preferred_file)
                 ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\'')))
                 value = value.substr(1U, value.size() - 2U);
             if (value.size() > 4096U) {
-                if (key == "RECODE_DISABLE_TELEMETRY" || key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS")
+                if (key == "RECODE_DISABLE_TELEMETRY" || key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS" ||
+                    key == "RECODE_SQLITE_QUERY_SPANS")
                     std::cerr << "ReCode telemetry ignored an oversized setting in .env.\n";
                 continue;
             }
@@ -696,6 +733,9 @@ read_dotenv_telemetry_configuration(const std::filesystem::path& preferred_file)
                 configuration.global_level = std::string(value);
             else if (key == "RECODE_LOG_LEVELS" && (candidate_index == 0U || !configuration.component_levels))
                 configuration.component_levels = std::string(value);
+            else if (key == "RECODE_SQLITE_QUERY_SPANS" &&
+                     (candidate_index == 0U || !configuration.sqlite_query_spans))
+                configuration.sqlite_query_spans = std::string(value);
         }
     }
     return configuration;
@@ -724,6 +764,10 @@ read_dotenv_telemetry_configuration(const std::filesystem::path& preferred_file)
 struct State {
     /// Guards one-time initialization of telemetry providers and log filtering.
     std::once_flag initialize_once;
+    /// Marks that the dotenv and process settings needed by hot-path telemetry switches have been read.
+    std::atomic_bool configuration_loaded{};
+    /// Enables detailed per-statement SQLite spans for targeted diagnostics; off the normal hot path by default.
+    std::atomic_bool sqlite_query_spans_enabled{};
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex;
     /// OpenTelemetry SDK provider that creates tracing resources and spans.
@@ -819,6 +863,15 @@ struct SpanCaptureBuffer final {
     /// Records omitted after reaching the global cap or after an allocation failure.
     std::size_t truncated_span_count{};
 
+    /// Checks the immutable exact-name filter without taking the record mutex.
+    /// @param name Stable instrumentation span name.
+    /// @return Whether this capture scope retains the supplied span.
+    [[nodiscard]] bool captures(std::string_view name) const noexcept {
+        return name_filters.empty() || std::ranges::any_of(name_filters, [name](const auto& filter) {
+                   return name == filter;
+               });
+    }
+
     /// Initializes one optional exact-name filter before sharing the capture with propagated contexts.
     /// @param filter Exact span name to retain, or empty for the ordinary all-span capture.
     explicit SpanCaptureBuffer(std::string filter = {})
@@ -870,6 +923,8 @@ struct SpanCaptureBuffer final {
 thread_local std::shared_ptr<void> active_diagnostic_capture_state;
 /// Active span capture buffer propagated only through explicit telemetry snapshots.
 thread_local std::shared_ptr<void> active_span_capture_state;
+/// Scoped opt-in for detailed SQLite statement spans, used only around focused diagnostics and tests.
+thread_local std::size_t scoped_sqlite_query_span_depth{};
 /// Bounded processor family inherited by nested decompiler spans on the current worker.
 thread_local std::string active_decompiler_processor_family{"unknown"};
 /// Bounded input-size bucket inherited by nested decompiler spans on the current worker.
@@ -1622,6 +1677,18 @@ SpanCaptureScope::SpanCaptureScope(std::initializer_list<std::string_view> name_
     active_span_capture_state = state_;
 }
 
+SqliteQuerySpanCaptureScope::SqliteQuerySpanCaptureScope() noexcept {
+    if (scoped_sqlite_query_span_depth != (std::numeric_limits<std::size_t>::max)()) {
+        ++scoped_sqlite_query_span_depth;
+        active_ = true;
+    }
+}
+
+SqliteQuerySpanCaptureScope::~SqliteQuerySpanCaptureScope() {
+    if (active_ && scoped_sqlite_query_span_depth > 0U)
+        --scoped_sqlite_query_span_depth;
+}
+
 /// Restores the enclosing buffer while queued snapshots retain a safe shared lifetime.
 SpanCaptureScope::~SpanCaptureScope() {
     if (active_span_capture_state == state_)
@@ -1727,7 +1794,7 @@ ContextScope::ContextScope(ContextScope&& other) noexcept
       disabled_operation_id_changed_(std::exchange(other.disabled_operation_id_changed_, false)) {}
 
 Span::Span(std::string_view name, const core::OperationId& operation_id, SpanKind kind, std::string_view component,
-           const ContextSnapshot* parent) {
+           const ContextSnapshot* parent, bool enabled) {
     const auto install_operation_id = [this, &operation_id] {
         if (!operation_id.empty() && operation_id != active_operation_id()) {
             disabled_previous_operation_id_ = std::move(active_operation_id());
@@ -1735,6 +1802,8 @@ Span::Span(std::string_view name, const core::OperationId& operation_id, SpanKin
             disabled_operation_id_changed_ = true;
         }
     };
+    if (!enabled)
+        return;
     if (backend_telemetry_disabled.load(std::memory_order_relaxed)) {
         install_operation_id();
         return;
@@ -2139,17 +2208,29 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
         std::call_once(current.initialize_once, [&current, default_service_name, &environment_file] {
             const auto dotenv = read_dotenv_telemetry_configuration(environment_file);
             const char* process_disable_telemetry = std::getenv("RECODE_DISABLE_TELEMETRY");
-            const auto disable_telemetry = process_disable_telemetry != nullptr
-                                               ? std::string_view{process_disable_telemetry}
-                                               : dotenv.disable_telemetry
-                                                     ? std::string_view{*dotenv.disable_telemetry}
-                                                     : std::string_view{};
+            const char* process_sqlite_query_spans = std::getenv("RECODE_SQLITE_QUERY_SPANS");
+            const auto sqlite_query_spans = process_sqlite_query_spans != nullptr
+                                                ? std::string_view{process_sqlite_query_spans}
+                                                : dotenv.sqlite_query_spans
+                                                      ? std::string_view{*dotenv.sqlite_query_spans}
+                                                      : std::string_view{};
             const auto equals_ascii_case_insensitive = [](std::string_view value, std::string_view expected) {
                 return value.size() == expected.size() &&
                        std::equal(value.begin(), value.end(), expected.begin(), [](unsigned char left, unsigned char right) {
                            return std::tolower(left) == std::tolower(right);
                        });
             };
+            current.sqlite_query_spans_enabled.store(
+                sqlite_query_spans == "1" || equals_ascii_case_insensitive(sqlite_query_spans, "true") ||
+                    equals_ascii_case_insensitive(sqlite_query_spans, "yes") ||
+                    equals_ascii_case_insensitive(sqlite_query_spans, "on"),
+                std::memory_order_relaxed);
+            current.configuration_loaded.store(true, std::memory_order_release);
+            const auto disable_telemetry = process_disable_telemetry != nullptr
+                                               ? std::string_view{process_disable_telemetry}
+                                               : dotenv.disable_telemetry
+                                                     ? std::string_view{*dotenv.disable_telemetry}
+                                                     : std::string_view{};
             if (disable_telemetry == "1" || equals_ascii_case_insensitive(disable_telemetry, "true") ||
                 equals_ascii_case_insensitive(disable_telemetry, "yes") ||
                 equals_ascii_case_insensitive(disable_telemetry, "on")) {
@@ -2171,6 +2252,9 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             const std::string_view component_levels_source = process_levels != nullptr ? "process_environment"
                                                              : dotenv.component_levels ? "dotenv"
                                                                                        : "default";
+            const std::string_view sqlite_query_spans_source = process_sqlite_query_spans != nullptr
+                                                                   ? "process_environment"
+                                                                   : dotenv.sqlite_query_spans ? "dotenv" : "default";
             bool global_level_valid = true;
             if (!configured_level.empty())
                 current.global_level = parse_severity(configured_level, &global_level_valid);
@@ -2353,6 +2437,9 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
                 std::array{
                     Field{"recode.telemetry.global_level_source", std::string(global_level_source)},
                     Field{"recode.telemetry.component_levels_source", std::string(component_levels_source)},
+                    Field{"recode.telemetry.sqlite_query_spans_source", std::string(sqlite_query_spans_source)},
+                    Field{"recode.telemetry.sqlite_query_spans_enabled",
+                          current.sqlite_query_spans_enabled.load(std::memory_order_relaxed)},
                     Field{"recode.build.revision", std::string{RECODE_BUILD_REVISION}},
                     Field{"recode.build.configuration", std::string{RECODE_BUILD_CONFIGURATION}},
                     Field{"service.version", service_version},
@@ -2377,6 +2464,20 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
     } catch (...) {
         std::cerr << "ReCode telemetry initialization failed; analysis will continue.\n";
     }
+}
+
+/// Reports whether detailed per-statement SQLite spans are enabled after startup settings load.
+/// @return The parsed switch, or false when backend telemetry is disabled.
+bool sqlite_query_spans_enabled() noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return false;
+    auto& current = state();
+    if (!current.configuration_loaded.load(std::memory_order_acquire))
+        initialize("recode-backend");
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return false;
+    return current.sqlite_query_spans_enabled.load(std::memory_order_relaxed) ||
+           scoped_sqlite_query_span_depth != 0U;
 }
 
 /// Flushes telemetry providers and releases their process-owned resources.
@@ -2747,6 +2848,43 @@ bool enabled(Severity severity, std::string_view component) noexcept {
     } catch (...) {
         return false;
     }
+}
+
+/// Avoids repeatedly locking telemetry configuration on high-frequency event and snapshot paths.
+/// @param name Stable instrumentation span name.
+/// @param component Component name used for TRACE-level overrides.
+/// @return Whether the span is explicitly selected for capture or TRACE logging.
+bool detailed_span_enabled(std::string_view name, std::string_view component) noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return false;
+    if (active_span_capture_state != nullptr &&
+        static_cast<const SpanCaptureBuffer*>(active_span_capture_state.get())->captures(name))
+        return true;
+
+    struct CachedComponentSetting final {
+        std::string_view component;
+        std::atomic<std::int8_t> trace_enabled{-1};
+    };
+    static std::array<CachedComponentSetting, 3> cached_settings{{
+        {"event_store"}, {"storage"}, {"analysis"},
+    }};
+
+    // Loading configuration is the same one-time startup work the next Span would perform anyway.
+    if (!state().configuration_loaded.load(std::memory_order_acquire))
+        initialize("recode-backend");
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return false;
+
+    const auto found = std::ranges::find(cached_settings, component, &CachedComponentSetting::component);
+    if (found == cached_settings.end())
+        return enabled(Severity::trace, component);
+    auto configured = found->trace_enabled.load(std::memory_order_relaxed);
+    if (configured < 0) {
+        const auto resolved = enabled(Severity::trace, component);
+        found->trace_enabled.store(resolved ? 1 : 0, std::memory_order_relaxed);
+        return resolved;
+    }
+    return configured != 0;
 }
 
 } // namespace recode::observability::telemetry

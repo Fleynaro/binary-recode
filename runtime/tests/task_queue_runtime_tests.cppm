@@ -974,8 +974,8 @@ TEST(RuntimeTaskQueue, PersistentFanoutPagesReuseOneCoordinatorRun) {
     EXPECT_EQ(history->front().status, "completed");
 }
 
-/// Verifies a targeted requeue can recover a child whose owning coordinator has already reached a terminal error.
-TEST(RuntimeTaskQueue, TargetedRequeueDetachesFromTerminalParent) {
+/// Verifies a targeted requeue detaches a generic child from a terminal coordinator while global function work stays parentless.
+TEST(RuntimeTaskQueue, TargetedRequeueDetachesGenericChildFromTerminalParent) {
     ScopedTaskQueueDirectory directory{"terminal-parent-requeue"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
@@ -1015,9 +1015,10 @@ TEST(RuntimeTaskQueue, TargetedRequeueDetachesFromTerminalParent) {
     const auto child = (*store)->enqueue_page(std::span{&standalone_refresh, 1U});
     ASSERT_TRUE(child) << (child ? "" : child.error().message);
     ASSERT_EQ(child->size(), 1U);
-    const auto blocked_child = (*store)->claim_next("decompilation", "targeted-worker", std::chrono::seconds{30});
-    ASSERT_TRUE(blocked_child) << (blocked_child ? "" : blocked_child.error().message);
-    EXPECT_FALSE(blocked_child->has_value());
+    const auto queued_child = (*store)->read_task(child->front().task_id);
+    ASSERT_TRUE(queued_child) << (queued_child ? "" : queued_child.error().message);
+    ASSERT_TRUE(queued_child->parent_task_id.has_value());
+    EXPECT_EQ(*queued_child->parent_task_id, parent->front().task_id);
 
     standalone_refresh.parent_task_id.reset();
     const auto requeued = (*store)->enqueue_page(std::span{&standalone_refresh, 1U});
@@ -1036,7 +1037,7 @@ TEST(RuntimeTaskQueue, TargetedRequeueDetachesFromTerminalParent) {
 
     const task_queue::TaskRequest child_to_restart{
         .queue_name = "decompilation",
-        .task_kind = "decompile_function",
+        .task_kind = "generated_source_refresh",
         .deduplication_key = "function-targeted-b",
         .function_identity = "function-targeted-b",
         .payload_json = R"({"functionId":"function-targeted-b"})",
@@ -1240,6 +1241,7 @@ TEST(RuntimeTaskQueue, TaskHistoryPageUsesOneLeanSqlRead) {
     std::vector<task_queue::TaskPageRecord> page;
     std::size_t select_count{};
     {
+        telemetry::SqliteQuerySpanCaptureScope capture_sql_statements;
         telemetry::SpanCaptureScope captured_spans;
         const auto result = (*store)->list("decompilation", 0, 100U);
         ASSERT_TRUE(result) << (result ? "" : result.error().message);

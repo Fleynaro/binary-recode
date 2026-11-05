@@ -719,7 +719,8 @@ public:
     [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
     read_event(const core::ProjectId& project, const core::EventId& event_id) const override {
         telemetry::Span span{"event_store.read_event", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "event_store"};
+                             telemetry::SpanKind::internal, "event_store", nullptr,
+                             telemetry::detailed_span_enabled("event_store.read_event", "event_store")};
         span.attribute("recode.project.id", project.value());
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::shared_lock lock(mutex_);
@@ -1771,6 +1772,10 @@ private:
             const auto cached = std::ranges::find(frame_member_offset_cache_, frame.frame_offset,
                                                   &FrameMemberOffsetIndex::frame_offset);
             if (cached != frame_member_offset_cache_.end()) {
+                // Capture the retained capacity before moving the vector below. A moved-from vector commonly
+                // reports zero capacity, which used to leave the old allocation charged in the cache budget and
+                // caused the LRU to evict useful frame indexes after a sequence of incremental extensions.
+                const auto retained_bytes = cached->members.capacity() * sizeof(FrameMemberOffset);
                 const bool cache_identity_matches = cached->payload_size == frame.payload_size &&
                                                     cached->checksum == frame.checksum &&
                                                     cached->version == frame.version &&
@@ -1789,7 +1794,6 @@ private:
                     next_member_prefix_offset = cached->next_member_prefix_offset;
                     remaining = cached->remaining_payload_bytes;
                 }
-                const auto retained_bytes = cached->members.capacity() * sizeof(FrameMemberOffset);
                 frame_member_offset_cache_bytes_ -= retained_bytes;
                 frame_member_offset_cache_.erase(cached);
             }
@@ -1915,7 +1919,9 @@ private:
                     "The selected SQLite event sequence is outside its indexed frame"));
             const auto target_member = static_cast<std::size_t>(request.revision.value - frame.first_sequence);
             telemetry::Span index_span{"event_store.frame_member_index", telemetry::current_operation_id(),
-                                       telemetry::SpanKind::internal, "event_store"};
+                                       telemetry::SpanKind::internal, "event_store", nullptr,
+                                       telemetry::detailed_span_enabled("event_store.frame_member_index",
+                                                                        "event_store")};
             index_span.attribute("recode.event_store.read.frame_member_index.event_count",
                                  static_cast<std::int64_t>(frame.event_count));
             index_span.attribute("recode.event_store.read.frame_member_index.target_ordinal",

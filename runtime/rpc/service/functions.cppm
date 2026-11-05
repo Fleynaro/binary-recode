@@ -48,10 +48,14 @@ struct FunctionRpcContext final {
     std::function<std::optional<core::FunctionSnapshot>(core::Address)> function_containing;
     /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
+    /// Callback that applies the bounded process-local source overlays to one selected snapshot.
+    std::function<void(core::FunctionSnapshot&)> prepare_function_snapshot;
     /// Callback that builds the summary JSON value for a function.
     std::function<JsonValue(const core::FunctionSnapshot&)> function_summary;
     /// Callback that builds the metadata JSON value for a function.
-    std::function<JsonValue(const core::FunctionSnapshot&)> function_metadata;
+    std::function<JsonValue(const core::FunctionSnapshot&,
+                            std::shared_ptr<const core::contracts::IProjectQuery>)>
+        function_metadata;
     /// Callback that converts an instruction into its RPC data-transfer object.
     std::function<JsonValue(const core::Instruction&)> instruction_dto;
     /// Callback that returns the instruction's low P-Code, decoding it on demand when its snapshot omitted it.
@@ -71,7 +75,9 @@ struct FunctionRpcContext final {
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Callback that returns generated function source and reports whether it was cached.
-    std::function<std::string(const core::FunctionSnapshot&, bool&)> generated_source;
+    std::function<std::string(const core::FunctionSnapshot&, bool&, std::span<const core::Instruction>,
+                              std::shared_ptr<const core::contracts::IProjectQuery>)>
+        generated_source;
     /// Callback that returns an unmodified current durable source artifact when no process-local source overlays apply.
     std::function<std::optional<std::string>(const core::FunctionSnapshot&)> durable_source;
     /// Callback that returns the current generated-source version.
@@ -91,6 +97,8 @@ struct FunctionRpcContext final {
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
+    /// Exact project-wide function-row count captured by the bounded model refresh, when supplied.
+    const std::size_t* project_function_count{};
 };
 
 /// Owns function search, address, CFG, instruction-range, and dependency RPC endpoints.
@@ -103,12 +111,12 @@ public:
     /// Returns function metadata for one stable function ID.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_get(const JsonValue& params) const {
-        return context_.function_metadata(context_.find_function(required_string(params, "functionId")));
+        return context_.function_metadata(context_.find_function(required_string(params, "functionId")), {});
     }
 
-    /// Generates Ghidra-oracle-style Markdown reports for selected local functions in entry-address order.
-    /// @param params Optional `functionIds` and `limit` selectors; omitting `functionIds` selects every local function.
-    /// @return Report Markdown and per-function instruction counters, plus selection totals and ordering metadata.
+    /// Generates one bounded page of Ghidra-oracle-style reports, or reports for at most 64 explicit function IDs.
+    /// @param params Optional `functionIds`, `cursor`, and `limit` selectors.
+    /// @return Report Markdown, cursor state, and per-function instruction counters for this bounded response.
     /// @throws RpcError when the project is unavailable or a selector is malformed or names an external function.
     [[nodiscard]] JsonValue function_reports_generate(const JsonValue& params) const {
         telemetry::Span span{"function.reports.generate", telemetry::current_operation_id(),
@@ -117,11 +125,15 @@ public:
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
 
+            constexpr std::size_t default_report_page_size{16U};
+            constexpr std::size_t maximum_report_page_size{64U};
             std::optional<std::size_t> limit;
             if (const auto* requested_limit = params.find("limit"); requested_limit != nullptr) {
                 if (!requested_limit->is_number() || requested_limit->integer() <= 0)
                     throw RpcError{-32602, "limit must be a positive integer"};
                 limit = static_cast<std::size_t>(requested_limit->integer());
+                if (*limit > maximum_report_page_size)
+                    throw RpcError{-32602, "limit cannot exceed 64 reports per request"};
                 span.attribute("recode.function_report.limit", static_cast<std::int64_t>(*limit));
             }
 
@@ -134,31 +146,144 @@ public:
                         throw RpcError{-32602, "functionIds must contain non-empty strings"};
                     if (!requested_ids.insert(value.string()).second)
                         throw RpcError{-32602, "functionIds must not contain duplicates"};
-                    if (context_.find_function(value.string()).external)
-                        throw RpcError{-32602, "External functions do not have local function reports"};
+                    constexpr std::size_t maximum_selected_report_functions{64U};
+                    if (requested_ids.size() > maximum_selected_report_functions)
+                        throw RpcError{-32602, "functionIds cannot select more than 64 local reports at once"};
                 }
+            }
+
+            std::optional<core::contracts::ProjectModelFunctionCursor> requested_cursor;
+            if (const auto* cursor = params.find("cursor"); cursor != nullptr) {
+                if (!requested_ids.empty())
+                    throw RpcError{-32602, "cursor cannot be combined with functionIds"};
+                if (!cursor->is_object())
+                    throw RpcError{-32602, "cursor must be an object containing entryAddress and functionId"};
+                const auto entry = context_.parse_address(required_string(*cursor, "entryAddress"));
+                const auto function_id = required_string(*cursor, "functionId");
+                if (function_id.empty())
+                    throw RpcError{-32602, "cursor functionId must not be empty"};
+                requested_cursor = core::contracts::ProjectModelFunctionCursor{
+                    std::string{entry.space.name()}, entry.offset, function_id};
+            }
+
+            const auto page_size = limit.value_or(default_report_page_size);
+            span.attribute("recode.function_report.page_size", static_cast<std::int64_t>(page_size));
+            const auto listing_snapshot = context_.project_query ? context_.project_query->pinned_snapshot() : nullptr;
+            bool has_more{};
+            std::optional<core::contracts::ProjectModelFunctionCursor> next_cursor;
+            std::vector<core::FunctionSnapshot> selected_page_functions;
+            if (requested_ids.empty()) {
+                const bool resident_catalog_complete = context_.project_function_count != nullptr
+                                                           ? *context_.project_function_count == context_.functions.size()
+                                                           : context_.functions.size() < 512U;
+                if (resident_catalog_complete) {
+                    // Projects that fit the established 512-function resident working set can page that bounded
+                    // snapshot without SQLite row rehydration. Larger projects always seek the persistent index.
+                    selected_page_functions = context_.functions;
+                    const auto function_key = [](const core::FunctionSnapshot& function) {
+                        return std::tuple{std::string_view{function.key.entry.space.name()},
+                                          function.key.entry.offset,
+                                          std::string_view{function.key.entity.value()}};
+                    };
+                    if (requested_cursor)
+                        std::erase_if(selected_page_functions, [&](const auto& function) {
+                            return !(std::tuple{std::string_view{requested_cursor->address_space},
+                                                requested_cursor->entry_offset,
+                                                std::string_view{requested_cursor->function_id}} < function_key(function));
+                        });
+                    std::ranges::sort(selected_page_functions,
+                                      [&](const auto& left, const auto& right) {
+                                          return function_key(left) < function_key(right);
+                                      });
+                    has_more = selected_page_functions.size() > page_size;
+                    if (has_more)
+                        selected_page_functions.resize(page_size);
+                    if (!selected_page_functions.empty()) {
+                        const auto& last = selected_page_functions.back();
+                        next_cursor = core::contracts::ProjectModelFunctionCursor{
+                            std::string{last.key.entry.space.name()}, last.key.entry.offset,
+                            last.key.entity.value()};
+                    }
+                } else if (listing_snapshot) {
+                    const core::contracts::ProjectModelFunctionCursorPageRequest request{requested_cursor, page_size};
+                    auto page = listing_snapshot->project_model_function_cursor_page(request);
+                    if (!page)
+                        throw RpcError{-32001, "Unable to load the indexed function report page: " + page.error().message};
+                    if (const auto valid = core::contracts::validate_project_model_function_cursor_page(*page, request);
+                        !valid)
+                        throw RpcError{-32001, "The indexed function report page is invalid: " + valid.error().message};
+                    selected_page_functions = std::move(page->functions);
+                    has_more = page->has_more;
+                    next_cursor = std::move(page->next_cursor);
+                } else {
+                    throw RpcError{-32001,
+                                   "The project query provider cannot page the complete function report catalog"};
+                }
+                if (context_.prepare_function_snapshot)
+                    for (auto& function : selected_page_functions)
+                        context_.prepare_function_snapshot(function);
             }
 
             struct SelectedFunction final {
                 const core::FunctionSnapshot* snapshot{};
                 std::size_t function_index{};
+                std::size_t owned_snapshot_index{(std::numeric_limits<std::size_t>::max)()};
             };
             std::vector<SelectedFunction> selected_functions;
-            selected_functions.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
-            for (std::size_t function_index{}; function_index < context_.functions.size(); ++function_index) {
-                const auto& function = context_.functions[function_index];
-                if (!function.external &&
-                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value()))) {
-                    selected_functions.push_back(SelectedFunction{std::addressof(function), function_index});
+            std::vector<core::FunctionSnapshot> owned_selected_functions;
+            selected_functions.reserve(requested_ids.empty() ? selected_page_functions.size() : requested_ids.size());
+            if (requested_ids.empty()) {
+                for (const auto& function : selected_page_functions) {
+                    if (!function.external) {
+                        const auto resident = std::ranges::find(
+                            context_.functions, function.key.entity.value(),
+                            [](const auto& candidate) { return candidate.key.entity.value(); });
+                        const auto function_index = resident == context_.functions.end()
+                                                        ? (std::numeric_limits<std::size_t>::max)()
+                                                        : static_cast<std::size_t>(std::ranges::distance(
+                                                              context_.functions.begin(), resident));
+                        selected_functions.push_back(SelectedFunction{
+                            std::addressof(function), function_index,
+                            (std::numeric_limits<std::size_t>::max)()});
+                    }
                 }
+            } else {
+                // Explicit selectors are resolved by identity from the bounded front page or SQLite. Do not filter
+                // them by walking every function retained in the RPC context.
+                owned_selected_functions.reserve(requested_ids.size());
+                for (const auto& function_id : requested_ids) {
+                    const auto& requested_function = context_.find_function(function_id);
+                    if (requested_function.external)
+                        throw RpcError{-32602, "External functions do not have local function reports"};
+                    const auto resident = std::ranges::find(
+                        context_.functions, function_id,
+                        [](const auto& function) { return function.key.entity.value(); });
+                    if (resident != context_.functions.end()) {
+                        selected_functions.push_back(SelectedFunction{
+                            std::addressof(*resident),
+                            static_cast<std::size_t>(std::ranges::distance(context_.functions.begin(), resident)),
+                            (std::numeric_limits<std::size_t>::max)()});
+                    } else {
+                        const auto owned_index = owned_selected_functions.size();
+                        owned_selected_functions.push_back(requested_function);
+                        selected_functions.push_back(SelectedFunction{
+                            nullptr, (std::numeric_limits<std::size_t>::max)(), owned_index});
+                    }
+                }
+                for (auto& selected_function : selected_functions)
+                    if (selected_function.snapshot == nullptr)
+                        selected_function.snapshot =
+                            std::addressof(owned_selected_functions[selected_function.owned_snapshot_index]);
             }
             // The oracle orders by entry address regardless of how a caller arranged an explicit ID list.
             std::ranges::sort(selected_functions, [](const auto& left, const auto& right) {
                 const auto* left_function = left.snapshot;
                 const auto* right_function = right.snapshot;
-                if (left_function->key.entry != right_function->key.entry)
-                    return left_function->key.entry < right_function->key.entry;
-                return left_function->key.entity < right_function->key.entity;
+                const auto left_key = std::tuple{left_function->key.entry.space.name(),
+                                                 left_function->key.entry.offset, left_function->key.entity.value()};
+                const auto right_key = std::tuple{right_function->key.entry.space.name(),
+                                                  right_function->key.entry.offset, right_function->key.entity.value()};
+                return left_key < right_key;
             });
             std::vector<const core::FunctionSnapshot*> selected;
             std::vector<std::size_t> selected_function_indices;
@@ -170,16 +295,31 @@ public:
             }
             if (!requested_ids.empty() && selected.size() != requested_ids.size())
                 throw RpcError{-32602, "functionIds must identify local functions in the active project"};
-            if (limit && selected.size() > *limit)
+            if (!requested_ids.empty() && limit && selected.size() > *limit)
                 selected.resize(*limit);
             const auto referenced_type_ids = function_report_type_ids(selected);
             const auto type_names = resolve_function_report_type_names(referenced_type_ids);
             span.attribute("recode.function_report.referenced_type_count",
                            static_cast<std::int64_t>(type_names.size()));
-            const auto call_relationships = build_function_call_relationships();
+            // Keep one revision-pinned reader for page selection, indexed relationship discovery, and rendering.
+            // Reusing the bounded Listing-scope cache avoids repeated full-catalog work and chunk deserialization.
+            const auto call_relationships =
+                build_selected_function_call_relationships(selected, selected_function_indices, listing_snapshot);
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
                 exported_function_ids.insert(function->key.entity.value());
+            if (requested_ids.empty()) {
+                // Catalog cursors represent one complete logical report set even though each response contains one
+                // page. Keep cross-page links identical to the former whole-catalog response; explicit-ID samples
+                // still annotate relationships whose report was not selected.
+                for (const auto& [function_id, relationships] : call_relationships.by_function) {
+                    exported_function_ids.insert(function_id);
+                    for (const auto* related : relationships.callees)
+                        exported_function_ids.insert(related->key.entity.value());
+                    for (const auto* related : relationships.callers)
+                        exported_function_ids.insert(related->key.entity.value());
+                }
+            }
             const FunctionCallRelationships no_call_relationships;
 
             // A small fixed batch hides durable decompilation waits without creating one thread per function or
@@ -200,7 +340,22 @@ public:
                     function_index < context_.functions.size() &&
                     context_.functions[function_index].key.entity == function.key.entity)
                     return context_.function_instruction_indices[function_index].size();
-                return core::instruction_indices_in_function(function, context_.instructions).size();
+                std::size_t estimated_count{};
+                for (const auto& range : function.body.ranges()) {
+                    if (range.start.space != range.end.space || range.start.offset > range.end.offset)
+                        continue;
+                    const auto difference = range.end.offset - range.start.offset;
+                    const auto range_bytes =
+                        difference >= static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())
+                            ? (std::numeric_limits<std::size_t>::max)()
+                            : static_cast<std::size_t>(difference + 1U);
+                    if (range_bytes > (std::numeric_limits<std::size_t>::max)() - estimated_count)
+                        return (std::numeric_limits<std::size_t>::max)();
+                    estimated_count += range_bytes;
+                }
+                // Every decoded instruction consumes at least one byte, so body bytes are a safe upper bound when
+                // this function is outside the bounded front-page instruction-owner index.
+                return estimated_count;
             };
             std::vector<std::size_t> report_instruction_counts;
             report_instruction_counts.reserve(selected.size());
@@ -217,8 +372,8 @@ public:
             // the fixed-size worker window instead of growing with the project's function count.
             const auto append_rendered_report = [&](std::size_t index, RenderedFunctionReport rendered) {
                 const auto* function = selected[index];
-                const auto relationships = call_relationships.find(function->key.entity.value());
-                if (relationships != call_relationships.end())
+                const auto relationships = call_relationships.by_function.find(function->key.entity.value());
+                if (relationships != call_relationships.by_function.end())
                     tail_branch_call_site_total += relationships->second.tail_branch_call_site_count;
                 original_instruction_total += rendered.original_instruction_count;
                 pcode_operation_total += rendered.pcode_operation_count;
@@ -236,13 +391,13 @@ public:
             if (worker_count == 1U) {
                 for (std::size_t index{}; index < selected.size(); ++index) {
                     const auto* function = selected[index];
-                    const auto relationships = call_relationships.find(function->key.entity.value());
+                    const auto relationships = call_relationships.by_function.find(function->key.entity.value());
                     append_rendered_report(
                         index, render_function_report(
                                    *function, selected_function_indices[index],
-                                   relationships == call_relationships.end() ? no_call_relationships
-                                                                             : relationships->second,
-                                   exported_function_ids, type_names));
+                                   relationships == call_relationships.by_function.end() ? no_call_relationships
+                                                                                         : relationships->second,
+                                   exported_function_ids, type_names, nullptr, listing_snapshot));
                 }
             } else if (worker_count > 1U) {
                 // Each slot holds one in-flight report; modulo reuse is allowed only after the main thread consumes it.
@@ -288,12 +443,13 @@ public:
                         RenderedFunctionReport rendered;
                         try {
                             const auto* function = selected[index];
-                            const auto relationships = call_relationships.find(function->key.entity.value());
+                            const auto relationships = call_relationships.by_function.find(function->key.entity.value());
                             rendered = render_function_report(
                                 *function, selected_function_indices[index],
-                                relationships == call_relationships.end() ? no_call_relationships
-                                                                          : relationships->second,
-                                exported_function_ids, type_names, std::addressof(instruction_query_mutex));
+                                relationships == call_relationships.by_function.end() ? no_call_relationships
+                                                                                       : relationships->second,
+                                exported_function_ids, type_names, std::addressof(instruction_query_mutex),
+                                listing_snapshot);
                         } catch (...) {
                             {
                                 const std::scoped_lock lock{report_window_mutex};
@@ -374,6 +530,10 @@ public:
             span.attribute("recode.function_report.markdown_bytes", static_cast<std::int64_t>(markdown_byte_total));
             span.attribute("recode.function_report.tail_branch_call_site_count",
                            static_cast<std::int64_t>(tail_branch_call_site_total));
+            span.attribute("recode.function_report.has_more", has_more);
+            if (context_.project_function_count != nullptr)
+                span.attribute("recode.function_report.total_function_count",
+                               static_cast<std::int64_t>(*context_.project_function_count));
             span.result("completed");
             telemetry::log(
                 telemetry::Severity::debug, "analysis", "Generated function comparison reports",
@@ -389,12 +549,35 @@ public:
                                             static_cast<std::int64_t>(tail_branch_call_site_total)},
                            telemetry::Field{"recode.result", std::string{"completed"}}});
 
+            const bool resident_function_catalog_complete =
+                context_.project_function_count != nullptr
+                    ? *context_.project_function_count == context_.functions.size()
+                    : context_.functions.size() < 512U;
+            JsonValue total_local_function_count{};
+            if (resident_function_catalog_complete)
+                total_local_function_count = static_cast<std::int64_t>(std::ranges::count_if(
+                    context_.functions, [](const auto& function) { return !function.external; }));
+            const auto total_function_count = context_.project_function_count == nullptr
+                                                  ? context_.functions.size()
+                                                  : *context_.project_function_count;
+            JsonValue next_cursor_value{};
+            if (has_more && next_cursor) {
+                next_cursor_value = object({
+                    {"entryAddress",
+                     context_.address_string(core::Address{core::AddressSpaceId{next_cursor->address_space},
+                                                           next_cursor->entry_offset})},
+                    {"functionId", next_cursor->function_id}});
+            }
             return object({{"imageId", context_.image_id},
-                           {"totalLocalFunctionCount", static_cast<std::int64_t>(std::ranges::count_if(
-                                context_.functions, [](const auto& function) { return !function.external; }))},
+                           {"totalLocalFunctionCount", std::move(total_local_function_count)},
+                           {"totalFunctionCount", static_cast<std::int64_t>(total_function_count)},
                            {"generatedFunctionCount", static_cast<std::int64_t>(reports.size())},
-                           {"limit", limit ? JsonValue{static_cast<std::int64_t>(*limit)} : JsonValue{}},
-                           {"functionOrder", "entryAddressAscending"},
+                           {"limit", requested_ids.empty() || limit
+                                          ? JsonValue{static_cast<std::int64_t>(page_size)}
+                                          : JsonValue{}},
+                           {"hasMore", has_more},
+                           {"nextCursor", std::move(next_cursor_value)},
+                           {"functionOrder", "addressSpaceEntryAscending"},
                            {"reports", JsonValue{std::move(reports)}}});
         } catch (const RpcError& error) {
             span.attribute("rpc.error.code", error.code());
@@ -984,7 +1167,7 @@ public:
                 span.attribute("recode.decompiler.source_artifact.durable_hit", true);
             } else {
                 // The callback returns by value; retain its bytes until the JSON response has copied them.
-                generated_text = context_.generated_source(function, cache_hit);
+                generated_text = context_.generated_source(function, cache_hit, {}, {});
                 if (generated_text.empty())
                     throw RpcError{-32001, "Generated function artifact has no C source for " + function_id};
                 artifact = &generated_text;
@@ -1350,7 +1533,7 @@ private:
         const auto& function = context_.find_function(legacy_function_id);
         const auto cfg = cfg_get(object({{"functionId", legacy_function_id}}));
         return object({{"deletedAddress", context_.address_string(edited_address)},
-                       {"function", context_.function_metadata(function)},
+                       {"function", context_.function_metadata(function, {})},
                        {"instructionVersion", static_cast<std::int64_t>(committed_revision.value)},
                        {"cfg", cfg}});
     }
@@ -1373,6 +1556,24 @@ private:
         std::vector<const core::FunctionSnapshot*> callees;
         /// Unique local caller functions whose direct calls or cross-function branches resolve here.
         std::vector<const core::FunctionSnapshot*> callers;
+        /// Number of cross-function branch sites reported as tail-call relationships.
+        std::size_t tail_branch_call_site_count{};
+    };
+
+    /// Owns the selected call graph and any compact related-function snapshots needed by its stable pointers.
+    struct FunctionCallRelationshipGraph final {
+        /// Relationships keyed by the function IDs included in this report batch.
+        std::map<std::string, FunctionCallRelationships, std::less<>> by_function;
+        /// Minimal function rows for related entities outside the bounded RPC context.
+        std::map<std::string, core::FunctionSnapshot, std::less<>> owned_related_functions;
+    };
+
+    /// Deduplicates relationship rows while the full or selected graph is assembled.
+    struct FunctionCallRelationshipAccumulator final {
+        /// Unique callees keyed by stable function identity.
+        std::map<std::string, const core::FunctionSnapshot*, std::less<>> callees_by_id;
+        /// Unique callers keyed by stable function identity.
+        std::map<std::string, const core::FunctionSnapshot*, std::less<>> callers_by_id;
         /// Number of cross-function branch sites reported as tail-call relationships.
         std::size_t tail_branch_call_site_count{};
     };
@@ -1479,7 +1680,9 @@ private:
     /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @return Unique address-ordered instructions, or an invariant error for duplicate boundaries.
     [[nodiscard]] FunctionListingInstructionView
-    function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
+    function_listing_instructions(
+        const core::FunctionSnapshot& function, std::size_t function_index,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& listing_snapshot = {}) const {
         FunctionListingInstructionView result;
         const bool owner_index_available = function_index < context_.function_instruction_indices.size() &&
                                            function_index < context_.functions.size() &&
@@ -1488,8 +1691,8 @@ private:
         std::vector<std::size_t> ordered_indices;
         if (owner_index_available) {
             ordered_indices = context_.function_instruction_indices[function_index];
-        } else if (context_.project_query) {
-            const auto query = context_.project_query->pinned_snapshot();
+        } else if (context_.project_query || listing_snapshot) {
+            const auto query = listing_snapshot ? listing_snapshot : context_.project_query->pinned_snapshot();
             if (query) {
                 result.owned_instructions = query->instructions_in(function.body);
                 if (result.owned_instructions.empty()) {
@@ -1530,14 +1733,76 @@ private:
         return result;
     }
 
-    /// Builds deterministic local call relationships from decoded calls and cross-function tail branches.
-    /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
-    [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
+    /// Creates the small function value retained only to render one related-function link.
+    /// @param id Stable identity used to deduplicate caller or callee links.
+    /// @param entry Address used by the report filename and link text.
+    /// @param name Current display name; an empty name is formatted from the entry address at render time.
+    /// @return A snapshot containing only the three fields consumed by the Markdown relationship renderer.
+    [[nodiscard]] static core::FunctionSnapshot minimal_report_function(std::string_view id, core::Address entry,
+                                                                        std::string_view name) {
+        return core::FunctionSnapshot{.key = core::FunctionKey{core::EntityId{std::string{id}}, std::move(entry)},
+                                      .name = std::string{name}};
+    }
+
+    /// Returns a stable graph pointer for one selected function or a compact related-function value.
+    /// @param graph Graph owner for snapshots outside the selected report batch.
+    /// @param selected_by_id Full selected snapshots already owned by this RPC request.
+    /// @param id Stable identity of the relationship endpoint.
+    /// @param entry Entry address of the endpoint.
+    /// @param name Current display name of the endpoint.
+    /// @return Pointer whose owner remains alive through rendering of this report batch.
+    [[nodiscard]] static const core::FunctionSnapshot* relationship_function(
+        FunctionCallRelationshipGraph& graph,
+        const std::map<std::string, const core::FunctionSnapshot*, std::less<>>& selected_by_id,
+        std::string_view id, core::Address entry, std::string_view name) {
+        if (const auto selected = selected_by_id.find(id); selected != selected_by_id.end())
+            return selected->second;
+        if (const auto existing = graph.owned_related_functions.find(id);
+            existing != graph.owned_related_functions.end())
+            return std::addressof(existing->second);
+        auto function = minimal_report_function(id, std::move(entry), name);
+        const auto [inserted, unused] =
+            graph.owned_related_functions.emplace(std::string{id}, std::move(function));
+        static_cast<void>(unused);
+        return std::addressof(inserted->second);
+    }
+
+    /// Finalizes deduplicated adjacency maps into stable address-ordered relationship vectors.
+    /// @param graph Graph and compact related-function snapshot owner.
+    /// @param accumulators Per-function relationship IDs and tail-site counts.
+    /// @return The completed graph with deterministic link ordering.
+    [[nodiscard]] static FunctionCallRelationshipGraph finalize_function_call_relationships(
+        FunctionCallRelationshipGraph graph,
+        std::map<std::string, FunctionCallRelationshipAccumulator, std::less<>> accumulators) {
+        for (auto& [function_id, accumulator] : accumulators) {
+            auto& relationships = graph.by_function[function_id];
+            for (const auto& [unused, function] : accumulator.callees_by_id) {
+                static_cast<void>(unused);
+                relationships.callees.push_back(function);
+            }
+            for (const auto& [unused, function] : accumulator.callers_by_id) {
+                static_cast<void>(unused);
+                relationships.callers.push_back(function);
+            }
+            relationships.tail_branch_call_site_count = accumulator.tail_branch_call_site_count;
+            const auto by_entry = [](const auto* left, const auto* right) {
+                if (left->key.entry != right->key.entry)
+                    return left->key.entry < right->key.entry;
+                return left->key.entity < right->key.entity;
+            };
+            std::ranges::sort(relationships.callees, by_entry);
+            std::ranges::sort(relationships.callers, by_entry);
+        }
+        return graph;
+    }
+
+    /// Builds complete local relationships for the explicit whole-catalog report operation.
+    /// @return Relationships derived from all currently represented local functions.
+    [[nodiscard]] FunctionCallRelationshipGraph build_function_call_relationships(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& listing_snapshot = {}) const {
+        FunctionCallRelationshipGraph graph;
         std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_entry;
-        std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
-        std::map<std::string, std::set<std::string>> callees_by_function;
-        std::map<std::string, std::set<std::string>> callers_by_function;
-        std::map<std::string, std::size_t> tail_branch_call_sites_by_function;
+        std::map<std::string, FunctionCallRelationshipAccumulator, std::less<>> accumulators;
 
         for (const auto& function : context_.functions) {
             if (function.external)
@@ -1545,9 +1810,7 @@ private:
             const auto* function_pointer = std::addressof(function);
             const auto& function_id = function.key.entity.value();
             functions_by_entry[function.key.entry].push_back(function_pointer);
-            functions_by_id.emplace(function_id, function_pointer);
-            callees_by_function.try_emplace(function_id);
-            callers_by_function.try_emplace(function_id);
+            accumulators.try_emplace(function_id);
         }
 
         for (std::size_t caller_index{}; caller_index < context_.functions.size(); ++caller_index) {
@@ -1555,7 +1818,7 @@ private:
             if (caller.external)
                 continue;
             const auto caller_id = caller.key.entity.value();
-            const auto caller_instructions = function_listing_instructions(caller, caller_index);
+            const auto caller_instructions = function_listing_instructions(caller, caller_index, listing_snapshot);
             for (const auto* instruction : caller_instructions.instructions) {
                 const auto kind = instruction->flow.kind;
                 const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
@@ -1575,31 +1838,267 @@ private:
                             continue;
                         is_tail_call_site = true;
                     }
-                    callees_by_function[caller_id].insert(callee_id);
-                    callers_by_function[callee_id].insert(caller_id);
+                    accumulators[caller_id].callees_by_id.insert_or_assign(callee_id, callee);
+                    accumulators[callee_id].callers_by_id.insert_or_assign(caller_id, std::addressof(caller));
                 }
                 if (is_tail_call_site)
-                    ++tail_branch_call_sites_by_function[caller_id];
+                    ++accumulators[caller_id].tail_branch_call_site_count;
             }
         }
 
-        std::map<std::string, FunctionCallRelationships> relationships;
-        for (const auto& [function_id, function] : functions_by_id) {
-            auto& function_relationships = relationships[function_id];
-            for (const auto& callee_id : callees_by_function.at(function_id))
-                function_relationships.callees.push_back(functions_by_id.at(callee_id));
-            for (const auto& caller_id : callers_by_function.at(function_id))
-                function_relationships.callers.push_back(functions_by_id.at(caller_id));
-            function_relationships.tail_branch_call_site_count = tail_branch_call_sites_by_function[function_id];
-            const auto by_entry = [](const auto* left, const auto* right) {
-                if (left->key.entry != right->key.entry)
-                    return left->key.entry < right->key.entry;
-                return left->key.entity < right->key.entity;
-            };
-            std::ranges::sort(function_relationships.callees, by_entry);
-            std::ranges::sort(function_relationships.callers, by_entry);
+        return finalize_function_call_relationships(std::move(graph), std::move(accumulators));
+    }
+
+    /// Builds relationships for explicit function IDs using only their bodies and indexed incoming flow references.
+    /// @param selected Selected local snapshots in report order.
+    /// @param selected_function_indices Matching positions in the bounded RPC function page, or size_t max on misses.
+    /// @param listing_snapshot Revision-pinned listing, function, and reference query for this report batch.
+    /// @return Relationships indexed by the requested IDs; cost follows selected body instructions and matching edges.
+    [[nodiscard]] FunctionCallRelationshipGraph build_selected_function_call_relationships(
+        const std::vector<const core::FunctionSnapshot*>& selected,
+        const std::vector<std::size_t>& selected_function_indices,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& listing_snapshot) const {
+        telemetry::Span span{"rpc.function_report.indexed_relationships", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        if (!listing_snapshot || selected.size() != selected_function_indices.size()) {
+            span.attribute("recode.function_report.relationship_mode", "bounded_context_fallback");
+            span.result("fallback_full_snapshot");
+            return build_function_call_relationships(listing_snapshot);
         }
-        return relationships;
+
+        constexpr std::size_t reference_target_batch_size{64U};
+        constexpr std::size_t reference_page_size{64U};
+        constexpr std::size_t function_owner_batch_size{core::contracts::maximum_listing_query_page_size};
+        constexpr std::size_t prototype_batch_size{core::contracts::maximum_function_prototype_lookup_batch_size};
+
+        struct CallSite final {
+            core::Address target;
+            bool tail_branch_candidate{};
+        };
+        struct IncomingFlow final {
+            core::Address target;
+            core::ReferenceKind kind{core::ReferenceKind::data};
+        };
+
+        FunctionCallRelationshipGraph graph;
+        std::map<std::string, FunctionCallRelationshipAccumulator, std::less<>> accumulators;
+        std::map<std::string, const core::FunctionSnapshot*, std::less<>> selected_by_id;
+        std::map<core::Address, std::vector<const core::FunctionSnapshot*>> selected_by_entry;
+        for (const auto* function : selected) {
+            const auto& id = function->key.entity.value();
+            accumulators.try_emplace(id);
+            selected_by_id.emplace(id, function);
+            selected_by_entry[function->key.entry].push_back(function);
+        }
+
+        std::size_t scanned_instruction_count{};
+        std::size_t prototype_query_count{};
+        std::size_t incoming_reference_count{};
+        std::size_t function_owner_query_count{};
+
+        for (std::size_t caller_index{}; caller_index < selected.size(); ++caller_index) {
+            const auto& caller = *selected[caller_index];
+            if (caller.external)
+                continue;
+            const auto& caller_id = caller.key.entity.value();
+            const auto instruction_view =
+                function_listing_instructions(caller, selected_function_indices[caller_index], listing_snapshot);
+            scanned_instruction_count += instruction_view.instructions.size();
+            std::vector<CallSite> call_sites;
+            std::map<core::AddressSpaceId, std::set<core::Address>> targets_by_space;
+            for (const auto* instruction : instruction_view.instructions) {
+                const auto kind = instruction->flow.kind;
+                const bool direct_call = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
+                const bool direct_branch = kind == core::FlowKind::branch;
+                if ((!direct_call && !direct_branch) || !instruction->flow.target)
+                    continue;
+                call_sites.push_back(CallSite{*instruction->flow.target, direct_branch});
+                targets_by_space[instruction->flow.target->space].insert(*instruction->flow.target);
+            }
+
+            std::map<core::Address, core::contracts::FunctionPrototypeMetadata> local_targets;
+            for (const auto& [unused_space, addresses] : targets_by_space) {
+                static_cast<void>(unused_space);
+                auto address = addresses.begin();
+                while (address != addresses.end()) {
+                    std::vector<core::Address> batch;
+                    batch.reserve(std::min(prototype_batch_size,
+                                           static_cast<std::size_t>(std::distance(address, addresses.end()))));
+                    for (std::size_t count{}; address != addresses.end() && count < prototype_batch_size;
+                         ++count, ++address)
+                        batch.push_back(*address);
+                    ++prototype_query_count;
+                    const auto prototypes = listing_snapshot->function_prototypes_at(batch);
+                    if (!prototypes) {
+                        if (prototypes.error().code == core::DiagnosticCode::unsupported) {
+                            span.attribute("recode.function_report.relationship_mode", "bounded_context_fallback");
+                            span.attribute("recode.function_report.prototype_fallback", prototypes.error().message);
+                            span.result("fallback_full_snapshot");
+                            return build_function_call_relationships(listing_snapshot);
+                        }
+                        span.fail(prototypes.error(), "resolve_selected_callees");
+                        throw RpcError{-32001, "Unable to resolve selected function report callees: " +
+                                                  prototypes.error().message};
+                    }
+                    for (const auto& prototype : *prototypes)
+                        if (!prototype.external)
+                            local_targets.insert_or_assign(prototype.entry, prototype);
+                }
+            }
+
+            auto& caller_relationships = accumulators[caller_id];
+            for (const auto& site : call_sites) {
+                const auto target = local_targets.find(site.target);
+                if (target == local_targets.end())
+                    continue;
+                if (site.tail_branch_candidate &&
+                    (caller_id == target->second.identity.value() || caller.body.contains(site.target)))
+                    continue;
+                const auto* callee = relationship_function(
+                    graph, selected_by_id, target->second.identity.value(), target->second.entry, target->second.name);
+                caller_relationships.callees_by_id.insert_or_assign(target->second.identity.value(), callee);
+                if (site.tail_branch_candidate)
+                    ++caller_relationships.tail_branch_call_site_count;
+            }
+        }
+
+        std::vector<core::Address> selected_entries;
+        selected_entries.reserve(selected_by_entry.size());
+        for (const auto& [entry, unused] : selected_by_entry) {
+            static_cast<void>(unused);
+            selected_entries.push_back(entry);
+        }
+
+        for (std::size_t target_start{}; target_start < selected_entries.size();
+             target_start += reference_target_batch_size) {
+            const auto target_count =
+                std::min(reference_target_batch_size, selected_entries.size() - target_start);
+            const std::span<const core::Address> target_batch{selected_entries.data() + target_start, target_count};
+            std::size_t reference_offset{};
+            bool has_more_references{};
+            do {
+                const auto pages = listing_snapshot->control_flow_references_to_pages(
+                    target_batch, reference_offset, reference_page_size);
+                if (!pages) {
+                    if (pages.error().code == core::DiagnosticCode::unsupported) {
+                        span.attribute("recode.function_report.relationship_mode", "bounded_context_fallback");
+                        span.attribute("recode.function_report.reference_fallback", pages.error().message);
+                        span.result("fallback_full_snapshot");
+                        return build_function_call_relationships(listing_snapshot);
+                    }
+                    span.fail(pages.error(), "load_selected_incoming_calls");
+                    throw RpcError{-32001, "Unable to load indexed function report callers: " +
+                                              pages.error().message};
+                }
+
+                std::map<core::Address, std::vector<IncomingFlow>> incoming_by_source;
+                has_more_references = false;
+                for (std::size_t target_index{}; target_index < pages->size(); ++target_index) {
+                    const auto& page = (*pages)[target_index];
+                    has_more_references = has_more_references ||
+                                          page.offset + page.references.size() < page.total_count;
+                    const auto& target_entry = target_batch[target_index];
+                    for (const auto& reference : page.references) {
+                        const bool direct_call = reference.kind == core::ReferenceKind::conditional_call ||
+                                                 reference.kind == core::ReferenceKind::unconditional_call;
+                        const bool direct_branch = reference.kind == core::ReferenceKind::conditional_jump ||
+                                                   reference.kind == core::ReferenceKind::unconditional_jump;
+                        if (!direct_call && !direct_branch)
+                            continue;
+                        incoming_by_source[reference.source].push_back(IncomingFlow{target_entry, reference.kind});
+                        ++incoming_reference_count;
+                    }
+                }
+
+                std::map<core::AddressSpaceId, std::vector<core::Address>> sources_by_space;
+                for (const auto& [source, unused] : incoming_by_source) {
+                    static_cast<void>(unused);
+                    sources_by_space[source.space].push_back(source);
+                }
+                for (const auto& [unused_space, sources] : sources_by_space) {
+                    static_cast<void>(unused_space);
+                    for (std::size_t source_start{}; source_start < sources.size();
+                         source_start += function_owner_batch_size) {
+                        const auto source_count =
+                            std::min(function_owner_batch_size, sources.size() - source_start);
+                        const std::span<const core::Address> source_batch{sources.data() + source_start,
+                                                                         source_count};
+                        ++function_owner_query_count;
+                        const auto owners = listing_snapshot->function_candidates_containing_batch(source_batch);
+                        if (!owners) {
+                            if (owners.error().code == core::DiagnosticCode::unsupported) {
+                                span.attribute("recode.function_report.relationship_mode", "bounded_context_fallback");
+                                span.attribute("recode.function_report.owner_fallback", owners.error().message);
+                                span.result("fallback_full_snapshot");
+                                return build_function_call_relationships(listing_snapshot);
+                            }
+                            span.fail(owners.error(), "resolve_selected_callers");
+                            throw RpcError{-32001, "Unable to resolve indexed function report callers: " +
+                                                      owners.error().message};
+                        }
+
+                        for (const auto& owner_match : *owners) {
+                            if (owner_match.address_index >= source_batch.size()) {
+                                const auto error = core::Error::make(
+                                    core::DiagnosticCode::event_corrupt,
+                                    "Function report caller lookup returned an invalid source ordinal");
+                                span.fail(error, "validate_selected_caller_ordinal");
+                                throw RpcError{-32001, error.message};
+                            }
+                            const auto& caller = owner_match.function;
+                            if (caller.external)
+                                continue;
+                            const auto& source = source_batch[owner_match.address_index];
+                            const auto references = incoming_by_source.find(source);
+                            if (references == incoming_by_source.end())
+                                continue;
+                            for (const auto& reference : references->second) {
+                                const auto selected_callees = selected_by_entry.find(reference.target);
+                                if (selected_callees == selected_by_entry.end())
+                                    continue;
+                                const bool direct_branch = reference.kind == core::ReferenceKind::conditional_jump ||
+                                                           reference.kind == core::ReferenceKind::unconditional_jump;
+                                for (const auto* callee : selected_callees->second) {
+                                    const auto& callee_id = callee->key.entity.value();
+                                    if (direct_branch &&
+                                        (caller.key.entity.value() == callee_id ||
+                                         caller.body.contains(reference.target)))
+                                        continue;
+                                    const auto* caller_link = relationship_function(
+                                        graph, selected_by_id, caller.key.entity.value(), caller.key.entry,
+                                        caller.name);
+                                    accumulators[callee_id].callers_by_id.insert_or_assign(
+                                        caller.key.entity.value(), caller_link);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (has_more_references) {
+                    if (reference_offset > (std::numeric_limits<std::size_t>::max)() - reference_page_size) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Indexed function report caller paging exceeded its addressable row limit");
+                        span.fail(error, "advance_selected_caller_page");
+                        throw RpcError{-32001, error.message};
+                    }
+                    reference_offset += reference_page_size;
+                }
+            } while (has_more_references);
+        }
+
+        span.attribute("recode.function_report.relationship_mode", "indexed_selected");
+        span.attribute("recode.function_report.selected_function_count", static_cast<std::int64_t>(selected.size()));
+        span.attribute("recode.function_report.outgoing_instruction_count",
+                       static_cast<std::int64_t>(scanned_instruction_count));
+        span.attribute("recode.function_report.prototype_query_count", static_cast<std::int64_t>(prototype_query_count));
+        span.attribute("recode.function_report.incoming_reference_count",
+                       static_cast<std::int64_t>(incoming_reference_count));
+        span.attribute("recode.function_report.function_owner_query_count",
+                       static_cast<std::int64_t>(function_owner_query_count));
+        span.result("indexed_selected");
+        return finalize_function_call_relationships(std::move(graph), std::move(accumulators));
     }
 
     /// Escapes table metadata using the same pipe and line-break rules as the PyGhidra report.
@@ -1803,11 +2302,14 @@ private:
         const FunctionCallRelationships& call_relationships,
         const std::set<std::string>& exported_function_ids,
         const FunctionTypeNameMap& type_names,
-        std::mutex* instruction_query_mutex = nullptr) const {
+        std::mutex* instruction_query_mutex = nullptr,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& listing_snapshot = {}) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
         const auto entry = context_.address_string(function.key.entry);
-        const auto metadata = context_.function_metadata(function);
+        // Reuse the report's revision-pinned query across functions. A live query here would create another SQLite
+        // snapshot per report and replay its event-row reads even though the page already owns a consistent snapshot.
+        const auto metadata = context_.function_metadata(function, listing_snapshot);
         const auto* signature_value = metadata.find("signature");
         std::string signature = signature_value != nullptr && signature_value->is_string()
                                     ? signature_value->string()
@@ -1851,9 +2353,9 @@ private:
             // SQLite's read snapshot provider is shared with projection publication. Keep only the indexed body read
             // serialized; p-code formatting and Markdown construction remain parallel and bounded below.
             const std::scoped_lock lock{*instruction_query_mutex};
-            instruction_view = function_listing_instructions(function, function_index);
+            instruction_view = function_listing_instructions(function, function_index, listing_snapshot);
         } else {
-            instruction_view = function_listing_instructions(function, function_index);
+            instruction_view = function_listing_instructions(function, function_index, listing_snapshot);
         }
         const auto& owned_instructions = instruction_view.instructions;
 
@@ -1964,7 +2466,13 @@ private:
             if (!context_.generated_source)
                 throw std::runtime_error("generated source callback is unavailable");
             bool cache_hit{};
-            decompiled_source = context_.generated_source(function, cache_hit);
+            // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep the
+            // bounded owning buffer alive through the callback so source generation does not deserialize that body
+            // from SQLite a second time.
+            decompiled_source = context_.generated_source(function, cache_hit,
+                                                           std::span<const core::Instruction>{
+                                                               instruction_view.owned_instructions},
+                                                           listing_snapshot);
         } catch (const std::exception& error) {
             // Preserve useful address and P-Code evidence when source generation fails for one function.
             decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";

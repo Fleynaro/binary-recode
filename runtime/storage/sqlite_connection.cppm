@@ -295,6 +295,9 @@ void append_bounded(std::string& output, std::string_view value, std::size_t max
 /// @param sql SQL text passed to the SQLite wrapper.
 /// @return Active client span that ends when the wrapper call has completed.
 [[nodiscard]] telemetry::Span begin_query_span(std::string_view sql) {
+    if (!telemetry::sqlite_query_spans_enabled())
+        return telemetry::Span{"sqlite.query", telemetry::current_operation_id(), telemetry::SpanKind::client, "storage",
+                               nullptr, false};
     const auto statements = statement_count(sql);
     const auto operation = statements > 1U ? std::string_view{"BATCH"} : operation_name(sql);
     const std::string span_name = operation.empty() ? "sqlite" : std::string{operation};
@@ -315,6 +318,13 @@ void append_bounded(std::string& output, std::string_view value, std::size_t max
 /// @param error Typed core error returned to the caller; its message may contain SQL token fragments.
 /// @param stage Bounded failure stage such as prepare, bind, step, or finalize.
 void fail_query_span(telemetry::Span& span, const core::Error& error, std::string_view stage) noexcept {
+    if (!span.valid()) {
+        const std::array fields{telemetry::Field{"recode.storage.sqlite.failure_stage", std::string{stage}},
+                                telemetry::Field{"recode.storage.sqlite.error_code",
+                                                 std::string{core::diagnostic_code_name(error.code)}}};
+        telemetry::log_required(telemetry::Severity::error, "storage", "SQLite operation failed", fields);
+        return;
+    }
     span.attribute("recode.storage.sqlite.failure_stage", stage);
     span.attribute("recode.storage.sqlite.error_code", core::diagnostic_code_name(error.code));
     // SQLite diagnostics can echo a nearby token from malformed SQL, so expose only a generic status message here.

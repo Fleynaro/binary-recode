@@ -31,6 +31,7 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::service::snapshot_targets::resolve_snapshot_runtime_entry;
+using recode::runtime::rpc::service::snapshot_targets::SnapshotPdbCatalog;
 using recode::runtime::rpc::service::snapshot_targets::snapshot_kernel_api_import_call_targets;
 using recode::runtime::rpc::service::snapshot_targets::snapshot_pdb_call_targets;
 namespace generated_source = recode::runtime::rpc::service::source;
@@ -131,6 +132,7 @@ private:
     [[nodiscard]] std::optional<snapshot_facts::SnapshotTargetFacts>
     trace_test_snapshot_target(const core::FunctionSnapshot& function,
                                const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                               SnapshotPdbCatalog& pdb_catalog,
                                bool create_test_folder,
                                std::shared_ptr<const core::contracts::IProjectQuery>& target_query) const {
         const auto generated_root = std::filesystem::path{context_.project_root} / "recode";
@@ -296,7 +298,7 @@ private:
             telemetry::Span pdb_root_abi_span{"rpc.trace_test_snapshot.pdb_root_abi",
                                               telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
             function_rva = function.key.entry.offset - context_.preferred_image_base;
-            const auto pdb_root = snapshot_pdb_call_targets(binary, module, context_.preferred_image_base,
+            const auto pdb_root = snapshot_pdb_call_targets(pdb_catalog, module, context_.preferred_image_base,
                                                            function_rva, &root_code_extent, true);
             // A complete prototype assigned through function/prototype/set is the user's source contract; PDB's
             // width-only ABI must not downgrade a precise pointer or structure type back to undefinedN.
@@ -403,9 +405,8 @@ private:
                                        static_cast<std::int64_t>(root_code_extent));
             std::size_t decoded_instruction_count{};
             bool decoded_complete_body{};
-            auto loaded_image = pe::PeLoader::load_file(binary);
-            if (loaded_image && loaded_image->optional_header().image_base == context_.preferred_image_base &&
-                function_rva < loaded_image->optional_header().size_of_image &&
+            const auto* loaded_image = pdb_catalog.image();
+            if (loaded_image && function_rva < loaded_image->optional_header().size_of_image &&
                 root_code_extent <= loaded_image->optional_header().size_of_image - function_rva &&
                 function.key.entry.offset <= std::numeric_limits<std::uint64_t>::max() - root_code_extent) {
                 // PDB-only analysis can create an exact function symbol without decoding its body. Fill that gap from
@@ -472,7 +473,8 @@ private:
             telemetry::Span member_abi_span{"rpc.trace_test_snapshot.pdb_member_target",
                                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
             if (!pdb_snapshot_call_targets) {
-                pdb_snapshot_call_targets = snapshot_pdb_call_targets(binary, module, context_.preferred_image_base,
+                pdb_snapshot_call_targets = snapshot_pdb_call_targets(pdb_catalog, module,
+                                                                      context_.preferred_image_base,
                                                                       std::nullopt, nullptr, true);
                 member_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
                                           static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
@@ -624,7 +626,7 @@ private:
             // when no statically decoded direct destination identifies them.
             if (!pdb_snapshot_call_targets) {
                 pdb_snapshot_call_targets = snapshot_pdb_call_targets(
-                    binary, module, context_.preferred_image_base, std::nullopt, nullptr, true);
+                    pdb_catalog, module, context_.preferred_image_base, std::nullopt, nullptr, true);
             }
             std::size_t appended_callback_target_count{};
             for (const auto& candidate : *pdb_snapshot_call_targets) {
@@ -640,7 +642,8 @@ private:
             callback_abi_span.result(pdb_snapshot_call_targets->empty() ? "no_candidates" : "loaded");
         }
         // PE imports have no analyzed function entry; include only APIs with an exact replay-side ABI adapter.
-        for (auto imported_target : snapshot_kernel_api_import_call_targets(binary, context_.preferred_image_base)) {
+        for (auto imported_target : snapshot_kernel_api_import_call_targets(pdb_catalog.image(),
+                                                                             context_.preferred_image_base)) {
             if (included_callees.insert(imported_target.identity.relative_entry).second)
                 call_targets.push_back(std::move(imported_target));
         }
@@ -674,7 +677,8 @@ private:
             context_.architecture == "x86-64") {
             telemetry::Span pdb_abi_span{"rpc.trace_test_snapshot.pdb_call_abi",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            const auto pdb_call_targets = snapshot_pdb_call_targets(binary, module, context_.preferred_image_base);
+            const auto pdb_call_targets =
+                snapshot_pdb_call_targets(pdb_catalog, module, context_.preferred_image_base);
             for (const auto& pdb_target : pdb_call_targets) {
                 if (included_callees.insert(pdb_target.identity.relative_entry).second)
                     call_targets.push_back(pdb_target);
@@ -901,7 +905,7 @@ private:
     [[nodiscard]] core::Result<test_snapshots::HighPcodeSnapshotContext>
     high_pcode_snapshot_context(const snapshot_facts::SnapshotTargetFacts& target,
                                 const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                core::OperationId operation_id) const {
+                                core::OperationId operation_id, SnapshotPdbCatalog& pdb_catalog) const {
         const auto signature = target.function.signature;
         if (!signature)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -953,8 +957,7 @@ private:
             context.result = return_facts;
         }
 
-        const auto binary = std::filesystem::path{context_.binary_path};
-        const auto image = pe::PeLoader::load_file(binary);
+        const auto* image = pdb_catalog.image();
         if (image && image->optional_header().image_base == context.image_base)
             context.image_size = image->optional_header().size_of_image;
         if (context.image_size == 0U) {
@@ -1131,13 +1134,14 @@ private:
     /// @errors Returns queue, decompilation, schema-generation, or unsupported-target diagnostics.
     [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
     prepare_high_pcode_snapshot_request(const snapshot_facts::SnapshotTargetFacts& target,
-                                        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+                                        const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                        SnapshotPdbCatalog& pdb_catalog) const {
         auto decompiled = durable_decompilation(target.function);
         if (!decompiled)
             return std::unexpected(decompiled.error());
 
         test_snapshots::HighPcodeSnapshotService snapshot_service;
-        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
+        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id(), pdb_catalog);
         if (!context)
             return std::unexpected(context.error());
         const auto attached = attach_snapshot_callee_decompilations(*context, target, *decompiled, query);
@@ -1434,6 +1438,9 @@ private:
         }
         span.attribute("recode.trace_test_snapshot.schema_mode", custom_schema_file ? "custom" : "high_pcode");
         const auto query = context_.facade->query();
+        // All selected targets belong to the same analyzed image. Keep one checked PE/PDB parse for this request;
+        // the catalog's two optional objects are released automatically when the RPC returns.
+        SnapshotPdbCatalog pdb_catalog{std::filesystem::path{context_.binary_path}, context_.preferred_image_base};
         std::vector<const core::FunctionSnapshot*> functions;
         if (method == "traceTestSnapshot/create") {
             if (const auto* function_ids = params.find("functionIds"); function_ids != nullptr) {
@@ -1464,13 +1471,94 @@ private:
         std::size_t snapshots_created{};
         std::size_t invocations_unsupported{};
         std::size_t target_failures{};
+        std::shared_ptr<core::contracts::IReplayDebugger> snapshot_debugger;
+        std::shared_ptr<core::contracts::IReplayDebugSession> replay_session;
+        std::optional<core::replay::Position> first_trace_position;
+        std::size_t replay_trace_open_count{};
+        std::size_t replay_trace_reset_count{};
         const auto maximum_invocations = invocation_limit == 0U ? 100000U : invocation_limit;
+        // One request can contain many selected functions over the same immutable trace. Reuse one TTD engine and
+        // return its cursor to the first trace position between targets instead of reopening the trace per target.
+        const auto position_replay_for_target = [&]() -> core::Result<void> {
+            if (!replay_session) {
+                telemetry::Span open_span{"rpc.trace_test_snapshot.replay_open", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "rpc"};
+                const auto debugger = win_ttd::create_win_ttd();
+                if (!debugger) {
+                    open_span.fail(debugger.error(), "create_replay_debugger");
+                    return std::unexpected(debugger.error());
+                }
+                snapshot_debugger = *debugger;
+                auto created = snapshot_debugger->create_session();
+                if (!created) {
+                    open_span.fail(created.error(), "create_replay_session");
+                    snapshot_debugger.reset();
+                    return std::unexpected(created.error());
+                }
+                replay_session = *created;
+                auto opened = replay_session->open_trace(trace);
+                if (!opened) {
+                    open_span.fail(opened.error(), "open_trace");
+                    replay_session.reset();
+                    snapshot_debugger.reset();
+                    return std::unexpected(opened.error());
+                }
+                ++replay_trace_open_count;
+                auto first_position = replay_session->position();
+                if (!first_position) {
+                    open_span.fail(first_position.error(), "read_first_trace_position");
+                    replay_session.reset();
+                    snapshot_debugger.reset();
+                    return std::unexpected(first_position.error());
+                }
+                first_trace_position = *first_position;
+                open_span.result("trace_opened");
+                return {};
+            }
+
+            telemetry::Span reset_span{"rpc.trace_test_snapshot.replay_reset", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "rpc"};
+            if (!first_trace_position) {
+                const auto error = core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD replay session has no captured first trace position.");
+                reset_span.fail(error, "validate_first_trace_position");
+                return std::unexpected(error);
+            }
+            const auto seek = replay_session->seek(*first_trace_position);
+            if (!seek) {
+                reset_span.fail(seek.error(), "seek_first_trace_position");
+                return std::unexpected(seek.error());
+            }
+            const auto active_threads = replay_session->threads();
+            if (!active_threads) {
+                reset_span.fail(active_threads.error(), "enumerate_initial_threads");
+                return std::unexpected(active_threads.error());
+            }
+            if (active_threads->empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD trace has no active thread at its first position.");
+                reset_span.fail(error, "validate_initial_threads");
+                return std::unexpected(error);
+            }
+            const auto selected_thread = std::ranges::find_if(
+                *active_threads, [](const auto& thread) { return thread.current; });
+            const auto& initial_thread = selected_thread == active_threads->end() ? active_threads->front()
+                                                                                   : *selected_thread;
+            const auto selected = replay_session->select_thread(initial_thread.id);
+            if (!selected) {
+                reset_span.fail(selected.error(), "select_initial_thread");
+                return std::unexpected(selected.error());
+            }
+            ++replay_trace_reset_count;
+            reset_span.result("trace_rewound");
+            return {};
+        };
         for (const auto* function : functions) {
             // Single-target capture owns its output directory and does not require an SDK-generated test adapter; bulk
             // creation stays scoped to functions whose test output tree was already selected by the caller.
             std::shared_ptr<const core::contracts::IProjectQuery> target_query;
-            auto target = trace_test_snapshot_target(*function, query, method == "traceTestSnapshot/create",
-                                                     target_query);
+            auto target = trace_test_snapshot_target(*function, query, pdb_catalog,
+                                                     method == "traceTestSnapshot/create", target_query);
             if (!target) {
                 if (method == "traceTestSnapshot/create")
                     throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
@@ -1492,7 +1580,7 @@ private:
             // Custom files already contain the complete prepared route graph, so only the automatic choice invokes
             // decompilation and High-Pcode schema derivation on this recording request.
             auto prepared = custom_schema_file ? read_custom_snapshot_schema(*target, *custom_schema_file)
-                                               : prepare_high_pcode_snapshot_request(*target, target_query);
+                                               : prepare_high_pcode_snapshot_request(*target, target_query, pdb_catalog);
             // Snapshot type reads finish with schema preparation; release the read transaction before a potentially
             // long TTD replay so the immutable analysis view cannot retain old SQLite WAL pages.
             target_query.reset();
@@ -1501,99 +1589,84 @@ private:
                 status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
             } else {
                 prepared->operation_id = telemetry::current_operation_id();
-                const auto debugger = win_ttd::create_win_ttd();
-                if (!debugger) {
-                    append_error(debugger.error());
+                const auto positioned = position_replay_for_target();
+                if (!positioned) {
+                    append_error(positioned.error());
                     status = "failed";
                 } else {
-                    auto replay = (*debugger)->create_session();
-                    if (!replay) {
-                        append_error(replay.error());
+                    // Resolve the selected analyzed function's RVA through the provider because trace-time module
+                    // bases can differ from the preferred addresses stored in the project model.
+                    const auto runtime_entry = resolve_snapshot_runtime_entry(
+                        *replay_session, target->identity.module, target->identity.relative_entry);
+                    if (!runtime_entry) {
+                        append_error(runtime_entry.error());
                         status = "failed";
                     } else {
-                        auto opened = (*replay)->open_trace(trace);
-                        if (!opened) {
-                            append_error(opened.error());
-                            status = "failed";
-                        } else {
-                            // Resolve the selected analyzed function's RVA through the provider because trace-time
-                            // module bases can differ from the preferred addresses stored in the project model.
-                            const auto runtime_entry = resolve_snapshot_runtime_entry(
-                                **replay, target->identity.module, target->identity.relative_entry);
-                            if (!runtime_entry) {
-                                append_error(runtime_entry.error());
+                        const auto& entry = *runtime_entry;
+                        for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
+                            const auto current_ip = replay_session->instruction_pointer();
+                            if (!current_ip) {
+                                append_error(current_ip.error());
                                 status = "failed";
-                            } else {
-                                const auto& entry = *runtime_entry;
-                                for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
-                                    const auto current_ip = (*replay)->instruction_pointer();
-                                    if (!current_ip) {
-                                        append_error(current_ip.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    if (*current_ip != entry) {
-                                        const std::array breakpoint{entry};
-                                        const auto stop = (*replay)->continue_to_breakpoint(breakpoint, true);
-                                        if (!stop) {
-                                            append_error(stop.error());
-                                            status = "failed";
-                                            break;
-                                        }
-                                        if (stop->reason == core::replay::StopReason::boundary)
-                                            break;
-                                        if (stop->reason != core::replay::StopReason::watchpoint) {
-                                            append_error(core::Error::make(
-                                                core::DiagnosticCode::resource_mismatch,
-                                                "TTD stopped before the selected function entry."));
-                                            status = "failed";
-                                            break;
-                                        }
-                                    }
-                                    auto active_threads = (*replay)->threads();
-                                    if (!active_threads) {
-                                        append_error(active_threads.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    const auto target_thread = std::ranges::find_if(
-                                        *active_threads, [&](const auto& thread) {
-                                            return thread.instruction_pointer == entry;
-                                        });
-                                    if (target_thread == active_threads->end())
-                                        continue;
-                                    auto selected = (*replay)->select_thread(target_thread->id);
-                                    if (!selected) {
-                                        append_error(selected.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    ++target_invocations;
-                                    ++invocations_scanned;
-                                    auto captured = snapshot_service.record(**replay, *prepared);
-                                    if (!captured) {
-                                        append_error(captured.error());
-                                        status = captured.error().code == core::DiagnosticCode::unsupported
-                                                     ? "unsupported"
-                                                     : "failed";
-                                        break;
-                                    }
-                                    const auto file = write_schema_snapshot(
-                                        target->snapshot_directory,
-                                        telemetry::current_operation_id().value(), ordinal, *prepared, *captured,
-                                        custom_schema_file ? std::optional<std::string_view>{*custom_schema_file}
-                                                           : std::nullopt);
-                                    if (!file) {
-                                        append_error(file.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    snapshot_files.push_back(*file);
-                                    ++target_snapshots;
-                                    ++snapshots_created;
-                                    status = "created";
+                                break;
+                            }
+                            if (*current_ip != entry) {
+                                const std::array breakpoint{entry};
+                                const auto stop = replay_session->continue_to_breakpoint(breakpoint, true);
+                                if (!stop) {
+                                    append_error(stop.error());
+                                    status = "failed";
+                                    break;
+                                }
+                                if (stop->reason == core::replay::StopReason::boundary)
+                                    break;
+                                if (stop->reason != core::replay::StopReason::watchpoint) {
+                                    append_error(core::Error::make(
+                                        core::DiagnosticCode::resource_mismatch,
+                                        "TTD stopped before the selected function entry."));
+                                    status = "failed";
+                                    break;
                                 }
                             }
+                            auto active_threads = replay_session->threads();
+                            if (!active_threads) {
+                                append_error(active_threads.error());
+                                status = "failed";
+                                break;
+                            }
+                            const auto target_thread = std::ranges::find_if(
+                                *active_threads, [&](const auto& thread) { return thread.instruction_pointer == entry; });
+                            if (target_thread == active_threads->end())
+                                continue;
+                            const auto selected = replay_session->select_thread(target_thread->id);
+                            if (!selected) {
+                                append_error(selected.error());
+                                status = "failed";
+                                break;
+                            }
+                            ++target_invocations;
+                            ++invocations_scanned;
+                            auto captured = snapshot_service.record(*replay_session, *prepared);
+                            if (!captured) {
+                                append_error(captured.error());
+                                status = captured.error().code == core::DiagnosticCode::unsupported ? "unsupported"
+                                                                                                    : "failed";
+                                break;
+                            }
+                            const auto file = write_schema_snapshot(
+                                target->snapshot_directory, telemetry::current_operation_id().value(), ordinal,
+                                *prepared, *captured,
+                                custom_schema_file ? std::optional<std::string_view>{*custom_schema_file}
+                                                   : std::nullopt);
+                            if (!file) {
+                                append_error(file.error());
+                                status = "failed";
+                                break;
+                            }
+                            snapshot_files.push_back(*file);
+                            ++target_snapshots;
+                            ++snapshots_created;
+                            status = "created";
                         }
                     }
                 }
@@ -1626,6 +1699,14 @@ private:
         span.attribute("recode.trace_test_snapshot.unsupported_count",
                        static_cast<std::int64_t>(invocations_unsupported));
         span.attribute("recode.trace_test_snapshot.failed_target_count", static_cast<std::int64_t>(target_failures));
+        span.attribute("recode.trace_test_snapshot.pe_load_attempt_count",
+                       static_cast<std::int64_t>(pdb_catalog.image_load_attempt_count()));
+        span.attribute("recode.trace_test_snapshot.pdb_parse_attempt_count",
+                       static_cast<std::int64_t>(pdb_catalog.pdb_parse_attempt_count()));
+        span.attribute("recode.trace_test_snapshot.ttd_trace_open_count",
+                       static_cast<std::int64_t>(replay_trace_open_count));
+        span.attribute("recode.trace_test_snapshot.ttd_trace_reset_count",
+                       static_cast<std::int64_t>(replay_trace_reset_count));
         const auto result_category = target_failures > 0U ? "partial_failure"
                                   : invocations_unsupported > 0U ? "unsupported"
                                   : invocations_scanned == 0U ? "no_invocations"

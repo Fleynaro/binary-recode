@@ -302,7 +302,7 @@ public:
             span.result("durable_reader_unavailable");
             return false;
         }
-        std::unique_lock lock{mutex_};
+        std::scoped_lock lock{mutex_};
         if (revision_ == checkpoint.revision && last_event_id_ == checkpoint.last_event_id) {
             span.attribute("recode.projection.restore.reused_current_memory_head", true);
             span.result("already_current");
@@ -343,7 +343,7 @@ public:
             return false;
         }
 
-        std::unique_lock lock{mutex_};
+        std::scoped_lock lock{mutex_};
         if (checkpoint.revision.value <= revision_.value) {
             span.result("checkpoint_not_ahead");
             return false;
@@ -520,10 +520,11 @@ public:
             return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
         }
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "analysis"};
-        constexpr std::size_t maximum_revision_retries{256U};
-        constexpr auto revision_retry_delay = std::chrono::milliseconds{5};
-        for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
+                             telemetry::SpanKind::internal, "analysis", nullptr,
+                             telemetry::detailed_span_enabled("projection.query_snapshot", "analysis")};
+        constexpr std::size_t maximum_revision_attempts{2U};
+        constexpr std::size_t maximum_durable_checkpoint_attempts{3U};
+        for (std::size_t attempt = 0U; attempt < maximum_revision_attempts; ++attempt) {
             auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
             {
                 std::shared_lock lock(mutex_);
@@ -544,9 +545,7 @@ public:
                     if (!snapshot->pinned_entity_query_) {
                         // Detached tests and projects without an event reader still get one coherent in-memory copy.
                         std::shared_lock lock(mutex_);
-                        if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
-                            lock.unlock();
-                            std::this_thread::sleep_for(revision_retry_delay);
+                        if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_attempts) {
                             continue;
                         }
                         copy_model_rows_into(*snapshot);
@@ -561,27 +560,61 @@ public:
                 snapshot->listing_query_error_ = read_snapshot.error();
                 const bool revision_mismatch = read_snapshot.error().message.find("different revisions") !=
                                                std::string::npos;
-                if (revision_mismatch && attempt + 1U < maximum_revision_retries) {
-                    // SQLite commits before the reducer publishes its matching in-memory revision. Give the event
-                    // applier a bounded retry window of roughly 1.28 seconds under concurrent analysis load while
-                    // keeping the worst-case request well below the three-second RPC ceiling.
-                    std::this_thread::sleep_for(revision_retry_delay);
-                    continue;
+                if (revision_mismatch) {
+                    // The SQLite projection commits before the event reducer publishes its matching in-memory
+                    // revision. Pin a bounded snapshot at SQLite's committed checkpoint instead of waiting for the
+                    // reducer or copying the complete model into RAM. If another commit races this read, retry at
+                    // the newly published checkpoint; each attempt reads only checkpoint metadata and opens the
+                    // existing indexed entity/reference/listing providers.
+                    for (std::size_t durable_attempt = 0U;
+                         durable_attempt < maximum_durable_checkpoint_attempts; ++durable_attempt) {
+                        const auto checkpoint = reference_store_->checkpoint(project_);
+                        if (!checkpoint) {
+                            snapshot->reference_query_error_ = checkpoint.error();
+                            snapshot->listing_query_error_ = checkpoint.error();
+                            break;
+                        }
+                        if (*checkpoint == snapshot->revision_)
+                            break;
+
+                        auto durable_snapshot = reference_store_->query_snapshot(*checkpoint);
+                        if (!durable_snapshot) {
+                            snapshot->reference_query_error_ = durable_snapshot.error();
+                            snapshot->listing_query_error_ = durable_snapshot.error();
+                            if (durable_snapshot.error().message.find("different revisions") != std::string::npos)
+                                continue;
+                            break;
+                        }
+                        if (!durable_snapshot->entities)
+                            break;
+
+                        snapshot->revision_ = *checkpoint;
+                        snapshot->durable_checkpoint_only_ = true;
+                        snapshot->pinned_reference_query_ = std::move(durable_snapshot->references);
+                        snapshot->pinned_listing_query_ = std::move(durable_snapshot->listing);
+                        snapshot->pinned_entity_query_ = std::move(durable_snapshot->entities);
+                        snapshot->listing_view_rows_cache_ = listing_view_rows_cache_;
+                        snapshot->reference_query_error_.reset();
+                        snapshot->listing_query_error_ = std::move(durable_snapshot->listing_error);
+                        span.attribute("recode.projection.snapshot.retry_count", static_cast<std::int64_t>(attempt));
+                        span.attribute("recode.projection.snapshot.durable_checkpoint_attempt_count",
+                                       static_cast<std::int64_t>(durable_attempt + 1U));
+                        span.attribute("recode.projection.snapshot.durable_checkpoint_revision",
+                                       static_cast<std::int64_t>(checkpoint->value));
+                        span.attribute("recode.projection.snapshot.project_wide_fallback_copy", false);
+                        span.result("captured_from_durable_checkpoint");
+                        return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+                    }
                 }
-                std::shared_lock lock(mutex_);
-                if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
-                    lock.unlock();
-                    std::this_thread::sleep_for(revision_retry_delay);
-                    continue;
-                }
-                copy_model_rows_into(*snapshot);
+                // A persistent SQLite mismatch is not a reason to clone every in-memory entity map. Mark this
+                // snapshot as SQLite-authoritative so individual query methods return the storage diagnostic.
+                snapshot->durable_checkpoint_only_ = true;
+                span.attribute("recode.projection.snapshot.project_wide_fallback_copy", false);
             } else {
                 snapshot->reference_query_error_ = core::Error::make(
                     core::DiagnosticCode::projection_failure, "Project query has no SQLite reference projection");
                 std::shared_lock lock(mutex_);
-                if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
-                    lock.unlock();
-                    std::this_thread::sleep_for(revision_retry_delay);
+                if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_attempts) {
                     continue;
                 }
                 copy_model_rows_into(*snapshot);
@@ -1335,6 +1368,84 @@ public:
         return page;
     }
 
+    /// Returns a bounded globally ordered function page from the current SQLite entry index.
+    /// @param request Exclusive function cursor and maximum row count.
+    /// @return Function snapshots, durable sequences, and a continuation key.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelFunctionCursorPage>
+    project_model_function_cursor_page(
+        const core::contracts::ProjectModelFunctionCursorPageRequest& request) const override {
+        using Page = core::contracts::ProjectModelFunctionCursorPage;
+        if (request.limit == 0U || request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor && (request.cursor->address_space.empty() || request.cursor->function_id.empty() ||
+                                request.cursor->function_id.size() > 4096U)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model global function cursor request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->function_cursor_page(request);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page;
+            page.next_cursor = std::move(selected->next_cursor);
+            page.has_more = selected->has_more;
+            page.functions.reserve(selected->events.size());
+            page.row_sequences.reserve(selected->events.size());
+            for (const auto& event : selected->events) {
+                auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                    event, [](const auto& model) { return model.functions(); });
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                page.functions.push_back(std::move(*decoded));
+                page.row_sequences.push_back(event.global_sequence);
+            }
+            if (const auto valid = core::contracts::validate_project_model_function_cursor_page(page, request);
+                !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite function cursor query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        // Small in-memory test providers have no persistent address index. Keep their fallback explicitly bounded;
+        // project-sized models must use the SQLite cursor above rather than scan the full function map per page.
+        constexpr std::size_t maximum_memory_function_cursor_rows{512U};
+        if (functions_.size() > maximum_memory_function_cursor_rows)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Large function cursor pages require the indexed SQLite project query"));
+        const auto key = [](const core::FunctionSnapshot& function) {
+            return std::tuple{std::string_view{function.key.entry.space.name()}, function.key.entry.offset,
+                              std::string_view{function.key.entity.value()}};
+        };
+        std::vector<core::FunctionSnapshot> candidates;
+        candidates.reserve(functions_.size());
+        for (const auto& [identity, function] : functions_) {
+            static_cast<void>(identity);
+            if (!request.cursor ||
+                std::tuple{std::string_view{request.cursor->address_space}, request.cursor->entry_offset,
+                           std::string_view{request.cursor->function_id}} < key(function))
+                candidates.push_back(function);
+        }
+        std::ranges::sort(candidates, [&](const auto& left, const auto& right) { return key(left) < key(right); });
+        Page page;
+        page.has_more = candidates.size() > request.limit;
+        if (page.has_more)
+            candidates.resize(request.limit);
+        page.functions = std::move(candidates);
+        page.row_sequences.resize(page.functions.size());
+        if (!page.functions.empty()) {
+            const auto& last = page.functions.back();
+            page.next_cursor = core::contracts::ProjectModelFunctionCursor{
+                std::string{last.key.entry.space.name()}, last.key.entry.offset, last.key.entity.value()};
+        }
+        if (const auto valid = core::contracts::validate_project_model_function_cursor_page(page, request); !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
     /// Reads one exact function or symbol name-and-namespace page through the indexed project query provider.
     /// @param search Exact case-sensitive name and namespace selection.
     /// @param offset Zero-based page position in stable entity-ID order.
@@ -1661,8 +1772,9 @@ public:
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
         std::optional<core::Instruction> legacy;
+        std::optional<std::uint64_t> legacy_sequence;
         if (auto entity_query = entity_query_handle(); entity_query) {
-            auto selected = (*entity_query)->instruction_at(address);
+            const auto selected = (*entity_query)->instruction_at(address);
             if (!selected) {
                 log_entity_query_failure("instruction_at", selected.error());
                 if (pinned_entity_query_ || uses_durable_read_head())
@@ -1676,10 +1788,16 @@ public:
                         return std::nullopt;
                 } else {
                     legacy = std::move(*decoded);
+                    legacy_sequence = (**selected).global_sequence;
                 }
             }
         } else if (!pinned_entity_query_ && !uses_durable_read_head()) {
             legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
+        }
+        if (legacy && !legacy_sequence) {
+            std::shared_lock lock(mutex_);
+            if (const auto sequence = instruction_sequences_.find(address); sequence != instruction_sequences_.end())
+                legacy_sequence = sequence->second;
         }
         if (!reference_store_)
             return legacy;
@@ -1696,11 +1814,18 @@ public:
         if (!lookup->instruction)
             return legacy;
         if (legacy) {
-            log_listing_query_failure(
-                "instruction_at", core::Error::make(
-                                      core::DiagnosticCode::event_corrupt,
-                                      "A legacy instruction snapshot duplicates the active chunk instruction"));
-            return std::nullopt;
+            if (!legacy_sequence) {
+                log_listing_query_failure(
+                    "instruction_at", core::Error::make(
+                                          core::DiagnosticCode::event_corrupt,
+                                          "A legacy instruction snapshot duplicates the active chunk instruction"));
+                return std::nullopt;
+            }
+            // Direct legacy rows and chunk-backed instructions can overlap during incremental migration or a user
+            // edit. The later event is the visible instruction; treating every overlap as corrupt rejected valid
+            // interactive overrides and migration transitions.
+            if (*legacy_sequence > lookup->instruction->publication_sequence)
+                return legacy;
         }
         return lookup->instruction->instruction;
     }
@@ -2835,6 +2960,7 @@ public:
         bool has_pending_instruction{};
         core::Address pending_address{};
         std::optional<core::Instruction> pending_instruction;
+        std::uint64_t pending_publication_sequence{};
         const auto flush_instruction = [&] {
             if (!has_pending_instruction || !pending_instruction)
                 return;
@@ -2844,8 +2970,18 @@ public:
                 advance_direct();
                 direct = direct_instruction();
             }
-            if (direct != nullptr && direct->key.address == pending_address)
-                throw std::logic_error("A legacy instruction snapshot duplicates the active chunk instruction");
+            if (direct != nullptr && direct->key.address == pending_address) {
+                // Direct rows and chunk publications can overlap during migration or user edits. Keep the event with
+                // the later sequence while advancing both bounded cursors exactly once.
+                if (direct_page->row_sequences[direct_index] > pending_publication_sequence)
+                    result.push_back(std::move(direct_page->instructions[direct_index]));
+                else
+                    result.push_back(std::move(*pending_instruction));
+                advance_direct();
+                pending_instruction.reset();
+                has_pending_instruction = false;
+                return;
+            }
             result.push_back(std::move(*pending_instruction));
             pending_instruction.reset();
             has_pending_instruction = false;
@@ -2869,6 +3005,7 @@ public:
                         flush_instruction();
                     if (!has_pending_instruction) {
                         pending_address = address;
+                        pending_publication_sequence = record.publication_sequence;
                         pending_instruction.emplace(std::move(record.instruction));
                         has_pending_instruction = true;
                     }
@@ -2899,7 +3036,7 @@ public:
     [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
         if (!reference_store_)
             return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
-        std::map<core::Address, core::Instruction> selected;
+        std::map<core::Address, std::pair<core::Instruction, std::uint64_t>> selected;
         bool entity_query_failed{};
         if (auto entity_query = entity_query_handle(); entity_query) {
             if (!ranges.ranges().empty()) {
@@ -2920,7 +3057,8 @@ public:
                             entity_query_failed = true;
                             break;
                         }
-                        if (!selected.emplace(decoded->key.address, std::move(*decoded)).second)
+                        const auto address = decoded->key.address;
+                        if (!selected.emplace(address, std::pair{std::move(*decoded), event.global_sequence}).second)
                             throw std::logic_error("Multiple direct instruction snapshots share one address");
                     }
                     if (entity_query_failed)
@@ -2938,7 +3076,11 @@ public:
                 auto instruction = instructions_.lower_bound(range.start);
                 while (instruction != instructions_.end() && instruction->first.space == range.start.space &&
                        instruction->first.offset <= range.end.offset) {
-                    selected.emplace(instruction->first, instruction->second);
+                    auto sequence_value = std::uint64_t{};
+                    const auto sequence = instruction_sequences_.find(instruction->first);
+                    if (sequence != instruction_sequences_.end())
+                        sequence_value = sequence->second;
+                    selected.emplace(instruction->first, std::pair{instruction->second, sequence_value});
                     ++instruction;
                 }
             }
@@ -2965,9 +3107,17 @@ public:
                         break;
                     }
                     for (auto& record : page->records) {
-                        if (!selected.emplace(record.instruction.key.address, std::move(record.instruction)).second)
-                            throw std::logic_error(
-                                "A legacy instruction snapshot duplicates the active chunk instruction");
+                        const auto address = record.instruction.key.address;
+                        const auto existing = selected.find(address);
+                        if (existing == selected.end()) {
+                            selected.emplace(address,
+                                             std::pair{std::move(record.instruction), record.publication_sequence});
+                            continue;
+                        }
+                        if (record.publication_sequence > existing->second.second) {
+                            existing->second.first = std::move(record.instruction);
+                            existing->second.second = record.publication_sequence;
+                        }
                     }
                     request.offset += page->records.size();
                     if (!page->has_more || page->records.empty())
@@ -2977,9 +3127,9 @@ public:
         }
         std::vector<core::Instruction> result;
         result.reserve(selected.size());
-        for (auto& [address, instruction] : selected) {
+        for (auto& [address, instruction_and_sequence] : selected) {
             static_cast<void>(address);
-            result.push_back(std::move(instruction));
+            result.push_back(std::move(instruction_and_sequence.first));
         }
         return result;
     }
@@ -6329,6 +6479,7 @@ public:
     core::ProjectId project_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::shared_mutex mutex_;
+    /// Wakes snapshot readers when a durable commit's matching model revision is published.
     /// Project revision associated with this snapshot.
     core::Revision revision_;
     /// Last event identity applied, sufficient to make the ordered reducer idempotent without retaining all history

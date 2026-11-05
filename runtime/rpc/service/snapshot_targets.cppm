@@ -247,8 +247,89 @@ struct SnapshotPdbType {
     return std::nullopt;
 }
 
-/// Recovers bounded identity-matched same-image function ABIs from a sibling RSDS PDB.
-/// @param binary PE image whose CodeView identity is authoritative for the selected PDB.
+/// Retains the one PE image and matching sibling PDB used by one snapshot RPC request.
+/// A request handles one analyzed image, so this cache keeps at most one parsed PE and one parsed PDB alive. It
+/// replaces repeated per-target parses without adding a project-wide index or persistent storage.
+class SnapshotPdbCatalog final {
+public:
+    /// Creates an empty lazy catalog bound to the image identity selected by project analysis.
+    /// @param binary PE artifact whose embedded CodeView identity selects the only permitted sibling PDB.
+    /// @param expected_image_base Preferred base associated with the active project.
+    SnapshotPdbCatalog(std::filesystem::path binary, std::uint64_t expected_image_base)
+        : binary_(std::move(binary)), expected_image_base_(expected_image_base) {}
+
+    /// Returns the image only after one checked parse confirms the project's preferred image base.
+    /// @return Borrowed immutable image, or empty after a missing, invalid, or mismatched PE.
+    [[nodiscard]] const pe::LoadedPeImage* image() {
+        if (!image_load_attempted_) {
+            image_load_attempted_ = true;
+            auto loaded = pe::PeLoader::load_file(binary_);
+            if (loaded && loaded->optional_header().image_base == expected_image_base_)
+                image_.emplace(std::move(*loaded));
+        }
+        return image_ ? std::addressof(*image_) : nullptr;
+    }
+
+    /// Returns the PDB whose RSDS GUID and age exactly match the cached PE image.
+    /// @return Borrowed parsed PDB, or empty after one missing, invalid, or mismatched attempt.
+    [[nodiscard]] const pdb_universal::PdbFile* pdb() {
+        if (pdb_load_attempted_)
+            return pdb_ ? std::addressof(*pdb_) : nullptr;
+        pdb_load_attempted_ = true;
+        const auto* loaded_image = image();
+        if (!loaded_image)
+            return nullptr;
+        const auto code_view_entry = std::ranges::find_if(loaded_image->debug_entries(), [](const auto& entry) {
+            return entry.type == pe::DebugType::code_view && entry.code_view && entry.code_view->valid &&
+                   entry.code_view->signature == "RSDS" && entry.code_view->identifier.size() == 16U;
+        });
+        if (code_view_entry == loaded_image->debug_entries().end())
+            return nullptr;
+
+        // Use only a sibling PDB selected by the embedded basename; opening an arbitrary path from the PE would turn
+        // untrusted debug metadata into an unrestricted local-file read.
+        const auto embedded_name = std::filesystem::path{code_view_entry->code_view->path}.filename();
+        const auto pdb_path = binary_.parent_path() /
+                              (embedded_name.empty() ? binary_.filename().replace_extension(".pdb") : embedded_name);
+        std::error_code path_error;
+        if (!std::filesystem::is_regular_file(pdb_path, path_error) || path_error)
+            return nullptr;
+        ++pdb_parse_attempt_count_;
+        auto parsed = pdb_universal::PdbReader::parse(pdb_path);
+        if (!parsed || parsed->identity.age != code_view_entry->code_view->age ||
+            !std::ranges::equal(code_view_entry->code_view->identifier, parsed->identity.guid))
+            return nullptr;
+        pdb_.emplace(std::move(*parsed));
+        return std::addressof(*pdb_);
+    }
+
+    /// Reports the bounded number of PE file parses attempted by this request.
+    [[nodiscard]] std::size_t image_load_attempt_count() const noexcept {
+        return image_load_attempted_ ? 1U : 0U;
+    }
+
+    /// Reports the bounded number of matching-PDB parser calls made by this request.
+    [[nodiscard]] std::size_t pdb_parse_attempt_count() const noexcept { return pdb_parse_attempt_count_; }
+
+private:
+    /// One artifact path shared by every selected target in the RPC request.
+    std::filesystem::path binary_;
+    /// PE identity expected by the active canonical project view.
+    std::uint64_t expected_image_base_{};
+    /// Cached parsed image; at most one image is retained until request completion.
+    std::optional<pe::LoadedPeImage> image_;
+    /// Cached parsed PDB; at most one PDB is retained until request completion.
+    std::optional<pdb_universal::PdbFile> pdb_;
+    /// Whether the one lazy PE file-load attempt has already run.
+    bool image_load_attempted_{};
+    /// Whether the one lazy sibling-PDB resolution attempt has already run.
+    bool pdb_load_attempted_{};
+    /// Count of actual PDB parser calls, excluding missing or identity-mismatched sibling files.
+    std::size_t pdb_parse_attempt_count_{};
+};
+
+/// Recovers bounded identity-matched same-image function ABIs from the request's cached sibling RSDS PDB.
+/// @param catalog Request-scoped PE/PDB catalog bound to the active project image.
 /// @param module Stable filename stored in snapshot function identities.
 /// @param expected_image_base Preferred image base used by the canonical project view.
 /// @param selected_entry Optional exact RVA to recover when only one root signature is needed.
@@ -257,12 +338,12 @@ struct SnapshotPdbType {
 /// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
 /// records are omitted without changing the project model.
 [[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
-snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string& module,
+snapshot_pdb_call_targets(SnapshotPdbCatalog& catalog, const std::string& module,
                           std::uint64_t expected_image_base,
                           std::optional<std::uint64_t> selected_entry = std::nullopt,
                           std::uint32_t* selected_code_extent = nullptr,
                           bool include_member_receiver = false) {
-    auto image = pe::PeLoader::load_file(binary);
+    const auto* image = catalog.image();
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
     if (selected_entry && selected_code_extent != nullptr) {
@@ -274,24 +355,8 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         if (runtime_function != image->exception_functions().end())
             *selected_code_extent = runtime_function->end_rva - runtime_function->begin_rva;
     }
-    const auto code_view_entry = std::ranges::find_if(image->debug_entries(), [](const auto& entry) {
-        return entry.type == pe::DebugType::code_view && entry.code_view && entry.code_view->valid &&
-               entry.code_view->signature == "RSDS" && entry.code_view->identifier.size() == 16U;
-    });
-    if (code_view_entry == image->debug_entries().end())
-        return {};
-
-    // Use only a sibling PDB selected by the embedded basename; opening an arbitrary path from the PE would turn
-    // untrusted debug metadata into an unrestricted local-file read.
-    const auto embedded_name = std::filesystem::path{code_view_entry->code_view->path}.filename();
-    const auto pdb_path = binary.parent_path() /
-                          (embedded_name.empty() ? binary.filename().replace_extension(".pdb") : embedded_name);
-    std::error_code path_error;
-    if (!std::filesystem::is_regular_file(pdb_path, path_error) || path_error)
-        return {};
-    const auto parsed = pdb_universal::PdbReader::parse(pdb_path);
-    if (!parsed || parsed->identity.age != code_view_entry->code_view->age ||
-        !std::ranges::equal(code_view_entry->code_view->identifier, parsed->identity.guid))
+    const auto* parsed = catalog.pdb();
+    if (!parsed)
         return {};
 
     if (selected_entry && selected_code_extent != nullptr && *selected_code_extent == 0U) {
@@ -432,13 +497,12 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
 }
 
 /// Describes allowlisted Kernel32 imports at their image-local IAT slots so replay can verify each API boundary.
-/// @param binary PE image whose parsed import directory supplies the IAT slot and requested DLL/export names.
+/// @param image Parsed PE image whose import directory supplies the IAT slot and requested DLL/export names.
 /// @param expected_image_base Preferred image base used by the canonical analysis view.
 /// @return Bounded ABI candidates for supported Kernel32 APIs, or an empty vector when the PE identity is stale.
 /// @post Imported identities retain the IAT RVA but no loaded-module name; replay resolves the forwarded export.
 [[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
-snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std::uint64_t expected_image_base) {
-    auto image = pe::PeLoader::load_file(binary);
+snapshot_kernel_api_import_call_targets(const pe::LoadedPeImage* image, std::uint64_t expected_image_base) {
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
 

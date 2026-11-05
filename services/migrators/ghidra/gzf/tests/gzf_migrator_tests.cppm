@@ -40,6 +40,18 @@ namespace telemetry = recode::observability::telemetry;
     return nullptr;
 }
 
+/// Adds record provenance when a fixture exposes malformed or missing JSON payload text.
+/// @param json_text JSON returned by the native GZF extractor or record reader.
+/// @param context Table/key or entity identity used to locate the malformed fixture row.
+/// @return Parsed JSON value, or the original parser diagnostic prefixed with its source context.
+[[nodiscard]] nlohmann::json parse_json_with_context(std::string_view json_text, std::string_view context) {
+    try {
+        return nlohmann::json::parse(json_text);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("Failed to parse " + std::string{context} + ": " + error.what());
+    }
+}
+
 /// Owns isolated temporary GZF fixtures so malformed-input checks never edit the checked-in archive.
 class GzfArchiveReaderTest : public ::testing::Test {
 protected:
@@ -536,16 +548,6 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         gzf::GzfEntityExtractor::extract(output.path(), inspection, accept, report);
     ASSERT_TRUE(manifest.has_value()) << (manifest ? "" : manifest.error().message);
 
-    // Keep failures tied to the native record that produced malformed JSON instead of hiding its identity inside a
-    // bare nlohmann parse exception.
-    const auto parse_test_json = [](std::string_view text, std::string description) {
-        try {
-            return nlohmann::json::parse(text);
-        } catch (const std::exception& error) {
-            throw std::runtime_error("Failed to parse " + description + ": " + error.what());
-        }
-    };
-
     ASSERT_GE(entities.size(), 2U);
     EXPECT_EQ(entities[0].kind, "program");
     EXPECT_EQ(entities[1].kind, "memory_file_bytes")
@@ -918,7 +920,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::map<std::string, std::string> source_thunk_target_ids_by_id;
     for (const auto& row : *source_function_rows)
         source_function_fields_by_id.emplace(
-            row.key, parse_test_json(row.fields_json, "Function Data fields for " + row.key));
+            row.key, parse_json_with_context(row.fields_json, "Function Data row " + row.key));
     for (const auto& row : *source_thunk_rows) {
         const auto linked_id = field_value(row.fields_json, "Linked Function ID");
         ASSERT_TRUE(linked_id.is_number_integer() || linked_id.is_number_unsigned()) << row.key;
@@ -932,7 +934,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     for (const auto& row : *source_symbol_rows)
         if (source_function_fields_by_id.contains(row.key) && field_value(row.fields_json, "Symbol Type") == 5)
             source_symbol_fields_by_id.emplace(
-                row.key, parse_test_json(row.fields_json, "Symbols fields for " + row.key));
+                row.key, parse_json_with_context(row.fields_json, "Symbols row " + row.key));
     ASSERT_EQ(source_function_fields_by_id.size(), 408U);
     ASSERT_EQ(source_symbol_fields_by_id.size(), source_function_fields_by_id.size());
 
@@ -940,7 +942,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     for (const auto& entity : entities) {
         if (entity.kind != "function")
             continue;
-        const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+        const auto payload = parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
         migrated_entries_by_function_id.emplace(
             payload.value("source_function_id", std::string{}), payload.value("entry", std::string{}));
     }
@@ -987,7 +989,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     for (const auto& entity : entities) {
         counts[entity.kind] += entity.record_count();
         if (entity.kind == "function") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             const auto name = payload.value("name", std::string{});
             if (name == "__NLG_Dispatch2") {
                 const auto& body_ranges = payload.at("body_ranges");
@@ -1060,7 +1063,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 qsort_parameters_found = true;
             }
         } else if (entity.kind == "symbol") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             ASSERT_TRUE(payload.at("name").is_string()) << entity.source_id;
             EXPECT_FALSE(payload.at("name").get<std::string>().empty()) << entity.source_id;
             ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
@@ -1073,7 +1077,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             named_global_symbol_found |= payload.value("name", std::string{}) == "engine_state" &&
                                          payload.value("address", std::string{}) == "0x140017ab4";
         } else if (entity.kind == "data_type") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             ASSERT_TRUE(payload.contains("model")) << entity.source_id;
             const auto& model = payload.at("model");
             ASSERT_TRUE(model.is_object()) << entity.source_id;
@@ -1094,7 +1099,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 EXPECT_LE(model.value("alignment", 0U), 16U) << entity.source_id << ": " << model.dump();
             }
         } else if (entity.kind == "data_type_file") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             const auto& model = payload.at("model");
             ASSERT_TRUE(model.at("id").is_string());
             ASSERT_TRUE(model.at("relative_path").is_string());
@@ -1184,7 +1190,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 }
             }
         } else if (entity.kind == "string") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             if (payload.value("address", std::string{}) == "0x14000c290")
                 known_string_record = payload.dump();
             ASSERT_TRUE(payload.at("string_value_status").is_string()) << entity.source_id;
@@ -1202,22 +1209,23 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 << "Initialized bytes use the typed memory-region transport: " << entity.source_id;
             ASSERT_TRUE(entity.memory_region.has_value()) << entity.source_id;
             const auto& memory = *entity.memory_region;
-            EXPECT_EQ(memory.region.id.value(), entity.source_id);
-            EXPECT_TRUE(memory.region.initialized);
-            ASSERT_EQ(memory.region.range.start.space, memory.region.range.end.space);
-            ASSERT_LE(memory.region.range.start.offset, memory.region.range.end.offset);
-            EXPECT_EQ(memory.bytes.size(), memory.region.range.end.offset - memory.region.range.start.offset + 1U)
-                << entity.source_id;
+            const auto& region = memory.region;
+            const auto& bytes = memory.bytes;
+            EXPECT_EQ(region.id.value(), entity.source_id);
+            EXPECT_TRUE(region.initialized);
+            ASSERT_EQ(region.range.start.space, region.range.end.space);
+            ASSERT_LE(region.range.start.offset, region.range.end.offset);
+            EXPECT_EQ(bytes.size(), region.range.end.offset - region.range.start.offset + 1U) << entity.source_id;
             constexpr std::array<std::uint8_t, 16U> expected_image_header{
                 0x4dU, 0x5aU, 0x90U, 0x00U, 0x03U, 0x00U, 0x00U, 0x00U,
                 0x04U, 0x00U, 0x00U, 0x00U, 0xffU, 0xffU, 0x00U, 0x00U};
-            const auto exact_bytes = std::span<const std::uint8_t>{memory.bytes};
-            image_header_bytes_found |= memory.region.range.start.space.name() == "ram" &&
-                memory.region.range.start.offset == 0x140000000ULL &&
-                exact_bytes.size() >= expected_image_header.size() &&
+            const std::span<const std::uint8_t> exact_bytes{bytes};
+            image_header_bytes_found |= region.range.start.space.name() == "ram" &&
+                region.range.start.offset == 0x140000000ULL && exact_bytes.size() >= expected_image_header.size() &&
                 std::ranges::equal(expected_image_header, exact_bytes.first(expected_image_header.size()));
         } else if (entity.kind == "memory_file_bytes") {
-            const auto payload = parse_test_json(entity.payload_json, entity.kind + " payload " + entity.source_id);
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             ASSERT_TRUE(payload.at("original_bytes_hex").is_string()) << entity.source_id;
             EXPECT_FALSE(payload.contains("modified_bytes_hex"))
                 << "Modified bytes are reconstructed from bounded memory sub-blocks and must not be duplicated in the primary-input payload";
@@ -1258,7 +1266,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(counts["reference"], 0U);
     EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
     ASSERT_FALSE(named_global_payload.empty());
-    const auto named_global = parse_test_json(named_global_payload, "named global symbol payload");
+    const auto named_global = parse_json_with_context(named_global_payload, "named global symbol payload");
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
     EXPECT_EQ(named_global.at("data_type_id"), "ghidra.type.118") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
@@ -1414,7 +1422,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(named_function_count, 408U);
     EXPECT_GE(function_names.size(), 356U);
     ASSERT_FALSE(program_payload.empty());
-    const auto program = parse_test_json(program_payload, "program payload");
+    const auto program = parse_json_with_context(program_payload, "Program entity payload");
     EXPECT_EQ(program.at("image_base"), "0x140000000");
     EXPECT_EQ(program.at("language_id"), "x86:LE:64:default");
 
