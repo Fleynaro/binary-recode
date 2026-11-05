@@ -60,6 +60,8 @@ struct SourceMaterializationFunctionTextRewriteRequest final {
     std::string source;
     /// Ordered edits preserve the renderer's source overlay precedence.
     std::vector<SourceMaterializationFunctionTextEdit> edits;
+    /// Optional project-aware namespace renderer shared with generated declarations for scoped MSVC names.
+    std::function<std::string(std::string_view)> render_source_namespace;
     /// Maximum source bytes admitted to the rewrite.
     std::size_t maximum_source_bytes{64U * 1024U * 1024U};
     /// Maximum output bytes returned after all edits, including repeated identifier expansions.

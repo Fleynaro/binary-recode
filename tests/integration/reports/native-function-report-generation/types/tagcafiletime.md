@@ -39,7 +39,7 @@ struct tagCAFILETIME;
 #pragma pack(push, 1)
 struct alignas(4) tagCAFILETIME {
     uint4 cElems; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     _FILETIME *pElems; // offset 8 | No comment
 };
 #pragma pack(pop)

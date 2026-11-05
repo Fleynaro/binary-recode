@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagApplicationType : std::int32_t;
+enum class tagApplicationType : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.6e3e2a8279e61a5e70bf5c95f3ca3bafe8cb316ebfa5b07e7f7f3717a4959807">
 #ifndef RECODE_TYPE_DECL_ac7ef88bff40d6ad
 #define RECODE_TYPE_DECL_ac7ef88bff40d6ad
-enum class tagApplicationType : std::int32_t {
+enum class tagApplicationType : ::std::int32_t {
     ServerApplication = 0, // No comment
     LibraryApplication = 1, // No comment
 };

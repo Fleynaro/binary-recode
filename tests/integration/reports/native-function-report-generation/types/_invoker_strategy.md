@@ -34,17 +34,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
-enum class _Invoker_strategy : std::int32_t;
-} // namespace std
+namespace std_1 {
+enum class _Invoker_strategy : ::std::int32_t;
+} // namespace std_1
 
 #include "types/primitives.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.20f49b731a88b7b2076a2b58b630e07cab53636591c413dfca820a5d52b47575">
 #ifndef RECODE_TYPE_DECL_7115759479042d0e
 #define RECODE_TYPE_DECL_7115759479042d0e
-enum class _Invoker_strategy : std::int32_t {
+enum class _Invoker_strategy : ::std::int32_t {
     _Functor = 0, // No comment
     _Pmf_object = 1, // No comment
     _Pmf_refwrap = 2, // No comment
@@ -61,6 +61,6 @@ static_assert(alignof(_Invoker_strategy) == 4, "ReCode enum alignment mismatch: 
 
 #endif // RECODE_TYPE_DECL_7115759479042d0e
 
-} // namespace std
+} // namespace std_1
 
 ```

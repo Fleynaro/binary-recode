@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace __crt_state_management {
-enum class global_state_index : std::uint32_t;
+enum class global_state_index : ::std::uint32_t;
 } // namespace __crt_state_management
 
 #include "types/primitives.h"
@@ -39,7 +39,7 @@ namespace __crt_state_management {
 // <recode-type id="type.pdb.named.d2596195a36df59f32b0dd8a7fd8ee1e14573ea94085f5c372a2dfc1bea4886b">
 #ifndef RECODE_TYPE_DECL_1ac55f53283c6fe5
 #define RECODE_TYPE_DECL_1ac55f53283c6fe5
-enum class global_state_index : std::uint32_t {
+enum class global_state_index : ::std::uint32_t {
     program_state_index = 0, // No comment
     state_index_count = 1, // No comment
 };

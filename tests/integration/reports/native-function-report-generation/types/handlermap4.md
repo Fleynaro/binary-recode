@@ -47,13 +47,13 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(8) HandlerMap4 {
     uint4 _numHandlers; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_buffer; // offset 8 | No comment
     uint1 *_bufferStart; // offset 16 | No comment
     FH4::HandlerType4 _handler; // offset 24 | No comment
     uint8 _imageBase; // offset 64 | No comment
     int4 _functionStart; // offset 72 | No comment
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

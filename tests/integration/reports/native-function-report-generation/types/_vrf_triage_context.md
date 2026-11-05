@@ -36,14 +36,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _VRF_TRIAGE_CONTEXT : std::int32_t;
+enum class _VRF_TRIAGE_CONTEXT : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.70b96294e47a0fa90af84786d22ab1fa468035ac5270e9cc9f6d7c84e3c53388">
 #ifndef RECODE_TYPE_DECL_de81f051170d033c
 #define RECODE_TYPE_DECL_de81f051170d033c
-enum class _VRF_TRIAGE_CONTEXT : std::int32_t {
+enum class _VRF_TRIAGE_CONTEXT : ::std::int32_t {
     VRF_TRIAGE_CONTEXT_NONE = 0, // No comment
     VRF_TRIAGE_CONTEXT_DEFAULT = 1, // No comment
     VRF_TRIAGE_CONTEXT_DEVELOPMENT = 1, // No comment

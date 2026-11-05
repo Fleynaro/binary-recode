@@ -47,16 +47,16 @@ struct tagEXCEPINFO;
 struct alignas(8) tagEXCEPINFO {
     uint2 wCode; // offset 0 | No comment
     uint2 wReserved; // offset 2 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     wchar_t *bstrSource; // offset 8 | No comment
     wchar_t *bstrDescription; // offset 16 | No comment
     wchar_t *bstrHelpFile; // offset 24 | No comment
     uint4 dwHelpContext; // offset 32 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     void_t *pvReserved; // offset 40 | No comment
     PdbFunctionType_8198 pfnDeferredFillIn; // offset 48 | No comment
     int4 scode; // offset 56 | No comment
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

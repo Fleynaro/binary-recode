@@ -107,14 +107,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _JOBOBJECTINFOCLASS : std::int32_t;
+enum class _JOBOBJECTINFOCLASS : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.d0a2eafbbe2730a6fb964b3d941b36b9dd858c2f92dc3baf3b253843d79c9ed0">
 #ifndef RECODE_TYPE_DECL_74b28e71daa76528
 #define RECODE_TYPE_DECL_74b28e71daa76528
-enum class _JOBOBJECTINFOCLASS : std::int32_t {
+enum class _JOBOBJECTINFOCLASS : ::std::int32_t {
     JobObjectBasicAccountingInformation = 1, // No comment
     JobObjectBasicLimitInformation = 2, // No comment
     JobObjectBasicProcessIdList = 3, // No comment

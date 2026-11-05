@@ -32,14 +32,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __MIDL_IUri_0002 : std::int32_t;
+enum class __MIDL_IUri_0002 : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.398f240a2d2790188674fc491654979259a95e932df0430f1ba610f9e2b7bd88">
 #ifndef RECODE_TYPE_DECL_01bd863368f42d3d
 #define RECODE_TYPE_DECL_01bd863368f42d3d
-enum class __MIDL_IUri_0002 : std::int32_t {
+enum class __MIDL_IUri_0002 : ::std::int32_t {
     Uri_HOST_UNKNOWN = 0, // No comment
     Uri_HOST_DNS = 1, // No comment
     Uri_HOST_IPV4 = 2, // No comment

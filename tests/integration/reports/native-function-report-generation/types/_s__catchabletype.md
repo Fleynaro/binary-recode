@@ -31,9 +31,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _PMD;
-struct _TypeDescriptor;
-struct _s__CatchableType;
+struct _PMD_1;
+struct _TypeDescriptor_1;
+struct _s__CatchableType_1;
 
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 #include "types/pdb/_PMD_a82b5c2ebdd4.h"
@@ -43,20 +43,20 @@ struct _s__CatchableType;
 #ifndef RECODE_TYPE_DECL_6f44b4e3615bc8ff
 #define RECODE_TYPE_DECL_6f44b4e3615bc8ff
 #pragma pack(push, 1)
-struct alignas(8) _s__CatchableType {
+struct alignas(8) _s__CatchableType_1 {
     uint4 properties; // offset 0 | No comment
-    _TypeDescriptor *pType; // offset 4 | No comment
-    _PMD thisDisplacement; // offset 12 | No comment
+    _TypeDescriptor_1 *pType; // offset 4 | No comment
+    _PMD_1 thisDisplacement; // offset 12 | No comment
     int4 sizeOrOffset; // offset 24 | No comment
     PdbFunctionType_4722 copyFunction; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(offsetof(_s__CatchableType, properties) == 0, "ReCode field offset mismatch: properties");
-static_assert(offsetof(_s__CatchableType, pType) == 4, "ReCode field offset mismatch: pType");
-static_assert(offsetof(_s__CatchableType, thisDisplacement) == 12, "ReCode field offset mismatch: thisDisplacement");
-static_assert(offsetof(_s__CatchableType, sizeOrOffset) == 24, "ReCode field offset mismatch: sizeOrOffset");
-static_assert(offsetof(_s__CatchableType, copyFunction) == 28, "ReCode field offset mismatch: copyFunction");
+static_assert(offsetof(_s__CatchableType_1, properties) == 0, "ReCode field offset mismatch: properties");
+static_assert(offsetof(_s__CatchableType_1, pType) == 4, "ReCode field offset mismatch: pType");
+static_assert(offsetof(_s__CatchableType_1, thisDisplacement) == 12, "ReCode field offset mismatch: thisDisplacement");
+static_assert(offsetof(_s__CatchableType_1, sizeOrOffset) == 24, "ReCode field offset mismatch: sizeOrOffset");
+static_assert(offsetof(_s__CatchableType_1, copyFunction) == 28, "ReCode field offset mismatch: copyFunction");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

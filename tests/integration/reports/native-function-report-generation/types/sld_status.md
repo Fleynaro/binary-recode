@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class SLD_STATUS : std::int32_t;
+enum class SLD_STATUS : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.7140d4ba3863ac6f59724775b73ad8b02de52117eb95aea66c5b05c432458ac0">
 #ifndef RECODE_TYPE_DECL_2615720286f42e69
 #define RECODE_TYPE_DECL_2615720286f42e69
-enum class SLD_STATUS : std::int32_t {
+enum class SLD_STATUS : ::std::int32_t {
     SLD_OK = 0, // No comment
     SLD_NODIGITS = 1, // No comment
     SLD_UNDERFLOW = 2, // No comment

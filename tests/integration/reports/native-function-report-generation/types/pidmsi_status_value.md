@@ -37,14 +37,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class PIDMSI_STATUS_VALUE : std::int32_t;
+enum class PIDMSI_STATUS_VALUE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.45eb4cbddf19513bb6dc0be3309d9e98a08eb0050080022c4fc1a97df9464063">
 #ifndef RECODE_TYPE_DECL_7183aa172329dd3b
 #define RECODE_TYPE_DECL_7183aa172329dd3b
-enum class PIDMSI_STATUS_VALUE : std::int32_t {
+enum class PIDMSI_STATUS_VALUE : ::std::int32_t {
     PIDMSI_STATUS_NORMAL = 0, // No comment
     PIDMSI_STATUS_NEW = 1, // No comment
     PIDMSI_STATUS_PRELIM = 2, // No comment

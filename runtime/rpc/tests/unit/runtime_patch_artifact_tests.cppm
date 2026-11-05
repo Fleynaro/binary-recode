@@ -1,5 +1,6 @@
-// Module purpose: Validates runtime-patch artifacts preserve scoped type names and rewrite unqualified generated calls safely.
-// It uses a dedicated temporary-directory owner so SDK and generated-file cleanup stays outside rendering assertions.
+// Module purpose: Validates runtime-patch artifacts preserve scoped type names and rewrite unqualified generated calls
+// safely. It uses a dedicated temporary-directory owner so SDK and generated-file cleanup stays outside rendering
+// assertions.
 module;
 
 #include <gtest/gtest.h>
@@ -20,6 +21,64 @@ namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
 
 namespace {
+
+/// Verifies migration creates the full read-only source executable workflow beside the runtime-patch project.
+TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScript) {
+    ScopedRuntimePatchTestDirectory project;
+    const auto root = project.root();
+    const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+
+    ASSERT_NO_THROW(rpc_service::RuntimePatchArtifactService::initialize_project(root, sdk_source_root));
+
+    const auto recode_root = root / "recode";
+    const auto build_root = recode_root / "build";
+    const auto cmake_path = build_root / "CMakeLists.txt";
+    const auto batch_path = build_root / "build_materialized_sources.bat";
+    const auto materialized_target = recode_root / "sdk" / "patch" / "recode_materialized_sources.cmake";
+    const auto entry_source = recode_root / "sdk" / "patch" / "recode_materialized_entry.cpp";
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(cmake_path));
+    ASSERT_TRUE(std::filesystem::is_regular_file(batch_path));
+    ASSERT_TRUE(std::filesystem::is_regular_file(materialized_target));
+    ASSERT_TRUE(std::filesystem::is_regular_file(entry_source));
+
+    std::ifstream cmake_input{cmake_path, std::ios::binary};
+    std::string cmake_text{std::istreambuf_iterator<char>{cmake_input}, std::istreambuf_iterator<char>{}};
+    constexpr std::string_view target_marker{"# ReCode managed read-only source executable"};
+    const auto marker_position = cmake_text.find(target_marker);
+    ASSERT_NE(marker_position, std::string::npos) << cmake_text;
+    cmake_text.erase(marker_position, target_marker.size());
+    {
+        std::ofstream legacy_cmake_output{cmake_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(legacy_cmake_output) << cmake_path.string();
+        legacy_cmake_output.write(cmake_text.data(), static_cast<std::streamsize>(cmake_text.size()));
+    }
+
+    // Re-initialize a template-era project that already contains the managed include but lacks its idempotence marker.
+    ASSERT_NO_THROW(rpc_service::RuntimePatchArtifactService::initialize_project(root, sdk_source_root));
+    std::ifstream upgraded_cmake_input{cmake_path, std::ios::binary};
+    cmake_text.assign(std::istreambuf_iterator<char>{upgraded_cmake_input}, std::istreambuf_iterator<char>{});
+    EXPECT_NE(cmake_text.find("RECODE_BUILD_READONLY_SOURCES_ONLY"), std::string::npos) << cmake_text;
+    EXPECT_NE(cmake_text.find("recode_materialized_sources.cmake"), std::string::npos) << cmake_text;
+    EXPECT_EQ(cmake_text.find("if(NOT RECODE_BUILD_READONLY_SOURCES_ONLY)",
+                              cmake_text.find("if(NOT RECODE_BUILD_READONLY_SOURCES_ONLY)") + 1),
+              std::string::npos)
+        << cmake_text;
+    EXPECT_EQ(
+        cmake_text.find("recode_materialized_sources.cmake", cmake_text.find("recode_materialized_sources.cmake") + 1),
+        std::string::npos)
+        << cmake_text;
+    std::ifstream target_input{materialized_target, std::ios::binary};
+    const std::string target_text{std::istreambuf_iterator<char>{target_input}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(target_text.find("types/*.h"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("materialized-type-headers"), std::string::npos) << target_text;
+
+    std::ifstream batch_input{batch_path, std::ios::binary};
+    const std::string batch_text{std::istreambuf_iterator<char>{batch_input}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(batch_text.find("BUILD_SOURCE=%~dp0."), std::string::npos) << batch_text;
+    EXPECT_NE(batch_text.find("RECODE_BUILD_READONLY_SOURCES_ONLY=ON"), std::string::npos) << batch_text;
+    EXPECT_NE(batch_text.find("ReCodeMaterializedSources"), std::string::npos) << batch_text;
+}
 
 /// Verifies patch rewriting preserves a qualified PDB type even when a binary function has the same basename.
 TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctionCalls) {
@@ -90,8 +149,7 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
     EXPECT_TRUE(created.at("createdHeader").boolean());
     std::ifstream header_input{editable_header_path, std::ios::binary};
     ASSERT_TRUE(header_input) << editable_header_path.string();
-    const std::string editable_header{std::istreambuf_iterator<char>{header_input},
-                                      std::istreambuf_iterator<char>{}};
+    const std::string editable_header{std::istreambuf_iterator<char>{header_input}, std::istreambuf_iterator<char>{}};
     EXPECT_NE(editable_header.find("snapshot_damage(engine::Ped* param_1)"), std::string::npos) << editable_header;
 }
 } // namespace

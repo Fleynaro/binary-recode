@@ -42,7 +42,7 @@ namespace __crt_stdio_output {
 struct alignas(8) formatting_buffer {
     int1 _member_buffer[1024]; // offset 0 | No comment
     uint8 _dynamic_buffer_size; // offset 1024 | No comment
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

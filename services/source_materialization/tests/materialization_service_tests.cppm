@@ -335,6 +335,15 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
     std::string scoped = "void f() { engine::Asset::`vftable'; }\n";
     EXPECT_TRUE(renderer.sanitize_scoped_msvc_global_names(scoped));
     EXPECT_EQ(scoped.find("::`"), std::string::npos);
+
+    std::string collision_scoped = "void f() { engine::Asset::`vftable'; }\n";
+    const auto render_namespace = [](std::string_view name_space) {
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+    };
+    EXPECT_TRUE(renderer.sanitize_scoped_msvc_global_names(collision_scoped, render_namespace));
+    EXPECT_EQ(collision_scoped.find("::`"), std::string::npos);
+    EXPECT_NE(collision_scoped.find("engine::Asset_1::vftable"), std::string::npos);
+    EXPECT_EQ(collision_scoped.find("engine::Asset::vftable"), std::string::npos);
 }
 
 TEST(SourceMaterializationService, SkipsSourceMapWorkWhenTheCallerOnlyPublishesHeaderBytes) {

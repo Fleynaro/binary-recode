@@ -32,14 +32,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _SYSTEM_FEATURE_CONFIGURATION_SECTION_TYPE : std::int32_t;
+enum class _SYSTEM_FEATURE_CONFIGURATION_SECTION_TYPE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.78eb6e312589e955ca121082c83467406112ca6848f1ec773970d3c747e0056a">
 #ifndef RECODE_TYPE_DECL_39a61a4738ce88a5
 #define RECODE_TYPE_DECL_39a61a4738ce88a5
-enum class _SYSTEM_FEATURE_CONFIGURATION_SECTION_TYPE : std::int32_t {
+enum class _SYSTEM_FEATURE_CONFIGURATION_SECTION_TYPE : ::std::int32_t {
     SystemFeatureConfigurationSectionTypeBoot = 0, // No comment
     SystemFeatureConfigurationSectionTypeRuntime = 1, // No comment
     SystemFeatureConfigurationSectionTypeUsageTriggers = 2, // No comment

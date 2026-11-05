@@ -44,15 +44,15 @@ struct alignas(8) _GDI_TEB_BATCH {
         struct {
             union {
                 struct {
-                    std::uint32_t Offset : 30; // offset 0 | bit offset 0 | No comment
-                    std::uint32_t InProcessing : 1; // offset 0 | bit offset 30 | No comment
-                    std::uint32_t HasRenderingCommand : 1; // offset 0 | bit offset 31 | No comment
+                    ::std::uint32_t Offset : 30; // offset 0 | bit offset 0 | No comment
+                    ::std::uint32_t InProcessing : 1; // offset 0 | bit offset 30 | No comment
+                    ::std::uint32_t HasRenderingCommand : 1; // offset 0 | bit offset 31 | No comment
                 };
-                std::uint8_t recode_padding_0[4];
+                ::std::uint8_t recode_padding_0[4];
             };
         };
     };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     uint8 HDC; // offset 8 | No comment
     uint4 Buffer[310]; // offset 16 | No comment
 };

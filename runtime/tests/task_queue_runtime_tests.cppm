@@ -1001,7 +1001,7 @@ TEST(RuntimeTaskQueue, TargetedRequeueDetachesFromTerminalParent) {
 
     task_queue::TaskRequest standalone_refresh{
         .queue_name = "decompilation",
-        .task_kind = "decompile_function",
+        .task_kind = "regenerate_function_source",
         .deduplication_key = "function-targeted-a",
         .function_identity = "function-targeted-a",
         .payload_json = R"({"functionId":"function-targeted-a","republishGeneratedSource":true})",
@@ -1143,7 +1143,7 @@ TEST(RuntimeTaskQueue, LegacyV4SidecarMigratesTaskHierarchyColumnsInPlace) {
         "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "7");
+    EXPECT_EQ(schema_version->front().front(), "8");
 }
 
 /// Verifies an existing run-history table from before retry deadlines is upgraded in place.

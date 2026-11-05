@@ -27,13 +27,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class PlayerKind : std::uint32_t;
+enum class PlayerKind : ::std::uint32_t;
 
 
 // <recode-type id="type.player_kind">
 #ifndef RECODE_TYPE_DECL_9f3d96725f6c2fdf
 #define RECODE_TYPE_DECL_9f3d96725f6c2fdf
-enum class PlayerKind : std::uint32_t {
+enum class PlayerKind : ::std::uint32_t {
     Local = 0, // Local player
     Remote = 1, // Remote player
 };

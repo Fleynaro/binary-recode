@@ -53,17 +53,17 @@ struct __vcrt_ptd;
 #pragma pack(push, 1)
 struct alignas(8) __vcrt_ptd {
     uint4 _NLG_dwCode; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     PdbFunctionType_4196 _unexpected; // offset 8 | No comment
     void_t *_translator; // offset 16 | No comment
     void_t *_purecall; // offset 24 | No comment
     void_t *_curexception; // offset 32 | No comment
     void_t *_curcontext; // offset 40 | No comment
     int4 _ProcessingThrow; // offset 48 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     void_t *_curexcspec; // offset 56 | No comment
     int4 _cxxReThrow; // offset 64 | No comment
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
     void_t *_pExitContext; // offset 72 | No comment
     void_t *_pUnwindContext; // offset 80 | No comment
     void_t *_pFrameInfoChain; // offset 88 | No comment
@@ -71,7 +71,7 @@ struct alignas(8) __vcrt_ptd {
     uint8 _ThrowImageBase; // offset 104 | No comment
     void_t *_pForeignException; // offset 112 | No comment
     int4 _CatchStateInParent; // offset 120 | No comment
-    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

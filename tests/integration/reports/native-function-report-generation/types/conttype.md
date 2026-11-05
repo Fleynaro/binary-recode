@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 namespace HandlerTypeHeader {
-enum class contType : std::int32_t;
+enum class contType : ::std::int32_t;
 } // namespace HandlerTypeHeader
 } // namespace FH4
 
@@ -44,7 +44,7 @@ namespace HandlerTypeHeader {
 // <recode-type id="type.pdb.named.fa0205681d870af9092d4c68125848afc6ebb9d48a3bf071035a4f334c620bf0">
 #ifndef RECODE_TYPE_DECL_ba8c59f6d1eec242
 #define RECODE_TYPE_DECL_ba8c59f6d1eec242
-enum class contType : std::int32_t {
+enum class contType : ::std::int32_t {
     NONE = 0, // No comment
     ONE = 1, // No comment
     TWO = 2, // No comment

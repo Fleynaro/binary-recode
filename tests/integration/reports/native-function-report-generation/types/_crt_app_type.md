@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _crt_app_type : std::int32_t;
+enum class _crt_app_type : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.00ae0d97a198f79f31879eebac9625e692b88b09e24078ec1b0bd0eb9cf1ba8f">
 #ifndef RECODE_TYPE_DECL_718d6cf06e21bc9c
 #define RECODE_TYPE_DECL_718d6cf06e21bc9c
-enum class _crt_app_type : std::int32_t {
+enum class _crt_app_type : ::std::int32_t {
     _crt_unknown_app = 0, // No comment
     _crt_console_app = 1, // No comment
     _crt_gui_app = 2, // No comment

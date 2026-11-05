@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_rounding_mode : std::int32_t;
+enum class __acrt_rounding_mode : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c19fd2c95738c3697eef59153da512d9f71fcc506b1985dca9c2a45690d264de">
 #ifndef RECODE_TYPE_DECL_4a95814308fbf46f
 #define RECODE_TYPE_DECL_4a95814308fbf46f
-enum class __acrt_rounding_mode : std::int32_t {
+enum class __acrt_rounding_mode : ::std::int32_t {
     legacy = 0, // No comment
     standard = 1, // No comment
 };

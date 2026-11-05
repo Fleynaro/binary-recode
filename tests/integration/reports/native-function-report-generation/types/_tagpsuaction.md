@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _tagPSUACTION : std::int32_t;
+enum class _tagPSUACTION : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.9441af13bfe1c7b867fe958232bd2b15c5842a6ef43bed213ee80fa0d1ecd8d8">
 #ifndef RECODE_TYPE_DECL_9ba9b10fdf2670ce
 #define RECODE_TYPE_DECL_9ba9b10fdf2670ce
-enum class _tagPSUACTION : std::int32_t {
+enum class _tagPSUACTION : ::std::int32_t {
     PSU_DEFAULT = 1, // No comment
     PSU_SECURITY_URL_ONLY = 2, // No comment
 };

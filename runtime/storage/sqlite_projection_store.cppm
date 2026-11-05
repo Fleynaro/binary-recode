@@ -29,6 +29,37 @@ namespace {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
+/// Reports whether two projected rows are the same effective mapped region, ignoring only their source identity.
+/// Duplicate GZF and PE-loader records with identical bounds and backing bytes describe one address mapping; conflicting
+/// overlaps must remain visible to the caller as an error.
+[[nodiscard]] bool same_mapped_region_payload(const std::vector<std::string>& left,
+                                              const std::vector<std::string>& right) noexcept {
+    if (left.size() != 19U || right.size() != 19U)
+        return false;
+    for (std::size_t index = 1U; index < left.size(); ++index) {
+        if (index == 14U) // Provenance records which producer supplied the otherwise identical mapping.
+            continue;
+        if (left[index] != right[index])
+            return false;
+    }
+    return true;
+}
+
+/// Compares decoded rows by their effective mapping and backing object while ignoring entity ID and provenance.
+[[nodiscard]] bool same_mapped_region_payload(const core::MemoryRegion& left,
+                                              const core::MemoryRegion& right) noexcept {
+    return left.range == right.range && left.name == right.name &&
+           left.permissions.readable == right.permissions.readable &&
+           left.permissions.writable == right.permissions.writable &&
+           left.permissions.executable == right.permissions.executable && left.initialized == right.initialized &&
+           left.headers == right.headers && left.file_backed == right.file_backed &&
+           left.artifact_range == right.artifact_range && left.artifact_range_state == right.artifact_range_state &&
+           left.content_object_id == right.content_object_id &&
+           left.content_object_namespace == right.content_object_namespace &&
+           left.content_object_schema_version == right.content_object_schema_version &&
+           left.content_object_byte_length == right.content_object_byte_length;
+}
+
 /// Temporary page-cache limit used only while one canonical project-migration batch is being projected.
 constexpr std::uint32_t migration_projection_cache_kib{256U * 1024U};
 constexpr std::string_view migration_correlation_prefix{"migration-"};
@@ -8397,17 +8428,42 @@ public:
             "artifact_range_length,provenance,content_object_id,content_object_namespace,"
             "CAST(content_object_schema_version AS TEXT),content_object_byte_length FROM memory_regions "
             "WHERE space=? AND start_address<=? AND end_address>=? "
-            "ORDER BY start_address DESC LIMIT 2;",
+            "ORDER BY start_address DESC,entity_id LIMIT 2;",
             std::array<SqliteParameter, 3>{address.space.name(), sqlite_integer_or_text(address.offset),
                                            sqlite_integer_or_text(address.offset)});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<core::MemoryRegion>{};
-        if (rows->size() != 1U || rows->front().size() != 19U)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "More than one mapped memory region contains the requested address"));
+        if (rows->front().size() != 19U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite mapped memory row has the wrong shape"));
+        if (rows->size() > 1U) {
+            if (rows->size() != 2U || !detail::same_mapped_region_payload(rows->front(), rows->back()))
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "More than one distinct mapped memory region contains the requested address"));
+            const auto overlapping_count = connection_->query_parameter_rows(
+                "SELECT COUNT(*) FROM memory_regions WHERE space=? AND start_address<=? AND end_address>=?;",
+                std::array<SqliteParameter, 3>{address.space.name(), sqlite_integer_or_text(address.offset),
+                                               sqlite_integer_or_text(address.offset)});
+            if (!overlapping_count)
+                return std::unexpected(overlapping_count.error());
+            if (overlapping_count->size() != 1U || overlapping_count->front().size() != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "SQLite mapped-memory overlap count returned an invalid row shape"));
+            const auto count = parse_decimal(overlapping_count->front().front());
+            if (!count)
+                return std::unexpected(count.error());
+            if (*count != 2U)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "The requested address overlaps more than two mapped memory records"));
+        }
+        if (rows->size() != 1U && rows->size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite mapped-memory lookup returned an invalid row count"));
         const auto& row = rows->front();
         const auto start = parse_decimal(row[2]);
         const auto end = parse_decimal(row[3]);
@@ -8417,8 +8473,8 @@ public:
         if (!start || !end || !artifact_state || !schema || !object_length || *start > *end ||
             *artifact_state > std::to_underlying(core::FactState::present) ||
             *schema > std::numeric_limits<std::uint32_t>::max())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::projection_failure, "SQLite mapped memory row is malformed"));
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::projection_failure, "SQLite mapped memory row is malformed"));
         core::MemoryRegion region;
         region.id = core::EntityId{row[0]};
         const core::AddressSpaceId space{row[1]};
@@ -8433,8 +8489,8 @@ public:
             const auto artifact_start = parse_decimal(row[12]);
             const auto artifact_length = parse_decimal(row[13]);
             if (!artifact_start || !artifact_length)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure, "SQLite memory artifact range is malformed"));
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "SQLite memory artifact range is malformed"));
             region.artifact_range = std::pair{*artifact_start, *artifact_length};
         }
         region.provenance = row[14];
@@ -8452,8 +8508,8 @@ public:
         constexpr std::size_t maximum_region_range_page_size{512U};
         if (range.start.space.empty() || range.start.space != range.end.space ||
             range.end.offset < range.start.offset || limit == 0U || limit > maximum_region_range_page_size)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument, "Mapped memory query requires one valid bounded address range"));
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Mapped memory query requires one valid bounded address range"));
         std::vector<core::MemoryRegion> regions;
         const auto first_region = memory_region_at(range.start);
         if (!first_region)
@@ -8467,17 +8523,15 @@ public:
                 "artifact_range_length,provenance,content_object_id,content_object_namespace,"
                 "CAST(content_object_schema_version AS TEXT),content_object_byte_length FROM memory_regions "
                 "WHERE space=? AND start_address>? AND start_address<=? ORDER BY start_address LIMIT ?;",
-                std::array<SqliteParameter, 4>{range.start.space.name(),
-                                               sqlite_integer_or_text(range.start.offset),
+                std::array<SqliteParameter, 4>{range.start.space.name(), sqlite_integer_or_text(range.start.offset),
                                                sqlite_integer_or_text(range.end.offset),
                                                static_cast<std::int64_t>(limit + 1U)});
             if (!rows)
                 return std::unexpected(rows.error());
-            const auto decode_region = [](const std::vector<std::string>& row)
-                -> core::Result<core::MemoryRegion> {
+            const auto decode_region = [](const std::vector<std::string>& row) -> core::Result<core::MemoryRegion> {
                 if (row.size() != 19U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "SQLite mapped memory row has the wrong shape"));
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "SQLite mapped memory row has the wrong shape"));
                 const auto start = parse_decimal(row[2]);
                 const auto end = parse_decimal(row[3]);
                 const auto artifact_state = parse_decimal(row[11]);
@@ -8486,8 +8540,8 @@ public:
                 if (!start || !end || !artifact_state || !schema || !object_length || *start > *end ||
                     *artifact_state > std::to_underlying(core::FactState::present) ||
                     *schema > std::numeric_limits<std::uint32_t>::max())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "SQLite mapped memory row is malformed"));
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "SQLite mapped memory row is malformed"));
                 core::MemoryRegion region;
                 region.id = core::EntityId{row[0]};
                 const core::AddressSpaceId space{row[1]};
@@ -8502,8 +8556,8 @@ public:
                     const auto artifact_start = parse_decimal(row[12]);
                     const auto artifact_length = parse_decimal(row[13]);
                     if (!artifact_start || !artifact_length)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::projection_failure, "SQLite memory artifact range is malformed"));
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                 "SQLite memory artifact range is malformed"));
                     region.artifact_range = std::pair{*artifact_start, *artifact_length};
                 }
                 region.provenance = row[14];
@@ -8520,14 +8574,22 @@ public:
                 regions.push_back(std::move(*region));
             }
         }
-        std::ranges::sort(regions, {}, [](const core::MemoryRegion& region) { return region.range.start; });
-        regions.erase(std::unique(regions.begin(), regions.end(), [](const auto& left, const auto& right) {
-                          return left.id == right.id;
-                      }), regions.end());
+        std::ranges::sort(regions, [](const core::MemoryRegion& left, const core::MemoryRegion& right) {
+            if (left.range.start != right.range.start)
+                return left.range.start < right.range.start;
+            if (left.range.end != right.range.end)
+                return left.range.end < right.range.end;
+            return left.id.value() < right.id.value();
+        });
+        regions.erase(std::unique(regions.begin(), regions.end(),
+                                  [](const auto& left, const auto& right) {
+                                      return left.id == right.id || detail::same_mapped_region_payload(left, right);
+                                  }),
+                      regions.end());
         if (regions.size() > limit)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable,
-                "One mapped-memory scope contains more than 512 overlapping regions"));
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                  "One mapped-memory scope contains more than 512 overlapping regions"));
         return regions;
     }
 

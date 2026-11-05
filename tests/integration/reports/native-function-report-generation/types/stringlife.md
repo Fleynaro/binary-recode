@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class StringLife : std::int32_t;
+enum class StringLife : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.9560e9b33a8c6f1347a2823aa418693d7107d9b69c4600b719b67db5eb4af1ce">
 #ifndef RECODE_TYPE_DECL_a71fa7a653583440
 #define RECODE_TYPE_DECL_a71fa7a653583440
-enum class StringLife : std::int32_t {
+enum class StringLife : ::std::int32_t {
     Unknown = 0, // No comment
     Persistent = 1, // No comment
     Temporary = 2, // No comment

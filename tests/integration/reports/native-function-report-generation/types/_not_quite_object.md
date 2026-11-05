@@ -21,21 +21,21 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 namespace ranges {
 struct _Not_quite_object;
 } // namespace ranges
-} // namespace std
+} // namespace std_1
 
 
-namespace std {
+namespace std_1 {
 namespace ranges {
 // <recode-type id="type.pdb.named.1013f49438425cd4db02f7d0271269d99a644515ab590eac3b4d6b3939addf36">
 #ifndef RECODE_TYPE_DECL_670a281953c4956e
 #define RECODE_TYPE_DECL_670a281953c4956e
 #pragma pack(push, 1)
 struct alignas(1) _Not_quite_object {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -47,6 +47,6 @@ static_assert(alignof(_Not_quite_object) == 1, "ReCode type alignment mismatch: 
 #endif // RECODE_TYPE_DECL_670a281953c4956e
 
 } // namespace ranges
-} // namespace std
+} // namespace std_1
 
 ```

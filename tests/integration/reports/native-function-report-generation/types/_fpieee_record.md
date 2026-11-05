@@ -52,11 +52,11 @@ struct alignas(4) _FPIEEE_RECORD {
         struct {
             union {
                 struct {
-                    std::uint32_t RoundingMode : 2; // offset 0 | bit offset 0 | No comment
-                    std::uint32_t Precision : 3; // offset 0 | bit offset 2 | No comment
-                    std::uint32_t Operation : 12; // offset 0 | bit offset 5 | No comment
+                    ::std::uint32_t RoundingMode : 2; // offset 0 | bit offset 0 | No comment
+                    ::std::uint32_t Precision : 3; // offset 0 | bit offset 2 | No comment
+                    ::std::uint32_t Operation : 12; // offset 0 | bit offset 5 | No comment
                 };
-                std::uint8_t recode_padding_0[4];
+                ::std::uint8_t recode_padding_0[4];
             };
         };
     };

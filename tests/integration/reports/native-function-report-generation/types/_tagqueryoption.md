@@ -43,14 +43,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _tagQUERYOPTION : std::int32_t;
+enum class _tagQUERYOPTION : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.cf5db7ee1d48f58c2e190c393e89759e7a1f5b88c34cf63944685cd3a272f6f0">
 #ifndef RECODE_TYPE_DECL_2612cab27b258fd7
 #define RECODE_TYPE_DECL_2612cab27b258fd7
-enum class _tagQUERYOPTION : std::int32_t {
+enum class _tagQUERYOPTION : ::std::int32_t {
     QUERY_EXPIRATION_DATE = 1, // No comment
     QUERY_TIME_OF_LAST_CHANGE = 2, // No comment
     QUERY_CONTENT_ENCODING = 3, // No comment

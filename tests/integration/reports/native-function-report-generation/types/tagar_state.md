@@ -36,14 +36,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagAR_STATE : std::int32_t;
+enum class tagAR_STATE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.db3072cdf33b59c53424f8fa594adff1acdf775633dc3b914eaf1e9bbf457e12">
 #ifndef RECODE_TYPE_DECL_c6146252ce6da899
 #define RECODE_TYPE_DECL_c6146252ce6da899
-enum class tagAR_STATE : std::int32_t {
+enum class tagAR_STATE : ::std::int32_t {
     AR_ENABLED = 0, // No comment
     AR_DISABLED = 1, // No comment
     AR_SUPPRESSED = 2, // No comment

@@ -38,7 +38,7 @@ struct _CUSTOM_SYSTEM_EVENT_TRIGGER_CONFIG;
 #pragma pack(push, 1)
 struct alignas(4) _CUSTOM_SYSTEM_EVENT_TRIGGER_CONFIG {
     uint4 Size; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     wchar_t *TriggerId; // offset 8 | No comment
 };
 #pragma pack(pop)

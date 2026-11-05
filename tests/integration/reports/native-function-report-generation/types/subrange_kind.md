@@ -29,19 +29,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 namespace ranges {
-enum class subrange_kind : std::uint8_t;
+enum class subrange_kind : ::std::uint8_t;
 } // namespace ranges
-} // namespace std
+} // namespace std_1
 
 
-namespace std {
+namespace std_1 {
 namespace ranges {
 // <recode-type id="type.pdb.named.a686f6a3d33fa4db181b7bc8ac11500e7ec73c772279b1c91772442ab4de0a0b">
 #ifndef RECODE_TYPE_DECL_481b43bea00d4de1
 #define RECODE_TYPE_DECL_481b43bea00d4de1
-enum class subrange_kind : std::uint8_t {
+enum class subrange_kind : ::std::uint8_t {
     unsized = 0, // No comment
     sized = 1, // No comment
 };
@@ -54,6 +54,6 @@ static_assert(alignof(subrange_kind) == 1, "ReCode enum alignment mismatch: subr
 #endif // RECODE_TYPE_DECL_481b43bea00d4de1
 
 } // namespace ranges
-} // namespace std
+} // namespace std_1
 
 ```

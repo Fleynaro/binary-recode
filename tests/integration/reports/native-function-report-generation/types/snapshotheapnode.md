@@ -38,7 +38,7 @@ struct SnapshotHeapNode;
 #pragma pack(push, 1)
 struct alignas(4) SnapshotHeapNode {
     uint4 value; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     SnapshotHeapNode *next; // offset 8 | No comment
 };
 #pragma pack(pop)

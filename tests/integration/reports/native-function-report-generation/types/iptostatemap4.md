@@ -43,11 +43,11 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(8) IPtoStateMap4 {
     uint4 _numEntries; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
     uint8 _imageBase; // offset 16 | No comment
     uint4 _funcStart; // offset 24 | No comment
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

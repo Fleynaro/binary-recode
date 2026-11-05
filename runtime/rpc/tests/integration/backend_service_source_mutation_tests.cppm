@@ -186,7 +186,8 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     });
     ASSERT_NE(source_file, initial_tree.at("files").array().end());
     const auto source_path = std::filesystem::path{source_file->at("absolutePath").string()};
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
+    const auto initial_map = source_map_when_ready(
+        service(), object({{"documentPath", source_path.string()}}), function_id);
     const auto initial_parameter = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "param_1";
@@ -196,6 +197,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
         << initial_map.stringify();
 
     recode::observability::telemetry::SpanCaptureScope captured_parameter_rename;
+    const auto before_lol_run_id = latest_function_source_run_id(function_id);
     const auto renamed_to_lol =
         service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "lol"}}));
     EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
@@ -218,6 +220,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_TRUE(renamed_to_lol.at("changedFiles").array().empty());
     ASSERT_EQ(renamed_to_lol.at("invalidatedFiles").array().size(), 2U)
         << "A parameter rename should invalidate only the owning function source and header";
+    static_cast<void>(wait_for_function_source_task_after(function_id, before_lol_run_id));
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto lol_source =
         decompiler_get_when_ready(service(), function_id).at("source").string();
@@ -228,12 +231,14 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_EQ(lol_metadata.at("parameters").array()[0].at("name").string(), "lol");
     EXPECT_EQ(lol_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "lol");
 
+    const auto before_obj_run_id = latest_function_source_run_id(function_id);
     const auto renamed_to_obj =
         service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "obj"}}));
     EXPECT_EQ(renamed_to_obj.at("entityId").string(), first_parameter_id);
     EXPECT_TRUE(renamed_to_obj.at("changedFiles").array().empty());
     ASSERT_EQ(renamed_to_obj.at("invalidatedFiles").array().size(), 2U)
         << "Repeated parameter renames must retain the same narrow source invalidation";
+    static_cast<void>(wait_for_function_source_task_after(function_id, before_obj_run_id));
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto obj_source =
         decompiler_get_when_ready(service(), function_id).at("source").string();
@@ -245,7 +250,8 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_EQ(obj_metadata.at("parameters").array()[0].at("name").string(), "obj");
     EXPECT_EQ(obj_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "obj");
 
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
+    const auto final_map = source_map_when_ready(
+        service(), object({{"documentPath", source_path.string()}}), function_id);
     const auto final_parameter = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "obj";
@@ -475,9 +481,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAcceptsMultidimensionalPointerType) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140002200");
+    const auto previous_initial_source_run_id = latest_function_source_run_id(function_id);
     const auto refreshed =
         service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     EXPECT_EQ(refreshed.at("entityId").string(), function_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_initial_source_run_id));
     const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
@@ -520,9 +528,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     EXPECT_EQ(extent.at("entityId").string(), local_id);
     EXPECT_EQ(extent.at("editTarget").string(), "type") << extent.stringify();
 
+    const auto before_rename_run_id = latest_function_source_run_id(function_id);
     const auto renamed = function_source_rpc_when_ready(
         service(), "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}), function_id);
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, before_rename_run_id));
 
     // Matching the original whole-array extent keeps the storage identity stable while testing operation-level typing.
     static_cast<void>(service().handle(
@@ -703,10 +713,11 @@ TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirst
         },
         .render_function_declaration = {},
         .type_name = [](std::string_view type_id) { return std::string{type_id}; },
-        .called_functions = [](const auto&) { return std::vector<const core::FunctionSnapshot*>{}; },
-        .function_source_relative_path = [](const auto& target, std::string_view extension) {
-            return std::filesystem::path{target.name + std::string{extension}};
-        },
+        .called_functions = [](const auto&) { return std::vector<core::FunctionSnapshot>{}; },
+        .function_source_relative_path =
+            [](const auto& target, std::string_view extension) {
+                return std::filesystem::path{target.name + std::string{extension}};
+            },
         .function_source_name = [](const auto& target) { return target.name; },
         .append_declaration_entries = [](auto&, const auto&, const auto&, std::string_view, std::size_t) {},
     };
@@ -1348,6 +1359,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFil
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
+    // Other integration cases share this service and can leave generated-source overlays or queued tasks behind.
+    // Start from a fresh project root so reference discovery is validated against this scenario's own artifacts.
+    const auto closed = service().handle("project/close", object({}));
+    ASSERT_EQ(closed.at("state").string(), "closed");
+    reopen_after_close();
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     static_cast<void>(service().handle("source/tree", object({})));
     // Publish shared headers first, then request only the three fixture functions whose global uses this case checks.

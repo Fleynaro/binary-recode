@@ -46,12 +46,12 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(8) SepIPtoStateMap4 {
     uint4 _numEntries; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
     uint8 _imageBase; // offset 16 | No comment
     FH4::SepIPtoStateMapEntry4 singleEntry; // offset 24 | No comment
     bool isSingle; // offset 32 | No comment
-    std::uint8_t recode_padding_1[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

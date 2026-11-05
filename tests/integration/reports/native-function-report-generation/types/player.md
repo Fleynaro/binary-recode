@@ -42,14 +42,14 @@ namespace engine {
 #define RECODE_TYPE_DECL_7a8813c9642a4ba7
 #pragma pack(push, 1)
 struct alignas(4) Player {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | No comment
     int4 health; // offset 24 | No comment
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
     uint4 selected_weapon; // offset 32 | No comment
-    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -102,7 +102,7 @@ static_assert(offsetof(Player, selected_weapon) == 32, "ReCode field offset mism
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Player;
-enum class PlayerKind : std::uint32_t;
+enum class PlayerKind : ::std::uint32_t;
 
 #include "types/primitives.h"
 
@@ -112,7 +112,7 @@ enum class PlayerKind : std::uint32_t;
 #pragma pack(push, 1)
 struct alignas(8) Player {
     uint32_t id; // offset 0 | Stable player ID
-    std::uint8_t kind[4]; // offset 4 | Player category
+    ::std::uint8_t kind[4]; // offset 4 | Player category
     uint64_t health; // offset 8 | Health points
 };
 #pragma pack(pop)

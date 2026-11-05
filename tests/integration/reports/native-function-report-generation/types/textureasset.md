@@ -42,7 +42,7 @@ struct TextureAsset;
 struct alignas(8) TextureAsset {
     void_t *vfptr; // offset 0 | Inherited pointer to the virtual method table
     uint4 id; // offset 8 | Inherited resource identifier
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint4 width; // offset 16 | Texture width in pixels
     uint4 height; // offset 20 | Texture height in pixels
 };
@@ -108,9 +108,9 @@ namespace engine {
 #define RECODE_TYPE_DECL_a79459525597feaf
 #pragma pack(push, 1)
 struct alignas(4) TextureAsset {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     uint4 id; // offset 8 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     uint4 width; // offset 16 | No comment
     uint4 height; // offset 20 | No comment
 };

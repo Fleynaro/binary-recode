@@ -40,14 +40,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _FPIEEE_FORMAT : std::int32_t;
+enum class _FPIEEE_FORMAT : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.46effecf816ae63022e6dce0b43bc352dc9044fd19d59dc165e99aabb5496cfb">
 #ifndef RECODE_TYPE_DECL_67c7e1a63cba9b63
 #define RECODE_TYPE_DECL_67c7e1a63cba9b63
-enum class _FPIEEE_FORMAT : std::int32_t {
+enum class _FPIEEE_FORMAT : ::std::int32_t {
     _FpFormatFp32 = 0, // No comment
     _FpFormatFp64 = 1, // No comment
     _FpFormatFp80 = 2, // No comment

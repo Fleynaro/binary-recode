@@ -39,7 +39,7 @@ struct __std_type_info_data;
 struct alignas(1) __std_type_info_data {
     int1 *_UndecoratedName; // offset 0 | No comment
     int1 _DecoratedName[1]; // offset 8 | No comment
-    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

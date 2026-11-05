@@ -39,7 +39,7 @@ struct Replicator;
 #pragma pack(push, 1)
 struct alignas(4) Replicator {
     int4 index; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     DName *dNameBuffer[10]; // offset 8 | No comment
 };
 #pragma pack(pop)

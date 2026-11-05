@@ -51,7 +51,7 @@ struct alignas(8) _OVERLAPPED {
             void_t *Pointer; // offset 16 | No comment
         };
         struct {
-            std::uint8_t recode_padding_0[4];
+            ::std::uint8_t recode_padding_0[4];
             uint4 OffsetHigh; // offset 20 | No comment
         };
     };

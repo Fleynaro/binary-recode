@@ -57,7 +57,7 @@ struct alignas(4) _WIN32_FIND_DATAA {
     uint4 dwReserved1; // offset 40 | No comment
     int1 cFileName[260]; // offset 44 | No comment
     int1 cAlternateFileName[14]; // offset 304 | No comment
-    std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

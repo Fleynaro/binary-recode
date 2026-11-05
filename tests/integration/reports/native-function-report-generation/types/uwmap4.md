@@ -44,7 +44,7 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(8) UWMap4 {
     int4 _numEntries; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
     FH4::UnwindMapEntry4 _UWEntry; // offset 16 | No comment
 };

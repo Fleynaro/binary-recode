@@ -29,7 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _Mbstatet;
+struct _Mbstatet_1;
 
 #include "types/primitives.h"
 
@@ -37,18 +37,18 @@ struct _Mbstatet;
 #ifndef RECODE_TYPE_DECL_bb92e1a24fa9432c
 #define RECODE_TYPE_DECL_bb92e1a24fa9432c
 #pragma pack(push, 1)
-struct alignas(4) _Mbstatet {
+struct alignas(4) _Mbstatet_1 {
     uint4 _Wchar; // offset 0 | No comment
     uint2 _Byte; // offset 4 | No comment
     uint2 _State; // offset 6 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_Mbstatet) == 8, "ReCode type size mismatch: _Mbstatet");
-static_assert(alignof(_Mbstatet) == 4, "ReCode type alignment mismatch: _Mbstatet");
-static_assert(offsetof(_Mbstatet, _Wchar) == 0, "ReCode field offset mismatch: _Wchar");
-static_assert(offsetof(_Mbstatet, _Byte) == 4, "ReCode field offset mismatch: _Byte");
-static_assert(offsetof(_Mbstatet, _State) == 6, "ReCode field offset mismatch: _State");
+static_assert(sizeof(_Mbstatet_1) == 8, "ReCode type size mismatch: _Mbstatet_1");
+static_assert(alignof(_Mbstatet_1) == 4, "ReCode type alignment mismatch: _Mbstatet_1");
+static_assert(offsetof(_Mbstatet_1, _Wchar) == 0, "ReCode field offset mismatch: _Wchar");
+static_assert(offsetof(_Mbstatet_1, _Byte) == 4, "ReCode field offset mismatch: _Byte");
+static_assert(offsetof(_Mbstatet_1, _State) == 6, "ReCode field offset mismatch: _State");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

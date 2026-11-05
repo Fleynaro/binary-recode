@@ -32,7 +32,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _TP_CALLBACK_ENVIRON_V3;
-enum class _TP_CALLBACK_PRIORITY : std::int32_t;
+enum class _TP_CALLBACK_PRIORITY : ::std::int32_t;
 
 #include "types/pdb/PdbFunctionType_7588_c3bb4a227aef.h"
 #include "types/pdb/_TP_CALLBACK_PRIORITY_00ad7b9e6100.h"
@@ -44,13 +44,13 @@ enum class _TP_CALLBACK_PRIORITY : std::int32_t;
 #pragma pack(push, 1)
 struct alignas(8) _TP_CALLBACK_ENVIRON_V3 {
     uint4 Version; // offset 0 | No comment
-    std::uint8_t recode_padding_0[20]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[20]; // layout gap (synthetic)
     PdbFunctionType_7588 CleanupGroupCancelCallback; // offset 24 | No comment
     void_t *RaceDll; // offset 32 | No comment
-    std::uint8_t recode_padding_1[20]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[20]; // layout gap (synthetic)
     _TP_CALLBACK_PRIORITY CallbackPriority; // offset 60 | No comment
     uint4 Size; // offset 64 | No comment
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

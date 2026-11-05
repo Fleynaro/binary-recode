@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _PS_STD_HANDLE_STATE : std::int32_t;
+enum class _PS_STD_HANDLE_STATE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.20a9d0e270ccf9ce5822db34866c55231a8108bdbffcd15f968d9e0d419986f3">
 #ifndef RECODE_TYPE_DECL_fbeb8f8ac6c5627e
 #define RECODE_TYPE_DECL_fbeb8f8ac6c5627e
-enum class _PS_STD_HANDLE_STATE : std::int32_t {
+enum class _PS_STD_HANDLE_STATE : ::std::int32_t {
     PsNeverDuplicate = 0, // No comment
     PsRequestDuplicate = 1, // No comment
     PsAlwaysDuplicate = 2, // No comment

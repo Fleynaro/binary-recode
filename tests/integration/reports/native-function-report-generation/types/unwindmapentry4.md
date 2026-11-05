@@ -32,9 +32,9 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 struct UnwindMapEntry4;
-namespace UnwindMapEntry4 {
-enum class Type : std::int32_t;
-} // namespace UnwindMapEntry4
+namespace UnwindMapEntry4_1 {
+enum class Type : ::std::int32_t;
+} // namespace UnwindMapEntry4_1
 } // namespace FH4
 
 #include "types/primitives.h"
@@ -46,7 +46,7 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(4) UnwindMapEntry4 {
     uint4 nextOffset; // offset 0 | No comment
-    std::uint8_t type[4]; // offset 4 | No comment
+    ::std::uint8_t type[4]; // offset 4 | No comment
     int4 action; // offset 8 | No comment
     uint4 object; // offset 12 | No comment
 };

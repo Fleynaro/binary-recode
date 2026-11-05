@@ -29,17 +29,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
-enum class _Compare_eq : std::int8_t;
-} // namespace std
+namespace std_1 {
+enum class _Compare_eq : ::std::int8_t;
+} // namespace std_1
 
 #include "types/primitives.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.2efa4334b5305b43109437b39d9a019dac577fccaa00f0e93b5f676d23ec5c28">
 #ifndef RECODE_TYPE_DECL_3e865e705fb7a339
 #define RECODE_TYPE_DECL_3e865e705fb7a339
-enum class _Compare_eq : std::int8_t {
+enum class _Compare_eq : ::std::int8_t {
     equal = 0, // No comment
     equivalent = 0, // No comment
 };
@@ -51,6 +51,6 @@ static_assert(alignof(_Compare_eq) == 1, "ReCode enum alignment mismatch: _Compa
 
 #endif // RECODE_TYPE_DECL_3e865e705fb7a339
 
-} // namespace std
+} // namespace std_1
 
 ```

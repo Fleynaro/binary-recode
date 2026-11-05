@@ -29,7 +29,7 @@ struct IDispatch;
 #define RECODE_TYPE_DECL_a6036d588be796c8
 #pragma pack(push, 1)
 struct alignas(1) IDispatch {
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

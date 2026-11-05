@@ -35,7 +35,7 @@ namespace __l2 {
 #define RECODE_TYPE_DECL_e0784106dedb27e5
 #pragma pack(push, 1)
 struct alignas(1) developer_information_policy_properties {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -32,7 +32,7 @@ namespace __crt_state_management {
 #define RECODE_TYPE_DECL_6ac0991bcaaf8aae
 #pragma pack(push, 1)
 struct alignas(1) scoped_global_state_reset {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

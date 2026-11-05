@@ -54,7 +54,7 @@ struct _STARTUPINFOW;
 #pragma pack(push, 1)
 struct alignas(8) _STARTUPINFOW {
     uint4 cb; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     wchar_t *lpReserved; // offset 8 | No comment
     wchar_t *lpDesktop; // offset 16 | No comment
     wchar_t *lpTitle; // offset 24 | No comment
@@ -68,7 +68,7 @@ struct alignas(8) _STARTUPINFOW {
     uint4 dwFlags; // offset 60 | No comment
     uint2 wShowWindow; // offset 64 | No comment
     uint2 cbReserved2; // offset 66 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     uint1 *lpReserved2; // offset 72 | No comment
     void_t *hStdInput; // offset 80 | No comment
     void_t *hStdOutput; // offset 88 | No comment

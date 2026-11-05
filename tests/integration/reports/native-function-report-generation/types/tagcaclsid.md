@@ -39,7 +39,7 @@ struct tagCACLSID;
 #pragma pack(push, 1)
 struct alignas(4) tagCACLSID {
     uint4 cElems; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     _GUID *pElems; // offset 8 | No comment
 };
 #pragma pack(pop)

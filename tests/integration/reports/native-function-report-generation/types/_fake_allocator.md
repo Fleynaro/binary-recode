@@ -21,18 +21,18 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 struct _Fake_allocator;
-} // namespace std
+} // namespace std_1
 
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.39ffb5d08b1034451e5b93aa4b368fed997d1889640f482a615b6d1fc5a3da5d">
 #ifndef RECODE_TYPE_DECL_e1dd3e10d25e4e16
 #define RECODE_TYPE_DECL_e1dd3e10d25e4e16
 #pragma pack(push, 1)
 struct alignas(1) _Fake_allocator {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -43,6 +43,6 @@ static_assert(alignof(_Fake_allocator) == 1, "ReCode type alignment mismatch: _F
 
 #endif // RECODE_TYPE_DECL_e1dd3e10d25e4e16
 
-} // namespace std
+} // namespace std_1
 
 ```

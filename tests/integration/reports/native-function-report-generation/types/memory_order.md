@@ -39,17 +39,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
-enum class memory_order : std::int32_t;
-} // namespace std
+namespace std_1 {
+enum class memory_order : ::std::int32_t;
+} // namespace std_1
 
 #include "types/primitives.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.3a9952b01b24d6de64b884097c4b203d5c07ec83d7528f9ab1ceb69848ef0210">
 #ifndef RECODE_TYPE_DECL_fa622e4b41de5d67
 #define RECODE_TYPE_DECL_fa622e4b41de5d67
-enum class memory_order : std::int32_t {
+enum class memory_order : ::std::int32_t {
     relaxed = 0, // No comment
     consume = 1, // No comment
     acquire = 2, // No comment
@@ -71,6 +71,6 @@ static_assert(alignof(memory_order) == 4, "ReCode enum alignment mismatch: memor
 
 #endif // RECODE_TYPE_DECL_fa622e4b41de5d67
 
-} // namespace std
+} // namespace std_1
 
 ```

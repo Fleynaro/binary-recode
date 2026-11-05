@@ -44,7 +44,7 @@ struct alignas(8) _expandlocale_locale_name_cache {
     uint8 _localeNameSizeInChars; // offset 8 | No comment
     __crt_qualified_locale_data *_psetloc_data; // offset 16 | No comment
     bool _committed; // offset 24 | No comment
-    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

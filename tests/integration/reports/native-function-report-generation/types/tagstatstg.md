@@ -54,7 +54,7 @@ struct tagSTATSTG;
 struct alignas(8) tagSTATSTG {
     wchar_t *pwcsName; // offset 0 | No comment
     uint4 type; // offset 8 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     _ULARGE_INTEGER cbSize; // offset 16 | No comment
     _FILETIME mtime; // offset 24 | No comment
     _FILETIME ctime; // offset 32 | No comment

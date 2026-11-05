@@ -46,14 +46,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _tagPARSEACTION : std::int32_t;
+enum class _tagPARSEACTION : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.9dc33d2c94c53ec00174b5d59febb0d36c51e0a2df0326d2c96ca08f3c60ac70">
 #ifndef RECODE_TYPE_DECL_3ae6ebbdf1bc9ad9
 #define RECODE_TYPE_DECL_3ae6ebbdf1bc9ad9
-enum class _tagPARSEACTION : std::int32_t {
+enum class _tagPARSEACTION : ::std::int32_t {
     PARSE_CANONICALIZE = 1, // No comment
     PARSE_FRIENDLY = 2, // No comment
     PARSE_SECURITY_URL = 3, // No comment

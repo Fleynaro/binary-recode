@@ -32,14 +32,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class SE_WS_APPX_SIGNATURE_ORIGIN : std::int32_t;
+enum class SE_WS_APPX_SIGNATURE_ORIGIN : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.8e80442e870bea0f05820513533aa5b8249d356f132b2cd925ac06f34cab9688">
 #ifndef RECODE_TYPE_DECL_eabe11201e09d2dd
 #define RECODE_TYPE_DECL_eabe11201e09d2dd
-enum class SE_WS_APPX_SIGNATURE_ORIGIN : std::int32_t {
+enum class SE_WS_APPX_SIGNATURE_ORIGIN : ::std::int32_t {
     SE_WS_APPX_SIGNATURE_ORIGIN_NOT_VALIDATED = 0, // No comment
     SE_WS_APPX_SIGNATURE_ORIGIN_UNKNOWN = 1, // No comment
     SE_WS_APPX_SIGNATURE_ORIGIN_APPSTORE = 2, // No comment

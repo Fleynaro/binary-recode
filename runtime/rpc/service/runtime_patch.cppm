@@ -82,16 +82,14 @@ public:
             prepare_sdk(project_root / "recode", sdk_source_root, &failure_stage);
             span.attribute("recode.runtime_patch.initialization.stage", "complete");
             span.result("sdk_ready");
-            telemetry::log(telemetry::Severity::info, "runtime_patch",
-                           "Project-local Patch SDK initialized",
-                           std::array{telemetry::Field{"recode.runtime_patch.initialization.result",
-                                                       std::string{"sdk_ready"}}});
+            telemetry::log(
+                telemetry::Severity::info, "runtime_patch", "Project-local Patch SDK initialized",
+                std::array{telemetry::Field{"recode.runtime_patch.initialization.result", std::string{"sdk_ready"}}});
         } catch (const std::exception&) {
             // Keep local filesystem paths out of telemetry while retaining the stage needed to diagnose setup failures.
             span.attribute("recode.runtime_patch.initialization.failure_stage", std::string{failure_stage});
             span.fail("Project-local Patch SDK initialization failed");
-            telemetry::log(telemetry::Severity::error, "runtime_patch",
-                           "Project-local Patch SDK initialization failed",
+            telemetry::log(telemetry::Severity::error, "runtime_patch", "Project-local Patch SDK initialization failed",
                            std::array{telemetry::Field{"recode.runtime_patch.initialization.failure_stage",
                                                        std::string{failure_stage}}});
             throw;
@@ -149,14 +147,16 @@ public:
         if (error)
             throw RpcError{-32001, "Unable to inspect the editable function header: " + error.message()};
         if (header_exists && !std::filesystem::is_regular_file(header_status))
-            throw RpcError{-32001,
-                           "The editable function header path exists but is not a regular file: " + header_path.string()};
+            throw RpcError{-32001, "The editable function header path exists but is not a regular file: " +
+                                       header_path.string()};
         if (source_exists && header_exists) {
             set_failure_stage(failure_stage, "complete");
-            return object({{"status", "existing"}, {"sourcePath", source_path.string()},
+            return object({{"status", "existing"},
+                           {"sourcePath", source_path.string()},
                            {"headerPath", header_path.string()},
                            {"canonicalSourcePath", canonical_source_path.string()},
-                           {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", false},
+                           {"canonicalHeaderPath", canonical_header_path.string()},
+                           {"createdSource", false},
                            {"createdHeader", false}});
         }
         if (!implementation) {
@@ -176,8 +176,8 @@ public:
         if (function.canonical_header_source.empty())
             throw RpcError{-32001, "The isolated generated function declaration is unavailable."};
         set_failure_stage(failure_stage, "create_editable_pair_directory");
-        std::filesystem::create_directories(build_directory.empty() ? source_path.parent_path()
-                                                                    : (recode_root / build_directory), error);
+        std::filesystem::create_directories(
+            build_directory.empty() ? source_path.parent_path() : (recode_root / build_directory), error);
         if (error)
             throw RpcError{-32001, "Unable to create the editable function directory: " + error.message()};
         set_failure_stage(failure_stage, "publish_editable_header");
@@ -186,17 +186,21 @@ public:
         const bool created_source = source_exists ? false : write_new_file(source_path, rendered, failure_stage);
         if (!created_source) {
             set_failure_stage(failure_stage, "complete");
-            return object({{"status", "existing"}, {"sourcePath", source_path.string()},
+            return object({{"status", "existing"},
+                           {"sourcePath", source_path.string()},
                            {"headerPath", header_path.string()},
                            {"canonicalSourcePath", canonical_source_path.string()},
-                           {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", false},
+                           {"canonicalHeaderPath", canonical_header_path.string()},
+                           {"createdSource", false},
                            {"createdHeader", created_header}});
         }
         set_failure_stage(failure_stage, "complete");
-        return object({{"status", "created"}, {"sourcePath", source_path.string()},
+        return object({{"status", "created"},
+                       {"sourcePath", source_path.string()},
                        {"headerPath", header_path.string()},
                        {"canonicalSourcePath", canonical_source_path.string()},
-                       {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", true},
+                       {"canonicalHeaderPath", canonical_header_path.string()},
+                       {"createdSource", true},
                        {"createdHeader", created_header}});
     }
 
@@ -516,8 +520,7 @@ private:
             // Qualified type names and member names are already bound by their C++ declaration and must not be
             // mistaken for same-spelled global function/data symbols from the binary's address map.
             if (index > definition->open_brace + 1U &&
-                (tokens[index - 1U].text == "::" || tokens[index - 1U].text == "." ||
-                 tokens[index - 1U].text == "->"))
+                (tokens[index - 1U].text == "::" || tokens[index - 1U].text == "." || tokens[index - 1U].text == "->"))
                 continue;
             if (const auto absolute = function_address(function, token.text)) {
                 if (*absolute < function.preferred_image_base)
@@ -583,24 +586,25 @@ private:
                " through the standalone Patch SDK.\nmodule;\n#include <gtest/gtest.h>\n#include \"" +
                function.canonical_header_relative_path + "\"\nexport module recode.generated.snapshot_tests." + suffix +
                ";\nimport std;\nimport recode.patch;\nimport recode.patch.snapshot_test_runtime;\n\n"
-                "/// Runs all portable snapshot invocations; change this one mode to enable per-mock validation.\n"
-                "[[nodiscard]] std::size_t run_snapshot_tests() {\n"
-                "    constexpr auto validation_mode = recode::patch::SnapshotValidationMode::non_strict;\n"
-                "    return recode::patch::test::run_all_snapshots<&" +
-                function.function_name +
-                ">(\n        std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
-                "        recode::patch::SnapshotFunctionIdentity{" +
-                cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
-                cpp_string(function.prototype_fingerprint) + ", validation_mode);\n}\n\n"
-                "/// Reports the first semantic mismatch from the generated standalone replay helper.\n"
+               "/// Runs all portable snapshot invocations; change this one mode to enable per-mock validation.\n"
+               "[[nodiscard]] std::size_t run_snapshot_tests() {\n"
+               "    constexpr auto validation_mode = recode::patch::SnapshotValidationMode::non_strict;\n"
+               "    return recode::patch::test::run_all_snapshots<&" +
+               function.function_name +
+               ">(\n        std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
+               "        recode::patch::SnapshotFunctionIdentity{" +
+               cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
+               cpp_string(function.prototype_fingerprint) +
+               ", validation_mode);\n}\n\n"
+               "/// Reports the first semantic mismatch from the generated standalone replay helper.\n"
                "TEST(" +
                suffix +
                ", MatchesRecordedExecutions) {\n    try {\n"
-                "        EXPECT_GT(run_snapshot_tests(), 0U);\n"
+               "        EXPECT_GT(run_snapshot_tests(), 0U);\n"
                "    } catch (const std::exception& error) {\n        FAIL() << error.what();\n    }\n}\n";
     }
 
-    /// Copies missing SDK files and the base CMake project from the source tree compiled into this backend.
+    /// Copies missing SDK files and prepares the shared editable-patch/read-only-source CMake project.
     /// @param recode_root Active generated-source root receiving the editable SDK copy.
     /// @param sdk_source_root Backend build's SDK source directory.
     /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded stage names before each phase.
@@ -658,6 +662,83 @@ private:
             if (error && error != std::errc::file_exists)
                 throw RpcError{-32001, "Unable to create runtime-patch CMake project metadata: " + error.message()};
         }
+        ensure_materialized_source_build(build_cmake, recode_root, sdk_target, failure_stage);
+    }
+
+    /// Adds the read-only executable target to known generated CMake projects without replacing user CMake files.
+    /// @param build_cmake Shared `recode/build/CMakeLists.txt` path.
+    /// @param recode_root Generated source root containing functions, headers, and the copied SDK.
+    /// @param sdk_target Project-local Patch SDK containing the target helper and batch template.
+    /// @param failure_stage Optional caller-owned diagnostic stage.
+    /// @throws RpcError when a generated helper cannot be published.
+    static void ensure_materialized_source_build(const std::filesystem::path& build_cmake,
+                                                 const std::filesystem::path& recode_root,
+                                                 const std::filesystem::path& sdk_target,
+                                                 std::string_view* failure_stage) {
+        set_failure_stage(failure_stage, "prepare_readonly_source_cmake_target");
+        std::ifstream input{build_cmake, std::ios::binary};
+        if (!input)
+            throw RpcError{-32001, "Unable to inspect the generated CMake project for the read-only source target."};
+        std::string cmake_source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        constexpr std::string_view target_marker{"# ReCode managed read-only source executable"};
+        constexpr std::string_view readonly_target_include{
+            "include(\"${CMAKE_CURRENT_LIST_DIR}/../sdk/patch/recode_materialized_sources.cmake\")"};
+        constexpr std::string_view patch_anchor{
+            "# Generated snapshot tests need the JSON runtime but not the SDK's independent fixture executables."};
+        if (cmake_source.find(target_marker) == std::string::npos) {
+            const auto existing_include = cmake_source.find(readonly_target_include);
+            if (existing_include != std::string::npos) {
+                cmake_source.insert(existing_include, std::string{target_marker} + "\n");
+                std::ofstream output{build_cmake, std::ios::binary | std::ios::trunc};
+                if (!output)
+                    throw RpcError{
+                        -32001, "Unable to mark the existing read-only source target in the generated CMake project."};
+                output.write(cmake_source.data(), static_cast<std::streamsize>(cmake_source.size()));
+                output.close();
+                if (!output)
+                    throw RpcError{-32001,
+                                   "Unable to write the read-only source marker to the generated CMake project."};
+            }
+        }
+        if (cmake_source.find(target_marker) == std::string::npos &&
+            cmake_source.find("add_library(ReCodePatch SHARED") != std::string::npos) {
+            auto anchor = cmake_source.find(patch_anchor);
+            if (anchor == std::string::npos) {
+                constexpr std::string_view sdk_subdirectory_anchor{
+                    "add_subdirectory(\"${CMAKE_CURRENT_LIST_DIR}/../sdk/patch\""};
+                anchor = cmake_source.find(sdk_subdirectory_anchor);
+            }
+            if (anchor == std::string::npos)
+                anchor = cmake_source.find("add_library(ReCodePatch SHARED");
+            if (anchor != std::string::npos) {
+                cmake_source.insert(anchor, "if(NOT RECODE_BUILD_READONLY_SOURCES_ONLY)\n");
+                cmake_source +=
+                    "\nendif()\n\n"
+                    "# ReCode managed read-only source executable\n"
+                    "if(RECODE_BUILD_READONLY_SOURCES_ONLY)\n"
+                    "    include(\"${CMAKE_CURRENT_LIST_DIR}/../sdk/patch/recode_materialized_sources.cmake\")\n"
+                    "endif()\n";
+                std::ofstream output{build_cmake, std::ios::binary | std::ios::trunc};
+                if (!output)
+                    throw RpcError{-32001, "Unable to add the read-only source target to the generated CMake project."};
+                output.write(cmake_source.data(), static_cast<std::streamsize>(cmake_source.size()));
+                output.close();
+                if (!output)
+                    throw RpcError{-32001,
+                                   "Unable to write the read-only source target to the generated CMake project."};
+            }
+        }
+
+        set_failure_stage(failure_stage, "publish_readonly_source_build_script");
+        const auto script_template = sdk_target / "build_materialized_sources.bat.in";
+        const auto build_script = recode_root / "build" / "build_materialized_sources.bat";
+        reject_symlink_components(recode_root, build_script);
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(script_template, error) || error)
+            throw RpcError{-32001, "The Patch SDK is missing its read-only source build script template."};
+        std::filesystem::copy_file(script_template, build_script, std::filesystem::copy_options::none, error);
+        if (error && error != std::errc::file_exists)
+            throw RpcError{-32001, "Unable to create the read-only source build script: " + error.message()};
     }
 
     /// Verifies that function and snapshot identity fields are safe for generated C++ and project paths.
@@ -681,7 +762,8 @@ private:
             (canonical_source.is_absolute() || canonical_source.generic_string().starts_with("../") ||
              canonical_source.generic_string().find("/../") != std::string::npos ||
              canonical_source.extension() != ".cpp"))
-            throw RpcError{-32602, "The canonical generated implementation path is not a safe project-relative source."};
+            throw RpcError{-32602,
+                           "The canonical generated implementation path is not a safe project-relative source."};
         if (!function.editable_relative_directory.empty() &&
             (editable_directory.is_absolute() || editable_directory.generic_string().starts_with("../") ||
              editable_directory.generic_string().find("/../") != std::string::npos ||

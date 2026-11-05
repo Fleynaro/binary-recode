@@ -36,7 +36,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _CONTEXT;
-enum class _EXCEPTION_DISPOSITION : std::int32_t;
+enum class _EXCEPTION_DISPOSITION : ::std::int32_t;
 struct _EXCEPTION_RECORD;
 
 #include "types/pdb/_EXCEPTION_DISPOSITION_bb4364361c22.h"

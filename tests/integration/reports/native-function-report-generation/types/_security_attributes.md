@@ -39,10 +39,10 @@ struct _SECURITY_ATTRIBUTES;
 #pragma pack(push, 1)
 struct alignas(8) _SECURITY_ATTRIBUTES {
     uint4 nLength; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *lpSecurityDescriptor; // offset 8 | No comment
     int4 bInheritHandle; // offset 16 | No comment
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

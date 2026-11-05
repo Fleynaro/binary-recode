@@ -45,14 +45,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _RTL_FEATURE_CONFIGURATION_PRIORITY : std::int32_t;
+enum class _RTL_FEATURE_CONFIGURATION_PRIORITY : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.91ec1beaad45a53a73045fcfd58177d97cc42c618f60c2a3dbeaadd2e535ee33">
 #ifndef RECODE_TYPE_DECL_efc4f962d039825d
 #define RECODE_TYPE_DECL_efc4f962d039825d
-enum class _RTL_FEATURE_CONFIGURATION_PRIORITY : std::int32_t {
+enum class _RTL_FEATURE_CONFIGURATION_PRIORITY : ::std::int32_t {
     FeatureConfigurationPriorityImageDefault = 0, // No comment
     FeatureConfigurationPriorityEKB = 1, // No comment
     FeatureConfigurationPrioritySafeguard = 2, // No comment

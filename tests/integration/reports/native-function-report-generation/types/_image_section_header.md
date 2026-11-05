@@ -45,7 +45,7 @@ struct _IMAGE_SECTION_HEADER;
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_SECTION_HEADER {
     uint1 Name[8]; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint4 VirtualAddress; // offset 12 | No comment
     uint4 SizeOfRawData; // offset 16 | No comment
     uint4 PointerToRawData; // offset 20 | No comment

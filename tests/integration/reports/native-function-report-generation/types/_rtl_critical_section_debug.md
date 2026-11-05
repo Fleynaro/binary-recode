@@ -49,7 +49,7 @@ struct _RTL_CRITICAL_SECTION_DEBUG;
 struct alignas(4) _RTL_CRITICAL_SECTION_DEBUG {
     uint2 Type; // offset 0 | No comment
     uint2 CreatorBackTraceIndex; // offset 2 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     _RTL_CRITICAL_SECTION *CriticalSection; // offset 8 | No comment
     _LIST_ENTRY ProcessLocksList; // offset 16 | No comment
     uint4 EntryCount; // offset 32 | No comment

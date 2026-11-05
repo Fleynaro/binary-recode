@@ -37,14 +37,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagURLZONE : std::int32_t;
+enum class tagURLZONE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.8f9fde2b0a6c216e2763a06f97a853c357fdc647de3db92790f81eb606976d81">
 #ifndef RECODE_TYPE_DECL_ff7748feb940c7da
 #define RECODE_TYPE_DECL_ff7748feb940c7da
-enum class tagURLZONE : std::int32_t {
+enum class tagURLZONE : ::std::int32_t {
     URLZONE_INVALID = -1, // No comment
     URLZONE_PREDEFINED_MIN = 0, // No comment
     URLZONE_LOCAL_MACHINE = 0, // No comment

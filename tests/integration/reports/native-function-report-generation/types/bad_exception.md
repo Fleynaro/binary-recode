@@ -28,19 +28,19 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
-namespace std {
+namespace std_1 {
 struct bad_exception;
-} // namespace std
+} // namespace std_1
 
 #include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c">
 #ifndef RECODE_TYPE_DECL_264639bdc11c30b7
 #define RECODE_TYPE_DECL_264639bdc11c30b7
 #pragma pack(push, 1)
 struct alignas(1) bad_exception {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
@@ -53,6 +53,6 @@ static_assert(offsetof(bad_exception, _Data) == 8, "ReCode field offset mismatch
 
 #endif // RECODE_TYPE_DECL_264639bdc11c30b7
 
-} // namespace std
+} // namespace std_1
 
 ```

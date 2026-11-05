@@ -3008,6 +3008,8 @@ public:
         std::uint64_t instruction_count{};
         std::uint64_t committed_event_batch_count{};
         std::uint64_t maximum_committed_event_batch_payload_bytes{};
+        std::uint64_t transformed_event_batch_split_count{};
+        std::size_t transformed_event_batch_max_split_depth{};
         std::uint64_t extraction_work{};
         for (const auto& entity : extraction_entities)
             extraction_work = entity.total > std::numeric_limits<std::uint64_t>::max() - extraction_work
@@ -3091,6 +3093,37 @@ public:
         instruction_scope.reserve(listing::instruction_chunk_scope_size);
         std::optional<std::uint64_t> active_instruction_scope;
         std::optional<core::Address> previous_instruction_address;
+        // Symbol-name normalization can add correction events for earlier globals. If that expansion alone crosses
+        // the event-store frame limit, retry this ordered migration batch as bounded halves. The failed append is
+        // rejected before durable history changes; any successful prefix remains private to this new migration and
+        // is discarded by the migration rollback path if a later half fails.
+        constexpr std::string_view transformed_event_count_limit_message{
+            "An event append exceeds the supported per-frame event count"};
+        const auto commit_migration_batch =
+            [this, &span, transformed_event_count_limit_message, &transformed_event_batch_split_count,
+             &transformed_event_batch_max_split_depth](
+                auto&& self, std::span<const core::events::EventDraft> drafts,
+                std::size_t split_depth) -> core::Result<void> {
+            const auto appended = commit(drafts, std::nullopt);
+            if (appended)
+                return {};
+            const auto& error = appended.error();
+            if (drafts.size() <= 1U || error.code != core::DiagnosticCode::resource_unavailable ||
+                error.message != transformed_event_count_limit_message)
+                return std::unexpected(error);
+
+            ++transformed_event_batch_split_count;
+            transformed_event_batch_max_split_depth =
+                std::max(transformed_event_batch_max_split_depth, split_depth + 1U);
+            span.attribute("recode.migration.transformed_event_batch_split_count",
+                           static_cast<std::int64_t>(transformed_event_batch_split_count));
+            span.attribute("recode.migration.transformed_event_batch_max_split_depth",
+                           static_cast<std::int64_t>(transformed_event_batch_max_split_depth));
+            const auto middle = drafts.size() / 2U;
+            if (const auto first = self(self, drafts.first(middle), split_depth + 1U); !first)
+                return first;
+            return self(self, drafts.subspan(middle), split_depth + 1U);
+        };
         const auto flush_events = [&]() -> core::Result<void> {
             const bool has_pending_entity_counts = std::ranges::any_of(
                 pending_projection_counts, [](std::uint64_t count) { return count != 0U; });
@@ -3101,7 +3134,7 @@ public:
                 maximum_committed_event_batch_payload_bytes =
                     std::max(maximum_committed_event_batch_payload_bytes,
                              static_cast<std::uint64_t>(event_batch_payload_bytes));
-                const auto appended = commit(event_batch, std::nullopt);
+                const auto appended = commit_migration_batch(commit_migration_batch, event_batch, 0U);
                 if (!appended)
                     return std::unexpected(appended.error());
                 event_batch.clear();
@@ -4949,6 +4982,87 @@ private:
         request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
         request.providers.artifact_source_run_id_exclusive_ceiling =
             static_cast<std::uint64_t>(task_options->artifact_source_run_id_exclusive_ceiling);
+
+        // GZF migrations can preserve one-byte x86 seed functions even when the first instruction's remaining
+        // bytes belong to the exact function that begins immediately afterward. Decode only that first instruction
+        // and, when the adjacent body is a small contiguous executable range in the same region, let this native
+        // request see the combined range. The canonical snapshot and its artifact fingerprint remain unchanged.
+        bool first_instruction_exceeds_body{};
+        if (architecture_ && (architecture_->pointer_size == 4U || architecture_->pointer_size == 8U) &&
+            architecture_->language_id.starts_with("x86:") && request.providers.memory && request.providers.pcode &&
+            selected->value().blocks.empty() && selected->value().instruction_starts.empty() &&
+            selected->value().body.ranges().size() == 1U) {
+            const auto& function_range = selected->value().body.ranges().front();
+            const auto entry = selected->value().key.entry;
+            if (function_range.start == entry && function_range.end == entry) {
+                const auto memory_region = request.providers.memory->region_at(entry);
+                const auto next_entry = entry.add(1U);
+                if (memory_region && memory_region->permissions.executable && next_entry &&
+                    memory_region->range.end.offset >= entry.offset &&
+                    memory_region->range.end.offset - entry.offset < std::numeric_limits<std::uint64_t>::max()) {
+                    const auto available = memory_region->range.end.offset - entry.offset + 1U;
+                    const auto probe_size = static_cast<std::size_t>(std::min<std::uint64_t>(15U, available));
+                    const auto probe = request.providers.memory->read(entry, probe_size);
+                    if (probe && !probe->empty()) {
+                        const bool is_64_bit = architecture_->pointer_size >= 8U;
+                        const core::ProcessorContext processor_context{{
+                            {"addrsize", is_64_bit ? 2U : 1U}, {"opsize", 1U}, {"rexprefix", 0U},
+                            {"longMode", is_64_bit ? 1U : 0U}}};
+                        const auto first_instruction = request.providers.pcode->decode(
+                            core::contracts::DecodeRequest{entry, *probe, processor_context});
+                        if (first_instruction && first_instruction->address == entry.offset &&
+                            first_instruction->length > 1U && first_instruction->length <= probe->size()) {
+                            first_instruction_exceeds_body = true;
+                            const auto adjacent = query_snapshot->function_at(*next_entry);
+                            const auto adjacent_region = request.providers.memory->region_at(*next_entry);
+                            if (adjacent && adjacent->key.entry == *next_entry && !adjacent->external &&
+                                adjacent->blocks.empty() && adjacent->instruction_starts.empty() &&
+                                adjacent->body.ranges().size() == 1U && adjacent_region &&
+                                adjacent_region->permissions.executable && adjacent_region->id == memory_region->id) {
+                                const auto& adjacent_range = adjacent->body.ranges().front();
+                                const auto adjacent_range_size =
+                                    adjacent_range.end.offset >= adjacent_range.start.offset &&
+                                            adjacent_range.end.offset - adjacent_range.start.offset < 4096U
+                                        ? adjacent_range.end.offset - adjacent_range.start.offset + 1U
+                                        : 0U;
+                                const auto combined_size =
+                                    adjacent_range.end.offset >= entry.offset &&
+                                            adjacent_range.end.offset - entry.offset < 4097U
+                                        ? adjacent_range.end.offset - entry.offset + 1U
+                                        : 0U;
+                                if (adjacent_range.start == *next_entry && adjacent_range_size > 0U &&
+                                    adjacent_range_size <= 4096U && combined_size >= first_instruction->length &&
+                                    combined_size <= 4097U &&
+                                    adjacent_region->range.end.offset >= adjacent_range.end.offset) {
+                                    request.function.body.add(core::AddressRange{entry, adjacent_range.end});
+                                    first_instruction_exceeds_body = false;
+                                    span.attribute("recode.decompiler.adjacent_function_range_recovered", true);
+                                    span.attribute("recode.decompiler.adjacent_function_range_bytes",
+                                                   static_cast<std::int64_t>(combined_size));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (first_instruction_exceeds_body) {
+            const auto current_fingerprint =
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
+            const auto completed = dependency_index_->complete_no_code_task(
+                static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
+                task.function_identity, task.input_fingerprint, current_fingerprint,
+                static_cast<std::uint64_t>(query_snapshot->current_revision().value), task.lease_owner,
+                "no_code:instruction_exceeds_function_body");
+            if (!completed)
+                return std::unexpected(completed.error());
+            const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
+                                     ? std::string_view{"no_code"}
+                                     : std::string_view{"superseded"};
+            span.attribute("recode.task.decompilation_outcome", outcome);
+            span.result(outcome);
+            return task_queue::TaskHandlerResult{std::string(outcome), true};
+        }
         span.attribute("recode.task.input_prepare_elapsed_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - handler_started_at)

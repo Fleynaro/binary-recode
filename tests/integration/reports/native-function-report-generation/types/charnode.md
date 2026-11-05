@@ -36,9 +36,9 @@ struct charNode;
 #define RECODE_TYPE_DECL_31f95f93bcda8aed
 #pragma pack(push, 1)
 struct alignas(1) charNode {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int1 me; // offset 8 | No comment
-    std::uint8_t recode_padding_1[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

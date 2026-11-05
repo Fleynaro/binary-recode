@@ -46,7 +46,7 @@ struct alignas(8) __acrt_thread_parameter {
     void_t *_thread_handle; // offset 16 | No comment
     HINSTANCE__ *_module_handle; // offset 24 | No comment
     bool _initialized_apartment; // offset 32 | No comment
-    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

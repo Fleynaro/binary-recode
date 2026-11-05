@@ -33,14 +33,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _SYSTEM_PROCESS_CLASSIFICATION : std::int32_t;
+enum class _SYSTEM_PROCESS_CLASSIFICATION : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.14b50642d87c737db37940aa8317cd01c793acb38074c0f49363dcba9ccea38f">
 #ifndef RECODE_TYPE_DECL_60f3ad9d22ea7e81
 #define RECODE_TYPE_DECL_60f3ad9d22ea7e81
-enum class _SYSTEM_PROCESS_CLASSIFICATION : std::int32_t {
+enum class _SYSTEM_PROCESS_CLASSIFICATION : ::std::int32_t {
     SystemProcessClassificationNormal = 0, // No comment
     SystemProcessClassificationSystem = 1, // No comment
     SystemProcessClassificationSecureSystem = 2, // No comment

@@ -63,7 +63,7 @@ struct alignas(8) __crt_stdio_stream_data {
     int4 _file; // offset 24 | No comment
     int4 _charbuf; // offset 28 | No comment
     int4 _bufsiz; // offset 32 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *_tmpfname; // offset 40 | No comment
     _RTL_CRITICAL_SECTION _lock; // offset 48 | No comment
 };

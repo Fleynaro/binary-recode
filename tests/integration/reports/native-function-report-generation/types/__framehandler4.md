@@ -29,7 +29,7 @@ struct __FrameHandler4;
 #define RECODE_TYPE_DECL_6bc72046fd2d4a61
 #pragma pack(push, 1)
 struct alignas(1) __FrameHandler4 {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

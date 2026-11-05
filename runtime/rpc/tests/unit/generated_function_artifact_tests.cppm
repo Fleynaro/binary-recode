@@ -205,7 +205,8 @@ namespace {
     std::span<const core::FunctionSnapshot> callees = {},
     std::function<std::optional<std::string>(std::string_view)> global_file_path = {},
     std::map<std::string, std::string> local_symbol_names = {},
-    source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete) {
+    source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete,
+    std::function<std::string(std::string_view)> source_namespace_name = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -258,31 +259,28 @@ namespace {
         .parameter_symbol_names = parameter_symbol_names,
         .local_symbol_names = local_symbol_names,
         // Preserve the canonical snapshot signature so both native and signature-backed paths use production logic.
-        .signature_for_source = [&function](const core::FunctionSnapshot&, std::string_view) {
-            return function.signature;
-        },
+        .signature_for_source = [&function](const core::FunctionSnapshot&,
+                                            std::string_view) { return function.signature; },
         // Route every artifact through the real declaration renderer under test.
-        .render_function_declaration = [&text_context](
-                                           const core::FunctionSnapshot& target, std::string_view generated_source,
-                                           const std::optional<core::FunctionSignature>& signature) {
-            return source::GeneratedSourceTextBuilder::render_function_declaration(
-                target, generated_source, signature, text_context);
-        },
+        .render_function_declaration =
+            [&text_context](const core::FunctionSnapshot& target, std::string_view generated_source,
+                            const std::optional<core::FunctionSignature>& signature) {
+                return source::GeneratedSourceTextBuilder::render_function_declaration(target, generated_source,
+                                                                                       signature, text_context);
+            },
         .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        .source_namespace_name = std::move(source_namespace_name),
         .global_file_path = std::move(global_file_path),
         // Direct callee snapshots let focused cases exercise namespace qualification without a project database.
         .called_functions = [callees](const core::FunctionSnapshot&) {
-            std::vector<const core::FunctionSnapshot*> result;
-            result.reserve(callees.size());
-            for (const auto& callee : callees)
-                result.push_back(std::addressof(callee));
-            return result;
+            return std::vector<core::FunctionSnapshot>{callees.begin(), callees.end()};
         },
         // Stable placeholder paths meet the artifact contract without introducing unrelated generated-file state.
-        .function_source_relative_path = [](const core::FunctionSnapshot& target, std::string_view extension) {
-            return std::filesystem::path{"functions"} / target.key.entity.value() /
-                   (target.key.entity.value() + std::string{extension});
-        },
+        .function_source_relative_path =
+            [](const core::FunctionSnapshot& target, std::string_view extension) {
+                return std::filesystem::path{"functions"} / target.key.entity.value() /
+                       (target.key.entity.value() + std::string{extension});
+            },
         .function_source_name = [](const core::FunctionSnapshot& target) { return target.name; },
         .append_declaration_entries = [](JsonValue::Array&, const core::FunctionSnapshot&,
                                          const std::optional<core::FunctionSignature>&, std::string_view,
@@ -1037,10 +1035,16 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesScopedMsvcGlobalNames) {
     decompilation.c_source = "void scoped_msvc_global_fixture(void) { "
                              "(void)engine::Asset::`vftable'; }\n";
 
-    const auto artifact = build_named_function_artifact(function, decompilation);
+    const auto render_namespace = [](std::string_view name_space) {
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+    };
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
 
     EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
-    EXPECT_NE(artifact.source.find("engine::Asset::vftable"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("engine::Asset_1::vftable"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("engine::Asset::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::`vftable'"), std::string::npos) << artifact.source;
 }
 

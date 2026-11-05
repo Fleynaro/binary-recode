@@ -36,14 +36,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagTYPEKIND : std::int32_t;
+enum class tagTYPEKIND : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.ffaf0e257657297355ce22525623c7b0fd2c6b63a6530c3a2c844106e34a3071">
 #ifndef RECODE_TYPE_DECL_a9c61c608eae6c7c
 #define RECODE_TYPE_DECL_a9c61c608eae6c7c
-enum class tagTYPEKIND : std::int32_t {
+enum class tagTYPEKIND : ::std::int32_t {
     TKIND_ENUM = 0, // No comment
     TKIND_RECORD = 1, // No comment
     TKIND_MODULE = 2, // No comment

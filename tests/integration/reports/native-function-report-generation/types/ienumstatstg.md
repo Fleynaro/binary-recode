@@ -29,7 +29,7 @@ struct IEnumSTATSTG;
 #define RECODE_TYPE_DECL_857afa5ad2849282
 #pragma pack(push, 1)
 struct alignas(1) IEnumSTATSTG {
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -31,7 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _exception;
+struct _exception_1;
 
 #include "types/primitives.h"
 
@@ -39,9 +39,9 @@ struct _exception;
 #ifndef RECODE_TYPE_DECL_8b4cbc458ac3f4f2
 #define RECODE_TYPE_DECL_8b4cbc458ac3f4f2
 #pragma pack(push, 1)
-struct alignas(8) _exception {
+struct alignas(8) _exception_1 {
     int4 type; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 8 | No comment
     double arg1; // offset 16 | No comment
     double arg2; // offset 24 | No comment
@@ -49,13 +49,13 @@ struct alignas(8) _exception {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_exception) == 40, "ReCode type size mismatch: _exception");
-static_assert(alignof(_exception) == 8, "ReCode type alignment mismatch: _exception");
-static_assert(offsetof(_exception, type) == 0, "ReCode field offset mismatch: type");
-static_assert(offsetof(_exception, name) == 8, "ReCode field offset mismatch: name");
-static_assert(offsetof(_exception, arg1) == 16, "ReCode field offset mismatch: arg1");
-static_assert(offsetof(_exception, arg2) == 24, "ReCode field offset mismatch: arg2");
-static_assert(offsetof(_exception, retval) == 32, "ReCode field offset mismatch: retval");
+static_assert(sizeof(_exception_1) == 40, "ReCode type size mismatch: _exception_1");
+static_assert(alignof(_exception_1) == 8, "ReCode type alignment mismatch: _exception_1");
+static_assert(offsetof(_exception_1, type) == 0, "ReCode field offset mismatch: type");
+static_assert(offsetof(_exception_1, name) == 8, "ReCode field offset mismatch: name");
+static_assert(offsetof(_exception_1, arg1) == 16, "ReCode field offset mismatch: arg1");
+static_assert(offsetof(_exception_1, arg2) == 24, "ReCode field offset mismatch: arg2");
+static_assert(offsetof(_exception_1, retval) == 32, "ReCode field offset mismatch: retval");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

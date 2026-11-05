@@ -11,6 +11,33 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace source = recode::services::source_materialization;
 
+TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes) {
+    std::string text =
+        "void lookup() { auto value = (type.pdb.primitive.void_pointer)address; }\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_id_spellings(text));
+    EXPECT_NE(text.find("(void_t*)address"), std::string::npos) << text;
+    EXPECT_EQ(text.find("type.pdb.primitive.void_pointer"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RewritesImportedFunctionCallsButPreservesOtherText) {
+    std::string text =
+        "void f() { __imp_GetTickCount(); __imp_pointer; // __imp_CommentedOut()\n"
+        "const char* text = \"__imp_StringLiteral()\"; (*__imp_GetCurrentProcessId)(); }\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text));
+    EXPECT_NE(text.find("::recode_materialized_import_detail::function(__imp_GetTickCount)();"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("::recode_materialized_import_detail::function(__imp_GetCurrentProcessId)();"),
+              std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("(*__imp_GetCurrentProcessId)"), std::string::npos) << text;
+    EXPECT_NE(text.find("__imp_pointer;"), std::string::npos) << text;
+    EXPECT_NE(text.find("// __imp_CommentedOut()"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"__imp_StringLiteral()\""), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, FindsMultidimensionalArrayDeclarationButNotUseSites) {
     constexpr std::string_view text =
         "void update_state() {\n"
@@ -115,6 +142,9 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     const source::SourceMaterializationService materializer;
     core::SourceMaterializationFunctionTextRewriteRequest request;
     request.source = "int f(int this) { engine::Asset::`vftable'; return this; }";
+    request.render_source_namespace = [](std::string_view name_space) {
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+    };
     request.edits = {
         {core::SourceMaterializationFunctionTextEditKind::identifier, "this", "this", {}},
         {core::SourceMaterializationFunctionTextEditKind::source_identifier, "this", {}, {}},
@@ -126,7 +156,8 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     ASSERT_TRUE(rewritten.has_value());
     EXPECT_NE(rewritten->source.find("int this_"), std::string::npos);
     EXPECT_NE(rewritten->source.find("return this_;"), std::string::npos);
-    EXPECT_NE(rewritten->source.find("engine::Asset::vftable"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("engine::Asset_1::vftable"), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("engine::Asset::vftable"), std::string::npos);
     EXPECT_TRUE(rewritten->has_scoped_msvc_global_names);
 }
 
@@ -211,6 +242,39 @@ TEST(SourceMaterializationTextRewrite, QualifiesDirectCallsAndPreservesMembersAn
 
     EXPECT_EQ(text,
               "void caller() { engine::graphics::draw(); engine::graphics::draw(); obj.draw(); other::draw(); ~draw(); }");
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsMismatchedDirectCallAritiesAndPreservesOtherText) {
+    core::FunctionSnapshot callee;
+    callee.name = "FUN_14000132C";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.int4"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U},
+    };
+    callee.signature = std::move(signature);
+    std::string text =
+        "void caller() {\n"
+        "  FUN_14000132c();\n"
+        "  FUN_14000132c(param_1);\n"
+        "  FUN_14000132c(param_1, param_2);\n"
+        "  object.FUN_14000132c();\n"
+        "  // FUN_14000132c();\n"
+        "  auto spelling = \"FUN_14000132c()\";\n"
+        "}";
+    const auto body_start = text.find('{') + 1U;
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body_start, callee, "FUN_14000132C"));
+    EXPECT_NE(text.find("recode_materialized_call_detail::invoke(&FUN_14000132c);"), std::string::npos) << text;
+    EXPECT_NE(text.find("recode_materialized_call_detail::invoke(&FUN_14000132c, param_1);"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("FUN_14000132c(param_1, param_2);"), std::string::npos) << text;
+    EXPECT_NE(text.find("object.FUN_14000132c();"), std::string::npos) << text;
+    EXPECT_NE(text.find("// FUN_14000132c();"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"FUN_14000132c()\""), std::string::npos) << text;
 }
 
 } // namespace recode::services::source_materialization::tests

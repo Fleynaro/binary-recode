@@ -33,14 +33,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _RTL_SCP_CFG_PAGE_TYPE : std::int32_t;
+enum class _RTL_SCP_CFG_PAGE_TYPE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.6d9fac0b952eaec301f6f1dc9c4e1d81900989106e2bb0f4050778a5bb93208f">
 #ifndef RECODE_TYPE_DECL_4d8621a7c75eddb4
 #define RECODE_TYPE_DECL_4d8621a7c75eddb4
-enum class _RTL_SCP_CFG_PAGE_TYPE : std::int32_t {
+enum class _RTL_SCP_CFG_PAGE_TYPE : ::std::int32_t {
     RtlScpCfgPageTypeNop = 0, // No comment
     RtlScpCfgPageTypeDefault = 1, // No comment
     RtlScpCfgPageTypeExportSuppression = 2, // No comment

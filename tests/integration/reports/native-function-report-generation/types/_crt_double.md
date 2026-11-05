@@ -27,21 +27,21 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _CRT_DOUBLE;
+struct _CRT_DOUBLE_1;
 
 
 // <recode-type id="type.pdb.named.b52446df21314f43cd28f1610ef67e079f4c1c5951a23c7d14f22e30b6dc1bf0">
 #ifndef RECODE_TYPE_DECL_7af1cf9839cc20c5
 #define RECODE_TYPE_DECL_7af1cf9839cc20c5
 #pragma pack(push, 1)
-struct alignas(8) _CRT_DOUBLE {
+struct alignas(8) _CRT_DOUBLE_1 {
     double x; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_CRT_DOUBLE) == 8, "ReCode type size mismatch: _CRT_DOUBLE");
-static_assert(alignof(_CRT_DOUBLE) == 8, "ReCode type alignment mismatch: _CRT_DOUBLE");
-static_assert(offsetof(_CRT_DOUBLE, x) == 0, "ReCode field offset mismatch: x");
+static_assert(sizeof(_CRT_DOUBLE_1) == 8, "ReCode type size mismatch: _CRT_DOUBLE_1");
+static_assert(alignof(_CRT_DOUBLE_1) == 8, "ReCode type alignment mismatch: _CRT_DOUBLE_1");
+static_assert(offsetof(_CRT_DOUBLE_1, x) == 0, "ReCode field offset mismatch: x");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

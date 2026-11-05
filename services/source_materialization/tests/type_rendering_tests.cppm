@@ -1,5 +1,6 @@
-// Module purpose: Checks C and display rendering for recursive, namespaced, aggregate, and nested PDB-backed type graphs.
-// It isolates type graph projection from generated-source filesystem behavior and runtime-patch materialization.
+// Module purpose: Checks C and display rendering for recursive, namespaced, aggregate, and nested PDB-backed type
+// graphs. It isolates type graph projection from generated-source filesystem behavior and runtime-patch
+// materialization.
 module;
 
 #include <gtest/gtest.h>
@@ -61,7 +62,8 @@ TEST(SourceMaterializationTypeRendering, ParsesParameterNamesAdjacentToPointerAn
 TEST(SourceMaterializationTypeRendering, ResolvesCanonicalTypeIdentityTokensFromSource) {
     constexpr std::string_view canonical_id = "type.pdb.primitive.void_pointer";
     std::size_t lookups{};
-    const auto resolve_identity = [&lookups, canonical_id](std::string_view identity) -> std::optional<core::DataTypeId> {
+    const auto resolve_identity = [&lookups,
+                                   canonical_id](std::string_view identity) -> std::optional<core::DataTypeId> {
         ++lookups;
         if (identity == canonical_id)
             return core::DataTypeId{std::string{identity}};
@@ -86,8 +88,7 @@ TEST(SourceMaterializationTypeRendering, ResolvesNativePrimitiveAliasesForRecove
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("void"), core::DataTypeId{"type.void"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("void_t"), core::DataTypeId{"type.void"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("char"), core::DataTypeId{"type.int1"});
-    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("signed char"),
-              core::DataTypeId{"type.int1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("signed char"), core::DataTypeId{"type.int1"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("unsigned char"),
               core::DataTypeId{"type.uint1"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("int1"), core::DataTypeId{"type.int1"});
@@ -159,21 +160,18 @@ TEST(SourceMaterializationTypeRendering, RendersResolvedAndRecursiveTypeGraphs) 
 
 /// Verifies GZF function aliases with function-pointer parameters and returns use legal abstract declarators.
 TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
-    core::DataTypeDescriptor integer{.id = "type.int4",
-                                     .name = "int4",
-                                     .kind = core::DataTypeKind::signed_integer,
-                                     .size = 4U};
+    core::DataTypeDescriptor integer{
+        .id = "type.int4", .name = "int4", .kind = core::DataTypeKind::signed_integer, .size = 4U};
     core::DataTypeDescriptor inner_function;
     inner_function.id = "ghidra.type.inner-function";
     inner_function.name = "inner_function";
     inner_function.kind = core::DataTypeKind::function_definition;
     inner_function.source_archive = "ghidra.gzf";
-    inner_function.function_signature = core::DataTypeFunctionSignature{
-        .return_type = integer.id,
-        .parameters = {core::DataTypeParameter{.id = "inner.parameter",
-                                               .name = "inner_parameter",
-                                               .type_id = integer.id}},
-        .calling_convention = "cdecl"};
+    inner_function.function_signature =
+        core::DataTypeFunctionSignature{.return_type = integer.id,
+                                        .parameters = {core::DataTypeParameter{
+                                            .id = "inner.parameter", .name = "inner_parameter", .type_id = integer.id}},
+                                        .calling_convention = "cdecl"};
     core::DataTypeDescriptor inner_pointer;
     inner_pointer.id = "ghidra.type.inner-function-pointer";
     inner_pointer.name = "inner_function_pointer";
@@ -187,13 +185,13 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     outer_function.source_archive = "ghidra.gzf";
     outer_function.function_signature = core::DataTypeFunctionSignature{
         .return_type = inner_pointer.id,
-        .parameters = {core::DataTypeParameter{.id = "outer.parameter",
-                                               .name = "outer_parameter",
-                                               .type_id = inner_pointer.id}},
+        .parameters = {core::DataTypeParameter{
+            .id = "outer.parameter", .name = "outer_parameter", .type_id = inner_pointer.id}},
         .calling_convention = "cdecl"};
-    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {integer.id, integer}, {inner_function.id, inner_function}, {inner_pointer.id, inner_pointer},
-        {outer_function.id, outer_function}};
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer},
+                                                                             {inner_function.id, inner_function},
+                                                                             {inner_pointer.id, inner_pointer},
+                                                                             {outer_function.id, outer_function}};
     const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
         const auto found = types.find(id);
         return found == types.end() ? std::nullopt : std::optional{found->second};
@@ -201,11 +199,89 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
 
     const auto inner = source::TypeRendering::source_declaration(inner_function.id, {}, resolve);
     const auto outer = source::TypeRendering::source_declaration(outer_function.id, {}, resolve);
+    const auto outer_pointer = source::TypeRendering::source_declaration(outer_function.id, "*", resolve);
     const auto inner_name = source::TypeRendering::source_name(inner_function);
     EXPECT_EQ(inner, "int4 __cdecl (int4)");
     EXPECT_EQ(outer, inner_name + "* __cdecl (int4 (__cdecl *)(int4))");
+    EXPECT_EQ(outer_pointer, "int4 (__cdecl *(__cdecl *)( int4 (__cdecl *)(int4)))(int4)");
+    EXPECT_EQ(outer_pointer.find(inner_name), std::string::npos) << outer_pointer;
     EXPECT_EQ(outer.find("inner_parameter"), std::string::npos);
     EXPECT_EQ(outer.find("outer_parameter"), std::string::npos);
+}
+
+/// Verifies colliding recovered type names and MSVC/Windows SDK names receive stable numeric suffixes.
+TEST(SourceMaterializationTypeRendering, AssignsNumericSuffixesToDuplicateAndHostReservedTypeNames) {
+    core::DataTypeDescriptor first;
+    first.id = "type.duplicate.a";
+    first.name = "DuplicateType";
+    first.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor second = first;
+    second.id = "type.duplicate.b";
+    core::DataTypeDescriptor natural_suffix = first;
+    natural_suffix.id = "type.duplicate.natural-suffix";
+    natural_suffix.name = "DuplicateType_1";
+    core::DataTypeDescriptor guid;
+    guid.id = "type.host.guid";
+    guid.name = "GUID";
+    guid.kind = core::DataTypeKind::structure;
+    const auto host_typedef = [](std::string id, std::string name) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = core::DataTypeKind::typedef_type;
+        return type;
+    };
+    const auto ldiv = host_typedef("type.host.ldiv", "ldiv_t");
+    const auto lldiv = host_typedef("type.host.lldiv", "lldiv_t");
+    const auto search_compare =
+        host_typedef("type.host.search-compare", "_CoreCrtNonSecureSearchSortCompareFunction");
+    const auto invalid_parameter_handler = host_typedef("type.host.invalid-parameter-handler",
+                                                        "_invalid_parameter_handler");
+
+    const std::array types{second, natural_suffix, guid, first, ldiv, lldiv, search_compare,
+                           invalid_parameter_handler};
+    const auto names = source::TypeRendering::index_source_type_names(types);
+    EXPECT_FALSE(names.contains(first.id));
+    ASSERT_TRUE(names.contains(second.id));
+    EXPECT_EQ(names.at(second.id), "DuplicateType_2");
+    EXPECT_FALSE(names.contains(natural_suffix.id));
+    ASSERT_TRUE(names.contains(guid.id));
+    EXPECT_EQ(names.at(guid.id), "GUID_1");
+    ASSERT_TRUE(names.contains(ldiv.id));
+    EXPECT_EQ(names.at(ldiv.id), "ldiv_t_1");
+    ASSERT_TRUE(names.contains(lldiv.id));
+    EXPECT_EQ(names.at(lldiv.id), "lldiv_t_1");
+    ASSERT_TRUE(names.contains(search_compare.id));
+    EXPECT_EQ(names.at(search_compare.id), "_CoreCrtNonSecureSearchSortCompareFunction_1");
+    ASSERT_TRUE(names.contains(invalid_parameter_handler.id));
+    EXPECT_EQ(names.at(invalid_parameter_handler.id), "_invalid_parameter_handler_1");
+}
+
+/// Verifies canonical primitive spellings stay available to native decompiler bodies when imported aliases collide.
+TEST(SourceMaterializationTypeRendering, KeepsCanonicalPrimitiveNamesBeforeImportedDuplicateTypes) {
+    core::DataTypeDescriptor imported;
+    imported.id = "ghidra.type.100";
+    imported.name = "int4";
+    imported.kind = core::DataTypeKind::signed_integer;
+    imported.size = 4U;
+    core::DataTypeDescriptor builtin = imported;
+    builtin.id = "type.int4";
+
+    const std::array types{imported, builtin};
+    const auto names = source::TypeRendering::index_source_type_names(types);
+    EXPECT_FALSE(names.contains(builtin.id));
+    ASSERT_TRUE(names.contains(imported.id));
+    EXPECT_EQ(names.at(imported.id), "int4_1");
+}
+
+/// Keeps missing Ghidra floating-point primitive spellings available through the shared generated prelude.
+TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliases) {
+    const std::array<core::DataTypeDescriptor, 0> types{};
+    const source::GeneratedSourceTextContext context{};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/primitives.h", context);
+
+    EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
 }
 
 /// Verifies readable imported identifiers stay intact while invalid names map to readable compilable spellings.
@@ -214,8 +290,7 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     const auto punctuation_name = source::TypeRendering::source_identifier("??fdfda");
     EXPECT_EQ(dollar_name, "fun");
     EXPECT_EQ(punctuation_name, "_fdfda");
-    EXPECT_EQ(source::TypeRendering::source_identifier("__query_new_handler$fin$0"),
-              "__query_new_handlerfin0");
+    EXPECT_EQ(source::TypeRendering::source_identifier("__query_new_handler$fin$0"), "__query_new_handlerfin0");
     EXPECT_EQ(source::TypeRendering::source_identifier("`quoted'"), "quoted");
     EXPECT_EQ(source::TypeRendering::source_identifier("operator()"), "operator_");
     EXPECT_EQ(source::TypeRendering::source_identifier("1st-option"), "n_1st_option");
@@ -224,17 +299,38 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     EXPECT_EQ(source::TypeRendering::source_identifier("uint2"), "uint2");
     EXPECT_EQ(dollar_name, source::TypeRendering::source_identifier("fun"));
     EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::module"), "engine::module_");
-    EXPECT_EQ(source::TypeRendering::source_qualified_name("$global", "engine"),
-              "engine::global");
-    EXPECT_EQ(source::TypeRendering::source_identifier("recode_type_namespace_engine"),
-              "recode_type_namespace_engine");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine"), "engine");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("DName"), "DName");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("tagVARIANT"), "tagVARIANT");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("_CONTEXT"), "_CONTEXT");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("__crt_cached_ptd_host"),
+              "recode_scope___crt_cached_ptd_host_1");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("type_info"), "type_info");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("std::runtime"), "std_1::runtime");
+    EXPECT_EQ(source::TypeRendering::source_qualified_name("$global", "engine"), "engine::global");
+    EXPECT_EQ(source::TypeRendering::source_identifier("recode_type_namespace_engine"), "recode_type_namespace_engine");
     EXPECT_EQ(source::TypeRendering::source_global_qualified_name("global", "engine", "symbol.global"),
               "engine::global");
-    EXPECT_EQ(source::TypeRendering::source_qualified_function_name("$fun", "class"),
-              "class_::fun");
+    EXPECT_EQ(source::TypeRendering::source_qualified_function_name("$fun", "class"), "class_::fun");
     EXPECT_EQ(source::TypeRendering::source_qualified_function_name("function", ""), "function");
-    EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"),
-              "internal_state");
+    EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"), "internal_state");
+}
+
+/// Verifies only actual namespace/type collisions get readable numeric suffixes, skipping occupied candidates.
+TEST(SourceMaterializationTypeRendering, AddsNumericSuffixesOnlyForNamespaceTypeCollisions) {
+    const auto has_type = [](std::string_view parent, std::string_view name) {
+        return (parent.empty() && (name == "DName" || name == "DName_1")) ||
+               (parent == "engine" && (name == "Asset" || name == "Entity"));
+    };
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("DName", has_type), "DName_2");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Asset::detail", has_type),
+              "engine::Asset_1::detail");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Entity", has_type), "engine::Entity_1");
+    const auto has_underscored_type = [](std::string_view parent, std::string_view name) {
+        return parent.empty() && name == "_CONTEXT";
+    };
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("_CONTEXT", has_underscored_type),
+              "recode_scope__CONTEXT_1");
 }
 
 /// Verifies type and global namespaces come from stored metadata rather than synthetic function wrappers.
@@ -252,25 +348,24 @@ TEST(SourceMaterializationTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlo
     };
     const source::GeneratedSourceTextContext context{
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
     };
     const std::array types{type};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/winnt/LibraryRecord.h",
-                                                                             context);
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_type_file(types, "types/winnt/LibraryRecord.h", context);
     std::map<std::string, source::GeneratedGlobalSymbol> globals;
-    globals.emplace("Symbols:winnt", source::GeneratedGlobalSymbol{
-                                         .id = "Symbols:winnt",
-                                         .name = "library_state",
-                                         .type_id = type.id,
-                                         .space = "ram",
-                                         .address = 0x1000U,
-                                         .size = 1U,
-                                         .namespace_name = "winnt"});
+    globals.emplace("Symbols:winnt", source::GeneratedGlobalSymbol{.id = "Symbols:winnt",
+                                                                   .name = "library_state",
+                                                                   .type_id = type.id,
+                                                                   .space = "ram",
+                                                                   .address = 0x1000U,
+                                                                   .size = 1U,
+                                                                   .namespace_name = "winnt"});
     const auto global_header = source::GeneratedSourceTextBuilder::render_global_file(globals, context);
 
     EXPECT_NE(header.find("namespace winnt {"), std::string::npos) << header;
@@ -304,12 +399,12 @@ TEST(SourceMaterializationTypeRendering, GroupsAdjacentTypeNamespacesAndPreserve
     };
     const source::GeneratedSourceTextContext context{
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
     };
     const std::array automatic_types{types.at("type.render_other"), types.at("type.engine_beta"),
                                      types.at("type.engine_alpha")};
@@ -319,11 +414,11 @@ TEST(SourceMaterializationTypeRendering, GroupsAdjacentTypeNamespacesAndPreserve
     layout.kind = core::GeneratedSourceFileKind::header;
     layout.order_mode = core::GeneratedSourceOrderMode::automatic;
     for (const auto& type : automatic_types)
-        layout.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
-                                  core::GeneratedSourceEntityRole::declaration});
+        layout.members.push_back(
+            {core::GeneratedSourceEntityKind::data_type, type.id, core::GeneratedSourceEntityRole::declaration});
 
-    const auto automatic = source::GeneratedSourceTextBuilder::render_type_file(
-        automatic_types, layout.relative_path, context, &layout);
+    const auto automatic =
+        source::GeneratedSourceTextBuilder::render_type_file(automatic_types, layout.relative_path, context, &layout);
     const auto count_openings = [](std::string_view source_text, std::string_view opening) {
         std::size_t count{};
         std::size_t position{};
@@ -336,21 +431,18 @@ TEST(SourceMaterializationTypeRendering, GroupsAdjacentTypeNamespacesAndPreserve
     EXPECT_EQ(count_openings(automatic, "namespace engine {"), 2U) << automatic;
     const auto definition_namespace = automatic.rfind("namespace engine {");
     ASSERT_NE(definition_namespace, std::string::npos) << automatic;
-    EXPECT_LT(automatic.find("Alpha {", definition_namespace),
-              automatic.find("Beta {", definition_namespace)) << automatic;
+    EXPECT_LT(automatic.find("Alpha {", definition_namespace), automatic.find("Beta {", definition_namespace))
+        << automatic;
 
     layout.order_mode = core::GeneratedSourceOrderMode::manual;
     layout.group_by_namespace = true; // Simulates a stale setting submitted by an older UI client.
     layout.members = {
-        {core::GeneratedSourceEntityKind::data_type, "type.engine_beta",
-         core::GeneratedSourceEntityRole::declaration},
-        {core::GeneratedSourceEntityKind::data_type, "type.render_other",
-         core::GeneratedSourceEntityRole::declaration},
-        {core::GeneratedSourceEntityKind::data_type, "type.engine_alpha",
-         core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type.engine_beta", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type.render_other", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type.engine_alpha", core::GeneratedSourceEntityRole::declaration},
     };
-    const auto manual = source::GeneratedSourceTextBuilder::render_type_file(
-        automatic_types, layout.relative_path, context, &layout);
+    const auto manual =
+        source::GeneratedSourceTextBuilder::render_type_file(automatic_types, layout.relative_path, context, &layout);
     const auto beta = manual.find("// <recode-type id=\"type.engine_beta\">");
     const auto other = manual.find("// <recode-type id=\"type.render_other\">");
     const auto alpha = manual.find("// <recode-type id=\"type.engine_alpha\">");
@@ -385,17 +477,16 @@ TEST(SourceMaterializationTypeRendering, SharesCommonPrefixesForAdjacentNestedNa
     };
     const source::GeneratedSourceTextContext context{
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
     };
     const std::array nested_types{types.at("type.engine_entity"), types.at("type.engine_ped"),
                                   types.at("type.engine_vehicle")};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
-        nested_types, "types/engine.h", context);
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(nested_types, "types/engine.h", context);
     const auto count_openings = [](std::string_view source_text, std::string_view opening) {
         std::size_t count{};
         std::size_t position{};
@@ -424,19 +515,19 @@ TEST(SourceMaterializationTypeRendering, RendersImportedTypeAndGlobalNamesDirect
     };
     const source::GeneratedSourceTextContext context{
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
     };
     const std::array declarations{state_type};
-    const auto type_header = source::GeneratedSourceTextBuilder::render_type_file(
-        declarations, "types/pdb/Mbstatt.h", context);
+    const auto type_header =
+        source::GeneratedSourceTextBuilder::render_type_file(declarations, "types/pdb/Mbstatt.h", context);
     std::map<std::string, source::GeneratedGlobalSymbol> globals;
-    globals.emplace("Symbols:5060", source::GeneratedGlobalSymbol{
-                                      "Symbols:5060", "internal_state", state_type.id, "ram", 0x1000U, 1U});
+    globals.emplace("Symbols:5060",
+                    source::GeneratedGlobalSymbol{"Symbols:5060", "internal_state", state_type.id, "ram", 0x1000U, 1U});
     const auto global_header = source::GeneratedSourceTextBuilder::render_global_file(globals, context);
 
     EXPECT_NE(type_header.find("struct alignas(1) _Mbstatt {"), std::string::npos) << type_header;
@@ -462,9 +553,11 @@ TEST(SourceMaterializationTypeRendering, PreservesNamedGzfFunctionTypeNamesAndNa
 /// Verifies Ghidra's reserved -1 datatype sentinel renders as void rather than an unsigned pseudo-type identity.
 TEST(SourceMaterializationTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
     constexpr std::string_view null_datatype_id = "ghidra.type.18446744073709551615";
-    const core::DataTypeDescriptor pointer{
-        .id = "pointer_to_null", .name = "pointer_to_null", .kind = core::DataTypeKind::pointer,
-        .element_type = std::string{null_datatype_id}, .source_archive = "ghidra.gzf"};
+    const core::DataTypeDescriptor pointer{.id = "pointer_to_null",
+                                           .name = "pointer_to_null",
+                                           .kind = core::DataTypeKind::pointer,
+                                           .element_type = std::string{null_datatype_id},
+                                           .source_archive = "ghidra.gzf"};
     const auto resolve = [&pointer](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
         if (id == pointer.id)
             return pointer;
@@ -482,20 +575,23 @@ TEST(SourceMaterializationTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid
 /// Verifies a batch spelling cache resolves shared GZF wrapper targets only once.
 TEST(SourceMaterializationTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
-    types.emplace("scalar", core::DataTypeDescriptor{.id = "scalar", .name = "int4",
-                                                      .kind = core::DataTypeKind::signed_integer,
-                                                      .source_archive = "ghidra.gzf"});
-    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer", .name = "int4_pointer",
-                                                       .kind = core::DataTypeKind::pointer,
-                                                       .element_type = "scalar",
-                                                       .source_archive = "ghidra.gzf"});
-    types.emplace("array", core::DataTypeDescriptor{.id = "array", .name = "int4_array",
-                                                     .kind = core::DataTypeKind::array,
-                                                     .element_type = "scalar", .element_count = 8U,
+    types.emplace("scalar", core::DataTypeDescriptor{.id = "scalar",
+                                                     .name = "int4",
+                                                     .kind = core::DataTypeKind::signed_integer,
                                                      .source_archive = "ghidra.gzf"});
+    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer",
+                                                      .name = "int4_pointer",
+                                                      .kind = core::DataTypeKind::pointer,
+                                                      .element_type = "scalar",
+                                                      .source_archive = "ghidra.gzf"});
+    types.emplace("array", core::DataTypeDescriptor{.id = "array",
+                                                    .name = "int4_array",
+                                                    .kind = core::DataTypeKind::array,
+                                                    .element_type = "scalar",
+                                                    .element_count = 8U,
+                                                    .source_archive = "ghidra.gzf"});
     std::map<std::string, std::size_t, std::less<>> resolution_counts;
-    const auto resolve = [&types, &resolution_counts](std::string_view id)
-        -> std::optional<core::DataTypeDescriptor> {
+    const auto resolve = [&types, &resolution_counts](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
         ++resolution_counts[std::string{id}];
         const auto found = types.find(id);
         return found == types.end() ? std::nullopt : std::optional{found->second};
@@ -601,10 +697,19 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     callback.kind = core::DataTypeKind::function_definition;
     callback.source_archive = "ghidra.gzf";
     callback.function_signature = core::DataTypeFunctionSignature{
-        int4.id,
-        {{"left", "left", void_pointer.id, 0U, {}, {}}, {"right", "right", void_pointer.id, 1U, {}, {}}},
-        "__cdecl", false, false, false, false, {}};
+        int4.id,   {{"left", "left", void_pointer.id, 0U, {}, {}}, {"right", "right", void_pointer.id, 1U, {}, {}}},
+        "__cdecl", false,
+        false,     false,
+        false,     {}};
     types.emplace(callback.id, callback);
+
+    core::DataTypeDescriptor callback_alias;
+    callback_alias.id = "ghidra.type.callback-alias";
+    callback_alias.name = "CallbackAlias";
+    callback_alias.kind = core::DataTypeKind::typedef_type;
+    callback_alias.element_type = callback.id;
+    callback_alias.source_archive = "ghidra.gzf";
+    types.emplace(callback_alias.id, callback_alias);
 
     core::DataTypeDescriptor callback_pointer;
     callback_pointer.id = "ghidra.type.callback-pointer";
@@ -632,8 +737,7 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
 
     EXPECT_EQ(spelling(int4.id), "int4");
     EXPECT_EQ(spelling(ulong64.id), "uint8");
-    EXPECT_EQ(declaration(callback_pointer.id, "param_4"),
-              "int4 (__cdecl *param_4)(void_t *, void_t *)");
+    EXPECT_EQ(declaration(callback_pointer.id, "param_4"), "int4 (__cdecl *param_4)(void_t *, void_t *)");
 
     core::FunctionSnapshot qsort;
     qsort.name = "qsort";
@@ -649,11 +753,10 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     qsort.signature = signature;
     const auto qsort_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
         qsort, "void_t __cdecl qsort(void) { }", qsort.signature, context);
-    EXPECT_EQ(qsort_declaration,
-              "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
-              "int4 (__cdecl *param_4)(void_t *, void_t *))");
+    EXPECT_EQ(qsort_declaration, "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
+                                 "int4 (__cdecl *param_4)(void_t *, void_t *))");
 
-    const std::array type_rows{int4, uint8, void_type, callback};
+    const std::array type_rows{int4, uint8, void_type, callback, callback_alias};
     const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
     const auto type_marker_end = header.find("// </recode-type>");
     const auto declaration_guard_end = header.find("#endif // RECODE_TYPE_DECL_");
@@ -661,12 +764,13 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     ASSERT_NE(declaration_guard_end, std::string::npos) << header;
     EXPECT_LT(type_marker_end, declaration_guard_end) << header;
     EXPECT_NE(header.find("// </recode-type>\n\n#endif // RECODE_TYPE_DECL_"), std::string::npos) << header;
-    EXPECT_NE(header.find("using int4 = std::int32_t;"), std::string::npos) << header;
-    EXPECT_NE(header.find("using uint8 = std::uint64_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using int4 = ::std::int32_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using uint8 = ::std::uint64_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using " + source::TypeRendering::source_name(callback) +
                           " = int4 (__cdecl *)(void_t *, void_t *)"),
               std::string::npos)
         << header;
+    EXPECT_NE(header.find("using CallbackAlias = int4 (__cdecl *)(void_t *, void_t *)"), std::string::npos) << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace _func"), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
@@ -715,19 +819,18 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true,
-                                  0U},
+        core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true, 0U},
         core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::array<core::DataTypeDescriptor, 1> declarations{ped};
@@ -744,18 +847,17 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     core::FunctionSignature signature;
     signature.return_type = core::DataTypeId{integer.id};
     signature.calling_convention = {"__cdecl", "windows"};
-    signature.parameters.push_back(core::FunctionParameter{.name = "param_1",
-                                                           .type = core::DataTypeId{ped_pointer.id},
-                                                           .ordinal = 0U});
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{ped_pointer.id}, .ordinal = 0U});
     function.signature = signature;
-    const std::string body{"int4 snapshot_damage(engine::" + ped_source_name + "* param_1) { "
+    const std::string body{"int4 snapshot_damage(engine::" + ped_source_name +
+                           "* param_1) { "
                            "return param_1->health; }"};
-    const auto function_header = source::GeneratedSourceTextBuilder::render_function_header(
-        function, body, function.signature, context);
+    const auto function_header =
+        source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature, context);
     EXPECT_NE(function_header.find("#include \"types/pdb/engine/Ped_engine-ped.h\""), std::string::npos)
         << function_header;
-    EXPECT_NE(function_header.find("engine::" + ped_source_name + "* param_1"), std::string::npos)
-        << function_header;
+    EXPECT_NE(function_header.find("engine::" + ped_source_name + "* param_1"), std::string::npos) << function_header;
 
     core::FunctionSnapshot invalid_name_function;
     invalid_name_function.name = "$fun";
@@ -771,6 +873,149 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
         << invalid_name_header;
     EXPECT_EQ(invalid_name_header.find("recode_encoded_"), std::string::npos) << invalid_name_header;
     EXPECT_EQ(invalid_name_header.find("int4 engine::$fun"), std::string::npos) << invalid_name_header;
+
+    core::FunctionSnapshot scoped_function;
+    scoped_function.name = "vfunction2";
+    scoped_function.namespace_name = "std::error_category";
+    const std::string wrapped_source{
+        "namespace std {\nnamespace error_category {\n// <recode-function id=\"FUN_140001000\">\n"
+        "undefined8 __thiscall vfunction2(void)\n{ return 0; }\n// </recode-function>\n}\n}\n"};
+    const auto scoped_header = source::GeneratedSourceTextBuilder::render_function_header(
+        scoped_function, wrapped_source, std::nullopt, context);
+    EXPECT_NE(scoped_header.find(
+                  "namespace std_1 {\nnamespace error_category {\nundefined8 __thiscall vfunction2(void);"),
+              std::string::npos)
+        << scoped_header;
+    EXPECT_EQ(scoped_header.find("namespace std;"), std::string::npos) << scoped_header;
+}
+
+/// Verifies member-like recovered functions are declared inside their collision-free emitted namespace.
+TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirEmittedNamespace) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor calculator;
+    calculator.id = "type.calculator";
+    calculator.name = "Calculator";
+    calculator.namespace_name = "demangle_fixture";
+    calculator.kind = core::DataTypeKind::structure;
+    calculator.size = 1U;
+    calculator.alignment = 1U;
+
+    core::DataTypeDescriptor calculator_pointer;
+    calculator_pointer.id = "type.calculator.pointer";
+    calculator_pointer.name = "CalculatorPointer";
+    calculator_pointer.kind = core::DataTypeKind::pointer;
+    calculator_pointer.size = 8U;
+    calculator_pointer.alignment = 8U;
+    calculator_pointer.element_type = calculator.id;
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {integer.id, integer}, {calculator.id, calculator}, {calculator_pointer.id, calculator_pointer}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto render_namespace = [](std::string_view name_space) {
+        return source::TypeRendering::source_namespace_name(
+            name_space, [](std::string_view parent, std::string_view name) {
+                return parent == "demangle_fixture" && name == "Calculator";
+            });
+    };
+    const source::GeneratedSourceTextContext context{
+        .source_namespace_name = render_namespace,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve, &render_namespace](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve, render_namespace);
+        },
+        .source_type_declaration = [&resolve, &render_namespace](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve, render_namespace);
+        },
+    };
+
+    core::FunctionSnapshot function;
+    function.name = "demangle_fixture::Calculator::add";
+    function.namespace_name = "demangle_fixture::Calculator";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.this_call = true;
+    signature.calling_convention = {"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "this_", .type = core::DataTypeId{calculator_pointer.id}, .ordinal = 0U});
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "value", .type = core::DataTypeId{integer.id}, .ordinal = 1U});
+    function.signature = signature;
+    const std::string body{
+        "int4 __thiscall demangle_fixture::Calculator::add(demangle_fixture::Calculator* this_, int4 value) "
+        "{ return value; }"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, signature, context);
+    EXPECT_NE(header.find("namespace demangle_fixture {\nnamespace Calculator_1 {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 __thiscall add(demangle_fixture::Calculator* this_, int4 value);"),
+              std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("Calculator_1::add"), std::string::npos) << header;
+}
+
+/// Verifies standard-library types remain globally qualified inside recovered `ClassDataTypes::std` namespaces.
+TEST(SourceMaterializationTypeRendering, QualifiesStandardTypesInsideRecoveredStdNamespace) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "type.std-recovered-layout";
+    structure.name = "RecoveredLayout";
+    structure.namespace_name = "ClassDataTypes::std";
+    structure.kind = core::DataTypeKind::structure;
+    structure.size = 8U;
+    structure.alignment = 4U;
+    structure.fields.push_back(core::DataTypeField{
+        .id = "field.value", .name = "value", .type_id = integer.id, .offset = 0U, .length = 4U, .ordinal = 0U});
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer},
+                                                                             {structure.id, structure}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::TypeRendering::SourceNamespaceNameRenderer render_namespace = [](std::string_view name_space) {
+        return source::TypeRendering::source_namespace_name(
+            name_space,
+            [](std::string_view parent, std::string_view name) { return parent.empty() && name == "ClassDataTypes"; });
+    };
+    const source::GeneratedSourceTextContext context{
+        .source_namespace_name = render_namespace,
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve, &render_namespace](std::string_view id) {
+                return source::TypeRendering::source_spelling(id, resolve, render_namespace);
+            },
+        .source_type_declaration =
+            [&resolve, &render_namespace](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve, render_namespace);
+            },
+    };
+    const std::array declarations{structure};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/classdatatypes/types_000.h", context);
+    const auto recovered_scope = render_namespace("ClassDataTypes");
+    EXPECT_NE(header.find("namespace " + recovered_scope), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace std"), std::string::npos) << header;
+    EXPECT_NE(header.find("::std::uint8_t recode_padding_0[4];"), std::string::npos) << header;
+
+    const std::string templated_namespace{
+        "ClassDataTypes::std::_Func_impl<std::_Callable_fun<void (__cdecl *)(void*), 0>>"};
+    const auto expected_templated_namespace =
+        recovered_scope + "::std::" + render_namespace("_Func_impl<std::_Callable_fun<void (__cdecl *)(void*), 0>>");
+    EXPECT_EQ(render_namespace(templated_namespace), expected_templated_namespace);
 }
 
 /// Verifies function headers can resolve one referenced type file without copying the project-wide file catalog.
@@ -810,12 +1055,12 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand
     const source::GeneratedSourceTextContext context{
         .data_type_files = primitive_files,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
         .find_type_file_path = [&entity](std::string_view id) -> std::optional<std::string> {
             if (id == entity.id)
                 return "types/ghidra/Entity.h";
@@ -828,15 +1073,14 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand
     core::FunctionSignature signature;
     signature.return_type = core::DataTypeId{integer.id};
     signature.calling_convention = {"__cdecl", "windows"};
-    signature.parameters.push_back(core::FunctionParameter{.name = "entity",
-                                                           .type = core::DataTypeId{entity_pointer.id},
-                                                           .ordinal = 0U});
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "entity", .type = core::DataTypeId{entity_pointer.id}, .ordinal = 0U});
     function.signature = signature;
     const std::string body{"int4 read_entity(Entity* entity) { return 1; }"};
     const auto entity_source_name = source::TypeRendering::source_name(entity);
 
-    const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature,
-                                                                                    context);
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature, context);
     EXPECT_NE(header.find("#include \"types/ghidra/Entity.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
     EXPECT_NE(header.find(entity_source_name + "* entity"), std::string::npos) << header;
@@ -864,16 +1108,16 @@ TEST(SourceMaterializationTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
         .data_type_files = bindings,
         .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;
-    symbols.emplace("symbol.global-value", source::GeneratedGlobalSymbol{
-                                                  "symbol.global-value", "global_value", integer.id, "ram", 0x1000U, 4U});
+    symbols.emplace("symbol.global-value", source::GeneratedGlobalSymbol{"symbol.global-value", "global_value",
+                                                                         integer.id, "ram", 0x1000U, 4U});
 
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
     EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
@@ -889,8 +1133,8 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     first.kind = core::DataTypeKind::structure;
     first.size = 8U;
     first.alignment = 8U;
-    first.fields = {core::DataTypeField{.id = "field.first.second", .name = "second",
-                                        .type_id = "type.cycle.second", .offset = 0U, .length = 8U}};
+    first.fields = {core::DataTypeField{
+        .id = "field.first.second", .name = "second", .type_id = "type.cycle.second", .offset = 0U, .length = 8U}};
 
     core::DataTypeDescriptor second;
     second.id = "type.cycle.second";
@@ -898,15 +1142,16 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     second.kind = core::DataTypeKind::structure;
     second.size = 8U;
     second.alignment = 8U;
-    second.fields = {core::DataTypeField{.id = "field.second.first", .name = "first",
-                                         .type_id = first.id, .offset = 0U, .length = 8U}};
+    second.fields = {core::DataTypeField{
+        .id = "field.second.first", .name = "first", .type_id = first.id, .offset = 0U, .length = 8U}};
 
     const std::vector<core::DataTypeDescriptor> types{first, second};
     const std::vector<core::DataTypeFileBinding> bindings{
         core::DataTypeFileBinding{"type-file.first", "types/first.h", {first.id}, false, 0U},
         core::DataTypeFileBinding{"type-file.second", "types/second.h", {second.id}, false, 0U},
     };
-    const auto dependency_plan = source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(bindings, types);
+    const auto dependency_plan =
+        source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(bindings, types);
     ASSERT_TRUE(dependency_plan.omitted_dependencies.contains("types/first.h"));
     EXPECT_TRUE(dependency_plan.omitted_dependencies.at("types/first.h").contains("types/second.h"));
     EXPECT_FALSE(dependency_plan.omitted_dependencies.contains("types/second.h"));
@@ -920,12 +1165,12 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
         .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
         .omitted_type_file_dependencies = dependency_plan.omitted_dependencies,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::vector<core::DataTypeDescriptor> first_type{first};
@@ -969,8 +1214,8 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     function_type.name = "_function_type";
     function_type.kind = core::DataTypeKind::function_definition;
     function_type.source_archive = "ghidra.gzf";
-    function_type.function_signature = core::DataTypeFunctionSignature{int4.id, {}, "cdecl", false, false, false,
-                                                                        false, {}};
+    function_type.function_signature =
+        core::DataTypeFunctionSignature{int4.id, {}, "cdecl", false, false, false, false, {}};
 
     core::DataTypeDescriptor function_pointer;
     function_pointer.id = "type.ghidra.function-pointer";
@@ -978,15 +1223,16 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     function_pointer.kind = core::DataTypeKind::pointer;
     function_pointer.element_type = function_type.id;
 
-    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {int4.id, int4}, {incomplete_array.id, incomplete_array}, {function_type.id, function_type},
-        {function_pointer.id, function_pointer}};
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{int4.id, int4},
+                                                                             {incomplete_array.id, incomplete_array},
+                                                                             {function_type.id, function_type},
+                                                                             {function_pointer.id, function_pointer}};
     const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
-    const auto find_path = [&int4, &function_type, &function_pointer](std::string_view id)
-        -> std::optional<std::string> {
+    const auto find_path = [&int4, &function_type,
+                            &function_pointer](std::string_view id) -> std::optional<std::string> {
         if (id == int4.id)
             return "types/primitives.h";
         if (id == function_type.id || id == function_pointer.id)
@@ -999,19 +1245,19 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
         .find_type_file_path = find_path,
     };
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;
-    symbols.emplace("global.crt", source::GeneratedGlobalSymbol{"global.crt", ".CRT$XIA", incomplete_array.id,
-                                                                 "ram", 0x1000U, 0U, "engine"});
-    symbols.emplace("global.hook", source::GeneratedGlobalSymbol{"global.hook", "$hook", function_pointer.id,
-                                                                  "ram", 0x2000U, 8U});
+    symbols.emplace("global.crt", source::GeneratedGlobalSymbol{"global.crt", ".CRT$XIA", incomplete_array.id, "ram",
+                                                                0x1000U, 0U, "engine"});
+    symbols.emplace("global.hook",
+                    source::GeneratedGlobalSymbol{"global.hook", "$hook", function_pointer.id, "ram", 0x2000U, 8U});
 
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
     const auto crt_name = source::TypeRendering::source_global_identifier(".CRT$XIA", "global.crt");
@@ -1042,13 +1288,17 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
     structure.size = 8U;
     structure.alignment = 4U;
     structure.fields = {
-        core::DataTypeField{.id = "field.first", .name = "_padding_", .type_id = integer.id,
-                            .offset = 0U, .length = 4U, .ordinal = 0U},
-        core::DataTypeField{.id = "field.second", .name = "_padding_", .type_id = integer.id,
-                            .offset = 4U, .length = 4U, .ordinal = 1U},
+        core::DataTypeField{
+            .id = "field.first", .name = "_padding_", .type_id = integer.id, .offset = 0U, .length = 4U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.second",
+                            .name = "_padding_",
+                            .type_id = integer.id,
+                            .offset = 4U,
+                            .length = 4U,
+                            .ordinal = 1U},
     };
-    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {integer.id, integer}, {structure.id, structure}};
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer},
+                                                                             {structure.id, structure}};
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : std::addressof(found->second);
@@ -1060,22 +1310,22 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         .data_type_files = bindings,
         .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
     const std::array<core::DataTypeDescriptor, 1> declarations{structure};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
-        declarations, "types/ghidra/DuplicateFields.h", context);
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_type_file(declarations, "types/ghidra/DuplicateFields.h", context);
 
     EXPECT_NE(header.find("int4 _padding_;"), std::string::npos) << header;
     EXPECT_NE(header.find("int4 _padding__recode_field_1_1;"), std::string::npos) << header;
-    EXPECT_NE(header.find("offsetof(" + source::TypeRendering::source_name(structure) +
-                          ", _padding__recode_field_1_1) == 4"),
-              std::string::npos)
+    EXPECT_NE(
+        header.find("offsetof(" + source::TypeRendering::source_name(structure) + ", _padding__recode_field_1_1) == 4"),
+        std::string::npos)
         << header;
 }
 
@@ -1109,10 +1359,14 @@ TEST(SourceMaterializationTypeRendering, InfersPointerAndPointerArrayFieldSizesF
     structure.size = 64U;
     structure.alignment = 8U;
     structure.fields = {
-        core::DataTypeField{.id = "field.name", .name = "name", .type_id = pointer.id,
-                            .offset = 0U, .length = 8U, .ordinal = 0U},
-        core::DataTypeField{.id = "field.day_abbr", .name = "wday_abbr", .type_id = pointer_array.id,
-                            .offset = 8U, .length = 56U, .ordinal = 1U},
+        core::DataTypeField{
+            .id = "field.name", .name = "name", .type_id = pointer.id, .offset = 0U, .length = 8U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.day_abbr",
+                            .name = "wday_abbr",
+                            .type_id = pointer_array.id,
+                            .offset = 8U,
+                            .length = 56U,
+                            .ordinal = 1U},
     };
 
     const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
@@ -1128,12 +1382,12 @@ TEST(SourceMaterializationTypeRendering, InfersPointerAndPointerArrayFieldSizesF
         .data_type_files = bindings,
         .target_pointer_size = 8U,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::array declarations{structure};
@@ -1177,40 +1431,56 @@ TEST(SourceMaterializationTypeRendering, InfersImportedWcharArraySizesFromTarget
     structure.size = 458U;
     structure.alignment = 2U;
     structure.fields = {
-        core::DataTypeField{.id = "field.locale.language", .name = "szLanguage", .type_id = language.id,
-                            .offset = 0U, .length = 128U, .ordinal = 0U},
-        core::DataTypeField{.id = "field.locale.country", .name = "szCountry", .type_id = country.id,
-                            .offset = 128U, .length = 128U, .ordinal = 1U},
-        core::DataTypeField{.id = "field.locale.code-page", .name = "szCodePage", .type_id = code_page.id,
-                            .offset = 256U, .length = 32U, .ordinal = 2U},
-        core::DataTypeField{.id = "field.locale.name", .name = "szLocaleName", .type_id = locale_name.id,
-                            .offset = 288U, .length = 170U, .ordinal = 3U},
+        core::DataTypeField{.id = "field.locale.language",
+                            .name = "szLanguage",
+                            .type_id = language.id,
+                            .offset = 0U,
+                            .length = 128U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = "field.locale.country",
+                            .name = "szCountry",
+                            .type_id = country.id,
+                            .offset = 128U,
+                            .length = 128U,
+                            .ordinal = 1U},
+        core::DataTypeField{.id = "field.locale.code-page",
+                            .name = "szCodePage",
+                            .type_id = code_page.id,
+                            .offset = 256U,
+                            .length = 32U,
+                            .ordinal = 2U},
+        core::DataTypeField{.id = "field.locale.name",
+                            .name = "szLocaleName",
+                            .type_id = locale_name.id,
+                            .offset = 288U,
+                            .length = 170U,
+                            .ordinal = 3U},
     };
 
     const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {wchar_type.id, wchar_type}, {language.id, language}, {country.id, country},
-        {code_page.id, code_page}, {locale_name.id, locale_name}, {structure.id, structure}};
+        {wchar_type.id, wchar_type}, {language.id, language},       {country.id, country},
+        {code_page.id, code_page},   {locale_name.id, locale_name}, {structure.id, structure}};
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     source::GeneratedSourceTextContext context{
-        .data_type_files = {core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h",
-                                                       {wchar_type.id}, true, 0U}},
+        .data_type_files = {core::DataTypeFileBinding{
+            "type-file.primitives", "types/primitives.h", {wchar_type.id}, true, 0U}},
         .target_pointer_size = 8U,
         .target_wchar_size = 2U,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::array declarations{structure};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
-        declarations, "types/ghidra/LocaleStrings.h", context);
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_type_file(declarations, "types/ghidra/LocaleStrings.h", context);
     EXPECT_EQ(header.find("union {"), std::string::npos) << header;
     EXPECT_EQ(header.find("recode_padding_"), std::string::npos) << header;
     EXPECT_NE(header.find("wchar_t szLanguage[64]; // offset 0"), std::string::npos) << header;
@@ -1220,8 +1490,8 @@ TEST(SourceMaterializationTypeRendering, InfersImportedWcharArraySizesFromTarget
     EXPECT_NE(header.find("sizeof(LocaleStrings) == 458"), std::string::npos) << header;
 
     context.target_wchar_size = 0U;
-    const auto unknown_abi_header = source::GeneratedSourceTextBuilder::render_type_file(
-        declarations, "types/ghidra/LocaleStrings.h", context);
+    const auto unknown_abi_header =
+        source::GeneratedSourceTextBuilder::render_type_file(declarations, "types/ghidra/LocaleStrings.h", context);
     EXPECT_NE(unknown_abi_header.find("union {"), std::string::npos) << unknown_abi_header;
 }
 
@@ -1255,36 +1525,49 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     structure.size = 10U;
     structure.alignment = 1U;
     structure.fields = {
-        core::DataTypeField{.id = "field.wide", .name = "wide", .type_id = integer_type.id,
-                            .offset = 0U, .length = 8U, .ordinal = 0U},
-        core::DataTypeField{.id = "field.narrow", .name = "narrow", .type_id = integer_type.id,
-                            .offset = 0U, .length = 4U, .ordinal = 1U},
-        core::DataTypeField{.id = "field.void", .name = "void_storage", .type_id = void_type.id,
-                            .offset = 8U, .length = 1U, .ordinal = 2U},
-        core::DataTypeField{.id = "field.unresolved", .name = "unresolved_storage", .type_id = "type.missing",
-                            .offset = 9U, .length = 1U, .ordinal = 3U},
+        core::DataTypeField{
+            .id = "field.wide", .name = "wide", .type_id = integer_type.id, .offset = 0U, .length = 8U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.narrow",
+                            .name = "narrow",
+                            .type_id = integer_type.id,
+                            .offset = 0U,
+                            .length = 4U,
+                            .ordinal = 1U},
+        core::DataTypeField{.id = "field.void",
+                            .name = "void_storage",
+                            .type_id = void_type.id,
+                            .offset = 8U,
+                            .length = 1U,
+                            .ordinal = 2U},
+        core::DataTypeField{.id = "field.unresolved",
+                            .name = "unresolved_storage",
+                            .type_id = "type.missing",
+                            .offset = 9U,
+                            .length = 1U,
+                            .ordinal = 3U},
     };
 
-    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {byte_type.id, byte_type}, {integer_type.id, integer_type}, {void_type.id, void_type},
-        {structure.id, structure}};
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{byte_type.id, byte_type},
+                                                                       {integer_type.id, integer_type},
+                                                                       {void_type.id, void_type},
+                                                                       {structure.id, structure}};
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h",
-                                  {byte_type.id, integer_type.id, void_type.id}, true, 0U},
+        core::DataTypeFileBinding{
+            "type-file.primitives", "types/primitives.h", {byte_type.id, integer_type.id, void_type.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::array declarations{byte_type, integer_type, void_type, structure};
@@ -1315,8 +1598,8 @@ TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     integer_type.kind = core::DataTypeKind::unsigned_integer;
     integer_type.size = 4U;
 
-    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
-        {unknown_string_type.id, unknown_string_type}, {integer_type.id, integer_type}};
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{unknown_string_type.id, unknown_string_type},
+                                                                       {integer_type.id, integer_type}};
     /// Supplies an unresolved string label and an ordinary type so only address metadata controls string filtering.
     const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
@@ -1324,25 +1607,22 @@ TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     };
     const source::GeneratedSourceTextContext context{
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        },
-        .is_string_data_at_address = [](std::string_view space, std::uint64_t address) {
-            return space == "ram" && address == 0x2000U;
-        },
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
+        .is_string_data_at_address = [](std::string_view space,
+                                        std::uint64_t address) { return space == "ram" && address == 0x2000U; },
     };
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;
-    symbols.emplace("global.string-type", source::GeneratedGlobalSymbol{
-                                                "global.string-type", "s_format_string", unknown_string_type.id, "ram",
-                                                0x1000U, 1U});
-    symbols.emplace("global.string-value", source::GeneratedGlobalSymbol{
-                                                 "global.string-value", "s_saved_literal", integer_type.id, "ram",
-                                                 0x2000U, 4U});
-    symbols.emplace("global.counter", source::GeneratedGlobalSymbol{
-                                           "global.counter", "counter", integer_type.id, "ram", 0x3000U, 4U});
+    symbols.emplace("global.string-type", source::GeneratedGlobalSymbol{"global.string-type", "s_format_string",
+                                                                        unknown_string_type.id, "ram", 0x1000U, 1U});
+    symbols.emplace("global.string-value", source::GeneratedGlobalSymbol{"global.string-value", "s_saved_literal",
+                                                                         integer_type.id, "ram", 0x2000U, 4U});
+    symbols.emplace("global.counter",
+                    source::GeneratedGlobalSymbol{"global.counter", "counter", integer_type.id, "ram", 0x3000U, 4U});
 
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
 
@@ -1475,24 +1755,24 @@ TEST(SourceMaterializationTypeRendering, EmitsUnderscoredPdbAggregateAndIncludes
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.pdb.crt-cached-ptd-host",
-                                  "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", {host.id}, true, 0U},
-        core::DataTypeFileBinding{"type-file.pdb.cached-int", "types/pdb/PdbNestedType_4573.h", {errno_cache.id},
-                                  true, 0U},
-        core::DataTypeFileBinding{"type-file.pdb.cached-uint", "types/pdb/PdbNestedType_4581.h", {doserrno_cache.id},
-                                  true, 0U},
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int4.id, uint4.id, boolean.id}, true,
-                                  0U},
+        core::DataTypeFileBinding{
+            "type-file.pdb.crt-cached-ptd-host", "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", {host.id}, true, 0U},
+        core::DataTypeFileBinding{
+            "type-file.pdb.cached-int", "types/pdb/PdbNestedType_4573.h", {errno_cache.id}, true, 0U},
+        core::DataTypeFileBinding{
+            "type-file.pdb.cached-uint", "types/pdb/PdbNestedType_4581.h", {doserrno_cache.id}, true, 0U},
+        core::DataTypeFileBinding{
+            "type-file.primitives", "types/primitives.h", {int4.id, uint4.id, boolean.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = resolve,
-        .source_type_spelling = [&resolve](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, resolve);
-        },
-        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
-        },
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
     };
 
     const std::array<core::DataTypeDescriptor, 1> host_declaration{host};
@@ -1511,13 +1791,12 @@ TEST(SourceMaterializationTypeRendering, EmitsUnderscoredPdbAggregateAndIncludes
     core::FunctionSignature signature;
     signature.return_type = core::DataTypeId{int4.id};
     signature.calling_convention = {"__cdecl", "windows"};
-    signature.parameters.push_back(core::FunctionParameter{.name = "param_2",
-                                                             .type = core::DataTypeId{host_pointer.id},
-                                                             .ordinal = 0U});
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{host_pointer.id}, .ordinal = 0U});
     fclose_function.signature = signature;
-    const std::string fclose_source{
-        "int4 __cdecl _fclose_internal(" + source::TypeRendering::source_name(host) + "* param_2) { "
-        "return param_2->_current_errno._value; }"};
+    const std::string fclose_source{"int4 __cdecl _fclose_internal(" + source::TypeRendering::source_name(host) +
+                                    "* param_2) { "
+                                    "return param_2->_current_errno._value; }"};
     const auto fclose_header = source::GeneratedSourceTextBuilder::render_function_header(
         fclose_function, fclose_source, fclose_function.signature, context);
     EXPECT_NE(fclose_header.find("#include \"types/pdb/__crt_cached_ptd_host_cce5a78de624.h\""), std::string::npos)
@@ -1543,19 +1822,19 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = find_type,
-        .source_type_spelling = [&find_type](std::string_view id) {
-            return source::TypeRendering::source_spelling(id, find_type);
-        },
-        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
-            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
-        }};
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            }};
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;
-    symbols.emplace("global.alpha", source::GeneratedGlobalSymbol{"global.alpha", "alpha", integer.id,
-                                                                   "ram", 0x1000U, 4U, "my_ns"});
-    symbols.emplace("global.beta", source::GeneratedGlobalSymbol{"global.beta", "beta", integer.id,
-                                                                  "ram", 0x2000U, 4U, "my_ns"});
-    symbols.emplace("global.zeta", source::GeneratedGlobalSymbol{"global.zeta", "zeta", integer.id,
-                                                                  "ram", 0x3000U, 4U, "other_ns"});
+    symbols.emplace("global.alpha",
+                    source::GeneratedGlobalSymbol{"global.alpha", "alpha", integer.id, "ram", 0x1000U, 4U, "my_ns"});
+    symbols.emplace("global.beta",
+                    source::GeneratedGlobalSymbol{"global.beta", "beta", integer.id, "ram", 0x2000U, 4U, "my_ns"});
+    symbols.emplace("global.zeta",
+                    source::GeneratedGlobalSymbol{"global.zeta", "zeta", integer.id, "ram", 0x3000U, 4U, "other_ns"});
     core::GeneratedSourceFile layout;
     layout.id = "global-layout";
     layout.relative_path = "globals/custom.h";
@@ -1564,12 +1843,12 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     layout.group_by_namespace = true;
     for (const auto& [id, unused] : symbols) {
         static_cast<void>(unused);
-        layout.members.push_back({core::GeneratedSourceEntityKind::global, id,
-                                  core::GeneratedSourceEntityRole::declaration});
+        layout.members.push_back(
+            {core::GeneratedSourceEntityKind::global, id, core::GeneratedSourceEntityRole::declaration});
     }
 
-    const auto automatic = source::GeneratedSourceTextBuilder::render_global_file(symbols, context, {}, {}, {},
-                                                                                   &layout);
+    const auto automatic =
+        source::GeneratedSourceTextBuilder::render_global_file(symbols, context, {}, {}, {}, &layout);
     EXPECT_NE(automatic.find("namespace my_ns {"), std::string::npos);
     EXPECT_EQ(automatic.find("namespace my_ns {"), automatic.rfind("namespace my_ns {"));
     EXPECT_LT(automatic.find("global id=\"global.alpha\""), automatic.find("global id=\"global.beta\""));
@@ -1577,22 +1856,21 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     EXPECT_NE(automatic.find("namespace other_ns {"), std::string::npos);
 
     std::map<std::string, source::GeneratedGlobalSymbol> nested_symbols;
-    nested_symbols.emplace("global.entity", source::GeneratedGlobalSymbol{"global.entity", "entity_vftable",
-                                                                            integer.id, "ram", 0x4000U, 4U,
-                                                                            "engine::Entity"});
-    nested_symbols.emplace("global.ped", source::GeneratedGlobalSymbol{"global.ped", "ped_vftable", integer.id,
-                                                                        "ram", 0x5000U, 4U, "engine::Ped"});
-    nested_symbols.emplace("global.vehicle", source::GeneratedGlobalSymbol{"global.vehicle", "vehicle_vftable",
-                                                                             integer.id, "ram", 0x6000U, 4U,
-                                                                             "engine::Vehicle"});
+    nested_symbols.emplace("global.entity", source::GeneratedGlobalSymbol{"global.entity", "entity_vftable", integer.id,
+                                                                          "ram", 0x4000U, 4U, "engine::Entity"});
+    nested_symbols.emplace("global.ped", source::GeneratedGlobalSymbol{"global.ped", "ped_vftable", integer.id, "ram",
+                                                                       0x5000U, 4U, "engine::Ped"});
+    nested_symbols.emplace("global.vehicle",
+                           source::GeneratedGlobalSymbol{"global.vehicle", "vehicle_vftable", integer.id, "ram",
+                                                         0x6000U, 4U, "engine::Vehicle"});
     auto nested_layout = layout;
     nested_layout.members = {
         {core::GeneratedSourceEntityKind::global, "global.entity", core::GeneratedSourceEntityRole::declaration},
         {core::GeneratedSourceEntityKind::global, "global.ped", core::GeneratedSourceEntityRole::declaration},
         {core::GeneratedSourceEntityKind::global, "global.vehicle", core::GeneratedSourceEntityRole::declaration},
     };
-    const auto nested = source::GeneratedSourceTextBuilder::render_global_file(
-        nested_symbols, context, {}, {}, {}, &nested_layout);
+    const auto nested =
+        source::GeneratedSourceTextBuilder::render_global_file(nested_symbols, context, {}, {}, {}, &nested_layout);
     const auto count_text = [](std::string_view text, std::string_view needle) {
         std::size_t count{};
         for (auto offset = text.find(needle); offset != std::string_view::npos;
@@ -1608,8 +1886,8 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     EXPECT_EQ(nested.find("} // namespace engine\nnamespace engine {"), std::string::npos) << nested;
 
     layout.group_by_namespace = false;
-    const auto adjacent_grouped = source::GeneratedSourceTextBuilder::render_global_file(
-        symbols, context, {}, {}, {}, &layout);
+    const auto adjacent_grouped =
+        source::GeneratedSourceTextBuilder::render_global_file(symbols, context, {}, {}, {}, &layout);
     EXPECT_EQ(adjacent_grouped.find("namespace my_ns {"), adjacent_grouped.rfind("namespace my_ns {"))
         << adjacent_grouped;
 

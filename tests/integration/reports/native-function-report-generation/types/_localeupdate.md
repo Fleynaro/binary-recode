@@ -29,9 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _LocaleUpdate;
+struct _LocaleUpdate_1;
 struct __acrt_ptd;
-struct __crt_locale_pointers;
+struct __crt_locale_pointers_1;
 
 #include "types/pdb/__crt_locale_pointers_bffd217d7736.h"
 
@@ -39,19 +39,19 @@ struct __crt_locale_pointers;
 #ifndef RECODE_TYPE_DECL_c044bba3526418b2
 #define RECODE_TYPE_DECL_c044bba3526418b2
 #pragma pack(push, 1)
-struct alignas(8) _LocaleUpdate {
+struct alignas(8) _LocaleUpdate_1 {
     __acrt_ptd *_ptd; // offset 0 | No comment
-    __crt_locale_pointers _locale_pointers; // offset 8 | No comment
+    __crt_locale_pointers_1 _locale_pointers; // offset 8 | No comment
     bool _updated; // offset 24 | No comment
-    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_LocaleUpdate) == 32, "ReCode type size mismatch: _LocaleUpdate");
-static_assert(alignof(_LocaleUpdate) == 8, "ReCode type alignment mismatch: _LocaleUpdate");
-static_assert(offsetof(_LocaleUpdate, _ptd) == 0, "ReCode field offset mismatch: _ptd");
-static_assert(offsetof(_LocaleUpdate, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
-static_assert(offsetof(_LocaleUpdate, _updated) == 24, "ReCode field offset mismatch: _updated");
+static_assert(sizeof(_LocaleUpdate_1) == 32, "ReCode type size mismatch: _LocaleUpdate_1");
+static_assert(alignof(_LocaleUpdate_1) == 8, "ReCode type alignment mismatch: _LocaleUpdate_1");
+static_assert(offsetof(_LocaleUpdate_1, _ptd) == 0, "ReCode field offset mismatch: _ptd");
+static_assert(offsetof(_LocaleUpdate_1, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
+static_assert(offsetof(_LocaleUpdate_1, _updated) == 24, "ReCode field offset mismatch: _updated");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

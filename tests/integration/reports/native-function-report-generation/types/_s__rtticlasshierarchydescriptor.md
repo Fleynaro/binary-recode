@@ -30,8 +30,8 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _s__RTTIBaseClassArray;
-struct _s__RTTIClassHierarchyDescriptor;
+struct _s__RTTIBaseClassArray_1;
+struct _s__RTTIClassHierarchyDescriptor_1;
 
 #include "types/primitives.h"
 
@@ -39,20 +39,20 @@ struct _s__RTTIClassHierarchyDescriptor;
 #ifndef RECODE_TYPE_DECL_ee6280ce58c7f0ec
 #define RECODE_TYPE_DECL_ee6280ce58c7f0ec
 #pragma pack(push, 1)
-struct alignas(4) _s__RTTIClassHierarchyDescriptor {
+struct alignas(4) _s__RTTIClassHierarchyDescriptor_1 {
     uint4 signature; // offset 0 | No comment
     uint4 attributes; // offset 4 | No comment
     uint4 numBaseClasses; // offset 8 | No comment
-    _s__RTTIBaseClassArray *pBaseClassArray; // offset 12 | No comment
+    _s__RTTIBaseClassArray_1 *pBaseClassArray; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_s__RTTIClassHierarchyDescriptor) == 20, "ReCode type size mismatch: _s__RTTIClassHierarchyDescriptor");
-static_assert(alignof(_s__RTTIClassHierarchyDescriptor) == 4, "ReCode type alignment mismatch: _s__RTTIClassHierarchyDescriptor");
-static_assert(offsetof(_s__RTTIClassHierarchyDescriptor, signature) == 0, "ReCode field offset mismatch: signature");
-static_assert(offsetof(_s__RTTIClassHierarchyDescriptor, attributes) == 4, "ReCode field offset mismatch: attributes");
-static_assert(offsetof(_s__RTTIClassHierarchyDescriptor, numBaseClasses) == 8, "ReCode field offset mismatch: numBaseClasses");
-static_assert(offsetof(_s__RTTIClassHierarchyDescriptor, pBaseClassArray) == 12, "ReCode field offset mismatch: pBaseClassArray");
+static_assert(sizeof(_s__RTTIClassHierarchyDescriptor_1) == 20, "ReCode type size mismatch: _s__RTTIClassHierarchyDescriptor_1");
+static_assert(alignof(_s__RTTIClassHierarchyDescriptor_1) == 4, "ReCode type alignment mismatch: _s__RTTIClassHierarchyDescriptor_1");
+static_assert(offsetof(_s__RTTIClassHierarchyDescriptor_1, signature) == 0, "ReCode field offset mismatch: signature");
+static_assert(offsetof(_s__RTTIClassHierarchyDescriptor_1, attributes) == 4, "ReCode field offset mismatch: attributes");
+static_assert(offsetof(_s__RTTIClassHierarchyDescriptor_1, numBaseClasses) == 8, "ReCode field offset mismatch: numBaseClasses");
+static_assert(offsetof(_s__RTTIClassHierarchyDescriptor_1, pBaseClassArray) == 12, "ReCode field offset mismatch: pBaseClassArray");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

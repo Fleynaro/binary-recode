@@ -42,10 +42,10 @@ struct Vehicle;
 struct alignas(8) Vehicle {
     void_t *vfptr; // offset 0 | Inherited pointer to the virtual method table
     int4 id; // offset 8 | Inherited entity identifier
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | Inherited pointer to the entity name bytes
     int4 fuel; // offset 24 | Remaining fuel
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -109,12 +109,12 @@ namespace engine {
 #define RECODE_TYPE_DECL_9294555e50de1428
 #pragma pack(push, 1)
 struct alignas(4) Vehicle {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | No comment
     int4 fuel; // offset 24 | No comment
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

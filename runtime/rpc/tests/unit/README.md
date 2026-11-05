@@ -19,7 +19,7 @@ This directory contains isolated RPC contract and helper tests that do not requi
 - [`function_listing_tests.cppm`](function_listing_tests.cppm) checks listing presentation and High P-Code CFG/phi identity through RPC projection.
 - [`generated_function_artifact_tests.cppm`](generated_function_artifact_tests.cppm) checks declaration rendering, source mappings, native-name fallback, and function-report relationships.
 - [`generated_source_repository_tests.cppm`](generated_source_repository_tests.cppm) checks source-mutation fields, artifact caching, stable paths, stale-file reconciliation, and filesystem diagnostics.
-- [`runtime_patch_artifact_tests.cppm`](runtime_patch_artifact_tests.cppm) checks namespaced type preservation and generated call rewriting in runtime-patch sources.
+- [`runtime_patch_artifact_tests.cppm`](runtime_patch_artifact_tests.cppm) checks generated runtime-patch rewriting and read-only executable build metadata publication.
 - The migrated [Source Materialization type rendering suite](../../../../services/source_materialization/tests/type_rendering_tests.cppm) checks recursive, namespaced, aggregate, and nested type rendering without loading the RPC test fixture.
 
 ### Policies and asynchronous behavior

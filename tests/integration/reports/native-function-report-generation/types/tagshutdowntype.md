@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagShutdownType : std::int32_t;
+enum class tagShutdownType : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.1411e6324b57ad05788005ae278aff61b2b9775df5776114bb9c03355f8d57c4">
 #ifndef RECODE_TYPE_DECL_7090c74be13847c6
 #define RECODE_TYPE_DECL_7090c74be13847c6
-enum class tagShutdownType : std::int32_t {
+enum class tagShutdownType : ::std::int32_t {
     IdleShutdown = 0, // No comment
     ForcedShutdown = 1, // No comment
 };

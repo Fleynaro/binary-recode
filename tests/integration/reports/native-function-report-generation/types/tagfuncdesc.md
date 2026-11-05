@@ -38,11 +38,11 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagCALLCONV : std::int32_t;
+enum class tagCALLCONV : ::std::int32_t;
 struct tagELEMDESC;
 struct tagFUNCDESC;
-enum class tagFUNCKIND : std::int32_t;
-enum class tagINVOKEKIND : std::int32_t;
+enum class tagFUNCKIND : ::std::int32_t;
+enum class tagINVOKEKIND : ::std::int32_t;
 
 #include "types/pdb/tagCALLCONV_2f85a83d8af2.h"
 #include "types/pdb/tagELEMDESC_be00501d9c05.h"
@@ -56,7 +56,7 @@ enum class tagINVOKEKIND : std::int32_t;
 #pragma pack(push, 1)
 struct alignas(8) tagFUNCDESC {
     int4 memid; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int4 *lprgscode; // offset 8 | No comment
     tagELEMDESC *lprgelemdescParam; // offset 16 | No comment
     tagFUNCKIND funckind; // offset 24 | No comment
@@ -66,10 +66,10 @@ struct alignas(8) tagFUNCDESC {
     int2 cParamsOpt; // offset 38 | No comment
     int2 oVft; // offset 40 | No comment
     int2 cScodes; // offset 42 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     tagELEMDESC elemdescFunc; // offset 48 | No comment
     uint2 wFuncFlags; // offset 80 | No comment
-    std::uint8_t recode_padding_2[6]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

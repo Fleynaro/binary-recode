@@ -37,14 +37,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __MIDL_ICodeInstall_0001 : std::int32_t;
+enum class __MIDL_ICodeInstall_0001 : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.bb0501a26f8fdfdf4751ec42677a8f2691c35870bb6a479a5bd9656201882710">
 #ifndef RECODE_TYPE_DECL_e98beb3aeda164ed
 #define RECODE_TYPE_DECL_e98beb3aeda164ed
-enum class __MIDL_ICodeInstall_0001 : std::int32_t {
+enum class __MIDL_ICodeInstall_0001 : ::std::int32_t {
     CIP_DISK_FULL = 0, // No comment
     CIP_ACCESS_DENIED = 1, // No comment
     CIP_NEWER_VERSION_EXISTS = 2, // No comment

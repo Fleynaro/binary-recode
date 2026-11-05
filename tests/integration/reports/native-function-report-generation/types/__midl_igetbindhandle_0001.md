@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __MIDL_IGetBindHandle_0001 : std::int32_t;
+enum class __MIDL_IGetBindHandle_0001 : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.94ee3692596fcefe571de2f4fe51311942d602acb95a43f69d3cc7ca985125dc">
 #ifndef RECODE_TYPE_DECL_705fb0a6e55bcc45
 #define RECODE_TYPE_DECL_705fb0a6e55bcc45
-enum class __MIDL_IGetBindHandle_0001 : std::int32_t {
+enum class __MIDL_IGetBindHandle_0001 : ::std::int32_t {
     BINDHANDLETYPES_APPCACHE = 0, // No comment
     BINDHANDLETYPES_DEPENDENCY = 1, // No comment
     BINDHANDLETYPES_COUNT = 2, // No comment

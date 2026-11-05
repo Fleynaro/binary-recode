@@ -32,9 +32,9 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _HeapManager;
-namespace _HeapManager {
+namespace recode_scope__HeapManager_1 {
 struct Block;
-} // namespace _HeapManager
+} // namespace recode_scope__HeapManager_1
 
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 #include "types/pdb/PdbFunctionType_5473_066db2da9ab1.h"
@@ -47,8 +47,8 @@ struct Block;
 struct alignas(8) _HeapManager {
     PdbFunctionType_5473 pOpNew; // offset 0 | No comment
     PdbFunctionType_4722 pOpDelete; // offset 8 | No comment
-    _HeapManager::Block *head; // offset 16 | No comment
-    _HeapManager::Block *tail; // offset 24 | No comment
+    recode_scope__HeapManager_1::Block *head; // offset 16 | No comment
+    recode_scope__HeapManager_1::Block *tail; // offset 24 | No comment
     uint8 blockLeft; // offset 32 | No comment
 };
 #pragma pack(pop)

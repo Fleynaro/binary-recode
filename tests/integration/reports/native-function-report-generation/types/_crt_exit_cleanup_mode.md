@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _crt_exit_cleanup_mode : std::int32_t;
+enum class _crt_exit_cleanup_mode : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.cc48b6c5760dd8c6771a9f2f8d9b06d15c12e283ac63fa049c0e67821ecc788c">
 #ifndef RECODE_TYPE_DECL_6e09a5cf4ed0fd2c
 #define RECODE_TYPE_DECL_6e09a5cf4ed0fd2c
-enum class _crt_exit_cleanup_mode : std::int32_t {
+enum class _crt_exit_cleanup_mode : ::std::int32_t {
     _crt_exit_full_cleanup = 0, // No comment
     _crt_exit_quick_cleanup = 1, // No comment
     _crt_exit_no_cleanup = 2, // No comment

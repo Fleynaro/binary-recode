@@ -32,14 +32,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _TP_CALLBACK_PRIORITY : std::int32_t;
+enum class _TP_CALLBACK_PRIORITY : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.64cbc3af52ef8802f7b9a86aadd72f4606f8327e8831e53db8a0bf6d964a2055">
 #ifndef RECODE_TYPE_DECL_345a1a545c22fa7d
 #define RECODE_TYPE_DECL_345a1a545c22fa7d
-enum class _TP_CALLBACK_PRIORITY : std::int32_t {
+enum class _TP_CALLBACK_PRIORITY : ::std::int32_t {
     TP_CALLBACK_PRIORITY_HIGH = 0, // No comment
     TP_CALLBACK_PRIORITY_NORMAL = 1, // No comment
     TP_CALLBACK_PRIORITY_LOW = 2, // No comment

@@ -29,7 +29,7 @@ struct IStream;
 #define RECODE_TYPE_DECL_d51b56bff9a4d813
 #pragma pack(push, 1)
 struct alignas(1) IStream {
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

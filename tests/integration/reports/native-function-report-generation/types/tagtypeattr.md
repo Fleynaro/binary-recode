@@ -48,7 +48,7 @@ struct _GUID;
 struct tagIDLDESC;
 struct tagTYPEATTR;
 struct tagTYPEDESC;
-enum class tagTYPEKIND : std::int32_t;
+enum class tagTYPEKIND : ::std::int32_t;
 
 #include "types/pdb/_GUID_a1a02711df3e.h"
 #include "types/pdb/tagIDLDESC_61207558b86d.h"

@@ -43,14 +43,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_lock_id : std::int32_t;
+enum class __acrt_lock_id : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.0837046239dddd1a6cb370e828125428c001b23fc70d74430b9ba05de632ab9a">
 #ifndef RECODE_TYPE_DECL_0fff3fde5533a7a7
 #define RECODE_TYPE_DECL_0fff3fde5533a7a7
-enum class __acrt_lock_id : std::int32_t {
+enum class __acrt_lock_id : ::std::int32_t {
     __acrt_heap_lock = 0, // No comment
     __acrt_debug_lock = 1, // No comment
     __acrt_exit_lock = 2, // No comment

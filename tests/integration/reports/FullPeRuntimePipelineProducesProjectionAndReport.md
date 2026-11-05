@@ -148,13 +148,13 @@
 | --- | --- | --- | --- |
 | 1 | ProjectCreated | runtime |  |
 | 2 | ProjectInputsChanged | pe_loader | fixture.exe |
-| 3 | MemoryStateChanged | pe_loader | Headers |
-| 4 | MemoryStateChanged | pe_loader | .text |
-| 5 | MemoryStateChanged | pe_loader | .rdata |
-| 6 | MemoryStateChanged | pe_loader | .data |
-| 7 | MemoryStateChanged | pe_loader | .pdata |
-| 8 | MemoryStateChanged | pe_loader | .rsrc |
-| 9 | MemoryStateChanged | pe_loader | .reloc |
+| 3 | MemoryStateChanged | project_memory | Headers |
+| 4 | MemoryStateChanged | project_memory | .text |
+| 5 | MemoryStateChanged | project_memory | .rdata |
+| 6 | MemoryStateChanged | project_memory | .data |
+| 7 | MemoryStateChanged | project_memory | .pdata |
+| 8 | MemoryStateChanged | project_memory | .rsrc |
+| 9 | MemoryStateChanged | project_memory | .reloc |
 | 10 | SymbolStateChanged | symbol | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |
 | 11 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAHHH@Z |
 | 12 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAMMM@Z |

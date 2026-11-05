@@ -33,9 +33,9 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct EHExceptionRecord;
-namespace EHExceptionRecord {
+namespace EHExceptionRecord_1 {
 struct EHParameters;
-} // namespace EHExceptionRecord
+} // namespace EHExceptionRecord_1
 struct _EXCEPTION_RECORD;
 
 #include "types/primitives.h"
@@ -50,8 +50,8 @@ struct alignas(8) EHExceptionRecord {
     _EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
     void_t *ExceptionAddress; // offset 16 | No comment
     uint4 NumberParameters; // offset 24 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
-    std::uint8_t params[32]; // offset 32 | No comment
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t params[32]; // offset 32 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

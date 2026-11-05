@@ -47,12 +47,12 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(8) HandlerType4 {
     FH4::HandlerTypeHeader header; // offset 0 | No comment
-    std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
     uint4 adjectives; // offset 4 | No comment
     int4 dispType; // offset 8 | No comment
     uint4 dispCatchObj; // offset 12 | No comment
     int4 dispOfHandler; // offset 16 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     uint8 continuationAddress[2]; // offset 24 | No comment
 };
 #pragma pack(pop)

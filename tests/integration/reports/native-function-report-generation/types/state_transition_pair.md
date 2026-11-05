@@ -29,8 +29,8 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace __crt_stdio_output {
-enum class character_type : std::uint8_t;
-enum class state : std::uint8_t;
+enum class character_type : ::std::uint8_t;
+enum class state : ::std::uint8_t;
 struct state_transition_pair;
 } // namespace __crt_stdio_output
 
@@ -41,8 +41,8 @@ namespace __crt_stdio_output {
 #define RECODE_TYPE_DECL_c5f664961d7548f7
 #pragma pack(push, 1)
 struct alignas(1) state_transition_pair {
-    std::uint8_t next_state[1]; // offset 0 | No comment
-    std::uint8_t current_class[1]; // offset 1 | No comment
+    ::std::uint8_t next_state[1]; // offset 0 | No comment
+    ::std::uint8_t current_class[1]; // offset 1 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

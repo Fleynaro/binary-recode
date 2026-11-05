@@ -43,7 +43,7 @@ union alignas(8) tagBINDPTR {
     tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
     ITypeComp *lptcomp; // offset 0 | No comment
     tagVARDESC *lpvardesc; // offset 0 | No comment
-    std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

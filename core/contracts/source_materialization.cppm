@@ -146,10 +146,20 @@ public:
 
     /// Qualifies direct calls to one namespaced callee in the bounded generated function body.
     virtual void qualify_namespaced_calls(std::string& source, std::size_t body_start,
-                                          const FunctionSnapshot& callee) const = 0;
+                                          const FunctionSnapshot& callee,
+                                          std::string_view source_qualified_name = {}) const = 0;
+
+    /// Adapts only direct calls whose recovered argument count conflicts with the callee's current prototype.
+    /// The emitted adapter calls the same function address through the source call site's variadic ABI shape.
+    [[nodiscard]] virtual bool rewrite_mismatched_direct_call_arities(
+        std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
+        std::string_view source_name_alias) const = 0;
 
     /// Normalizes MSVC/Ghidra quoted scoped-global spellings in one markup string.
-    [[nodiscard]] virtual bool sanitize_scoped_msvc_global_names(std::string& source) const = 0;
+    /// @param render_source_namespace Optional renderer matching generated declarations for namespace collisions.
+    [[nodiscard]] virtual bool sanitize_scoped_msvc_global_names(
+        std::string& source,
+        const std::function<std::string(std::string_view)>& render_source_namespace = {}) const = 0;
 };
 
 } // namespace recode::core::contracts

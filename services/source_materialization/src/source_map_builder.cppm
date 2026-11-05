@@ -20,12 +20,12 @@ public:
     /// @param column Zero-based cursor column using the entries' coordinate encoding.
     /// @return The selected entry index, or no value when the cursor is not over a mapped range.
     [[nodiscard]] static core::Result<std::optional<std::size_t>>
-    resolve_source_cursor(std::span<const core::SourceMapEntry> entries, std::uint32_t line,
-                          std::uint32_t column) {
+    resolve_source_cursor(std::span<const core::SourceMapEntry> entries, std::uint32_t line, std::uint32_t column) {
         constexpr std::size_t maximum_entries = 250000U;
         if (entries.size() > maximum_entries)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source cursor map exceeds the 250,000-entry service limit", {}});
+                                               "Source cursor map exceeds the 250,000-entry service limit",
+                                               {}});
 
         std::optional<std::size_t> best_index;
         std::uint32_t best_line_span = std::numeric_limits<std::uint32_t>::max();
@@ -35,18 +35,17 @@ public:
             const auto& entry = entries[index];
             if (entry.end_line < entry.start_line ||
                 (entry.end_line == entry.start_line && entry.end_column < entry.start_column))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source cursor map contains an inverted source range", {}});
-            const bool after_start = line > entry.start_line ||
-                                     (line == entry.start_line && column >= entry.start_column);
-            const bool before_end = line < entry.end_line ||
-                                    (line == entry.end_line && column < entry.end_column);
+                return std::unexpected(core::Error{
+                    core::DiagnosticCode::invalid_argument, "Source cursor map contains an inverted source range", {}});
+            const bool after_start =
+                line > entry.start_line || (line == entry.start_line && column >= entry.start_column);
+            const bool before_end = line < entry.end_line || (line == entry.end_line && column < entry.end_column);
             if (!after_start || !before_end)
                 continue;
 
             const auto line_span = entry.end_line - entry.start_line;
-            const auto column_span = line_span == 0U ? entry.end_column - entry.start_column
-                                                       : std::numeric_limits<std::uint32_t>::max();
+            const auto column_span =
+                line_span == 0U ? entry.end_column - entry.start_column : std::numeric_limits<std::uint32_t>::max();
             const bool has_edit_target = !entry.edit_target.empty();
             if (!best_index || line_span < best_line_span ||
                 (line_span == best_line_span && column_span < best_column_span) ||
@@ -67,35 +66,37 @@ public:
     [[nodiscard]] static core::Result<core::SourceMaterializationFunctionMarkupMap>
     map_function_markup(const core::SourceMaterializationFunctionMarkupRequest& request) {
         if (request.maximum_source_bytes == 0U || request.maximum_nodes == 0U ||
-            request.maximum_function_instructions == 0U ||
-            request.maximum_output_entries == 0U || request.maximum_navigation_entries == 0U ||
-            request.maximum_search_work_bytes == 0U)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function source-map budgets must be positive", {}});
+            request.maximum_function_instructions == 0U || request.maximum_output_entries == 0U ||
+            request.maximum_navigation_entries == 0U || request.maximum_search_work_bytes == 0U)
+            return std::unexpected(core::Error{
+                core::DiagnosticCode::invalid_argument, "Function source-map budgets must be positive", {}});
         if (request.source.size() > request.maximum_source_bytes || request.nodes.size() > request.maximum_nodes)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function source-map input exceeds its configured budget", {}});
+            return std::unexpected(core::Error{
+                core::DiagnosticCode::invalid_argument, "Function source-map input exceeds its configured budget", {}});
         if (request.function_instructions.size() > request.maximum_function_instructions)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function instruction snapshot exceeds its configured budget", {}});
+                                               "Function instruction snapshot exceeds its configured budget",
+                                               {}});
         if (request.instruction_provenance.size() > request.maximum_function_instructions ||
             request.pcode_provenance.size() > request.maximum_function_instructions ||
             request.debug_instruction_mappings.size() > request.maximum_navigation_entries)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function provenance exceeds its configured navigation budget", {}});
+                                               "Function provenance exceeds its configured navigation budget",
+                                               {}});
         if (!request.function && !request.function_instructions.empty())
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function instructions require their owning function snapshot", {}});
+                                               "Function instructions require their owning function snapshot",
+                                               {}});
         if (request.search_start > request.source.size() || request.statement_search_start > request.source.size() ||
             request.declaration_search_start > request.source.size())
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function source-map search offsets exceed the source buffer", {}});
+                                               "Function source-map search offsets exceed the source buffer",
+                                               {}});
 
         core::SourceMaterializationFunctionMarkupMap result;
         const auto output_entry_count = [&] {
-            return result.node_locations.size() + result.address_locations.size() +
-                   result.statement_locations.size() + result.branch_condition_addresses.size() +
-                   (result.function_declaration ? 1U : 0U);
+            return result.node_locations.size() + result.address_locations.size() + result.statement_locations.size() +
+                   result.branch_condition_addresses.size() + (result.function_declaration ? 1U : 0U);
         };
 
         // Build this reverse-navigation aid once per function. The previous runtime callback recomputed the complete
@@ -110,8 +111,8 @@ public:
                        instruction->key.address.space == body_range.start.space &&
                        instruction->key.address.offset <= body_range.end.offset) {
                     const auto address = instruction->key.address.offset;
-                    const bool conditional_branch = instruction->mnemonic.starts_with("J") ||
-                                                    instruction->mnemonic.starts_with("B");
+                    const bool conditional_branch =
+                        instruction->mnemonic.starts_with("J") || instruction->mnemonic.starts_with("B");
                     if (conditional_branch && preceding_comparison) {
                         if (output_entry_count() >= request.maximum_output_entries)
                             return output_limit();
@@ -131,19 +132,19 @@ public:
                     definitions.insert_or_assign(*operation.output_varnode, std::addressof(operation));
             const auto is_comparison = [](std::uint32_t value) {
                 switch (static_cast<core::PcodeOpcode>(value)) {
-                case core::PcodeOpcode::int_equal:
-                case core::PcodeOpcode::int_not_equal:
-                case core::PcodeOpcode::int_sless:
-                case core::PcodeOpcode::int_sless_equal:
-                case core::PcodeOpcode::int_less:
-                case core::PcodeOpcode::int_less_equal:
-                case core::PcodeOpcode::float_equal:
-                case core::PcodeOpcode::float_not_equal:
-                case core::PcodeOpcode::float_less:
-                case core::PcodeOpcode::float_less_equal:
-                    return true;
-                default:
-                    return false;
+                    case core::PcodeOpcode::int_equal:
+                    case core::PcodeOpcode::int_not_equal:
+                    case core::PcodeOpcode::int_sless:
+                    case core::PcodeOpcode::int_sless_equal:
+                    case core::PcodeOpcode::int_less:
+                    case core::PcodeOpcode::int_less_equal:
+                    case core::PcodeOpcode::float_equal:
+                    case core::PcodeOpcode::float_not_equal:
+                    case core::PcodeOpcode::float_less:
+                    case core::PcodeOpcode::float_less_equal:
+                        return true;
+                    default:
+                        return false;
                 }
             };
             for (const auto& operation : request.pcode_provenance) {
@@ -159,7 +160,8 @@ public:
                                                                   std::ranges::less{}, instruction_key_for);
                 // A normalized High-Pcode CBRANCH can share one machine address with later COPYs (for example,
                 // x86 CMOV lowering). Only treat a branch-only machine instruction as a native conditional jump.
-                if (instruction == request.instruction_provenance.end() || instruction_key_for(*instruction) != instruction_key ||
+                if (instruction == request.instruction_provenance.end() ||
+                    instruction_key_for(*instruction) != instruction_key ||
                     instruction->pcode_operations.size() != 1U ||
                     instruction->pcode_operations.front() != operation.sequence)
                     continue;
@@ -174,9 +176,8 @@ public:
             }
         }
 
-        const auto function_node = std::ranges::find_if(request.nodes, [](const auto& node) {
-            return node.element == "function";
-        });
+        const auto function_node =
+            std::ranges::find_if(request.nodes, [](const auto& node) { return node.element == "function"; });
         if (function_node != request.nodes.end()) {
             auto declaration_end = request.source.find('\n', request.declaration_search_start);
             if (declaration_end == std::string_view::npos)
@@ -196,10 +197,12 @@ public:
                 return std::pair{std::string_view::npos, false};
             const auto bounded_source = request.source.substr(start, end - start);
             const auto relative_match = bounded_source.find(text);
-            const auto match = relative_match == std::string_view::npos ? std::string_view::npos : start + relative_match;
-            const auto searched_bytes = relative_match == std::string_view::npos
-                                            ? bounded_source.size()
-                                            : relative_match + std::min(text.size(), bounded_source.size() - relative_match);
+            const auto match =
+                relative_match == std::string_view::npos ? std::string_view::npos : start + relative_match;
+            const auto searched_bytes =
+                relative_match == std::string_view::npos
+                    ? bounded_source.size()
+                    : relative_match + std::min(text.size(), bounded_source.size() - relative_match);
             if (searched_bytes > request.maximum_search_work_bytes - search_work_bytes)
                 return std::pair{match, true};
             search_work_bytes += searched_bytes;
@@ -241,9 +244,8 @@ public:
                     closing.append(delimiter);
                     closing.push_back('"');
                     const auto close = request.source.find(closing, open + 1U);
-                    offset = close == std::string_view::npos || close + closing.size() > end
-                                 ? end
-                                 : close + closing.size();
+                    offset =
+                        close == std::string_view::npos || close + closing.size() > end ? end : close + closing.size();
                     skipped_raw_literal = true;
                     break;
                 }
@@ -349,9 +351,9 @@ public:
                 start = cursor->second;
             }
 
-            auto [match, search_exceeded] =
-                node.element == "field" ? find_markup_field_token(node.emitted_text, start, end)
-                                        : find_markup_text(node.emitted_text, start, end);
+            auto [match, search_exceeded] = node.element == "field"
+                                                ? find_markup_field_token(node.emitted_text, start, end)
+                                                : find_markup_text(node.emitted_text, start, end);
             if (search_exceeded)
                 return search_limit();
             // A statement root or one of its parents may contain only part of a nested expression in the emitted
@@ -359,25 +361,22 @@ public:
             // remaining source. For an unscoped node, retry from the first located token of its statement so a
             // parent's complete spelling can still map after one of its children was visited.
             if (match == std::string_view::npos && (parent_scoped || node.statement_id)) {
-                const auto statement_range = node.statement_id ? statement_ranges.find(*node.statement_id)
-                                                                : statement_ranges.end();
+                const auto statement_range =
+                    node.statement_id ? statement_ranges.find(*node.statement_id) : statement_ranges.end();
                 if (parent_scoped) {
                     const auto fallback_start = statement_range != statement_ranges.end()
                                                     ? std::max(start, statement_range->second.first)
                                                     : start;
                     std::tie(match, search_exceeded) =
-                        node.element == "field" ? find_markup_field_token(node.emitted_text, fallback_start,
-                                                                           request.source.size())
-                                                 : find_markup_text(node.emitted_text, fallback_start,
-                                                                    request.source.size());
+                        node.element == "field"
+                            ? find_markup_field_token(node.emitted_text, fallback_start, request.source.size())
+                            : find_markup_text(node.emitted_text, fallback_start, request.source.size());
                 } else if (node.statement_id && statement_range != statement_ranges.end()) {
-                    std::tie(match, search_exceeded) = node.element == "field"
-                                                           ? find_markup_field_token(node.emitted_text,
-                                                                                     statement_range->second.first,
-                                                                                     request.source.size())
-                                                           : find_markup_text(node.emitted_text,
-                                                                              statement_range->second.first,
-                                                                              request.source.size());
+                    std::tie(match, search_exceeded) =
+                        node.element == "field"
+                            ? find_markup_field_token(node.emitted_text, statement_range->second.first,
+                                                      request.source.size())
+                            : find_markup_text(node.emitted_text, statement_range->second.first, request.source.size());
                     if (search_exceeded)
                         return search_limit();
                 }
@@ -410,7 +409,8 @@ public:
                 }
             }
 
-            if (!node.originating_addresses.empty() || node.selectable || node.varnode_ref || node.primary_operation_ref) {
+            if (!node.originating_addresses.empty() || node.selectable || node.varnode_ref ||
+                node.primary_operation_ref) {
                 const auto existing_node = result.node_locations.find(node.node_id);
                 if (existing_node == result.node_locations.end()) {
                     if (output_entry_count() >= request.maximum_output_entries)
@@ -469,8 +469,7 @@ public:
             result.source_nodes.push_back(std::move(mapped_node));
         }
 
-        const auto source_anchor = [&](std::uint64_t anchor_id)
-            -> std::optional<core::SourceMaterializationTextRange> {
+        const auto source_anchor = [&](std::uint64_t anchor_id) -> std::optional<core::SourceMaterializationTextRange> {
             if (const auto statement = result.statement_locations.find(anchor_id);
                 statement != result.statement_locations.end())
                 return statement->second;
@@ -587,10 +586,11 @@ public:
                 const auto exact = exact_operation_ranges.find(operation.address);
                 if (exact != exact_operation_ranges.end() && exact->second.sequence == operation.sequence) {
                     const auto mixed_control_flow = exact->second.mixed_control_flow;
-                    exact->second = ExactOperationRange{operation.sequence,
-                                                        *resolved_node_locations[*best_node_index], node.parent_id,
-                                                        operation.opcode, operation.opcode_value,
-                                                        is_control_flow_operation(operation), mixed_control_flow};
+                    exact->second =
+                        ExactOperationRange{operation.sequence,     *resolved_node_locations[*best_node_index],
+                                            node.parent_id,         operation.opcode,
+                                            operation.opcode_value, is_control_flow_operation(operation),
+                                            mixed_control_flow};
                 } else
                     offer_exact_operation_range(operation, *resolved_node_locations[*best_node_index], node.parent_id);
             }
@@ -603,8 +603,8 @@ public:
         // A CALL's primary Clang node is commonly only its callee token. Widen it to the balanced call expression so
         // clicking the machine call selects `callee(arguments)` instead of only the function name. The scan shares the
         // request's aggregate work budget with markup lookup and skips comments and literals when balancing parens.
-        const auto widen_call_expression = [&](core::SourceMaterializationTextRange range)
-            -> std::pair<core::SourceMaterializationTextRange, bool> {
+        const auto widen_call_expression =
+            [&](core::SourceMaterializationTextRange range) -> std::pair<core::SourceMaterializationTextRange, bool> {
             auto cursor = range.second;
             const auto charge = [&](std::size_t amount) {
                 if (amount > request.maximum_search_work_bytes - search_work_bytes)
@@ -709,8 +709,8 @@ public:
                     const auto delimiter_start = cursor + 2U;
                     const auto open = request.source.find('(', delimiter_start);
                     if (open != std::string_view::npos && open - delimiter_start <= 16U) {
-                        raw_terminator = ")" + std::string{request.source.substr(delimiter_start,
-                                                                                  open - delimiter_start)} + "\"";
+                        raw_terminator =
+                            ")" + std::string{request.source.substr(delimiter_start, open - delimiter_start)} + "\"";
                         if (!charge(open - cursor))
                             return {range, true};
                         cursor = open;
@@ -793,18 +793,18 @@ public:
                 continue;
 
             constexpr std::size_t maximum_condition_lookback_bytes = 1024U;
-            const auto lookback = std::min(maximum_condition_lookback_bytes,
-                                           fallthrough_range->first - request.statement_search_start);
+            const auto lookback =
+                std::min(maximum_condition_lookback_bytes, fallthrough_range->first - request.statement_search_start);
             const auto search_start = fallthrough_range->first - lookback;
             const auto before_fallthrough = request.source.substr(search_start, lookback);
             auto candidate = before_fallthrough.rfind("if");
             while (candidate != std::string_view::npos) {
                 const auto absolute = search_start + candidate;
                 const auto after = absolute + 2U;
-                const bool identifier_before = absolute > search_start &&
-                                               (std::isalnum(static_cast<unsigned char>(request.source[absolute - 1U])) !=
-                                                    0 ||
-                                                request.source[absolute - 1U] == '_');
+                const bool identifier_before =
+                    absolute > search_start &&
+                    (std::isalnum(static_cast<unsigned char>(request.source[absolute - 1U])) != 0 ||
+                     request.source[absolute - 1U] == '_');
                 const bool identifier_after = after < fallthrough_range->first &&
                                               (std::isalnum(static_cast<unsigned char>(request.source[after])) != 0 ||
                                                request.source[after] == '_');
@@ -842,8 +842,8 @@ public:
             if (!admit_navigation_entry())
                 return output_limit();
             core::SourceMaterializationFunctionInstructionMapping mapping;
-            mapping.range = token == result.address_locations.end() ? core::SourceMaterializationTextRange{} :
-                                                                      token->second;
+            mapping.range =
+                token == result.address_locations.end() ? core::SourceMaterializationTextRange{} : token->second;
             mapping.addresses.emplace_back(address);
             mapped_source_addresses.emplace(address);
             const auto preceding = result.branch_condition_addresses.find(address);
@@ -867,18 +867,15 @@ public:
                 if (exact_operation->second.parent_id) {
                     const auto operation_line_start = request.source.rfind('\n', mapping.range.first);
                     const auto operation_line_end = request.source.find('\n', mapping.range.second);
-                    const auto first_byte_on_line = operation_line_start == std::string_view::npos
-                                                        ? 0U
-                                                        : operation_line_start + 1U;
-                    const auto last_byte_on_line = operation_line_end == std::string_view::npos
-                                                       ? request.source.size()
-                                                       : operation_line_end;
+                    const auto first_byte_on_line =
+                        operation_line_start == std::string_view::npos ? 0U : operation_line_start + 1U;
+                    const auto last_byte_on_line =
+                        operation_line_end == std::string_view::npos ? request.source.size() : operation_line_end;
                     for (const auto& sibling : request.nodes) {
                         if (sibling.parent_id != exact_operation->second.parent_id)
                             continue;
                         const auto sibling_index = node_indices.find(sibling.node_id);
-                        if (sibling_index == node_indices.end() ||
-                            !resolved_node_locations[sibling_index->second])
+                        if (sibling_index == node_indices.end() || !resolved_node_locations[sibling_index->second])
                             continue;
                         const auto sibling_range = *resolved_node_locations[sibling_index->second];
                         if (sibling_range.first < first_byte_on_line || sibling_range.first > last_byte_on_line)
@@ -947,13 +944,15 @@ public:
             request.maximum_output_bytes == 0U || request.maximum_source_bytes > maximum_source_bytes ||
             request.maximum_candidates > maximum_candidates ||
             request.maximum_candidate_bytes > maximum_candidate_bytes ||
-            request.maximum_output_entries > maximum_output_entries || request.maximum_output_bytes > maximum_output_bytes)
+            request.maximum_output_entries > maximum_output_entries ||
+            request.maximum_output_bytes > maximum_output_bytes)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function symbol-map budgets exceed the service's bounded scan limits", {}});
+                                               "Function symbol-map budgets exceed the service's bounded scan limits",
+                                               {}});
         if (request.source.size() > request.maximum_source_bytes ||
             request.candidates.size() > request.maximum_candidates)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function symbol-map input exceeds its configured budget", {}});
+            return std::unexpected(core::Error{
+                core::DiagnosticCode::invalid_argument, "Function symbol-map input exceeds its configured budget", {}});
         if (request.candidates.empty())
             return std::vector<core::SourceMaterializationFunctionSymbolMapping>{};
 
@@ -971,17 +970,21 @@ public:
                 (candidate.entity_kind != core::SourceMaterializationEntityKind::local &&
                  candidate.entity_kind != core::SourceMaterializationEntityKind::function_parameter &&
                  candidate.entity_kind != core::SourceMaterializationEntityKind::function))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function symbol-map candidates require a local, parameter, or function identity and token",
-                                                   {}});
+                return std::unexpected(core::Error{
+                    core::DiagnosticCode::invalid_argument,
+                    "Function symbol-map candidates require a local, parameter, or function identity and token",
+                    {}});
             const auto remaining_candidate_bytes = request.maximum_candidate_bytes - candidate_bytes;
             if (candidate.token.size() > remaining_candidate_bytes ||
                 candidate.entity_id.size() > remaining_candidate_bytes - candidate.token.size() ||
-                candidate.name.size() > remaining_candidate_bytes - candidate.token.size() - candidate.entity_id.size() ||
+                candidate.name.size() >
+                    remaining_candidate_bytes - candidate.token.size() - candidate.entity_id.size() ||
                 (candidate.type_id && candidate.type_id->size() > remaining_candidate_bytes - candidate.token.size() -
-                                                                  candidate.entity_id.size() - candidate.name.size()))
+                                                                      candidate.entity_id.size() -
+                                                                      candidate.name.size()))
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function symbol-map candidate text exceeds its byte budget", {}});
+                                                   "Function symbol-map candidate text exceeds its byte budget",
+                                                   {}});
             candidate_bytes += candidate.token.size() + candidate.entity_id.size() + candidate.name.size() +
                                (candidate.type_id ? candidate.type_id->size() : 0U);
             std::size_t state{};
@@ -1013,8 +1016,7 @@ public:
                 while (fallback != 0U && !trie[fallback].transitions.contains(character))
                     fallback = trie[fallback].failure;
                 const auto fallback_transition = trie[fallback].transitions.find(character);
-                if (fallback_transition != trie[fallback].transitions.end() &&
-                    fallback_transition->second != child)
+                if (fallback_transition != trie[fallback].transitions.end() && fallback_transition->second != child)
                     trie[child].failure = fallback_transition->second;
                 const auto failure = trie[child].failure;
                 trie[child].output_link = !trie[failure].candidates.empty() ? failure : trie[failure].output_link;
@@ -1152,7 +1154,8 @@ public:
         }
         if (!request.function_name.empty()) {
             for (const auto& candidate : request.candidates) {
-                if (!candidate.map_local_declaration || candidate.entity_kind != core::SourceMaterializationEntityKind::local)
+                if (!candidate.map_local_declaration ||
+                    candidate.entity_kind != core::SourceMaterializationEntityKind::local)
                     continue;
                 const auto declaration = SourceTextRewriter::find_local_declaration_range(
                     request.source, request.function_name, candidate.token);
@@ -1198,24 +1201,26 @@ public:
             request.maximum_markup_nodes == 0U || request.maximum_varnode_types == 0U ||
             request.maximum_output_entries == 0U || request.maximum_output_bytes == 0U ||
             request.maximum_source_bytes > maximum_source_bytes || request.maximum_candidates > maximum_candidates ||
-            request.maximum_candidate_bytes > maximum_candidate_bytes || request.maximum_type_depth > maximum_type_depth ||
-            request.maximum_markup_nodes > maximum_markup_nodes ||
+            request.maximum_candidate_bytes > maximum_candidate_bytes ||
+            request.maximum_type_depth > maximum_type_depth || request.maximum_markup_nodes > maximum_markup_nodes ||
             request.maximum_varnode_types > maximum_varnode_types ||
-            request.maximum_output_entries > maximum_output_entries || request.maximum_output_bytes > maximum_output_bytes)
+            request.maximum_output_entries > maximum_output_entries ||
+            request.maximum_output_bytes > maximum_output_bytes)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function member-map budgets exceed the service's bounded scan limits", {}});
-        if (request.source.size() > request.maximum_source_bytes ||
-            request.search_start > request.source.size() || request.variables.size() > request.maximum_candidates ||
+                                               "Function member-map budgets exceed the service's bounded scan limits",
+                                               {}});
+        if (request.source.size() > request.maximum_source_bytes || request.search_start > request.source.size() ||
+            request.variables.size() > request.maximum_candidates ||
             request.markup_fields.size() > request.maximum_candidates - request.variables.size() ||
             request.markup_nodes.size() > request.maximum_markup_nodes ||
             request.varnode_types.size() > request.maximum_varnode_types)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function member-map input exceeds its configured budget", {}});
+            return std::unexpected(core::Error{
+                core::DiagnosticCode::invalid_argument, "Function member-map input exceeds its configured budget", {}});
         if (request.variables.empty() && request.markup_fields.empty())
             return std::vector<core::SourceMaterializationFunctionFieldMapping>{};
         if (!request.find_type)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Function member mapping requires indexed type lookup", {}});
+            return std::unexpected(core::Error{
+                core::DiagnosticCode::invalid_argument, "Function member mapping requires indexed type lookup", {}});
 
         const auto identifier_character = [](char value) {
             return std::isalnum(static_cast<unsigned char>(value)) != 0 || value == '_';
@@ -1233,8 +1238,8 @@ public:
         std::unordered_map<std::uint64_t, const core::DecompilationMarkupNode*> markup_nodes_by_id;
         std::unordered_map<std::uint32_t, const core::SourceMaterializationFunctionVarnodeTypeCandidate*>
             varnode_types_by_index;
-        const bool needs_markup_owner = std::ranges::any_of(
-            request.markup_fields, [](const auto& field) { return field.root_type_id.empty(); });
+        const bool needs_markup_owner =
+            std::ranges::any_of(request.markup_fields, [](const auto& field) { return field.root_type_id.empty(); });
         if (needs_markup_owner) {
             markup_nodes_by_id.reserve(request.markup_nodes.size());
             for (const auto& node : request.markup_nodes)
@@ -1247,35 +1252,42 @@ public:
         for (const auto& variable : request.variables) {
             if (variable.token.empty() || variable.type_id.empty() ||
                 !std::ranges::all_of(variable.token, identifier_character))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function member-map variables require identifier and type identities", {}});
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument,
+                                "Function member-map variables require identifier and type identities",
+                                {}});
             if (!account_candidate_bytes(variable.token.size(), variable.type_id.size()))
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function member-map candidate text exceeds its byte budget", {}});
+                                                   "Function member-map candidate text exceeds its byte budget",
+                                                   {}});
             by_name.try_emplace(variable.token, std::addressof(variable));
         }
         if (needs_markup_owner) {
             for (const auto& candidate : request.varnode_types) {
-                if (candidate.type_id.empty() ||
-                    !account_candidate_bytes(candidate.type_id.size(), 0U))
+                if (candidate.type_id.empty() || !account_candidate_bytes(candidate.type_id.size(), 0U))
                     return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                       "Function member-map varnode types exceed their identity budget", {}});
-                const auto [entry, inserted] = varnode_types_by_index.try_emplace(
-                    candidate.create_index, std::addressof(candidate));
+                                                       "Function member-map varnode types exceed their identity budget",
+                                                       {}});
+                const auto [entry, inserted] =
+                    varnode_types_by_index.try_emplace(candidate.create_index, std::addressof(candidate));
                 if (!inserted && entry->second->type_id != candidate.type_id)
                     return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                       "Function member-map varnode type identities are ambiguous", {}});
+                                                       "Function member-map varnode type identities are ambiguous",
+                                                       {}});
             }
         }
         for (const auto& field : request.markup_fields) {
             if (field.name.empty() || field.start_offset >= field.end_offset ||
-                field.end_offset > request.source.size() || field.end_offset - field.start_offset != field.name.size() ||
+                field.end_offset > request.source.size() ||
+                field.end_offset - field.start_offset != field.name.size() ||
                 request.source.substr(field.start_offset, field.name.size()) != field.name)
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function member-map markup fields require an exact source token", {}});
+                                                   "Function member-map markup fields require an exact source token",
+                                                   {}});
             if (!account_candidate_bytes(field.name.size(), field.root_type_id.size()))
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Function member-map candidate text exceeds its byte budget", {}});
+                                                   "Function member-map candidate text exceeds its byte budget",
+                                                   {}});
             markup_fields_by_start.emplace(field.start_offset, std::addressof(field));
         }
         const auto root_type_for_markup = [&](const core::SourceMaterializationFunctionFieldTokenCandidate& field) {
@@ -1284,7 +1296,8 @@ public:
             std::array<std::uint64_t, maximum_type_depth> visited{};
             std::size_t visited_count{};
             auto current = markup_nodes_by_id.find(field.markup_node_id);
-            for (std::size_t depth{}; current != markup_nodes_by_id.end() && depth < request.maximum_type_depth; ++depth) {
+            for (std::size_t depth{}; current != markup_nodes_by_id.end() && depth < request.maximum_type_depth;
+                 ++depth) {
                 const auto node_id = current->second->id;
                 if (std::ranges::find(std::span{visited}.first(visited_count), node_id) !=
                     std::span{visited}.first(visited_count).end())
@@ -1317,9 +1330,8 @@ public:
                 if (type == nullptr)
                     return std::nullopt;
                 if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
-                    if (field_offset && (*field_offset < 0 ||
-                                         static_cast<std::uint64_t>(*field_offset) >
-                                             std::numeric_limits<std::uint32_t>::max()))
+                    if (field_offset && (*field_offset < 0 || static_cast<std::uint64_t>(*field_offset) >
+                                                                  std::numeric_limits<std::uint32_t>::max()))
                         return std::nullopt;
                     const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) {
                         return candidate.name == field_name &&
@@ -1364,12 +1376,12 @@ public:
         };
 
         std::vector<core::SourceMaterializationFunctionFieldMapping> result;
-        result.reserve(std::min(request.maximum_output_entries,
-                                request.markup_fields.size() + request.variables.size() * 2U));
+        result.reserve(
+            std::min(request.maximum_output_entries, request.markup_fields.size() + request.variables.size() * 2U));
         std::size_t output_bytes{};
         const auto append = [&](core::SourceMaterializationFunctionFieldMapping mapping) {
-            const auto emitted_bytes = mapping.entity_id.size() + mapping.name.size() + mapping.type_id.size() +
-                                       mapping.owner_type_id.size();
+            const auto emitted_bytes =
+                mapping.entity_id.size() + mapping.name.size() + mapping.type_id.size() + mapping.owner_type_id.size();
             if (result.size() >= request.maximum_output_entries ||
                 emitted_bytes > request.maximum_output_bytes - output_bytes)
                 return false;
@@ -1539,8 +1551,8 @@ public:
                                                "Map a smaller generated file or raise the explicit source budget"});
 
         const auto lines = split_lines(source);
-        std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
-                           TransparentStringEqual> by_id;
+        std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>
+            by_id;
         by_id.reserve(types.size());
         for (const auto& type : types)
             by_id.try_emplace(type.id, std::addressof(type));
@@ -1551,8 +1563,8 @@ public:
             const auto additional = type.fields.size() * 3U + type.enum_values.size() +
                                     (type.function_signature ? type.function_signature->parameters.size() * 2U : 0U);
             expected_entries = additional > std::numeric_limits<std::size_t>::max() - expected_entries
-                                  ? std::numeric_limits<std::size_t>::max()
-                                  : expected_entries + additional;
+                                   ? std::numeric_limits<std::size_t>::max()
+                                   : expected_entries + additional;
         }
         entries.reserve(std::min(context.maximum_entries, expected_entries));
         bool exceeded = false;
@@ -1583,11 +1595,11 @@ public:
             if (section == sections.end())
                 continue;
             const auto [marker_line, section_end] = section->second;
-            const auto emitted_type_name = TypeRendering::source_name(type);
+            const auto emitted_type_name = TypeRendering::source_name(type, context.source_type_name);
             const auto emitted_fields = emitted_field_names(type);
             std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> wanted_tokens;
             wanted_tokens.reserve(1U + emitted_fields.size() + type.enum_values.size() +
-                                 (type.function_signature ? type.function_signature->parameters.size() : 0U));
+                                  (type.function_signature ? type.function_signature->parameters.size() : 0U));
             std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> member_tokens;
             member_tokens.reserve(emitted_fields.size());
             wanted_tokens.emplace(emitted_type_name);
@@ -1625,13 +1637,12 @@ public:
                                                           marker_line + 1U, section_end, append);
                 if (alias_target && entries.size() > entry_count_before_alias_target)
                     entries.back().edit_target = "type";
-            } else if (type.kind == core::DataTypeKind::function_definition && declaration &&
-                       type.function_signature) {
+            } else if (type.kind == core::DataTypeKind::function_definition && declaration && type.function_signature) {
                 const auto declaration_line = declaration->start_line;
                 const auto line = lines[declaration_line];
                 auto cursor = static_cast<std::size_t>(declaration->end_column);
-                const auto return_range =
-                    find_type_use(lines, by_id, type.function_signature->return_type, declaration_line, cursor);
+                const auto return_range = find_type_use(lines, by_id, context, type.function_signature->return_type,
+                                                        declaration_line, cursor);
                 if (return_range) {
                     append(make_type_use_entry(context, by_id, type.function_signature->return_type, type.id,
                                                *return_range, {}));
@@ -1644,10 +1655,11 @@ public:
                     const auto parameter_position = TypeRendering::find_identifier(line, parameter_name, cursor);
                     if (!parameter_position)
                         continue;
-                    const auto range = find_type_use(lines, by_id, parameter.type_id, declaration_line, cursor);
+                    const auto range =
+                        find_type_use(lines, by_id, context, parameter.type_id, declaration_line, cursor);
                     if (range && range->end_column <= *parameter_position) {
-                        auto entry = make_type_use_entry(context, by_id, parameter.type_id, type.id, *range,
-                                                         parameter.id);
+                        auto entry =
+                            make_type_use_entry(context, by_id, parameter.type_id, type.id, *range, parameter.id);
                         entry.edit_target = "type";
                         append(std::move(entry));
                     }
@@ -1665,14 +1677,15 @@ public:
                 if (!field_range)
                     continue;
                 append(make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
-                                  core::SourceMaterializationRangeRole::field_name, *field_range, type.id,
-                                  field.name, "name"));
+                                  core::SourceMaterializationRangeRole::field_name, *field_range, type.id, field.name,
+                                  "name"));
                 entries.back().referenced_type_id = field.type_id;
                 if (exceeded)
                     break;
 
                 if (field.bit_size != 0U) {
-                    const auto width_range = find_bit_width(lines[field_range->start_line], *field_range, field.bit_size);
+                    const auto width_range =
+                        find_bit_width(lines[field_range->start_line], *field_range, field.bit_size);
                     if (width_range) {
                         auto bit_size = make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
                                                    core::SourceMaterializationRangeRole::field_name, *width_range,
@@ -1682,10 +1695,10 @@ public:
                     }
                 }
 
-                const auto field_type = find_type_use(lines, by_id, field.type_id, field_range->start_line, 0U);
+                const auto field_type =
+                    find_type_use(lines, by_id, context, field.type_id, field_range->start_line, 0U);
                 if (field_type && field_type->end_column <= field_range->start_column) {
-                    auto entry =
-                        make_type_use_entry(context, by_id, field.type_id, type.id, *field_type, field.id);
+                    auto entry = make_type_use_entry(context, by_id, field.type_id, type.id, *field_type, field.id);
                     entry.edit_target = "type";
                     append(std::move(entry));
                 }
@@ -1707,15 +1720,15 @@ public:
                     const auto parameter_range = find_indexed_token(TypeRendering::source_identifier(parameter.name));
                     if (parameter_range)
                         append(make_entry(context, parameter.id, core::SourceMaterializationEntityKind::type_parameter,
-                                          core::SourceMaterializationRangeRole::declaration, *parameter_range,
-                                          type.id, parameter.name, "name"));
+                                          core::SourceMaterializationRangeRole::declaration, *parameter_range, type.id,
+                                          parameter.name, "name"));
                 }
             }
         }
         if (exceeded)
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source-map entry budget exceeded",
-                                               "Request a smaller generated-file page or raise the explicit map budget"});
+            return std::unexpected(
+                core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded",
+                            "Request a smaller generated-file page or raise the explicit map budget"});
         return entries;
     }
 
@@ -1747,17 +1760,17 @@ public:
                 continue;
             const auto marker_index = marker_line->second;
             const auto emitted_name = TypeRendering::source_global_identifier(global.name, global.id);
-            const auto range = find_token(lines, emitted_name, marker_index + 1U,
-                                          next_entity_marker(lines, marker_index + 1U));
+            const auto range =
+                find_token(lines, emitted_name, marker_index + 1U, next_entity_marker(lines, marker_index + 1U));
             if (!range)
                 continue;
             if (entries.size() >= context.maximum_entries)
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source-map entry budget exceeded",
-                                                   "Request a smaller generated-file page or raise the explicit map budget"});
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded",
+                                "Request a smaller generated-file page or raise the explicit map budget"});
             entries.push_back(make_entry(context, global.id, core::SourceMaterializationEntityKind::global,
-                                         core::SourceMaterializationRangeRole::declaration, *range, {},
-                                         global.name, "name"));
+                                         core::SourceMaterializationRangeRole::declaration, *range, {}, global.name,
+                                         "name"));
         }
         return entries;
     }
@@ -1789,21 +1802,19 @@ public:
             if (marker == marker_lines.end())
                 continue;
             const auto member_function = function.signature && function.signature->this_call;
-            const auto emitted_name =
-                TypeRendering::source_function_declaration_name(function.name, function.namespace_name,
-                                                                member_function);
-            const auto range = find_token(lines, emitted_name, marker->second + 1U,
-                                          next_entity_marker(lines, marker->second + 1U));
+            const auto emitted_name = TypeRendering::source_function_declaration_name(
+                function.name, function.namespace_name, member_function);
+            const auto range =
+                find_token(lines, emitted_name, marker->second + 1U, next_entity_marker(lines, marker->second + 1U));
             if (!range)
                 continue;
             if (entries.size() >= context.maximum_entries)
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source-map entry budget exceeded",
-                                                   "Request a smaller generated-file page or raise the explicit map budget"});
-            entries.push_back(make_entry(context, function.key.entity.value(),
-                                         core::SourceMaterializationEntityKind::function,
-                                         core::SourceMaterializationRangeRole::declaration, *range, {},
-                                         function.name, "prototype"));
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded",
+                                "Request a smaller generated-file page or raise the explicit map budget"});
+            entries.push_back(
+                make_entry(context, function.key.entity.value(), core::SourceMaterializationEntityKind::function,
+                           core::SourceMaterializationRangeRole::declaration, *range, {}, function.name, "prototype"));
         }
         return entries;
     }
@@ -1817,8 +1828,8 @@ public:
                              const std::optional<core::FunctionSignature>& signature,
                              std::span<const core::DataTypeDescriptor> types,
                              const core::SourceMaterializationSourceMapContext& context, std::size_t search_start = 0U,
-                             const core::FunctionSignature* comment_signature = nullptr,
-                             bool include_prototype = true, bool include_comments = true) {
+                             const core::FunctionSignature* comment_signature = nullptr, bool include_prototype = true,
+                             bool include_comments = true) {
         if (const auto error = validate_context(context))
             return std::unexpected(*error);
         if (source.size() > context.maximum_source_bytes)
@@ -1826,8 +1837,8 @@ public:
                                                "Source-map input exceeds its byte budget",
                                                "Map a smaller generated file or raise the explicit source budget"});
 
-        std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
-                           TransparentStringEqual> types_by_id;
+        std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>
+            types_by_id;
         types_by_id.reserve(types.size());
         for (const auto& type : types)
             types_by_id.try_emplace(type.id, std::addressof(type));
@@ -1842,12 +1853,11 @@ public:
         const auto range_at = [&](std::size_t start, std::size_t end) {
             const auto [start_line, start_column] = source_position(start);
             const auto [end_line, end_column] = source_position(end);
-            return core::SourceMapEntry{.start_line = start_line, .start_column = start_column,
-                                        .end_line = end_line, .end_column = end_column};
+            return core::SourceMapEntry{
+                .start_line = start_line, .start_column = start_column, .end_line = end_line, .end_column = end_column};
         };
         std::vector<core::SourceMapEntry> entries;
-        entries.reserve(std::min(context.maximum_entries,
-                                 3U + (signature ? signature->parameters.size() * 2U : 0U)));
+        entries.reserve(std::min(context.maximum_entries, 3U + (signature ? signature->parameters.size() * 2U : 0U)));
         const auto append = [&](core::SourceMapEntry entry) {
             if (entries.size() >= context.maximum_entries)
                 return false;
@@ -1875,38 +1885,37 @@ public:
             if (offset == std::string_view::npos)
                 return true;
             cursor = offset + line.size();
-            return append_entity(std::move(entity_id), kind, core::SourceMaterializationRangeRole::declaration,
-                                 offset, offset + line.size(), function.key.entity.value(), {}, {}, std::move(name),
-                                 "comment", std::move(comment));
+            return append_entity(std::move(entity_id), kind, core::SourceMaterializationRangeRole::declaration, offset,
+                                 offset + line.size(), function.key.entity.value(), {}, {}, std::move(name), "comment",
+                                 std::move(comment));
         };
 
         const auto function_id = function.key.entity.value();
-        const auto* comments = comment_signature != nullptr
-                                   ? comment_signature
-                                   : signature ? std::addressof(*signature) : nullptr;
+        const auto* comments = comment_signature != nullptr ? comment_signature
+                               : signature                  ? std::addressof(*signature)
+                                                            : nullptr;
         if (include_comments && comments != nullptr) {
             std::size_t comment_cursor{};
-            if (!comments->comment.empty() &&
-                !append_comment("// Function comment: " + comments->comment, function_id,
-                                core::SourceMaterializationEntityKind::function, function.name,
-                                comments->comment, comment_cursor))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source-map entry budget exceeded", {}});
+            if (!comments->comment.empty() && !append_comment("// Function comment: " + comments->comment, function_id,
+                                                              core::SourceMaterializationEntityKind::function,
+                                                              function.name, comments->comment, comment_cursor))
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
             for (std::size_t index{}; index < comments->parameters.size(); ++index) {
                 const auto& parameter = comments->parameters[index];
                 if (parameter.comment.empty())
                     continue;
                 const auto parameter_id = function_id + ".parameter." + std::to_string(index);
-                if (!append_comment("// Parameter comment (" + parameter.name + "): " + parameter.comment,
-                                    parameter_id, core::SourceMaterializationEntityKind::function_parameter,
-                                    parameter.name, parameter.comment, comment_cursor))
-                    return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                       "Source-map entry budget exceeded", {}});
+                if (!append_comment("// Parameter comment (" + parameter.name + "): " + parameter.comment, parameter_id,
+                                    core::SourceMaterializationEntityKind::function_parameter, parameter.name,
+                                    parameter.comment, comment_cursor))
+                    return std::unexpected(
+                        core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
             }
         }
 
-        const auto member_function = signature ? signature->this_call
-                                               : function.signature && function.signature->this_call;
+        const auto member_function =
+            signature ? signature->this_call : function.signature && function.signature->this_call;
         const auto emitted_name =
             TypeRendering::source_function_declaration_name(function.name, function.namespace_name, member_function);
         const auto is_identifier_character = [](char character) {
@@ -1943,8 +1952,8 @@ public:
             !append_entity(function_id, core::SourceMaterializationEntityKind::function,
                            core::SourceMaterializationRangeRole::declaration, name_offset,
                            name_offset + emitted_name.size(), {}, {}, {}, function.name, "prototype"))
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source-map entry budget exceeded", {}});
+            return std::unexpected(
+                core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
 
         const auto open = source.find_first_not_of(" \t\r\n", name_offset + emitted_name.size());
         std::size_t close = std::string_view::npos;
@@ -1964,10 +1973,10 @@ public:
         const auto declaration_end = source.find_first_of(";{", close + 1U);
         if (include_prototype && declaration_end != std::string_view::npos && declaration_start < declaration_end &&
             !append_entity(function_id, core::SourceMaterializationEntityKind::function,
-                           core::SourceMaterializationRangeRole::declaration, declaration_start, declaration_end,
-                           {}, {}, {}, function.name, "prototype"))
-            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source-map entry budget exceeded", {}});
+                           core::SourceMaterializationRangeRole::declaration, declaration_start, declaration_end, {},
+                           {}, {}, function.name, "prototype"))
+            return std::unexpected(
+                core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
 
         if (!signature)
             return entries;
@@ -1983,8 +1992,7 @@ public:
             }
             if (found == types_by_id.end())
                 return std::nullopt;
-            return found->second->name.empty() ? TypeRendering::source_name(*found->second)
-                                               : found->second->name;
+            return TypeRendering::source_name(*found->second, context.source_type_name);
         };
         const auto append_type_token = [&](std::string_view type_id, std::string_view owner_id,
                                            std::string_view related_id, std::string_view symbol_name,
@@ -2006,10 +2014,10 @@ public:
         const auto return_type = type_token(signature->return_type.value());
         if (return_type) {
             const auto declaration_prefix = source.substr(declaration_start, name_offset - declaration_start);
-            if (!append_type_token(signature->return_type.value(), function_id, {}, *return_type,
-                                   declaration_prefix, declaration_start))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source-map entry budget exceeded", {}});
+            if (!append_type_token(signature->return_type.value(), function_id, {}, *return_type, declaration_prefix,
+                                   declaration_start))
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
         }
 
         auto segment_start = open + 1U;
@@ -2021,17 +2029,33 @@ public:
             std::size_t nested_angles{};
             for (auto cursor = segment_start; cursor < close; ++cursor) {
                 switch (source[cursor]) {
-                case '(' : ++nested_parentheses; break;
-                case ')' : if (nested_parentheses != 0U) --nested_parentheses; break;
-                case '[' : ++nested_brackets; break;
-                case ']' : if (nested_brackets != 0U) --nested_brackets; break;
-                case '<' : ++nested_angles; break;
-                case '>' : if (nested_angles != 0U) --nested_angles; break;
-                case ',':
-                    if (nested_parentheses == 0U && nested_brackets == 0U && nested_angles == 0U)
-                        segment_end = cursor;
-                    break;
-                default: break;
+                    case '(':
+                        ++nested_parentheses;
+                        break;
+                    case ')':
+                        if (nested_parentheses != 0U)
+                            --nested_parentheses;
+                        break;
+                    case '[':
+                        ++nested_brackets;
+                        break;
+                    case ']':
+                        if (nested_brackets != 0U)
+                            --nested_brackets;
+                        break;
+                    case '<':
+                        ++nested_angles;
+                        break;
+                    case '>':
+                        if (nested_angles != 0U)
+                            --nested_angles;
+                        break;
+                    case ',':
+                        if (nested_parentheses == 0U && nested_brackets == 0U && nested_angles == 0U)
+                            segment_end = cursor;
+                        break;
+                    default:
+                        break;
                 }
                 if (segment_end != close)
                     break;
@@ -2045,14 +2069,14 @@ public:
                                core::SourceMaterializationRangeRole::declaration, segment_start + *name_position,
                                segment_start + *name_position + parameter_name.size(), function_id, {},
                                parameter.type.value(), parameter.name, {}))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Source-map entry budget exceeded", {}});
+                return std::unexpected(
+                    core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
             if (name_position) {
                 const auto before_name = segment.substr(0U, *name_position);
-                if (!append_type_token(parameter.type.value(), function_id, parameter_id, parameter.name,
-                                       before_name, segment_start))
-                    return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                       "Source-map entry budget exceeded", {}});
+                if (!append_type_token(parameter.type.value(), function_id, parameter_id, parameter.name, before_name,
+                                       segment_start))
+                    return std::unexpected(
+                        core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
             }
             segment_start = segment_end + 1U;
         }
@@ -2066,9 +2090,9 @@ public:
     /// @param strip_namespace Whether the named namespace's opening and closing wrapper lines are removed.
     /// @param name_space Namespace whose wrapper is removed when strip_namespace is true.
     /// @return One zero-based composed-file line for each source line. Caller adds the member's file offset.
-    [[nodiscard]] static std::vector<std::uint32_t>
-    map_composed_member_source_lines(std::string_view source, bool header, bool strip_namespace,
-                                    std::string_view name_space) {
+    [[nodiscard]] static std::vector<std::uint32_t> map_composed_member_source_lines(std::string_view source,
+                                                                                     bool header, bool strip_namespace,
+                                                                                     std::string_view name_space) {
         std::set<std::string, std::less<>> namespace_lines;
         const auto add_wrapper_lines = [&](std::string_view wrapper) {
             std::istringstream lines{std::string{wrapper}};
@@ -2092,8 +2116,7 @@ public:
             if (!line.empty() && line.back() == '\r')
                 line.pop_back();
             const auto first = line.find_first_not_of(" \t");
-            const auto trimmed = first == std::string::npos ? std::string_view{} :
-                                 std::string_view{line}.substr(first);
+            const auto trimmed = first == std::string::npos ? std::string_view{} : std::string_view{line}.substr(first);
             const bool include = trimmed.starts_with("#include");
             const bool pragma = header && trimmed.starts_with("#pragma once");
             const bool namespace_wrapper = strip_namespace && namespace_lines.contains(line);
@@ -2110,19 +2133,22 @@ public:
     /// @param maximum_bytes Maximum bytes accepted from either source buffer.
     /// @param maximum_lines Maximum line count retained for either bounded buffer.
     /// @return Monotonic zero-based document line for every standalone source line.
-    [[nodiscard]] static core::Result<std::vector<std::uint32_t>>
-    map_document_source_lines(std::string_view source, std::string_view document, std::size_t maximum_bytes,
-                              std::size_t maximum_lines) {
+    [[nodiscard]] static core::Result<std::vector<std::uint32_t>> map_document_source_lines(std::string_view source,
+                                                                                            std::string_view document,
+                                                                                            std::size_t maximum_bytes,
+                                                                                            std::size_t maximum_lines) {
         if (maximum_bytes == 0U || maximum_lines == 0U || source.size() > maximum_bytes ||
             document.size() > maximum_bytes)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source line-alignment input exceeds its configured byte budget", {}});
+                                               "Source line-alignment input exceeds its configured byte budget",
+                                               {}});
         const auto source_lines = split_lines(source);
         const auto document_lines = split_lines(document);
         if (source_lines.size() > maximum_lines || document_lines.size() > maximum_lines ||
             document_lines.size() > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                               "Source line-alignment input exceeds its configured line budget", {}});
+                                               "Source line-alignment input exceeds its configured line budget",
+                                               {}});
 
         constexpr std::size_t lookahead_lines = 32U;
         std::vector<std::uint32_t> line_map(source_lines.size());
@@ -2193,7 +2219,8 @@ public:
 private:
     [[nodiscard]] static std::unexpected<core::Error> output_limit() {
         return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                           "Function source-map output exceeds its configured entry budget", {}});
+                                           "Function source-map output exceeds its configured entry budget",
+                                           {}});
     }
 
     [[nodiscard]] static std::unexpected<core::Error> search_limit() {
@@ -2225,21 +2252,20 @@ private:
     };
 
     /// Rejects inputs that cannot be tied to a stable managed file identity.
-    [[nodiscard]] static std::optional<core::Error> validate_context(
-        const core::SourceMaterializationSourceMapContext& context) {
-        if (context.file_id.empty() || context.relative_path.empty() ||
-            context.relative_path.front() == '/' || context.relative_path.front() == '\\' ||
-            context.relative_path.find('\\') != std::string::npos ||
+    [[nodiscard]] static std::optional<core::Error>
+    validate_context(const core::SourceMaterializationSourceMapContext& context) {
+        if (context.file_id.empty() || context.relative_path.empty() || context.relative_path.front() == '/' ||
+            context.relative_path.front() == '\\' || context.relative_path.find('\\') != std::string::npos ||
             (context.relative_path.size() >= 2U && context.relative_path[1] == ':'))
-            return core::Error{core::DiagnosticCode::invalid_argument,
-                               "Source-map file identity or relative path is invalid", {}};
+            return core::Error{
+                core::DiagnosticCode::invalid_argument, "Source-map file identity or relative path is invalid", {}};
         for (std::size_t start{}; start <= context.relative_path.size();) {
             const auto end = context.relative_path.find('/', start);
             const auto segment = std::string_view{context.relative_path}.substr(
                 start, end == std::string::npos ? std::string_view::npos : end - start);
             if (segment.empty() || segment == "." || segment == "..")
-                return core::Error{core::DiagnosticCode::invalid_argument,
-                                   "Source-map relative path contains an invalid segment", {}};
+                return core::Error{
+                    core::DiagnosticCode::invalid_argument, "Source-map relative path contains an invalid segment", {}};
             if (end == std::string::npos)
                 break;
             start = end + 1U;
@@ -2283,39 +2309,35 @@ private:
     }
 
     [[nodiscard]] static std::size_t next_entity_marker(std::span<const std::string_view> lines,
-                                                         std::size_t start) noexcept {
+                                                        std::size_t start) noexcept {
         for (auto index = start; index < lines.size(); ++index)
             if (is_entity_marker(lines[index]))
                 return index;
         return lines.size();
     }
 
-    [[nodiscard]] static core::SourceMapEntry make_entry(
-        const core::SourceMaterializationSourceMapContext& context, std::string entity_id,
-                                                         core::SourceMaterializationEntityKind entity_kind,
-                                                         core::SourceMaterializationRangeRole role,
-                                                         const core::SourceMapEntry& range, std::string owner_id,
-                                                         std::string name, std::string edit_target) {
-        return core::SourceMapEntry{
-            .file_id = context.file_id,
-            .relative_path = context.relative_path,
-            .entity_id = std::move(entity_id),
-            .entity_kind = entity_kind,
-            .role = role,
-            .owner_id = std::move(owner_id),
-            .edit_target = std::move(edit_target),
-            .name = std::move(name),
-            .start_line = range.start_line,
-            .start_column = range.start_column,
-            .end_line = range.end_line,
-            .end_column = range.end_column,
-            .column_encoding = core::SourceMaterializationColumnEncoding::utf8_byte,
-            .file_generation = context.file_generation};
+    [[nodiscard]] static core::SourceMapEntry
+    make_entry(const core::SourceMaterializationSourceMapContext& context, std::string entity_id,
+               core::SourceMaterializationEntityKind entity_kind, core::SourceMaterializationRangeRole role,
+               const core::SourceMapEntry& range, std::string owner_id, std::string name, std::string edit_target) {
+        return core::SourceMapEntry{.file_id = context.file_id,
+                                    .relative_path = context.relative_path,
+                                    .entity_id = std::move(entity_id),
+                                    .entity_kind = entity_kind,
+                                    .role = role,
+                                    .owner_id = std::move(owner_id),
+                                    .edit_target = std::move(edit_target),
+                                    .name = std::move(name),
+                                    .start_line = range.start_line,
+                                    .start_column = range.start_column,
+                                    .end_line = range.end_line,
+                                    .end_column = range.end_column,
+                                    .column_encoding = core::SourceMaterializationColumnEncoding::utf8_byte,
+                                    .file_generation = context.file_generation};
     }
 
     [[nodiscard]] static std::optional<core::SourceMapEntry>
-    find_token(std::span<const std::string_view> lines, std::string_view token, std::size_t start,
-               std::size_t end) {
+    find_token(std::span<const std::string_view> lines, std::string_view token, std::size_t start, std::size_t end) {
         end = std::min(end, lines.size());
         for (auto line_index = start; line_index < end; ++line_index) {
             const auto comment = lines[line_index].find("//");
@@ -2330,11 +2352,11 @@ private:
     }
 
     [[nodiscard]] static std::unordered_map<std::string, core::SourceMapEntry, TransparentStringHash,
-                                           TransparentStringEqual> index_tokens(
-        std::span<const std::string_view> lines,
-        const std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& wanted,
-        const std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& member_tokens,
-        std::size_t start, std::size_t end) {
+                                            TransparentStringEqual>
+    index_tokens(std::span<const std::string_view> lines,
+                 const std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& wanted,
+                 const std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& member_tokens,
+                 std::size_t start, std::size_t end) {
         std::unordered_map<std::string, core::SourceMapEntry, TransparentStringHash, TransparentStringEqual> positions;
         positions.reserve(wanted.size());
         end = std::min(end, lines.size());
@@ -2372,9 +2394,8 @@ private:
         return positions;
     }
 
-    [[nodiscard]] static std::optional<core::SourceMapEntry> find_bit_width(std::string_view line,
-                                                                            const core::SourceMapEntry& field,
-                                                                            std::uint32_t bit_size) {
+    [[nodiscard]] static std::optional<core::SourceMapEntry>
+    find_bit_width(std::string_view line, const core::SourceMapEntry& field, std::uint32_t bit_size) {
         const auto colon = line.find(':', field.end_column);
         if (colon == std::string_view::npos)
             return std::nullopt;
@@ -2410,27 +2431,27 @@ private:
             auto emitted_name = base_name;
             std::size_t suffix{};
             while (!occupied.insert(emitted_name).second)
-                emitted_name = base_name + "_recode_field_" + std::to_string(field->ordinal) + "_" +
-                               std::to_string(++suffix);
+                emitted_name =
+                    base_name + "_recode_field_" + std::to_string(field->ordinal) + "_" + std::to_string(++suffix);
             names.emplace(field->id, std::move(emitted_name));
         }
         return names;
     }
 
-    [[nodiscard]] static const core::DataTypeDescriptor* find_type(
-        const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
-                                 TransparentStringEqual>& by_id,
-        std::string_view id) {
+    [[nodiscard]] static const core::DataTypeDescriptor*
+    find_type(const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
+                                       TransparentStringEqual>& by_id,
+              std::string_view id) {
         const auto found = by_id.find(id);
         return found == by_id.end() ? nullptr : found->second;
     }
 
-    [[nodiscard]] static std::optional<core::SourceMapEntry> find_type_use(
-        std::span<const std::string_view> lines,
-        const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
-                                 TransparentStringEqual>& by_id,
-        std::string_view type_id,
-        std::size_t line_index, std::size_t cursor) {
+    [[nodiscard]] static std::optional<core::SourceMapEntry>
+    find_type_use(std::span<const std::string_view> lines,
+                  const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
+                                           TransparentStringEqual>& by_id,
+                  const core::SourceMaterializationSourceMapContext& context, std::string_view type_id,
+                  std::size_t line_index, std::size_t cursor) {
         std::unordered_set<std::string> visited;
         auto* type = find_type(by_id, type_id);
         while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
@@ -2438,7 +2459,7 @@ private:
             type = find_type(by_id, type->element_type);
         if (!type || line_index >= lines.size())
             return std::nullopt;
-        const auto name = TypeRendering::source_name(*type);
+        const auto name = TypeRendering::source_name(*type, context.source_type_name);
         const auto position = TypeRendering::find_identifier(lines[line_index], name, cursor);
         if (!position)
             return std::nullopt;
@@ -2455,7 +2476,7 @@ private:
                                 const core::SourceMaterializationSourceMapContext& context, std::string_view type_id,
                                 std::string_view owner_id, std::size_t start, std::size_t end, Append&& append) {
         for (auto line_index = start; line_index < std::min(end, lines.size()); ++line_index) {
-            const auto range = find_type_use(lines, by_id, type_id, line_index, 0U);
+            const auto range = find_type_use(lines, by_id, context, type_id, line_index, 0U);
             if (!range)
                 continue;
             append(make_type_use_entry(context, by_id, type_id, owner_id, *range, {}));
@@ -2464,12 +2485,12 @@ private:
         return false;
     }
 
-    [[nodiscard]] static core::SourceMapEntry make_type_use_entry(
-        const core::SourceMaterializationSourceMapContext& context,
-        const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
-                                 TransparentStringEqual>& by_id,
-        std::string_view type_id,
-        std::string_view owner_id, const core::SourceMapEntry& range, std::string_view child_id) {
+    [[nodiscard]] static core::SourceMapEntry
+    make_type_use_entry(const core::SourceMaterializationSourceMapContext& context,
+                        const std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash,
+                                                 TransparentStringEqual>& by_id,
+                        std::string_view type_id, std::string_view owner_id, const core::SourceMapEntry& range,
+                        std::string_view child_id) {
         std::unordered_set<std::string> visited;
         auto* type = find_type(by_id, type_id);
         while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&

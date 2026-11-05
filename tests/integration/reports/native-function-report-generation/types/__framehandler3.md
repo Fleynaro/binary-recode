@@ -21,20 +21,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __FrameHandler3;
+struct __FrameHandler3_1;
 
 
 // <recode-type id="type.pdb.named.65d668e80a8f805d6be26fdefa011e934298b97f5e07f50eb3a267e4fbe52170">
 #ifndef RECODE_TYPE_DECL_6a4834ac7b407ce4
 #define RECODE_TYPE_DECL_6a4834ac7b407ce4
 #pragma pack(push, 1)
-struct alignas(1) __FrameHandler3 {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+struct alignas(1) __FrameHandler3_1 {
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__FrameHandler3) == 1, "ReCode type size mismatch: __FrameHandler3");
-static_assert(alignof(__FrameHandler3) == 1, "ReCode type alignment mismatch: __FrameHandler3");
+static_assert(sizeof(__FrameHandler3_1) == 1, "ReCode type size mismatch: __FrameHandler3_1");
+static_assert(alignof(__FrameHandler3_1) == 1, "ReCode type alignment mismatch: __FrameHandler3_1");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

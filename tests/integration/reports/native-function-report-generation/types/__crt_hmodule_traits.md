@@ -29,7 +29,7 @@ struct __crt_hmodule_traits;
 #define RECODE_TYPE_DECL_a9b4508d859422d0
 #pragma pack(push, 1)
 struct alignas(1) __crt_hmodule_traits {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -40,7 +40,7 @@ struct _STRING;
 struct alignas(8) _STRING {
     uint2 Length; // offset 0 | No comment
     uint2 MaximumLength; // offset 2 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *Buffer; // offset 8 | No comment
 };
 #pragma pack(pop)

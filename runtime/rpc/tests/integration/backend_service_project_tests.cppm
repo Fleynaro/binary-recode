@@ -664,7 +664,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_EQ(engine_state_declaration_count, 1U)
         << "One imported Ghidra global identity must produce one generated declaration";
-    EXPECT_NE(engine_state_declaration.find("uint4 engine_state"), std::string::npos)
+    EXPECT_NE(engine_state_declaration.find("uint4_1 engine_state"), std::string::npos)
         << "The generated declaration must use the imported Ghidra data type: " << engine_state_declaration;
     EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
         << "A string-backed symbol remains addressable in the project but is not a generated global variable";
@@ -674,7 +674,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 6);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 7);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -1732,12 +1732,31 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_EQ(generated_c.find("Function flows out of bounds"), std::string::npos)
             << report_path.filename().string() << generated_c;
         const bool member_function = expected_signature.find("__thiscall") != std::string::npos;
-        const auto emitted_function_name = source::TypeRendering::source_function_declaration_name(
+        auto emitted_function_name = source::TypeRendering::source_function_declaration_name(
             expected_name, expected_namespace == "Global" ? std::string_view{} : std::string_view{expected_namespace},
             member_function);
-        ASSERT_NE(generated_c.find(emitted_function_name + "("), std::string::npos)
+        auto signature_position = generated_c.find(emitted_function_name + "(");
+        if (signature_position == std::string::npos && member_function) {
+            // Namespace components that collide with generated type names receive a stable numeric suffix. Locate
+            // the member by its leaf, then normalize only that emitted qualifier for comparison with the GZF report.
+            const auto method_call = "::" + source::TypeRendering::source_function_identifier(expected_name) + "(";
+            const auto method_position = generated_c.find(method_call);
+            if (method_position != std::string::npos) {
+                auto name_start = method_position;
+                while (name_start > 0U) {
+                    const auto character = static_cast<unsigned char>(generated_c[name_start - 1U]);
+                    if (!std::isalnum(character) && generated_c[name_start - 1U] != '_' &&
+                        generated_c[name_start - 1U] != ':')
+                        break;
+                    --name_start;
+                }
+                const auto name_end = method_position + method_call.size() - 1U;
+                emitted_function_name = generated_c.substr(name_start, name_end - name_start);
+                signature_position = generated_c.find(emitted_function_name + "(");
+            }
+        }
+        ASSERT_NE(signature_position, std::string::npos)
             << report_path.filename().string() << generated_c;
-        const auto signature_position = generated_c.find(emitted_function_name + "(");
         const auto signature_start = generated_c.rfind('\n', signature_position);
         const auto signature_end_generated = generated_c.find('\n', signature_position);
         const auto actual_signature = generated_c.substr(
@@ -1755,6 +1774,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto qualified_signature_position = comparable_expected_signature.find(qualified_name);
         if (!qualified_name.empty() && qualified_signature_position != std::string::npos)
             comparable_expected_signature.replace(qualified_signature_position, qualified_name.size(), expected_name);
+        if (member_function && !qualified_name.empty() && emitted_function_name != qualified_name) {
+            const auto expected_source_name_position = comparable_expected_c.find(qualified_name);
+            if (expected_source_name_position != std::string::npos)
+                comparable_expected_c.replace(expected_source_name_position, qualified_name.size(),
+                                              emitted_function_name);
+        }
         EXPECT_EQ(canonical_source_tokens(comparable_actual_signature),
                   canonical_source_tokens(comparable_expected_signature))
             << report_path.filename().string() << " expected " << expected_signature << " but got " << actual_signature;

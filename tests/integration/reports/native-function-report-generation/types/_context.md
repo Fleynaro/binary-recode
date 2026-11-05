@@ -149,71 +149,71 @@ struct alignas(8) _CONTEXT {
             _M128A Header[2]; // offset 256 | No comment
         };
         struct {
-            std::uint8_t recode_padding_0[32];
+            ::std::uint8_t recode_padding_0[32];
             _M128A Legacy[8]; // offset 288 | No comment
         };
         struct {
-            std::uint8_t recode_padding_1[160];
+            ::std::uint8_t recode_padding_1[160];
             _M128A Xmm0; // offset 416 | No comment
         };
         struct {
-            std::uint8_t recode_padding_2[176];
+            ::std::uint8_t recode_padding_2[176];
             _M128A Xmm1; // offset 432 | No comment
         };
         struct {
-            std::uint8_t recode_padding_3[192];
+            ::std::uint8_t recode_padding_3[192];
             _M128A Xmm2; // offset 448 | No comment
         };
         struct {
-            std::uint8_t recode_padding_4[208];
+            ::std::uint8_t recode_padding_4[208];
             _M128A Xmm3; // offset 464 | No comment
         };
         struct {
-            std::uint8_t recode_padding_5[224];
+            ::std::uint8_t recode_padding_5[224];
             _M128A Xmm4; // offset 480 | No comment
         };
         struct {
-            std::uint8_t recode_padding_6[240];
+            ::std::uint8_t recode_padding_6[240];
             _M128A Xmm5; // offset 496 | No comment
         };
         struct {
-            std::uint8_t recode_padding_7[256];
+            ::std::uint8_t recode_padding_7[256];
             _M128A Xmm6; // offset 512 | No comment
         };
         struct {
-            std::uint8_t recode_padding_8[272];
+            ::std::uint8_t recode_padding_8[272];
             _M128A Xmm7; // offset 528 | No comment
         };
         struct {
-            std::uint8_t recode_padding_9[288];
+            ::std::uint8_t recode_padding_9[288];
             _M128A Xmm8; // offset 544 | No comment
         };
         struct {
-            std::uint8_t recode_padding_10[304];
+            ::std::uint8_t recode_padding_10[304];
             _M128A Xmm9; // offset 560 | No comment
         };
         struct {
-            std::uint8_t recode_padding_11[320];
+            ::std::uint8_t recode_padding_11[320];
             _M128A Xmm10; // offset 576 | No comment
         };
         struct {
-            std::uint8_t recode_padding_12[336];
+            ::std::uint8_t recode_padding_12[336];
             _M128A Xmm11; // offset 592 | No comment
         };
         struct {
-            std::uint8_t recode_padding_13[352];
+            ::std::uint8_t recode_padding_13[352];
             _M128A Xmm12; // offset 608 | No comment
         };
         struct {
-            std::uint8_t recode_padding_14[368];
+            ::std::uint8_t recode_padding_14[368];
             _M128A Xmm13; // offset 624 | No comment
         };
         struct {
-            std::uint8_t recode_padding_15[384];
+            ::std::uint8_t recode_padding_15[384];
             _M128A Xmm14; // offset 640 | No comment
         };
         struct {
-            std::uint8_t recode_padding_16[400];
+            ::std::uint8_t recode_padding_16[400];
             _M128A Xmm15; // offset 656 | No comment
         };
     };

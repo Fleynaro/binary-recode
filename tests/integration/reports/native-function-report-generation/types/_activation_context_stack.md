@@ -48,7 +48,7 @@ struct alignas(4) _ACTIVATION_CONTEXT_STACK {
     uint4 Flags; // offset 24 | No comment
     uint4 NextCookieSequenceNumber; // offset 28 | No comment
     uint4 StackId; // offset 32 | No comment
-    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

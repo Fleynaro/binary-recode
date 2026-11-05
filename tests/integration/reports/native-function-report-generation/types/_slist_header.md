@@ -43,10 +43,10 @@ union alignas(8) _SLIST_HEADER {
     uint8 Alignment; // offset 0 | No comment
     PdbNestedType_7025 HeaderX64; // offset 0 | No comment
     struct {
-        std::uint8_t recode_padding_0[8]; // union member offset (synthetic)
+        ::std::uint8_t recode_padding_0[8]; // union member offset (synthetic)
         uint8 Region; // offset 8 | No comment
     };
-    std::uint8_t recode_padding_1[16]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_1[16]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

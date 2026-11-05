@@ -48,7 +48,7 @@ struct alignas(4) __crt_multibyte_data {
     uint2 mbulinfo[6]; // offset 12 | No comment
     uint1 mbctype[257]; // offset 24 | No comment
     uint1 mbcasemap[256]; // offset 281 | No comment
-    std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
     wchar_t *mblocalename; // offset 544 | No comment
 };
 #pragma pack(pop)

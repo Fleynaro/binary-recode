@@ -21,18 +21,18 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 struct _Num_int_base;
-} // namespace std
+} // namespace std_1
 
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.79c305cb5bf33992b50eecf355dc8c6c1f2099080debc96b4e464e2017f69902">
 #ifndef RECODE_TYPE_DECL_31666a63d4eb319b
 #define RECODE_TYPE_DECL_31666a63d4eb319b
 #pragma pack(push, 1)
 struct alignas(1) _Num_int_base {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -43,6 +43,6 @@ static_assert(alignof(_Num_int_base) == 1, "ReCode type alignment mismatch: _Num
 
 #endif // RECODE_TYPE_DECL_31666a63d4eb319b
 
-} // namespace std
+} // namespace std_1
 
 ```

@@ -43,7 +43,7 @@ struct EnginePlayer;
 struct alignas(8) EnginePlayer {
     void_t *vfptr; // offset 0 | Inherited pointer to the virtual method table
     int4 id; // offset 8 | Inherited entity identifier
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | Inherited pointer to the entity name bytes
     int4 health; // offset 24 | Inherited health
     uint4 selected_weapon; // offset 28 | Selected weapon handle

@@ -29,7 +29,7 @@ struct __scrt_narrow_argv_policy;
 #define RECODE_TYPE_DECL_765c47f24e08d60a
 #pragma pack(push, 1)
 struct alignas(1) __scrt_narrow_argv_policy {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

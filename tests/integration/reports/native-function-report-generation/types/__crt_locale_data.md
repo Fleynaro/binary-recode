@@ -44,7 +44,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_lc_time_data;
 struct __crt_locale_data;
-struct __crt_locale_data_public;
+struct __crt_locale_data_public_1;
 struct __crt_locale_refcount;
 struct lconv;
 
@@ -57,7 +57,7 @@ struct lconv;
 #define RECODE_TYPE_DECL_3d8c84b842deeb2d
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_data {
-    __crt_locale_data_public _public; // offset 0 | No comment
+    __crt_locale_data_public_1 _public; // offset 0 | No comment
     int4 refcount; // offset 16 | No comment
     uint4 lc_collate_cp; // offset 20 | No comment
     uint4 lc_time_cp; // offset 24 | No comment

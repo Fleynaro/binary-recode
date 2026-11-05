@@ -39,7 +39,7 @@ struct tagIDLDESC;
 struct alignas(8) tagIDLDESC {
     uint8 dwReserved; // offset 0 | No comment
     uint2 wIDLFlags; // offset 8 | No comment
-    std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

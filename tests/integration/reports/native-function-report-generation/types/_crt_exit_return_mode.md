@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _crt_exit_return_mode : std::int32_t;
+enum class _crt_exit_return_mode : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f6ab20aa9cfd87f94c41211de6be54e6535aba898c94a39a97de28b13c5f95ed">
 #ifndef RECODE_TYPE_DECL_42d0c71d8cb17a6b
 #define RECODE_TYPE_DECL_42d0c71d8cb17a6b
-enum class _crt_exit_return_mode : std::int32_t {
+enum class _crt_exit_return_mode : ::std::int32_t {
     _crt_exit_terminate_process = 0, // No comment
     _crt_exit_return_to_caller = 1, // No comment
 };

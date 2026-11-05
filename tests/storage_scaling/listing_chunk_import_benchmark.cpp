@@ -281,22 +281,20 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
     const auto base = projection->lookup_listing_address(core::Address{core::AddressSpaceId{"ram"}, base_address});
     if (!base)
         return std::unexpected(base.error());
-    const auto original = std::ranges::find_if(base->candidates, [&](const auto& candidate) {
-        return candidate.instruction.key.address.offset == base_address;
-    });
-    if (original == base->candidates.end())
+    if (!base->instruction || base->instruction->instruction.key.address.offset != base_address)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "The first scale candidate could not be selected for a sparse edit"));
+    const auto& original = *base->instruction;
     core::events::InstructionOverride edit;
     edit.override_identity = "listing-scale-single-edit";
     edit.operation = core::events::InstructionOverrideOperation::replace;
-    edit.address = original->instruction.key.address;
-    edit.module_identity = original->module_id;
-    edit.base_producer_identity = original->base_producer_identity;
-    edit.base_candidate_identity = original->base_candidate_identity;
-    edit.candidate_identity = original->candidate_identity;
-    edit.base_publication_identity = original->base_publication_identity;
-    edit.instruction = original->instruction;
+    edit.address = original.instruction.key.address;
+    edit.module_identity = original.module_id;
+    edit.base_producer_identity = original.base_producer_identity;
+    edit.base_candidate_identity = original.base_candidate_identity;
+    edit.candidate_identity = original.candidate_identity;
+    edit.base_publication_identity = original.base_publication_identity;
+    edit.instruction = original.instruction;
     edit.instruction->bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
     edit.instruction->mnemonic = "int3";
     edit.instruction->assembly = "int3";
@@ -311,10 +309,8 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
     const auto edited = projection->lookup_listing_address(edit.address);
     if (!edited)
         return std::unexpected(edited.error());
-    const auto selected_edit = std::ranges::find_if(edited->candidates, [&](const auto& candidate) {
-        return candidate.candidate_identity == edit.candidate_identity;
-    });
-    if (selected_edit == edited->candidates.end() || selected_edit->instruction.mnemonic != "int3")
+    if (!edited->instruction || edited->instruction->candidate_identity != edit.candidate_identity ||
+        edited->instruction->instruction.mnemonic != "int3")
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "The committed scale edit was not visible in the candidate query"));
     const auto chunk_rows_after = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");

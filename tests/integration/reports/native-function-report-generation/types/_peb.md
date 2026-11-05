@@ -173,16 +173,16 @@ struct alignas(8) _PEB {
         struct {
             union {
                 struct {
-                    std::uint8_t ImageUsesLargePages : 1; // offset 3 | bit offset 0 | No comment
-                    std::uint8_t IsProtectedProcess : 1; // offset 3 | bit offset 1 | No comment
-                    std::uint8_t IsImageDynamicallyRelocated : 1; // offset 3 | bit offset 2 | No comment
-                    std::uint8_t SkipPatchingUser32Forwarders : 1; // offset 3 | bit offset 3 | No comment
-                    std::uint8_t IsPackagedProcess : 1; // offset 3 | bit offset 4 | No comment
-                    std::uint8_t IsAppContainer : 1; // offset 3 | bit offset 5 | No comment
-                    std::uint8_t IsProtectedProcessLight : 1; // offset 3 | bit offset 6 | No comment
-                    std::uint8_t IsLongPathAwareProcess : 1; // offset 3 | bit offset 7 | No comment
+                    ::std::uint8_t ImageUsesLargePages : 1; // offset 3 | bit offset 0 | No comment
+                    ::std::uint8_t IsProtectedProcess : 1; // offset 3 | bit offset 1 | No comment
+                    ::std::uint8_t IsImageDynamicallyRelocated : 1; // offset 3 | bit offset 2 | No comment
+                    ::std::uint8_t SkipPatchingUser32Forwarders : 1; // offset 3 | bit offset 3 | No comment
+                    ::std::uint8_t IsPackagedProcess : 1; // offset 3 | bit offset 4 | No comment
+                    ::std::uint8_t IsAppContainer : 1; // offset 3 | bit offset 5 | No comment
+                    ::std::uint8_t IsProtectedProcessLight : 1; // offset 3 | bit offset 6 | No comment
+                    ::std::uint8_t IsLongPathAwareProcess : 1; // offset 3 | bit offset 7 | No comment
                 };
-                std::uint8_t recode_padding_0[1];
+                ::std::uint8_t recode_padding_0[1];
             };
         };
         struct {
@@ -203,17 +203,17 @@ struct alignas(8) _PEB {
         struct {
             union {
                 struct {
-                    std::uint32_t ProcessInJob : 1; // offset 80 | bit offset 0 | No comment
-                    std::uint32_t ProcessInitializing : 1; // offset 80 | bit offset 1 | No comment
-                    std::uint32_t ProcessUsingVEH : 1; // offset 80 | bit offset 2 | No comment
-                    std::uint32_t ProcessUsingVCH : 1; // offset 80 | bit offset 3 | No comment
-                    std::uint32_t ProcessUsingFTH : 1; // offset 80 | bit offset 4 | No comment
-                    std::uint32_t ProcessPreviouslyThrottled : 1; // offset 80 | bit offset 5 | No comment
-                    std::uint32_t ProcessCurrentlyThrottled : 1; // offset 80 | bit offset 6 | No comment
-                    std::uint32_t ProcessImagesHotPatched : 1; // offset 80 | bit offset 7 | No comment
-                    std::uint32_t ReservedBits0 : 24; // offset 80 | bit offset 8 | No comment
+                    ::std::uint32_t ProcessInJob : 1; // offset 80 | bit offset 0 | No comment
+                    ::std::uint32_t ProcessInitializing : 1; // offset 80 | bit offset 1 | No comment
+                    ::std::uint32_t ProcessUsingVEH : 1; // offset 80 | bit offset 2 | No comment
+                    ::std::uint32_t ProcessUsingVCH : 1; // offset 80 | bit offset 3 | No comment
+                    ::std::uint32_t ProcessUsingFTH : 1; // offset 80 | bit offset 4 | No comment
+                    ::std::uint32_t ProcessPreviouslyThrottled : 1; // offset 80 | bit offset 5 | No comment
+                    ::std::uint32_t ProcessCurrentlyThrottled : 1; // offset 80 | bit offset 6 | No comment
+                    ::std::uint32_t ProcessImagesHotPatched : 1; // offset 80 | bit offset 7 | No comment
+                    ::std::uint32_t ReservedBits0 : 24; // offset 80 | bit offset 8 | No comment
                 };
-                std::uint8_t recode_padding_1[4];
+                ::std::uint8_t recode_padding_1[4];
             };
         };
         struct {
@@ -278,18 +278,18 @@ struct alignas(8) _PEB {
     void_t *pShimData; // offset 728 | No comment
     void_t *AppCompatInfo; // offset 736 | No comment
     _UNICODE_STRING CSDVersion; // offset 744 | No comment
-    std::uint8_t recode_padding_2[32]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[32]; // layout gap (synthetic)
     uint8 MinimumStackCommit; // offset 792 | No comment
     void_t *SparePointers[2]; // offset 800 | No comment
     void_t *PatchLoaderData; // offset 816 | No comment
-    std::uint8_t recode_padding_3[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_3[8]; // layout gap (synthetic)
     uint4 AppModelFeatureState; // offset 832 | No comment
     uint4 SpareUlongs[2]; // offset 836 | No comment
     uint2 ActiveCodePage; // offset 844 | No comment
     uint2 OemCodePage; // offset 846 | No comment
     uint2 UseCaseMapping; // offset 848 | No comment
     uint2 UnusedNlsField; // offset 850 | No comment
-    std::uint8_t recode_padding_4[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_4[4]; // layout gap (synthetic)
     void_t *WerRegistrationData; // offset 856 | No comment
     void_t *WerShipAssertPtr; // offset 864 | No comment
     void_t *EcCodeBitMap; // offset 872 | No comment
@@ -298,12 +298,12 @@ struct alignas(8) _PEB {
         struct {
             union {
                 struct {
-                    std::uint32_t HeapTracingEnabled : 1; // offset 888 | bit offset 0 | No comment
-                    std::uint32_t CritSecTracingEnabled : 1; // offset 888 | bit offset 1 | No comment
-                    std::uint32_t LibLoaderTracingEnabled : 1; // offset 888 | bit offset 2 | No comment
-                    std::uint32_t SpareTracingBits : 29; // offset 888 | bit offset 3 | No comment
+                    ::std::uint32_t HeapTracingEnabled : 1; // offset 888 | bit offset 0 | No comment
+                    ::std::uint32_t CritSecTracingEnabled : 1; // offset 888 | bit offset 1 | No comment
+                    ::std::uint32_t LibLoaderTracingEnabled : 1; // offset 888 | bit offset 2 | No comment
+                    ::std::uint32_t SpareTracingBits : 29; // offset 888 | bit offset 3 | No comment
                 };
-                std::uint8_t recode_padding_5[4];
+                ::std::uint8_t recode_padding_5[4];
             };
         };
         struct {
@@ -320,15 +320,15 @@ struct alignas(8) _PEB {
     uint4 CloudFileDiagFlags; // offset 1964 | No comment
     int1 PlaceholderCompatibilityMode; // offset 1968 | No comment
     int1 PlaceholderCompatibilityModeReserved[7]; // offset 1969 | No comment
-    std::uint8_t recode_padding_6[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_6[8]; // layout gap (synthetic)
     union {
         struct {
             union {
                 struct {
-                    std::uint32_t SixtySecondEnabled : 1; // offset 1984 | bit offset 0 | No comment
-                    std::uint32_t Reserved : 31; // offset 1984 | bit offset 1 | No comment
+                    ::std::uint32_t SixtySecondEnabled : 1; // offset 1984 | bit offset 0 | No comment
+                    ::std::uint32_t Reserved : 31; // offset 1984 | bit offset 1 | No comment
                 };
-                std::uint8_t recode_padding_7[4];
+                ::std::uint8_t recode_padding_7[4];
             };
         };
         struct {

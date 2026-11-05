@@ -31,10 +31,10 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _PMD;
-struct _TypeDescriptor;
-struct _s__RTTIBaseClassDescriptor;
-struct _s__RTTIClassHierarchyDescriptor;
+struct _PMD_1;
+struct _TypeDescriptor_1;
+struct _s__RTTIBaseClassDescriptor_1;
+struct _s__RTTIClassHierarchyDescriptor_1;
 
 #include "types/pdb/_PMD_a82b5c2ebdd4.h"
 #include "types/primitives.h"
@@ -43,20 +43,20 @@ struct _s__RTTIClassHierarchyDescriptor;
 #ifndef RECODE_TYPE_DECL_b5cee15a37fed831
 #define RECODE_TYPE_DECL_b5cee15a37fed831
 #pragma pack(push, 1)
-struct alignas(8) _s__RTTIBaseClassDescriptor {
-    _TypeDescriptor *pTypeDescriptor; // offset 0 | No comment
+struct alignas(8) _s__RTTIBaseClassDescriptor_1 {
+    _TypeDescriptor_1 *pTypeDescriptor; // offset 0 | No comment
     uint4 numContainedBases; // offset 8 | No comment
-    _PMD where; // offset 12 | No comment
+    _PMD_1 where; // offset 12 | No comment
     uint4 attributes; // offset 24 | No comment
-    _s__RTTIClassHierarchyDescriptor *pClassDescriptor; // offset 28 | No comment
+    _s__RTTIClassHierarchyDescriptor_1 *pClassDescriptor; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(offsetof(_s__RTTIBaseClassDescriptor, pTypeDescriptor) == 0, "ReCode field offset mismatch: pTypeDescriptor");
-static_assert(offsetof(_s__RTTIBaseClassDescriptor, numContainedBases) == 8, "ReCode field offset mismatch: numContainedBases");
-static_assert(offsetof(_s__RTTIBaseClassDescriptor, where) == 12, "ReCode field offset mismatch: where");
-static_assert(offsetof(_s__RTTIBaseClassDescriptor, attributes) == 24, "ReCode field offset mismatch: attributes");
-static_assert(offsetof(_s__RTTIBaseClassDescriptor, pClassDescriptor) == 28, "ReCode field offset mismatch: pClassDescriptor");
+static_assert(offsetof(_s__RTTIBaseClassDescriptor_1, pTypeDescriptor) == 0, "ReCode field offset mismatch: pTypeDescriptor");
+static_assert(offsetof(_s__RTTIBaseClassDescriptor_1, numContainedBases) == 8, "ReCode field offset mismatch: numContainedBases");
+static_assert(offsetof(_s__RTTIBaseClassDescriptor_1, where) == 12, "ReCode field offset mismatch: where");
+static_assert(offsetof(_s__RTTIBaseClassDescriptor_1, attributes) == 24, "ReCode field offset mismatch: attributes");
+static_assert(offsetof(_s__RTTIBaseClassDescriptor_1, pClassDescriptor) == 28, "ReCode field offset mismatch: pClassDescriptor");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

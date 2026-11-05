@@ -27,13 +27,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 struct _Lockit;
-} // namespace std
+} // namespace std_1
 
 #include "types/primitives.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.40a8e8ed52499c6082ca7f08732019e5b3abcaf666dc7eed51a56e581efe4b84">
 #ifndef RECODE_TYPE_DECL_6e326110e0eba601
 #define RECODE_TYPE_DECL_6e326110e0eba601
@@ -51,6 +51,6 @@ static_assert(offsetof(_Lockit, _Locktype) == 0, "ReCode field offset mismatch: 
 
 #endif // RECODE_TYPE_DECL_6e326110e0eba601
 
-} // namespace std
+} // namespace std_1
 
 ```

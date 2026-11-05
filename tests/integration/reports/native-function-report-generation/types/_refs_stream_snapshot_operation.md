@@ -35,14 +35,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _REFS_STREAM_SNAPSHOT_OPERATION : std::int32_t;
+enum class _REFS_STREAM_SNAPSHOT_OPERATION : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.7bca11cd3a9e3bfb132aa61ac04ac5ffe21bfc22729e1e07572afdf5c6ed355e">
 #ifndef RECODE_TYPE_DECL_01167013f7a99740
 #define RECODE_TYPE_DECL_01167013f7a99740
-enum class _REFS_STREAM_SNAPSHOT_OPERATION : std::int32_t {
+enum class _REFS_STREAM_SNAPSHOT_OPERATION : ::std::int32_t {
     REFS_STREAM_SNAPSHOT_OPERATION_INVALID = 0, // No comment
     REFS_STREAM_SNAPSHOT_OPERATION_CREATE = 1, // No comment
     REFS_STREAM_SNAPSHOT_OPERATION_LIST = 2, // No comment

@@ -41,7 +41,7 @@ struct Entity;
 struct alignas(8) Entity {
     void_t *vfptr; // offset 0 | Pointer to the virtual method table
     int4 id; // offset 8 | Stable entity identifier
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | Pointer to the entity name bytes
 };
 #pragma pack(pop)
@@ -104,9 +104,9 @@ namespace engine {
 #define RECODE_TYPE_DECL_48088db6d9f38edb
 #pragma pack(push, 1)
 struct alignas(4) Entity {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | No comment
 };
 #pragma pack(pop)

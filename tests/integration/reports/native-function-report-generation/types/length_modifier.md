@@ -43,7 +43,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace __crt_stdio_output {
-enum class length_modifier : std::int32_t;
+enum class length_modifier : ::std::int32_t;
 } // namespace __crt_stdio_output
 
 #include "types/primitives.h"
@@ -52,7 +52,7 @@ namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.0fb462e8a3147692742820d612f31273eb6dc0ac1b6a0d2be00de61346f29b23">
 #ifndef RECODE_TYPE_DECL_98bd5fa4f39487de
 #define RECODE_TYPE_DECL_98bd5fa4f39487de
-enum class length_modifier : std::int32_t {
+enum class length_modifier : ::std::int32_t {
     none = 0, // No comment
     hh = 1, // No comment
     h = 2, // No comment

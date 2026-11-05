@@ -32,17 +32,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
-enum class float_round_style : std::int32_t;
-} // namespace std
+namespace std_1 {
+enum class float_round_style : ::std::int32_t;
+} // namespace std_1
 
 #include "types/primitives.h"
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.a7dee240f19e5007c702004b5b96253aeb5baed46985ba8e9fbb54f88ed17303">
 #ifndef RECODE_TYPE_DECL_54502988075f4529
 #define RECODE_TYPE_DECL_54502988075f4529
-enum class float_round_style : std::int32_t {
+enum class float_round_style : ::std::int32_t {
     round_indeterminate = -1, // No comment
     round_toward_zero = 0, // No comment
     round_to_nearest = 1, // No comment
@@ -57,6 +57,6 @@ static_assert(alignof(float_round_style) == 4, "ReCode enum alignment mismatch: 
 
 #endif // RECODE_TYPE_DECL_54502988075f4529
 
-} // namespace std
+} // namespace std_1
 
 ```

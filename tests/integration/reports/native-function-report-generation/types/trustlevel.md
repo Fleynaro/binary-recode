@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class TrustLevel : std::int32_t;
+enum class TrustLevel : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.415b31b987775d4876a1653b9aa256c459e11176bb3ac22680d23b63c8919b45">
 #ifndef RECODE_TYPE_DECL_67489b59be395e4e
 #define RECODE_TYPE_DECL_67489b59be395e4e
-enum class TrustLevel : std::int32_t {
+enum class TrustLevel : ::std::int32_t {
     BaseTrust = 0, // No comment
     PartialTrust = 1, // No comment
     FullTrust = 2, // No comment

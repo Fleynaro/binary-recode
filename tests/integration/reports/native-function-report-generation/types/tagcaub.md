@@ -38,7 +38,7 @@ struct tagCAUB;
 #pragma pack(push, 1)
 struct alignas(8) tagCAUB {
     uint4 cElems; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *pElems; // offset 8 | No comment
 };
 #pragma pack(pop)

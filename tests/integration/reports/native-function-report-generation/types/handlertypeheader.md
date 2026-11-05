@@ -49,14 +49,14 @@ struct alignas(1) HandlerTypeHeader {
         struct {
             union {
                 struct {
-                    std::uint8_t adjectives : 1; // offset 0 | bit offset 0 | No comment
-                    std::uint8_t dispType : 1; // offset 0 | bit offset 1 | No comment
-                    std::uint8_t dispCatchObj : 1; // offset 0 | bit offset 2 | No comment
-                    std::uint8_t contIsRVA : 1; // offset 0 | bit offset 3 | No comment
-                    std::uint8_t contAddr : 2; // offset 0 | bit offset 4 | No comment
-                    std::uint8_t unused : 2; // offset 0 | bit offset 6 | No comment
+                    ::std::uint8_t adjectives : 1; // offset 0 | bit offset 0 | No comment
+                    ::std::uint8_t dispType : 1; // offset 0 | bit offset 1 | No comment
+                    ::std::uint8_t dispCatchObj : 1; // offset 0 | bit offset 2 | No comment
+                    ::std::uint8_t contIsRVA : 1; // offset 0 | bit offset 3 | No comment
+                    ::std::uint8_t contAddr : 2; // offset 0 | bit offset 4 | No comment
+                    ::std::uint8_t unused : 2; // offset 0 | bit offset 6 | No comment
                 };
-                std::uint8_t recode_padding_0[1];
+                ::std::uint8_t recode_padding_0[1];
             };
         };
         struct {

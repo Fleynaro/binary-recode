@@ -40,14 +40,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagDOMNodeType : std::int32_t;
+enum class tagDOMNodeType : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.a4b0bfbced3d631cef00b354266a330c10058c59765ea976b44f422448e6e052">
 #ifndef RECODE_TYPE_DECL_0627db699d74c402
 #define RECODE_TYPE_DECL_0627db699d74c402
-enum class tagDOMNodeType : std::int32_t {
+enum class tagDOMNodeType : ::std::int32_t {
     NODE_INVALID = 0, // No comment
     NODE_ELEMENT = 1, // No comment
     NODE_ATTRIBUTE = 2, // No comment

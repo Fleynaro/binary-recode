@@ -33,7 +33,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _GUID;
-enum class tagSYSKIND : std::int32_t;
+enum class tagSYSKIND : ::std::int32_t;
 struct tagTLIBATTR;
 
 #include "types/pdb/_GUID_a1a02711df3e.h"
@@ -51,7 +51,7 @@ struct alignas(4) tagTLIBATTR {
     uint2 wMajorVerNum; // offset 24 | No comment
     uint2 wMinorVerNum; // offset 26 | No comment
     uint2 wLibFlags; // offset 28 | No comment
-    std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

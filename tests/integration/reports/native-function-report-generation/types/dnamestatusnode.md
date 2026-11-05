@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class DNameStatus : std::int32_t;
+enum class DNameStatus : ::std::int32_t;
 struct DNameStatusNode;
 
 #include "types/pdb/DNameStatus_80e8b9fcb4a3.h"
@@ -39,7 +39,7 @@ struct DNameStatusNode;
 #define RECODE_TYPE_DECL_508508e32f734aac
 #pragma pack(push, 1)
 struct alignas(4) DNameStatusNode {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     DNameStatus me; // offset 8 | No comment
     int4 myLen; // offset 12 | No comment
 };

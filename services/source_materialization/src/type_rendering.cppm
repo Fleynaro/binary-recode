@@ -25,6 +25,123 @@ struct ProjectSourceTypeAlias final {
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    using SourceNamespaceNameRenderer = std::function<std::string(std::string_view)>;
+    using SourceTypeNameRenderer = std::function<std::string(const core::DataTypeDescriptor&)>;
+
+    /// Returns the source spelling selected for one stable type identity.
+    /// @param type Canonical descriptor whose source name is emitted.
+    /// @param render_type_name Optional project-wide collision resolver.
+    /// @return A collision-free spelling when the current source project indexed one, otherwise the default name.
+    [[nodiscard]] static std::string source_name(const core::DataTypeDescriptor& type,
+                                                 const SourceTypeNameRenderer& render_type_name) {
+        return render_type_name ? render_type_name(type) : source_name(type);
+    }
+
+    /// Assigns stable numeric suffixes to duplicate recovered names and identifiers reserved by the host toolchain.
+    ///
+    /// The returned map contains only renamed IDs; ordinary names remain implicit and do not add one retained string
+    /// per type. Group ordering is stable by canonical type identity, and natural names such as `Thing_1` are reserved
+    /// before suffixes are assigned so they cannot be shadowed by a duplicate `Thing`.
+    /// @param types Canonical descriptors visible to the same source project.
+    /// @return Sparse identity-to-source-name overrides for declarations and all references to those declarations.
+    [[nodiscard]] static std::unordered_map<std::string, std::string>
+    index_source_type_names(std::span<const core::DataTypeDescriptor> types) {
+        using TypeNameGroup = std::pair<std::string, std::string>;
+        std::map<TypeNameGroup, std::vector<const core::DataTypeDescriptor*>> groups;
+        std::map<std::string, std::set<std::string>, std::less<>> occupied_names;
+        std::unordered_set<std::string> seen_type_ids;
+        seen_type_ids.reserve(types.size());
+
+        for (const auto& type : types) {
+            if (type.id.empty() || type.kind == core::DataTypeKind::pointer ||
+                type.kind == core::DataTypeKind::array || !seen_type_ids.emplace(type.id).second)
+                continue;
+            const auto scope = source_namespace_name(type.namespace_name);
+            const auto name = source_name(type);
+            groups[{scope, name}].push_back(std::addressof(type));
+            occupied_names[scope].emplace(name);
+        }
+
+        std::unordered_map<std::string, std::string> renamed;
+        for (auto& [key, members] : groups) {
+            auto& [scope, base_name] = key;
+            const auto canonical_builtin = builtin_type_identity_from_source(base_name);
+            const auto canonical_builtin_id = canonical_builtin ? canonical_builtin->value() : std::string{};
+            std::ranges::sort(members, [&canonical_builtin_id](const auto* left, const auto* right) {
+                const bool left_canonical = !canonical_builtin_id.empty() && left->id == canonical_builtin_id;
+                const bool right_canonical = !canonical_builtin_id.empty() && right->id == canonical_builtin_id;
+                if (left_canonical != right_canonical)
+                    return left_canonical;
+                // Native decompiler text uses canonical primitive spellings such as `int4` and `uint8` directly.
+                // Keep those stable aliases unsuffixed when imported GZF typedefs repeat the same display name.
+                const bool left_builtin = left->id.starts_with("type.");
+                const bool right_builtin = right->id.starts_with("type.");
+                if (left_builtin != right_builtin)
+                    return left_builtin;
+                return left->id < right->id;
+            });
+            const bool host_name_collision = scope.empty() && is_host_global_type_name(base_name);
+            for (std::size_t index{}; index < members.size(); ++index) {
+                if (index == 0U && !host_name_collision)
+                    continue;
+                std::size_t suffix{1U};
+                std::string candidate;
+                do {
+                    candidate = base_name + "_" + std::to_string(suffix++);
+                } while (occupied_names[scope].contains(candidate));
+                occupied_names[scope].emplace(candidate);
+                renamed.emplace(members[index]->id, std::move(candidate));
+            }
+        }
+        return renamed;
+    }
+
+    /// Checks names known to the MSVC CRT and Windows SDK before those headers can be included by a caller.
+    [[nodiscard]] static bool is_host_global_type_name(std::string_view name) {
+        static const std::set<std::string, std::less<>> names{
+            "std",
+            "GUID",
+            "CLIENT_ID",
+            "va_list",
+            "_CRT_DOUBLE",
+            "_CatchableType",
+            "_CatchableTypeArray",
+            "_exception",
+            "_ldiv_t",
+            "_lldiv_t",
+            "ldiv_t",
+            "lldiv_t",
+            "_locale_t",
+            "_Mbstatet",
+            "mbstate_t",
+            "_CoreCrtNonSecureSearchSortCompareFunction",
+            "_invalid_parameter_handler",
+            "_PMD",
+            "_ThrowInfo",
+            "_TypeDescriptor",
+            "__RTTIBaseClassArray",
+            "__RTTIBaseClassDescriptor",
+            "__RTTIClassHierarchyDescriptor",
+            "__crt_locale_data_public",
+            "__crt_cached_ptd_host",
+            "__crt_seh_guarded_call_int_",
+            "__crt_seh_guarded_call_void_",
+            "__crt_seh_guarded_call_void____cdecl_int_",
+            "__FrameHandler3",
+            "_LocaleUpdate",
+            "setmbcp_internal",
+            "__crt_locale_pointers",
+            "_s__CatchableType",
+            "_s__CatchableTypeArray",
+            "_s__RTTIBaseClassArray",
+            "_s__RTTIBaseClassDescriptor",
+            "_s__RTTIClassHierarchyDescriptor",
+            "_s__RTTICompleteObjectLocator2",
+            "_s__ThrowInfo",
+        };
+        return names.contains(name);
+    }
+
     /// Resolves an explicit stable type identity written as a source type token.
     ///
     /// Generated artifacts may contain canonical identities such as `type.pdb.primitive.void_pointer` when the
@@ -44,8 +161,7 @@ public:
     /// Maps native source aliases for built-in types to their stable core identities.
     /// @param spelling Normalized source type token emitted by generated C.
     /// @return The canonical builtin identity when the token is a supported alias.
-    [[nodiscard]] static std::optional<core::DataTypeId>
-    builtin_type_identity_from_source(std::string_view spelling) {
+    [[nodiscard]] static std::optional<core::DataTypeId> builtin_type_identity_from_source(std::string_view spelling) {
         static constexpr std::array aliases{
             std::pair{std::string_view{"void"}, std::string_view{"type.void"}},
             std::pair{std::string_view{"void_t"}, std::string_view{"type.void"}},
@@ -87,8 +203,7 @@ public:
     /// @param type_name Canonical or display type name retained from the source archive.
     /// @return True when the name identifies an ordinary or Unicode string, ignoring character case.
     [[nodiscard]] static bool is_string_type_name(std::string_view type_name) noexcept {
-        return contains_ascii_case_insensitive(type_name, "string") ||
-               is_unicode_string_type_name(type_name);
+        return contains_ascii_case_insensitive(type_name, "string") || is_unicode_string_type_name(type_name);
     }
 
     /// Identifies UTF-16-like string names used by Ghidra and imported type archives.
@@ -116,16 +231,16 @@ public:
     /// remaining type spelling; semantic type lookup remains the caller's responsibility.
     /// @param parameters Text between a function declaration's outer parentheses.
     /// @return Ordered named parameters, an empty vector for `void`, or no value for malformed declarations.
-    [[nodiscard]] static std::optional<std::vector<ParsedSourceParameter>> parse_source_parameters(
-        std::string_view parameters) {
+    [[nodiscard]] static std::optional<std::vector<ParsedSourceParameter>>
+    parse_source_parameters(std::string_view parameters) {
         const auto trim_view = [](std::string_view value) {
             const auto first = value.find_first_not_of(" \t\r\n");
             if (first == std::string_view::npos)
                 return std::string_view{};
             return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1U);
         };
-        const auto parse_parameter = [&](std::string_view declaration, std::size_t ordinal)
-            -> std::optional<ParsedSourceParameter> {
+        const auto parse_parameter = [&](std::string_view declaration,
+                                         std::size_t ordinal) -> std::optional<ParsedSourceParameter> {
             declaration = trim_view(declaration);
             if (declaration.empty())
                 return std::nullopt;
@@ -170,11 +285,11 @@ public:
             while (end > 0U && std::isspace(static_cast<unsigned char>(declaration[end - 1U])))
                 --end;
             auto begin = end;
-            while (begin > 0U &&
-                   (std::isalnum(static_cast<unsigned char>(declaration[begin - 1U])) || declaration[begin - 1U] == '_'))
+            while (begin > 0U && (std::isalnum(static_cast<unsigned char>(declaration[begin - 1U])) ||
+                                  declaration[begin - 1U] == '_'))
                 --begin;
-            const bool pointer_name_is_attached = begin > 0U && end > begin &&
-                                                  (declaration[begin - 1U] == '*' || declaration[begin - 1U] == '&');
+            const bool pointer_name_is_attached =
+                begin > 0U && end > begin && (declaration[begin - 1U] == '*' || declaration[begin - 1U] == '&');
             if (begin > 0U && end > begin &&
                 (std::isspace(static_cast<unsigned char>(declaration[begin - 1U])) || pointer_name_is_attached)) {
                 const auto type = trim_view(declaration.substr(0U, begin));
@@ -257,12 +372,15 @@ public:
     /// Returns the C++ name of a declaration with its namespace path attached.
     /// @param type Canonical type descriptor whose namespace and identifier form one source name.
     /// @return Namespace-qualified source name suitable for generated C++.
-    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
-        const auto name = source_name(type);
+    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type,
+                                                    const SourceNamespaceNameRenderer& render_namespace = {},
+                                                    const SourceTypeNameRenderer& render_type_name = {}) {
+        const auto name = source_name(type, render_type_name);
         // Anonymous GZF function-signature descriptors use an identity-derived alias that is shared across scopes.
         if (uses_synthetic_ghidra_function_type_name(type))
             return name;
-        const auto name_space = source_namespace_name(type.namespace_name);
+        const auto name_space =
+            render_namespace ? render_namespace(type.namespace_name) : source_namespace_name(type.namespace_name);
         return name_space.empty() ? name : name_space + "::" + name;
     }
 
@@ -285,8 +403,8 @@ public:
             return "bool";
         // Built-in keywords are valid C type spellings and must not be escaped as user-defined identifiers.
         // GZF may preserve these descriptors as unknown/typedef nodes, so their semantic name is also authoritative.
-        if (type.name == "wchar_t" || type.name == "char8_t" || type.name == "char16_t" ||
-            type.name == "char32_t" || type.name == "float" || type.name == "double")
+        if (type.name == "wchar_t" || type.name == "char8_t" || type.name == "char16_t" || type.name == "char32_t" ||
+            type.name == "float" || type.name == "double")
             return type.name;
         if (type.source_archive && *type.source_archive == "ghidra.gzf") {
             if (type.kind == core::DataTypeKind::void_type)
@@ -308,8 +426,8 @@ public:
     /// @param name Source identifier or qualified name as stored in the project model.
     /// @param name_space Explicit namespace metadata, when available.
     /// @return Sanitized namespace components and leaf identifier joined by `::`.
-    [[nodiscard]] static std::string source_qualified_name(std::string_view name,
-                                                           std::string_view name_space = {}) {
+    [[nodiscard]] static std::string source_qualified_name(std::string_view name, std::string_view name_space = {},
+                                                           const SourceNamespaceNameRenderer& render_namespace = {}) {
         const auto separator = name.rfind("::");
         auto leaf = separator == std::string_view::npos ? name : name.substr(separator + 2U);
         auto effective_namespace = name_space;
@@ -320,7 +438,8 @@ public:
                 effective_namespace.starts_with(std::string{embedded_namespace} + "::"))
                 effective_namespace = embedded_namespace;
         }
-        const auto rendered_namespace = source_namespace_name(effective_namespace);
+        const auto rendered_namespace =
+            render_namespace ? render_namespace(effective_namespace) : source_namespace_name(effective_namespace);
         const auto rendered_leaf = source_identifier(leaf);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
@@ -339,9 +458,9 @@ public:
     /// @param name_space Archived namespace path whose components are sanitized independently.
     /// @param stable_id Stable project identity of the symbol, independent of its current display name.
     /// @return A namespace-qualified spelling shared by global and function artifacts.
-    [[nodiscard]] static std::string source_global_qualified_name(std::string_view name,
-                                                                  std::string_view name_space,
-                                                                  std::string_view stable_id) {
+    [[nodiscard]] static std::string
+    source_global_qualified_name(std::string_view name, std::string_view name_space, std::string_view stable_id,
+                                 const SourceNamespaceNameRenderer& render_namespace = {}) {
         const auto separator = name.rfind("::");
         const auto leaf = separator == std::string_view::npos ? name : name.substr(separator + 2U);
         auto effective_namespace = name_space;
@@ -352,7 +471,8 @@ public:
                 effective_namespace.starts_with(std::string{embedded_namespace} + "::"))
                 effective_namespace = embedded_namespace;
         }
-        const auto rendered_namespace = source_namespace_name(effective_namespace);
+        const auto rendered_namespace =
+            render_namespace ? render_namespace(effective_namespace) : source_namespace_name(effective_namespace);
         const auto rendered_leaf = source_global_identifier(leaf, stable_id);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
@@ -370,8 +490,9 @@ public:
     /// @param name Original function name, optionally already namespace-qualified.
     /// @param name_space Explicit namespace metadata when available.
     /// @return A namespace-qualified C++ name with the original namespace components retained.
-    [[nodiscard]] static std::string source_qualified_function_name(std::string_view name,
-                                                                    std::string_view name_space = {}) {
+    [[nodiscard]] static std::string
+    source_qualified_function_name(std::string_view name, std::string_view name_space = {},
+                                   const SourceNamespaceNameRenderer& render_namespace = {}) {
         const auto separator = name.rfind("::");
         auto leaf = separator == std::string_view::npos ? name : name.substr(separator + 2U);
         auto effective_namespace = name_space;
@@ -382,7 +503,8 @@ public:
                 effective_namespace.starts_with(std::string{embedded_namespace} + "::"))
                 effective_namespace = embedded_namespace;
         }
-        const auto rendered_namespace = source_namespace_name(effective_namespace);
+        const auto rendered_namespace =
+            render_namespace ? render_namespace(effective_namespace) : source_namespace_name(effective_namespace);
         const auto rendered_leaf = source_identifier(leaf);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
@@ -392,10 +514,11 @@ public:
     /// @param name_space Persisted namespace path.
     /// @param member_function True when the signature has an implicit object parameter and defines a class method.
     /// @return Fully qualified method name or a valid free-function identifier.
-    [[nodiscard]] static std::string source_function_declaration_name(std::string_view name,
-                                                                      std::string_view name_space,
-                                                                      bool member_function) {
-        return member_function ? source_qualified_function_name(name, name_space) : source_function_identifier(name);
+    [[nodiscard]] static std::string
+    source_function_declaration_name(std::string_view name, std::string_view name_space, bool member_function,
+                                     const SourceNamespaceNameRenderer& render_namespace = {}) {
+        return member_function ? source_qualified_function_name(name, name_space, render_namespace)
+                               : source_function_identifier(name);
     }
 
     /// Opens the actual stored namespace components for a generated free function.
@@ -439,21 +562,65 @@ public:
     /// @param name_space Source category or namespace path joined with `::`.
     /// @return Sanitized namespace path, or an empty string for global scope.
     [[nodiscard]] static std::string source_namespace_name(std::string_view name_space) {
+        return source_namespace_name(name_space, [](std::string_view, std::string_view) { return false; });
+    }
+
+    /// Disambiguates only namespace components that collide with a type in the same enclosing C++ scope.
+    ///
+    /// The resolver is expected to use an exact indexed type-name lookup. Candidate spellings follow the same
+    /// readable `_1`, `_2`, ... convention as project globals; a leading underscore is moved behind a safe prefix.
+    /// @param name_space Original namespace path from the project model.
+    /// @param type_exists_in_scope Exact `(parent namespace, type name)` lookup.
+    /// @return The source namespace path with only actual type collisions renamed.
+    template <typename CollisionResolver>
+    [[nodiscard]] static std::string source_namespace_name(std::string_view name_space,
+                                                           const CollisionResolver& type_exists_in_scope) {
         std::string result;
-        std::size_t begin{};
-        while (begin < name_space.size()) {
-            const auto separator = name_space.find("::", begin);
-            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+        std::string original_parent;
+        const auto append_component = [&](std::size_t begin, std::size_t end) {
             const auto component = name_space.substr(begin, end - begin);
             if (!component.empty()) {
                 if (!result.empty())
                     result += "::";
-                result += source_identifier(component);
+                auto identifier = source_identifier(component);
+                const bool collides_with_host_namespace = original_parent.empty() && component == "std";
+                const bool collides_with_host_type = original_parent.empty() && is_host_global_type_name(component);
+                if (collides_with_host_namespace || collides_with_host_type ||
+                    type_exists_in_scope(original_parent, component)) {
+                    auto base = identifier;
+                    if (!base.empty() && base.front() == '_')
+                        base = "recode_scope_" + base;
+                    for (std::size_t suffix{1U}; suffix <= 10000U; ++suffix) {
+                        auto candidate = base + "_" + std::to_string(suffix);
+                        const bool candidate_is_host_type =
+                            original_parent.empty() && is_host_global_type_name(candidate);
+                        if (candidate != "std" && !candidate_is_host_type &&
+                            !type_exists_in_scope(original_parent, candidate)) {
+                            identifier = std::move(candidate);
+                            break;
+                        }
+                    }
+                }
+                result += identifier;
+                if (!original_parent.empty())
+                    original_parent += "::";
+                original_parent.append(component);
             }
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
+        };
+        std::size_t begin{};
+        std::size_t template_depth{};
+        for (std::size_t cursor{}; cursor + 1U < name_space.size(); ++cursor) {
+            if (name_space[cursor] == '<') {
+                ++template_depth;
+            } else if (name_space[cursor] == '>' && template_depth != 0U) {
+                --template_depth;
+            } else if (template_depth == 0U && name_space[cursor] == ':' && name_space[cursor + 1U] == ':') {
+                append_component(begin, cursor);
+                cursor += 1U;
+                begin = cursor + 1U;
+            }
         }
+        append_component(begin, name_space.size());
         return result;
     }
 
@@ -490,8 +657,8 @@ public:
         if (slug.empty())
             slug = "unnamed_type";
         constexpr std::array<std::string_view, 22> reserved_windows_names{
-            "aux", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "con",
-            "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "nul", "prn"};
+            "aux",  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "con",
+            "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "nul",  "prn"};
         if (std::ranges::find(reserved_windows_names, slug) != reserved_windows_names.end())
             slug += "_type";
         return slug + ".md";
@@ -612,9 +779,11 @@ public:
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
     /// @return The base spelling and wrapper suffixes used by generated declarations.
     template <typename Resolver>
-    [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver) {
+    [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
+                                                     const SourceNamespaceNameRenderer& render_namespace = {},
+                                                     const SourceTypeNameRenderer& render_type_name = {}) {
         std::map<std::string, std::string, std::less<>> resolved_spellings;
-        return source_spelling(id, resolver, resolved_spellings);
+        return source_spelling(id, resolver, resolved_spellings, render_namespace, render_type_name);
     }
 
     /// Resolves a type spelling while reusing wrapper results across a batch of related type identities.
@@ -623,8 +792,15 @@ public:
     /// @param resolved_spellings Batch-local memo, keyed by the canonical stable type identity.
     /// @return The base spelling and wrapper suffixes used by generated declarations.
     template <typename Resolver, typename SpellingCache>
+        requires requires(SpellingCache& cache, std::string_view key, std::string value) {
+            cache.find(key);
+            cache.end();
+            cache.try_emplace(std::string{key}, std::move(value));
+        }
     [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
-                                                      SpellingCache& resolved_spellings) {
+                                                     SpellingCache& resolved_spellings,
+                                                     const SourceNamespaceNameRenderer& render_namespace = {},
+                                                     const SourceTypeNameRenderer& render_type_name = {}) {
         std::set<std::string> active;
         const auto spelling = [&](const auto& self, std::string_view current_id) -> std::string {
             if (const auto cached = resolved_spellings.find(current_id); cached != resolved_spellings.end())
@@ -635,15 +811,15 @@ public:
             if (!type)
                 return "std::uint8_t";
             if (!active.insert(type->id).second)
-                return qualified_name(*type);
+                return qualified_name(*type, render_namespace, render_type_name);
             std::string result;
             if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
                 *type->source_archive == "ghidra.gzf") {
                 auto target = resolver(type->element_type);
-                if (target && target->kind == core::DataTypeKind::function_definition &&
-                    target->source_archive && *target->source_archive == "ghidra.gzf")
+                if (target && target->kind == core::DataTypeKind::function_definition && target->source_archive &&
+                    *target->source_archive == "ghidra.gzf")
                     // The generated GZF function-definition alias is itself a function-pointer alias.
-                    result = qualified_name(*target);
+                    result = qualified_name(*target, render_namespace, render_type_name);
                 else
                     result = self(self, type->element_type) + "*";
             } else if (type->kind == core::DataTypeKind::pointer) {
@@ -662,7 +838,7 @@ public:
                       type->name == "LONG64"))
                 result = self(self, type->element_type);
             else
-                result = qualified_name(*type);
+                result = qualified_name(*type, render_namespace, render_type_name);
             active.erase(type->id);
             resolved_spellings.try_emplace(type->id, result);
             return result;
@@ -677,7 +853,9 @@ public:
     /// @return A C++ declaration such as `uint32_t values[4]`, `uint32_t (*pointer)[4]`, or a typed function pointer.
     template <typename Resolver>
     [[nodiscard]] static std::string source_declaration(std::string_view id, std::string declarator,
-                                                        const Resolver& resolver) {
+                                                        const Resolver& resolver,
+                                                        const SourceNamespaceNameRenderer& render_namespace = {},
+                                                        const SourceTypeNameRenderer& render_type_name = {}) {
         std::set<std::string> active;
         const auto append_declarator = [](std::string base, std::string_view current_declarator) {
             if (current_declarator.empty())
@@ -694,7 +872,7 @@ public:
             if (!type)
                 return append_declarator("std::uint8_t", current_declarator);
             if (!active.insert(type->id).second)
-                return append_declarator(qualified_name(*type), current_declarator);
+                return append_declarator(qualified_name(*type, render_namespace, render_type_name), current_declarator);
 
             std::string result;
             if (type->kind == core::DataTypeKind::pointer) {
@@ -710,9 +888,8 @@ public:
                 }
                 result = self(self, type->element_type, std::move(current_declarator));
             } else if (type->kind == core::DataTypeKind::array) {
-                current_declarator += type->element_count == 0U
-                                          ? "[]"
-                                          : "[" + std::to_string(type->element_count) + "]";
+                current_declarator +=
+                    type->element_count == 0U ? "[]" : "[" + std::to_string(type->element_count) + "]";
                 result = self(self, type->element_type, std::move(current_declarator));
             } else if (type->kind == core::DataTypeKind::typedef_type && type->source_archive &&
                        *type->source_archive == "ghidra.gzf" &&
@@ -730,7 +907,7 @@ public:
                     convention != "__thiscall" && convention != "__vectorcall")
                     convention.clear();
 
-                result = source_spelling(signature.return_type, resolver);
+                result = source_spelling(signature.return_type, resolver, render_namespace, render_type_name);
                 // A function returning a function pointer cannot be assembled by concatenating two inline
                 // declarators. Name the already-emitted function type alias at the return edge instead.
                 std::string function_pointer_return;
@@ -747,10 +924,35 @@ public:
                         continue;
                     }
                     if (return_type->kind == core::DataTypeKind::function_definition) {
-                        function_pointer_return = qualified_name(*return_type);
+                        function_pointer_return = qualified_name(*return_type, render_namespace, render_type_name);
                         function_pointer_return.append(pointer_depth, '*');
                     }
                     break;
+                }
+                if (!function_pointer_return.empty() && !current_declarator.empty()) {
+                    // Inline a function-pointer return into the enclosing abstract declarator. Depending on a
+                    // separately named function alias here creates cross-header cycles between large recovered
+                    // type shards and can leave the alias unavailable after a cycle edge is removed.
+                    std::string nested_declarator{"("};
+                    if (!convention.empty())
+                        nested_declarator += convention + " ";
+                    nested_declarator += current_declarator + ")( ";
+                    for (std::size_t index{}; index < signature.parameters.size(); ++index) {
+                        if (index != 0U)
+                            nested_declarator += ", ";
+                        nested_declarator += self(self, signature.parameters[index].type_id, {});
+                    }
+                    if (signature.variadic) {
+                        if (!signature.parameters.empty())
+                            nested_declarator += ", ";
+                        nested_declarator += "...";
+                    } else if (signature.parameters.empty()) {
+                        nested_declarator += "void";
+                    }
+                    nested_declarator += ")";
+                    result = self(self, signature.return_type, std::move(nested_declarator));
+                    active.erase(type->id);
+                    return result;
                 }
                 if (!function_pointer_return.empty())
                     result = std::move(function_pointer_return);
@@ -782,7 +984,8 @@ public:
                 }
                 result += ")";
             } else {
-                result = append_declarator(qualified_name(*type), current_declarator);
+                result =
+                    append_declarator(qualified_name(*type, render_namespace, render_type_name), current_declarator);
             }
 
             active.erase(type->id);
@@ -802,13 +1005,11 @@ public:
     /// @param target_wchar_size Target compiler wchar_t width, or zero when it is unknown.
     /// @return Natural target-side C++ object size when it can be determined safely.
     template <typename Resolver>
-    [[nodiscard]] static std::optional<std::uint32_t> source_object_size(std::string_view id,
-                                                                         const Resolver& resolver,
+    [[nodiscard]] static std::optional<std::uint32_t> source_object_size(std::string_view id, const Resolver& resolver,
                                                                          std::uint32_t target_pointer_size,
                                                                          std::uint32_t target_wchar_size) {
         std::set<std::string> active;
-        const auto object_size = [&](const auto& self, std::string_view current_id)
-            -> std::optional<std::uint32_t> {
+        const auto object_size = [&](const auto& self, std::string_view current_id) -> std::optional<std::uint32_t> {
             const auto* type = resolver(current_id);
             if (type == nullptr || !active.emplace(type->id).second)
                 return std::nullopt;
@@ -842,8 +1043,7 @@ public:
                             result = type->size;
                         break;
                     case core::DataTypeKind::function_definition:
-                        if (type->source_archive && *type->source_archive == "ghidra.gzf" &&
-                            target_pointer_size != 0U)
+                        if (type->source_archive && *type->source_archive == "ghidra.gzf" && target_pointer_size != 0U)
                             result = target_pointer_size; // GZF function definitions are emitted as function pointers.
                         else if (type->size != 0U)
                             result = type->size;
@@ -865,7 +1065,8 @@ public:
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
     /// @return The complete user-facing spelling, or the input ID when resolution fails.
     template <typename Resolver>
-    [[nodiscard]] static std::string display_name(std::string_view id, const Resolver& resolver) {
+    [[nodiscard]] static std::string display_name(std::string_view id, const Resolver& resolver,
+                                                  const SourceNamespaceNameRenderer& render_namespace = {}) {
         std::set<std::string> active;
         const auto spelling = [&](const auto& self,
                                   std::string_view current_id) -> std::pair<std::string, core::DataTypeKind> {
@@ -875,7 +1076,7 @@ public:
             if (!type)
                 return {std::string{current_id}, core::DataTypeKind::unknown};
             if (!active.insert(type->id).second)
-                return {qualified_name(*type), type->kind};
+                return {qualified_name(*type, render_namespace), type->kind};
             std::pair<std::string, core::DataTypeKind> result;
             if (type->kind == core::DataTypeKind::pointer) {
                 const auto target = self(self, type->element_type);
@@ -888,7 +1089,7 @@ public:
                                                                         : element.first + suffix,
                           type->kind};
             } else {
-                result = {qualified_name(*type), type->kind};
+                result = {qualified_name(*type, render_namespace), type->kind};
             }
             active.erase(type->id);
             return result;
@@ -902,7 +1103,7 @@ private:
     /// @param marker ASCII marker compared case-insensitively.
     /// @return True when the marker appears in the type name, or false for a shorter or nonmatching name.
     [[nodiscard]] static bool contains_ascii_case_insensitive(std::string_view value,
-                                                               std::string_view marker) noexcept {
+                                                              std::string_view marker) noexcept {
         if (marker.empty() || value.size() < marker.size())
             return false;
         for (std::size_t offset{}; offset <= value.size() - marker.size(); ++offset) {
@@ -923,4 +1124,4 @@ private:
     }
 };
 
-} // namespace recode::runtime::rpc::service::source
+} // namespace recode::services::source_materialization

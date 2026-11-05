@@ -45,10 +45,10 @@ struct alignas(8) PdbNestedType_7025 {
         struct {
             union {
                 struct {
-                    std::uint64_t Depth : 16; // offset 0 | bit offset 0 | No comment
-                    std::uint64_t Sequence : 48; // offset 0 | bit offset 16 | No comment
+                    ::std::uint64_t Depth : 16; // offset 0 | bit offset 0 | No comment
+                    ::std::uint64_t Sequence : 48; // offset 0 | bit offset 16 | No comment
                 };
-                std::uint8_t recode_padding_0[8];
+                ::std::uint8_t recode_padding_0[8];
             };
         };
     };
@@ -56,10 +56,10 @@ struct alignas(8) PdbNestedType_7025 {
         struct {
             union {
                 struct {
-                    std::uint64_t Reserved : 4; // offset 8 | bit offset 0 | No comment
-                    std::uint64_t NextEntry : 60; // offset 8 | bit offset 4 | No comment
+                    ::std::uint64_t Reserved : 4; // offset 8 | bit offset 0 | No comment
+                    ::std::uint64_t NextEntry : 60; // offset 8 | bit offset 4 | No comment
                 };
-                std::uint8_t recode_padding_1[8];
+                ::std::uint8_t recode_padding_1[8];
             };
         };
     };

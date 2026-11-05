@@ -333,6 +333,62 @@ namespace rpc = recode::runtime::rpc;
 
 namespace function_artifact_builder_detail {
 
+/// Inline helper used only in translation units with call sites whose decompiler arity conflicts with the prototype.
+[[nodiscard]] std::string_view recovered_call_arity_adapter_source() noexcept {
+    return R"cpp(#include <utility>
+
+namespace recode_materialized_call_detail {
+template <typename>
+struct function_pointer_traits;
+
+#if defined(_MSC_VER)
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (__cdecl *)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (__cdecl *)(...);
+};
+#if defined(_M_X64)
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (__vectorcall *)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (__vectorcall *)(...);
+};
+#else
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (__stdcall *)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (__stdcall *)(...);
+};
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (__fastcall *)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (__fastcall *)(...);
+};
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (__thiscall *)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (__thiscall *)(...);
+};
+#endif
+#else
+template <typename Return, typename... Parameters>
+struct function_pointer_traits<Return (*)(Parameters...)> {
+    using result_type = Return;
+    using variadic_pointer = Return (*)(...);
+};
+#endif
+
+template <typename Function, typename... Arguments>
+inline auto invoke(Function function, Arguments&&... arguments)
+    -> typename function_pointer_traits<Function>::result_type {
+    using Traits = function_pointer_traits<Function>;
+    using VariadicPointer = typename Traits::variadic_pointer;
+    return reinterpret_cast<VariadicPointer>(function)(::std::forward<Arguments>(arguments)...);
+}
+} // namespace recode_materialized_call_detail
+)cpp";
+}
+
 /// Locates the contiguous lexicographic range for one function-scoped identity prefix.
 /// These maps retain entries across generated functions, so iterating the whole map per build scales with project size.
 template <typename Map>
@@ -396,12 +452,14 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<std::string(std::string_view)> type_name;
     /// Callback that resolves one referenced type to its generated header without loading the project-wide catalog.
     std::function<std::optional<std::string>(std::string_view)> type_file_path;
+    /// Callback that resolves namespace components against source-visible type and host-name collisions.
+    std::function<std::string(std::string_view)> source_namespace_name;
     /// Callback that resolves an address-backed global to its current generated declaration header.
     std::function<std::optional<std::string>(std::string_view)> global_file_path;
     /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
     std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
-    std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
+    std::function<std::vector<core::FunctionSnapshot>(const core::FunctionSnapshot&)> called_functions;
     /// Callback that builds a project-relative path for generated function source.
     std::function<std::filesystem::path(const core::FunctionSnapshot&, std::string_view)> function_source_relative_path;
     /// Callback that resolves the signature and local-variable type headers needed when a function has no own header.
@@ -410,6 +468,8 @@ struct GeneratedFunctionArtifactBuildContext final {
         function_type_header_paths;
     /// Callback that returns the generated source filename for a function.
     std::function<std::string(const core::FunctionSnapshot&)> function_source_name;
+    /// Callback that returns the fully qualified C++ name after namespace and duplicate-name resolution.
+    std::function<std::string(const core::FunctionSnapshot&)> source_qualified_function_name;
     /// Callback that appends function declaration entries to the generated source map.
     std::function<void(JsonValue::Array&, const core::FunctionSnapshot&, const std::optional<core::FunctionSignature>&,
                        std::string_view, std::size_t)>
@@ -440,7 +500,10 @@ public:
         std::set<std::string>& required_standard_headers) {
         if (context.materialization_service == nullptr)
             throw std::runtime_error("Untyped global reference rendering requires the materialization contract");
-        const auto rendered = context.materialization_service->render_untyped_global_reference(global);
+        auto source_global = global;
+        if (context.source_namespace_name)
+            source_global.namespace_name = context.source_namespace_name(source_global.namespace_name);
+        const auto rendered = context.materialization_service->render_untyped_global_reference(source_global);
         if (!rendered)
             throw std::runtime_error("Unable to render untyped global reference: " + rendered.error().message);
         for (const auto& path : rendered->type_header_paths)
@@ -1053,6 +1116,7 @@ public:
             core::SourceMaterializationFunctionTextRewriteRequest request;
             request.source = std::move(artifact.source);
             request.edits = std::move(edits);
+            request.render_source_namespace = context.source_namespace_name;
             request.maximum_source_bytes = 64U * 1024U * 1024U;
             request.maximum_output_bytes = 72U * 1024U * 1024U;
             request.maximum_edits = 32768U;
@@ -1102,8 +1166,11 @@ public:
             const auto source_symbol_id = data_symbol != nullptr && data_symbol->data_type
                                                ? data_symbol->id.value()
                                                : id;
+            const auto source_namespace = context.source_namespace_name
+                                              ? context.source_namespace_name(namespace_name)
+                                              : namespace_name;
             global_names_by_markup.insert_or_assign(
-                node.id, context.materialization_service->source_global_qualified_name(name, namespace_name,
+                node.id, context.materialization_service->source_global_qualified_name(name, source_namespace,
                                                                                        source_symbol_id));
             std::string type_id;
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
@@ -1171,7 +1238,45 @@ public:
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
         source_request.function_name = function.name;
-        source_request.function_namespace = function.namespace_name;
+        if (context.source_qualified_function_name) {
+            const auto source_function_name = context.source_qualified_function_name(function);
+            const auto namespace_separator = source_function_name.rfind("::");
+            source_request.function_namespace = namespace_separator == std::string::npos
+                                                    ? std::string{}
+                                                    : source_function_name.substr(0U, namespace_separator);
+        } else {
+            source_request.function_namespace = function.namespace_name;
+        }
+        const auto marker_position = source_request.source.find("// <recode-function id=\"");
+        auto source_body_start = std::size_t{};
+        if (marker_position != std::string::npos) {
+            const auto marker_line_end = source_request.source.find('\n', marker_position);
+            source_body_start = marker_line_end == std::string::npos ? source_request.source.size()
+                                                                      : marker_line_end + 1U;
+        }
+        const auto first_declarator_parenthesis = source_request.source.find('(', source_body_start);
+        const auto declaration_limit = first_declarator_parenthesis == std::string::npos
+                                           ? source_request.source.size()
+                                           : first_declarator_parenthesis;
+        bool source_already_has_namespace{};
+        for (auto line_start = std::size_t{}; line_start < declaration_limit;) {
+            const auto line_end = source_request.source.find('\n', line_start);
+            const auto line_limit = line_end == std::string::npos ? source_request.source.size() : line_end;
+            const auto first = source_request.source.find_first_not_of(" \t\r", line_start);
+            if (first != std::string::npos && first < line_limit) {
+                const auto line = std::string_view{source_request.source}.substr(first, line_limit - first);
+                if (line.starts_with("namespace ") || line.starts_with("inline namespace ") ||
+                    line.starts_with("namespace{")) {
+                    source_already_has_namespace = true;
+                    break;
+                }
+            }
+            if (line_end == std::string::npos)
+                break;
+            line_start = line_end + 1U;
+        }
+        if (source_already_has_namespace)
+            source_request.function_namespace.clear();
         source_request.member_function = artifact.signature && artifact.signature->this_call;
         const auto declaration_function_name = context.materialization_service->source_function_declaration_name(
             function.name, function.namespace_name, source_request.member_function);
@@ -1181,13 +1286,11 @@ public:
             source_request.function_type_header_paths =
                 context.function_type_header_paths(function, source_request.source, artifact.signature);
         artifact.callee_dependencies.reserve(callees.size());
-        for (const auto* callee : callees) {
-            if (callee == nullptr)
-                continue;
-            const auto callee_header = context.function_source_relative_path(*callee, ".h");
+        for (const auto& callee : callees) {
+            const auto callee_header = context.function_source_relative_path(callee, ".h");
             const auto include_path = callee_header.generic_string();
-            artifact.callee_dependencies.push_back({callee->key.entity.value(), callee->name, callee->namespace_name,
-                                                    context.function_source_name(*callee), include_path});
+            artifact.callee_dependencies.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
+                                                    context.function_source_name(callee), include_path});
             if (!include_path.empty())
                 source_request.callee_header_paths.emplace_back(include_path);
         }
@@ -1205,11 +1308,20 @@ public:
         source_request.global_header_paths.assign(global_headers.begin(), global_headers.end());
         std::set<std::string> global_type_headers;
         std::set<std::string> global_standard_headers;
-        for (const auto& global : artifact.globals)
-            if (global.type_id.empty())
-                source_request.global_reference_declarations +=
-                    render_global_reference_declaration(global, context, global_type_headers,
-                                                        global_standard_headers);
+        std::set<std::string> rendered_global_declarations;
+        for (const auto& global : artifact.globals) {
+            if (!global.type_id.empty())
+                continue;
+            // A published project header owns the authoritative declaration, which may carry a recovered aggregate
+            // type even when this call site's address-only reference has no type identity of its own.
+            const auto published_header = context.global_file_path ? context.global_file_path(global.id) : std::nullopt;
+            if (published_header && !published_header->empty())
+                continue;
+            auto declaration =
+                render_global_reference_declaration(global, context, global_type_headers, global_standard_headers);
+            if (rendered_global_declarations.emplace(declaration).second)
+                source_request.global_reference_declarations += declaration;
+        }
         source_request.global_type_header_paths.assign(global_type_headers.begin(), global_type_headers.end());
         source_request.standard_header_names.assign(global_standard_headers.begin(), global_standard_headers.end());
         source_request.maximum_source_bytes = 64U * 1024U * 1024U;
@@ -1220,18 +1332,42 @@ public:
         if (!composed_source)
             throw RpcError{-32001, "Could not compose generated function source: " + composed_source.error().message};
         artifact.source = std::move(composed_source->source);
-        const auto source_body_offset = composed_source->source_body_offset;
-        const auto function_declaration_search_start = composed_source->function_declaration_search_start;
+        static_cast<void>(materialize_hidden_return_storage(artifact.source, function, artifact.signature, context));
+        auto source_body_offset = composed_source->source_body_offset;
+        auto function_declaration_search_start = composed_source->function_declaration_search_start;
         // Preserve the canonical namespace on direct calls whose decompiler spelling omits it. Ghidra can emit
         // constructor calls such as `Asset::Asset` even when the projected callee belongs to `engine::Asset`.
         // Qualify only calls resolved to a canonical callee; unresolved and indirect calls keep native spelling.
-        const auto function_body_open = artifact.source.find('{', source_body_offset);
-        if (function_body_open != std::string::npos)
-            for (const auto* callee : callees)
-                if (callee != nullptr &&
-                    context.materialization_service->qualified_function_name(*callee) != callee->name)
-                    context.materialization_service->qualify_namespaced_calls(
-                        artifact.source, function_body_open + 1U, *callee);
+        constexpr std::string_view function_marker{"// <recode-function id=\""};
+        const auto function_marker_offset = artifact.source.find(function_marker, source_body_offset);
+        auto function_source_start = source_body_offset;
+        if (function_marker_offset != std::string::npos) {
+            const auto marker_line_end = artifact.source.find('\n', function_marker_offset + function_marker.size());
+            function_source_start =
+                marker_line_end == std::string::npos ? artifact.source.size() : marker_line_end + 1U;
+        }
+        const auto function_body_open = artifact.source.find('{', function_source_start);
+        bool has_mismatched_call_arity{};
+        if (function_body_open != std::string::npos) {
+            for (const auto& callee : callees) {
+                const auto source_qualified_name = context.source_qualified_function_name
+                                                       ? context.source_qualified_function_name(callee)
+                                                       : context.materialization_service->qualified_function_name(callee);
+                if (source_qualified_name != callee.name)
+                    context.materialization_service->qualify_namespaced_calls(artifact.source, function_body_open + 1U,
+                                                                              callee, source_qualified_name);
+                has_mismatched_call_arity =
+                    context.materialization_service->rewrite_mismatched_direct_call_arities(
+                        artifact.source, function_body_open + 1U, callee, context.function_source_name(callee)) ||
+                    has_mismatched_call_arity;
+            }
+        }
+        if (has_mismatched_call_arity) {
+            const auto adapter = function_artifact_builder_detail::recovered_call_arity_adapter_source();
+            artifact.source.insert(0U, adapter);
+            source_body_offset += adapter.size();
+            function_declaration_search_start += adapter.size();
+        }
 
         // Source-text reads and queued file publication consume only finalized translation-unit text and ABI. Keep
         // debugger graphs and navigation projections out of this path; graph consumers build them on demand.
@@ -1267,13 +1403,12 @@ public:
                 auto effective_content = node.content;
                 const core::FunctionSnapshot* mapped_callee{};
                 if (node.element == "funcname") {
-                    const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
-                        return candidate != nullptr && context.materialization_service->function_name_matches(
-                                                            node.content, *candidate,
-                                                            context.function_source_name(*candidate));
+                    const auto callee = std::ranges::find_if(callees, [&](const auto& candidate) {
+                        return context.materialization_service->function_name_matches(
+                            node.content, candidate, context.function_source_name(candidate));
                     });
                     if (callee != callees.end())
-                        mapped_callee = *callee;
+                        mapped_callee = std::addressof(*callee);
                 }
                 for (auto rename = function_variable_rename_range.first;
                      rename != function_variable_rename_range.second; ++rename)
@@ -1306,7 +1441,7 @@ public:
                 }
                 if (effective_content.find("::`") != std::string::npos)
                     static_cast<void>(context.materialization_service->sanitize_scoped_msvc_global_names(
-                        effective_content));
+                        effective_content, context.source_namespace_name));
                 std::string_view emitted_text = node.content;
                 if (effective_content != node.content) {
                     owned_markup_texts.push_back(std::move(effective_content));
@@ -1400,16 +1535,16 @@ public:
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
                 continue;
-            const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
-                return candidate != nullptr && context.materialization_service->function_name_matches(
-                                                    node.content, *candidate, context.function_source_name(*candidate));
+            const auto callee = std::ranges::find_if(callees, [&](const auto& candidate) {
+                return context.materialization_service->function_name_matches(node.content, candidate,
+                                                                              context.function_source_name(candidate));
             });
             if (callee == callees.end())
                 continue;
-            const auto name = context.materialization_service->qualified_function_name(**callee);
+            const auto name = context.materialization_service->qualified_function_name(*callee);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
                                                {"entityType", "function"},
-                                               {"entityId", (*callee)->key.entity.value()},
+                                               {"entityId", callee->key.entity.value()},
                                                {"name", name}}));
         }
         // Some decompiler providers omit `funcname` markup for a direct call
@@ -1429,17 +1564,15 @@ public:
         };
         if (body_start != std::string::npos) {
             std::vector<core::SourceMaterializationFunctionSymbolCandidate> call_candidates;
-            for (const auto* callee : callees) {
-                if (callee == nullptr)
-                    continue;
+            for (const auto& callee : callees) {
                 const auto candidate_names = context.materialization_service->function_call_spellings(
-                    *callee, context.function_source_name(*callee));
+                    callee, context.function_source_name(callee));
                 for (const auto& candidate_name : candidate_names) {
                     if (candidate_name.empty())
                         continue;
                     call_candidates.push_back(core::SourceMaterializationFunctionSymbolCandidate{
                         .token = candidate_name,
-                        .entity_id = callee->key.entity.value(),
+                        .entity_id = callee.key.entity.value(),
                         .entity_kind = core::SourceMaterializationEntityKind::function,
                         .name = candidate_name,
                     });
@@ -1859,6 +1992,243 @@ public:
     }
 
 private:
+    /// Reconstructs the local object represented by Ghidra's implicit aggregate-return pointer.
+    ///
+    /// Native decompiler C spells an ABI sret parameter as `rethidden`, including member writes and
+    /// `return rethidden;`. The projected C++ signature already returns the aggregate by value, so map those
+    /// writes to a local value and let the compiler implement the target ABI's hidden return storage.
+    [[nodiscard]] static bool materialize_hidden_return_storage(
+        std::string& source, const core::FunctionSnapshot& function,
+        const std::optional<core::FunctionSignature>& signature,
+        const GeneratedFunctionArtifactBuildContext& context) {
+        constexpr std::string_view hidden_name{"rethidden"};
+        if (source.find("rethidden->") == std::string::npos || source.find("return rethidden;") == std::string::npos)
+            return false;
+
+        const auto marker = source.find("// <recode-function id=\"");
+        if (marker == std::string::npos)
+            return false;
+        const auto marker_line_end = source.find('\n', marker);
+        if (marker_line_end == std::string::npos)
+            return false;
+        const auto function_name = context.source_qualified_function_name
+                                       ? context.source_qualified_function_name(function)
+                                       : function.name;
+        auto function_name_offset = source.find(function_name, marker_line_end + 1U);
+        auto matched_function_name = function_name;
+        if (function_name_offset == std::string::npos && function_name != function.name) {
+            function_name_offset = source.find(function.name, marker_line_end + 1U);
+            matched_function_name = function.name;
+        }
+        auto body_open = function_name_offset == std::string::npos
+                             ? std::string::npos
+                             : source.find('{', function_name_offset + matched_function_name.size());
+        if (function_name_offset == std::string::npos || body_open == std::string::npos) {
+            // A fallback-name function can keep its native decompiler spelling in the body while the project
+            // snapshot still calls it FUN_<address>. Locate the function body containing the hidden return and
+            // recover its declarator directly instead of leaving an ABI-only identifier in generated C++.
+            const auto return_offset = source.find("return rethidden;", marker_line_end + 1U);
+            if (return_offset == std::string::npos)
+                return false;
+            std::vector<std::size_t> open_braces;
+            for (auto cursor = marker_line_end + 1U; cursor < return_offset;) {
+                if (source.compare(cursor, 2U, "//") == 0) {
+                    const auto line_end = source.find('\n', cursor + 2U);
+                    cursor = line_end == std::string::npos ? return_offset : std::min(line_end + 1U, return_offset);
+                    continue;
+                }
+                if (source.compare(cursor, 2U, "/*") == 0) {
+                    const auto comment_end = source.find("*/", cursor + 2U);
+                    cursor = comment_end == std::string::npos ? return_offset
+                                                              : std::min(comment_end + 2U, return_offset);
+                    continue;
+                }
+                if (source[cursor] == '"' || source[cursor] == '\'') {
+                    const auto quote = source[cursor++];
+                    while (cursor < return_offset) {
+                        if (source[cursor] == '\\') {
+                            cursor = std::min(return_offset, cursor + 2U);
+                            continue;
+                        }
+                        if (source[cursor++] == quote)
+                            break;
+                    }
+                    continue;
+                }
+                if (source[cursor] == '{')
+                    open_braces.push_back(cursor);
+                else if (source[cursor] == '}' && !open_braces.empty())
+                    open_braces.pop_back();
+                ++cursor;
+            }
+
+            const auto declaration_name_before = [&source](std::size_t brace_open) -> std::optional<std::size_t> {
+                auto cursor = brace_open;
+                while (cursor > 0U && std::isspace(static_cast<unsigned char>(source[cursor - 1U])) != 0)
+                    --cursor;
+                if (cursor == 0U || source[cursor - 1U] != ')')
+                    return std::nullopt;
+                std::size_t depth{1U};
+                auto parenthesis_open = cursor - 1U;
+                while (parenthesis_open > 0U && depth != 0U) {
+                    --parenthesis_open;
+                    if (source[parenthesis_open] == ')')
+                        ++depth;
+                    else if (source[parenthesis_open] == '(')
+                        --depth;
+                }
+                if (depth != 0U)
+                    return std::nullopt;
+                cursor = parenthesis_open;
+                while (cursor > 0U && std::isspace(static_cast<unsigned char>(source[cursor - 1U])) != 0)
+                    --cursor;
+                const auto name_end = cursor;
+                while (cursor > 0U && (std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) != 0 ||
+                                       source[cursor - 1U] == '_'))
+                    --cursor;
+                if (cursor == name_end)
+                    return std::nullopt;
+                const auto token = std::string_view{source}.substr(cursor, name_end - cursor);
+                constexpr std::array control_keywords{std::string_view{"if"}, std::string_view{"for"},
+                                                       std::string_view{"while"}, std::string_view{"switch"},
+                                                       std::string_view{"catch"}, std::string_view{"sizeof"},
+                                                       std::string_view{"decltype"}};
+                if (std::ranges::find(control_keywords, token) != control_keywords.end())
+                    return std::nullopt;
+                return cursor;
+            };
+            for (auto candidate = open_braces.rbegin(); candidate != open_braces.rend(); ++candidate) {
+                if (const auto candidate_name = declaration_name_before(*candidate)) {
+                    function_name_offset = *candidate_name;
+                    auto name_end = function_name_offset;
+                    while (name_end < source.size() &&
+                           (std::isalnum(static_cast<unsigned char>(source[name_end])) != 0 ||
+                            source[name_end] == '_'))
+                        ++name_end;
+                    matched_function_name = source.substr(function_name_offset, name_end - function_name_offset);
+                    body_open = *candidate;
+                    break;
+                }
+            }
+            if (function_name_offset == std::string::npos || body_open == std::string::npos)
+                return false;
+        }
+        if (body_open == std::string::npos ||
+            source.substr(function_name_offset, body_open - function_name_offset).find(hidden_name) !=
+                std::string::npos)
+            return false; // An explicit `rethidden` parameter is already present in the native declaration.
+
+        // Recover the exact source return spelling from the already-emitted declarator. The project signature may be
+        // absent or lazily unresolved for a newly materialized function, while the native declaration still carries
+        // the aggregate type and calling convention needed to distinguish sret from an ordinary pointer return.
+        auto declaration_start = source.rfind('\n', function_name_offset);
+        declaration_start = declaration_start == std::string::npos ? 0U : declaration_start + 1U;
+        auto return_type = source.substr(declaration_start, function_name_offset - declaration_start);
+        static constexpr std::array calling_conventions{
+            std::string_view{"__cdecl"}, std::string_view{"__stdcall"}, std::string_view{"__fastcall"},
+            std::string_view{"__thiscall"}, std::string_view{"__vectorcall"}};
+        for (const auto convention : calling_conventions) {
+            std::size_t search_from{};
+            for (auto position = return_type.find(convention, search_from); position != std::string::npos;
+                 position = return_type.find(convention, search_from)) {
+                const bool left_boundary = position == 0U ||
+                                           !std::isalnum(static_cast<unsigned char>(return_type[position - 1U])) &&
+                                               return_type[position - 1U] != '_';
+                const auto end = position + convention.size();
+                const bool right_boundary = end == return_type.size() ||
+                                            !std::isalnum(static_cast<unsigned char>(return_type[end])) &&
+                                                return_type[end] != '_';
+                if (!left_boundary || !right_boundary) {
+                    search_from = end;
+                    continue;
+                }
+                return_type.erase(position, convention.size());
+                search_from = position;
+            }
+        }
+        const auto first_type_character = return_type.find_first_not_of(" \t\r\n");
+        if (first_type_character == std::string::npos)
+            return false;
+        const auto last_type_character = return_type.find_last_not_of(" \t\r\n");
+        return_type = return_type.substr(first_type_character, last_type_character - first_type_character + 1U);
+        if (return_type.ends_with('*') || return_type.ends_with('&') || return_type == "void" ||
+            return_type == "void_t")
+            return false;
+        if (signature && !signature->return_type.empty()) {
+            if (const auto* result_type = type_descriptor(context, signature->return_type.value());
+                result_type != nullptr && result_type->kind != core::DataTypeKind::structure &&
+                result_type->kind != core::DataTypeKind::union_type &&
+                result_type->kind != core::DataTypeKind::typedef_type)
+                return false;
+        }
+
+        std::string storage_name{"recode_hidden_return_storage"};
+        for (std::size_t suffix{1U}; source.find(storage_name) != std::string::npos; ++suffix)
+            storage_name = "recode_hidden_return_storage_" + std::to_string(suffix);
+        auto storage_declaration = return_type + " " + storage_name + "{};";
+
+        // Replace only return statements whose complete expression is the implicit result pointer. Member accesses
+        // keep the pointer spelling because they now target the address of the local return object.
+        const auto skip_space = [&source](std::size_t& cursor) {
+            while (cursor < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                ++cursor;
+        };
+        const auto is_identifier = [](char character) {
+            return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+        };
+        for (std::size_t cursor = body_open + 1U; cursor < source.size();) {
+            if (source.compare(cursor, 2U, "//") == 0) {
+                const auto line_end = source.find('\n', cursor + 2U);
+                cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (source.compare(cursor, 2U, "/*") == 0) {
+                const auto comment_end = source.find("*/", cursor + 2U);
+                cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            if (source.compare(cursor, 6U, "return") != 0 || (cursor != 0U && is_identifier(source[cursor - 1U])) ||
+                (cursor + 6U < source.size() && is_identifier(source[cursor + 6U]))) {
+                ++cursor;
+                continue;
+            }
+            auto operand = cursor + 6U;
+            skip_space(operand);
+            if (source.compare(operand, hidden_name.size(), hidden_name) != 0 ||
+                (operand != 0U && is_identifier(source[operand - 1U])) ||
+                (operand + hidden_name.size() < source.size() &&
+                 is_identifier(source[operand + hidden_name.size()]))) {
+                cursor += 6U;
+                continue;
+            }
+            auto terminator = operand + hidden_name.size();
+            skip_space(terminator);
+            if (terminator >= source.size() || source[terminator] != ';') {
+                cursor = operand + hidden_name.size();
+                continue;
+            }
+            source.replace(operand, hidden_name.size(), storage_name);
+            cursor = operand + storage_name.size() + 1U;
+        }
+
+        storage_declaration += "{};\n  auto* rethidden = &" + storage_name + ";";
+        source.insert(body_open + 1U, "\n  " + storage_declaration + "\n");
+        return true;
+    }
+
     /// Finds the canonical descriptor referenced by a type identity.
     /// @param data_types Immutable descriptors pinned to the source-generation project revision.
     /// @param type_id Canonical identity carried by a symbol or typed data object.

@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class JOB_OBJECT_NET_RATE_CONTROL_FLAGS : std::int32_t;
+enum class JOB_OBJECT_NET_RATE_CONTROL_FLAGS : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.09a60d6ff09dbb04bc32c100505663189ce5cfca77d243b407c66b8fba193a6a">
 #ifndef RECODE_TYPE_DECL_13238cb019693d19
 #define RECODE_TYPE_DECL_13238cb019693d19
-enum class JOB_OBJECT_NET_RATE_CONTROL_FLAGS : std::int32_t {
+enum class JOB_OBJECT_NET_RATE_CONTROL_FLAGS : ::std::int32_t {
     JOB_OBJECT_NET_RATE_CONTROL_ENABLE = 1, // No comment
     JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH = 2, // No comment
     JOB_OBJECT_NET_RATE_CONTROL_DSCP_TAG = 4, // No comment

@@ -42,10 +42,10 @@ struct Ped;
 struct alignas(8) Ped {
     void_t *vfptr; // offset 0 | Inherited pointer to the virtual method table
     int4 id; // offset 8 | Inherited entity identifier
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | Inherited pointer to the entity name bytes
     int4 health; // offset 24 | Current health
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -109,12 +109,12 @@ namespace engine {
 #define RECODE_TYPE_DECL_6645fe8780e0eaee
 #pragma pack(push, 1)
 struct alignas(4) Ped {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     int1 *name; // offset 16 | No comment
     int4 health; // offset 24 | No comment
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

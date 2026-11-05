@@ -38,9 +38,9 @@ struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 #pragma pack(push, 1)
 struct alignas(4) _RTL_ACTIVATION_CONTEXT_STACK_FRAME {
     _RTL_ACTIVATION_CONTEXT_STACK_FRAME *Previous; // offset 0 | No comment
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     uint4 Flags; // offset 16 | No comment
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

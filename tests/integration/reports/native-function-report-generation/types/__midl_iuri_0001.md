@@ -50,14 +50,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __MIDL_IUri_0001 : std::int32_t;
+enum class __MIDL_IUri_0001 : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c6a99814ba677091e3b89a3b02f92366f36ea080ac646b9492b0d361c3295b98">
 #ifndef RECODE_TYPE_DECL_bd30dd8831293499
 #define RECODE_TYPE_DECL_bd30dd8831293499
-enum class __MIDL_IUri_0001 : std::int32_t {
+enum class __MIDL_IUri_0001 : ::std::int32_t {
     Uri_PROPERTY_ABSOLUTE_URI = 0, // No comment
     Uri_PROPERTY_STRING_START = 0, // No comment
     Uri_PROPERTY_AUTHORITY = 1, // No comment

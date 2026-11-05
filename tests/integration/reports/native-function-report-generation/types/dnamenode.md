@@ -29,7 +29,7 @@ struct DNameNode;
 #define RECODE_TYPE_DECL_070e4f8c538272f2
 #pragma pack(push, 1)
 struct alignas(1) DNameNode {
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

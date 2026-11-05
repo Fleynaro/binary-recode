@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_has_trailing_digits : std::int32_t;
+enum class __acrt_has_trailing_digits : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.e54e987f63e0ec6ade54c2de0bbe6c3a97e8cb0ce1dcf1508b39e521c6c0b6f3">
 #ifndef RECODE_TYPE_DECL_918c9436903ddcd8
 #define RECODE_TYPE_DECL_918c9436903ddcd8
-enum class __acrt_has_trailing_digits : std::int32_t {
+enum class __acrt_has_trailing_digits : ::std::int32_t {
     trailing = 0, // No comment
     no_trailing = 1, // No comment
 };

@@ -491,8 +491,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerC
     std::ifstream file{primitive_header->at("absolutePath").string(), std::ios::binary};
     ASSERT_TRUE(file) << "Unable to read generated primitive header";
     const std::string source{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
-    EXPECT_NE(source.find("using code = uint8(...);"), std::string::npos) << source;
-    EXPECT_NE(source.find("using uint8 = std::uint64_t;"), std::string::npos) << source;
+    EXPECT_NE(source.find("using code = ::std::uint64_t(...);"), std::string::npos) << source;
+    EXPECT_NE(source.find("using uint8 = ::std::uint64_t;"), std::string::npos) << source;
+    EXPECT_NE(source.find("CONCAT44(::std::uint32_t high"), std::string::npos) << source;
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

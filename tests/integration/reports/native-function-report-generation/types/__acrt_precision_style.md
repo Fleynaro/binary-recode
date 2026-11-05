@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_precision_style : std::int32_t;
+enum class __acrt_precision_style : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.e8859695c114dd88ac4ff6a9b1332d304306d685f17482fdc4c9f837170ac179">
 #ifndef RECODE_TYPE_DECL_1e35a260974c85dc
 #define RECODE_TYPE_DECL_1e35a260974c85dc
-enum class __acrt_precision_style : std::int32_t {
+enum class __acrt_precision_style : ::std::int32_t {
     fixed = 0, // No comment
     scientific = 1, // No comment
 };

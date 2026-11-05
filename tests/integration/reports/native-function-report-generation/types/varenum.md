@@ -79,14 +79,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class VARENUM : std::int32_t;
+enum class VARENUM : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.b01f5326987f5b13abebd6bc557c83ac5466ce6a56ed3c380b99acb08287a3d3">
 #ifndef RECODE_TYPE_DECL_7eaaad113fdac285
 #define RECODE_TYPE_DECL_7eaaad113fdac285
-enum class VARENUM : std::int32_t {
+enum class VARENUM : ::std::int32_t {
     VT_EMPTY = 0, // No comment
     VT_NULL = 1, // No comment
     VT_I2 = 2, // No comment

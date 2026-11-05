@@ -44,13 +44,13 @@ struct alignas(4) _FPIEEE_EXCEPTION_FLAGS {
         struct {
             union {
                 struct {
-                    std::uint32_t Inexact : 1; // offset 0 | bit offset 0 | No comment
-                    std::uint32_t Underflow : 1; // offset 0 | bit offset 1 | No comment
-                    std::uint32_t Overflow : 1; // offset 0 | bit offset 2 | No comment
-                    std::uint32_t ZeroDivide : 1; // offset 0 | bit offset 3 | No comment
-                    std::uint32_t InvalidOperation : 1; // offset 0 | bit offset 4 | No comment
+                    ::std::uint32_t Inexact : 1; // offset 0 | bit offset 0 | No comment
+                    ::std::uint32_t Underflow : 1; // offset 0 | bit offset 1 | No comment
+                    ::std::uint32_t Overflow : 1; // offset 0 | bit offset 2 | No comment
+                    ::std::uint32_t ZeroDivide : 1; // offset 0 | bit offset 3 | No comment
+                    ::std::uint32_t InvalidOperation : 1; // offset 0 | bit offset 4 | No comment
                 };
-                std::uint8_t recode_padding_0[4];
+                ::std::uint8_t recode_padding_0[4];
             };
         };
     };

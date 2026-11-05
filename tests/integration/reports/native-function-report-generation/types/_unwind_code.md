@@ -39,7 +39,7 @@ union _UNWIND_CODE;
 union alignas(2) _UNWIND_CODE {
     uint1 CodeOffset; // offset 0 | No comment
     uint2 FrameOffset; // offset 0 | No comment
-    std::uint8_t recode_padding_0[2]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_0[2]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

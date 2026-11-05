@@ -42,12 +42,12 @@ struct alignas(4) PacketControlFlags {
         struct {
             union {
                 struct {
-                    std::uint32_t enabled : 1; // offset 0 | bit offset 0 | Control enabled
-                    std::uint32_t mode : 3; // offset 0 | bit offset 1 | Packet mode
-                    std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | Retry count
-                    std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | Payload class
+                    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | Control enabled
+                    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | Packet mode
+                    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | Retry count
+                    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | Payload class
                 };
-                std::uint8_t recode_padding_0[4];
+                ::std::uint8_t recode_padding_0[4];
             };
         };
     };
@@ -112,12 +112,12 @@ struct alignas(4) PacketControlFlags {
         struct {
             union {
                 struct {
-                    std::uint32_t enabled : 1; // offset 0 | bit offset 0 | No comment
-                    std::uint32_t mode : 3; // offset 0 | bit offset 1 | No comment
-                    std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | No comment
-                    std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | No comment
+                    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | No comment
+                    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | No comment
+                    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | No comment
+                    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | No comment
                 };
-                std::uint8_t recode_padding_0[4];
+                ::std::uint8_t recode_padding_0[4];
             };
         };
     };

@@ -57,14 +57,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagCLSCTX : std::int32_t;
+enum class tagCLSCTX : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c0981ff5d9b7d1d5cef2822dc1a9cf8a468132ca79d7b0e67d0209506442a31b">
 #ifndef RECODE_TYPE_DECL_29c3e67fb9552a70
 #define RECODE_TYPE_DECL_29c3e67fb9552a70
-enum class tagCLSCTX : std::int32_t {
+enum class tagCLSCTX : ::std::int32_t {
     CLSCTX_INPROC_SERVER = 1, // No comment
     CLSCTX_INPROC_HANDLER = 2, // No comment
     CLSCTX_LOCAL_SERVER = 4, // No comment

@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _bcp47_section;
-enum class _bcp47_section_delimiter : std::int32_t;
+enum class _bcp47_section_delimiter : ::std::int32_t;
 
 #include "types/pdb/_bcp47_section_delimiter_e3912416cce8.h"
 #include "types/primitives.h"
@@ -43,7 +43,7 @@ struct alignas(8) _bcp47_section {
     wchar_t *ptr; // offset 0 | No comment
     uint8 length; // offset 8 | No comment
     _bcp47_section_delimiter delimiter; // offset 16 | No comment
-    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

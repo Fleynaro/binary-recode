@@ -942,6 +942,69 @@ TEST(RuntimeInfrastructureTest, SqliteControlFlowReferencePagesExcludeDataRowsBe
     EXPECT_EQ(outgoing_flow->front().total_count, 1U);
 }
 
+TEST(RuntimeInfrastructureTest, SqliteMemoryLookupCoalescesOnlyEquivalentOverlappingRegions) {
+    const auto directory = temporary_project_path("duplicate-memory-regions");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"duplicate-memory-regions-project"};
+    const core::CorrelationId correlation{"duplicate-memory-regions-correlation"};
+    {
+        storage::SqliteProjectionStore projection_store{database_path};
+        ASSERT_TRUE(projection_store.open(project));
+
+        const auto make_region = [](std::string id, std::string provenance, std::string name = ".text") {
+            core::MemoryRegion region;
+            region.id = core::EntityId{std::move(id)};
+            region.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x140001000U},
+                                              core::Address{core::AddressSpaceId{"ram"}, 0x140001fffU}};
+            region.name = std::move(name);
+            region.permissions = core::MemoryPermissions{true, false, true};
+            region.initialized = true;
+            region.file_backed = true;
+            region.provenance = std::move(provenance);
+            region.content_object_id = std::string(64U, 'a');
+            region.content_object_namespace = "project-memory";
+            region.content_object_schema_version = 1U;
+            region.content_object_byte_length = 0x1000U;
+            return region;
+        };
+        const auto imported_region = make_region("memory_bytes:1", "ghidra_gzf");
+        const auto loader_region = make_region("memory-1", "pe_loader");
+        const std::array duplicate_events{
+            make_projection_test_envelope(core::events::memory_state_changed(project, imported_region, correlation), 1U,
+                                          "duplicate-memory-region-imported"),
+            make_projection_test_envelope(core::events::memory_state_changed(project, loader_region, correlation), 2U,
+                                          "duplicate-memory-region-loader"),
+        };
+        ASSERT_TRUE(projection_store.persist_batch(duplicate_events));
+
+        const core::Address address{core::AddressSpaceId{"ram"}, 0x140001234U};
+        const auto selected = projection_store.memory_region_at(address);
+        ASSERT_TRUE(selected) << selected.error().message;
+        ASSERT_TRUE(selected->has_value());
+        EXPECT_EQ(selected->value().range, loader_region.range);
+        EXPECT_EQ(selected->value().content_object_id, loader_region.content_object_id);
+        const auto scoped = projection_store.memory_regions_in_range(
+            core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x140001000U},
+                               core::Address{core::AddressSpaceId{"ram"}, 0x140001fffU}},
+            8U);
+        ASSERT_TRUE(scoped) << scoped.error().message;
+        ASSERT_EQ(scoped->size(), 1U);
+
+        const auto conflicting_region = make_region("memory-conflicting", "other_source", ".text-conflict");
+        const auto conflicting_event =
+            make_projection_test_envelope(core::events::memory_state_changed(project, conflicting_region, correlation),
+                                          3U, "duplicate-memory-region-conflict");
+        ASSERT_TRUE(projection_store.persist(conflicting_event));
+        const auto conflict = projection_store.memory_region_at(address);
+        ASSERT_FALSE(conflict);
+        EXPECT_EQ(conflict.error().code, core::DiagnosticCode::conflict);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 TEST(RuntimeInfrastructureTest, SqliteListingRankBackfillRebuildsExactCountsBeforePublishingReady) {
     const auto directory = temporary_project_path("listing-rank-compatibility-backfill");
     const auto database_path = directory / "projection.sqlite";
@@ -1828,14 +1891,28 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     ASSERT_TRUE(direct_flow_rows);
     EXPECT_EQ(*direct_flow_rows, 2U);
 
-    auto legacy_point = original;
-    legacy_point.provenance = "legacy-analyzer";
-    legacy_point.mnemonic = "manual";
-    legacy_point.assembly = "manual";
-    legacy_point.flow = {};
-    const auto legacy_point_draft = core::events::listing_state_changed(project, legacy_point, correlation);
-    ASSERT_TRUE(coordinator.commit(project, std::span{&legacy_point_draft, 1U}));
-    EXPECT_EQ(projection->instruction_at(legacy_point.key.address)->mnemonic, "manual");
+    auto manual_lookup = projection->lookup_listing_address(original.key.address);
+    ASSERT_TRUE(manual_lookup) << (manual_lookup ? "" : manual_lookup.error().message);
+    ASSERT_TRUE(manual_lookup->instruction);
+    const auto& base_candidate = *manual_lookup->instruction;
+    auto manual_instruction = original;
+    manual_instruction.provenance = "user";
+    manual_instruction.mnemonic = "manual";
+    manual_instruction.assembly = "manual";
+    manual_instruction.flow = {};
+    core::events::InstructionOverride manual_override;
+    manual_override.override_identity = "listing-chunk-manual-override";
+    manual_override.operation = core::events::InstructionOverrideOperation::replace;
+    manual_override.address = original.key.address;
+    manual_override.module_identity = module_id;
+    manual_override.base_producer_identity = producer;
+    manual_override.base_candidate_identity = base_candidate.base_candidate_identity;
+    manual_override.candidate_identity = base_candidate.candidate_identity;
+    manual_override.base_publication_identity = base_candidate.publication_identity;
+    manual_override.instruction = manual_instruction;
+    const auto manual_override_draft = core::events::instruction_override_changed(project, manual_override, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&manual_override_draft, 1U}));
+    EXPECT_EQ(projection->instruction_at(manual_instruction.key.address)->mnemonic, "manual");
 
     auto replacement = original;
     replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
@@ -1930,11 +2007,9 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto recovered_coordinator =
         projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
-    // The older direct event remains in its own source scope. The chunk owns the visible replacement,
-    // and its records must not be duplicated into the instructions table.
+    // The replacement chunk is recovered from its manifest; chunk records do not become legacy instruction rows.
     const auto recovered_instructions = recovered_projection->instructions();
-    ASSERT_EQ(recovered_instructions.size(), 1U);
-    EXPECT_EQ(recovered_instructions.front().mnemonic, "manual");
+    EXPECT_TRUE(recovered_instructions.empty());
     const auto recovered_instruction = recovered_projection->instruction_at(replacement.key.address);
     ASSERT_TRUE(recovered_instruction);
     EXPECT_EQ(recovered_instruction->mnemonic, "ret");
@@ -1966,7 +2041,8 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     const auto recovered_direct_instruction_rows = (*recovered_connection)->scalar_u64(
         "SELECT COUNT(*) FROM instructions WHERE entity_id='listing-chunk-instruction';");
     ASSERT_TRUE(recovered_direct_instruction_rows);
-    EXPECT_EQ(*recovered_direct_instruction_rows, 1U);
+    EXPECT_EQ(*recovered_direct_instruction_rows, 0U)
+        << "Chunk and overlay instructions stay in their bounded listing representation";
     direct_flow_rows = (*recovered_connection)->scalar_u64(
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
     ASSERT_TRUE(direct_flow_rows);
@@ -1992,10 +2068,9 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
         project, "ram", module_id, scope_start, scope_end, candidate, producer, input_digest, decoder_fingerprint,
         correlation);
     ASSERT_TRUE(coordinator.commit(project, std::span{&invalidation, 1U}));
-    // Unpublishing the chunk reveals the older direct ListingStateChanged event at the same address.
+    // The replacement publication retired its prior overlay; invalidating the chunk therefore leaves no direct row.
     const auto instructions_after_unpublish = projection->instructions();
-    ASSERT_EQ(instructions_after_unpublish.size(), 1U);
-    EXPECT_EQ(instructions_after_unpublish.front().mnemonic, "manual");
+    EXPECT_TRUE(instructions_after_unpublish.empty());
     const auto scopes = (*flow_connection)->scalar_u64("SELECT COUNT(*) FROM listing_chunk_scopes;");
     ASSERT_TRUE(scopes);
     EXPECT_EQ(*scopes, 0U);
@@ -3397,13 +3472,26 @@ TEST(RuntimeInfrastructureTest, MigrationBatchAdvancesEmptyModelFromCommittedSql
     ASSERT_TRUE(*current);
     EXPECT_EQ((**current).name, updated_function.name);
 
+    auto current_listing = projection->lookup_listing_address(instruction.key.address);
+    ASSERT_TRUE(current_listing) << (current_listing ? "" : current_listing.error().message);
+    ASSERT_TRUE(current_listing->instruction);
+    const auto& base_candidate = *current_listing->instruction;
     auto manual_instruction = instruction;
-    manual_instruction.key.entity = core::EntityId{"interactive-manual-instruction"};
     manual_instruction.provenance = "user";
     manual_instruction.mnemonic = "manual";
     manual_instruction.assembly = "manual";
-    const auto manual_draft = core::events::listing_state_changed(project, manual_instruction,
-                                                                   interactive_correlation);
+    core::events::InstructionOverride manual_override;
+    manual_override.override_identity = "migration-manual-instruction-override";
+    manual_override.operation = core::events::InstructionOverrideOperation::replace;
+    manual_override.address = instruction.key.address;
+    manual_override.module_identity = listing_owner.module_id;
+    manual_override.base_producer_identity = listing_owner.producer_id;
+    manual_override.base_candidate_identity = base_candidate.base_candidate_identity;
+    manual_override.candidate_identity = base_candidate.candidate_identity;
+    manual_override.base_publication_identity = base_candidate.publication_identity;
+    manual_override.instruction = manual_instruction;
+    const auto manual_draft = core::events::instruction_override_changed(project, manual_override,
+                                                                          interactive_correlation);
     const auto manual_commit = coordinator.commit(project, std::span{&manual_draft, 1U});
     ASSERT_TRUE(manual_commit) << (manual_commit ? "" : manual_commit.error().message);
     const auto selected_instruction = projection->instruction_at(instruction.key.address);

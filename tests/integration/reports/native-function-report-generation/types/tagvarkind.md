@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagVARKIND : std::int32_t;
+enum class tagVARKIND : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.b537c59054ff90c345cc51c75153957cf797946e18f77892bf29d5af990a5ecd">
 #ifndef RECODE_TYPE_DECL_6bded686ca7fe243
 #define RECODE_TYPE_DECL_6bded686ca7fe243
-enum class tagVARKIND : std::int32_t {
+enum class tagVARKIND : ::std::int32_t {
     VAR_PERINSTANCE = 0, // No comment
     VAR_STATIC = 1, // No comment
     VAR_CONST = 2, // No comment

@@ -3,6 +3,7 @@
 export module recode.core.source_map_entry;
 
 import recode.core.source_materialization;
+import recode.core.data_type;
 import std;
 
 export namespace recode::core {
@@ -19,6 +20,8 @@ struct SourceMaterializationSourceMapContext final {
     std::size_t maximum_source_bytes{16U * 1024U * 1024U};
     /// Maximum number of ranges admitted in this bounded mapping operation.
     std::size_t maximum_entries{250000U};
+    /// Optional source-safe recovered type-name resolver shared with the exact rendered type/function source.
+    std::function<std::string(const DataTypeDescriptor&)> source_type_name;
 };
 
 /// Maps a half-open generated-source range to one entity and optional owning entity.

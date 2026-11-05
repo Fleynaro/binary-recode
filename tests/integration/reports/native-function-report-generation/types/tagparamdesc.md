@@ -40,7 +40,7 @@ struct tagPARAMDESCEX;
 struct alignas(8) tagPARAMDESC {
     tagPARAMDESCEX *pparamdescex; // offset 0 | No comment
     uint2 wParamFlags; // offset 8 | No comment
-    std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

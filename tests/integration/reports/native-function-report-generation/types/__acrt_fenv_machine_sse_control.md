@@ -42,14 +42,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_fenv_machine_sse_control : std::uint16_t;
+enum class __acrt_fenv_machine_sse_control : ::std::uint16_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c5090a41c27a3a71805f58d488425c921be378551d9ff3950187206fe40d35b6">
 #ifndef RECODE_TYPE_DECL_af8743d8f47ce649
 #define RECODE_TYPE_DECL_af8743d8f47ce649
-enum class __acrt_fenv_machine_sse_control : std::uint16_t {
+enum class __acrt_fenv_machine_sse_control : ::std::uint16_t {
     dn_daz = 64, // No comment
     em_invalid = 128, // No comment
     em_denormal = 256, // No comment

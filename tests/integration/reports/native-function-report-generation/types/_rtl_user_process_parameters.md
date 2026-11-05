@@ -86,7 +86,7 @@ struct alignas(8) _RTL_USER_PROCESS_PARAMETERS {
     uint4 DebugFlags; // offset 12 | No comment
     void_t *ConsoleHandle; // offset 16 | No comment
     uint4 ConsoleFlags; // offset 24 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *StandardInput; // offset 32 | No comment
     void_t *StandardOutput; // offset 40 | No comment
     void_t *StandardError; // offset 48 | No comment
@@ -104,7 +104,7 @@ struct alignas(8) _RTL_USER_PROCESS_PARAMETERS {
     uint4 FillAttribute; // offset 160 | No comment
     uint4 WindowFlags; // offset 164 | No comment
     uint4 ShowWindowFlags; // offset 168 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     _UNICODE_STRING WindowTitle; // offset 176 | No comment
     _UNICODE_STRING DesktopInfo; // offset 192 | No comment
     _UNICODE_STRING ShellInfo; // offset 208 | No comment
@@ -121,7 +121,7 @@ struct alignas(8) _RTL_USER_PROCESS_PARAMETERS {
     uint4 DefaultThreadpoolCpuSetMaskCount; // offset 1080 | No comment
     uint4 DefaultThreadpoolThreadMaximum; // offset 1084 | No comment
     uint4 HeapMemoryTypeMask; // offset 1088 | No comment
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

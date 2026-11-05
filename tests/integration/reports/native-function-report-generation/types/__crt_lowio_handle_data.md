@@ -38,7 +38,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_CRITICAL_SECTION;
 struct __crt_lowio_handle_data;
-enum class __crt_lowio_text_mode : std::int8_t;
+enum class __crt_lowio_text_mode : ::std::int8_t;
 
 #include "types/pdb/_RTL_CRITICAL_SECTION_b63d36123b23.h"
 #include "types/pdb/__crt_lowio_text_mode_4e4ab5b76e68.h"
@@ -59,16 +59,16 @@ struct alignas(8) __crt_lowio_handle_data {
         struct {
             union {
                 struct {
-                    std::uint8_t unicode : 1; // offset 61 | bit offset 0 | No comment
-                    std::uint8_t utf8translations : 1; // offset 61 | bit offset 1 | No comment
-                    std::uint8_t dbcsBufferUsed : 1; // offset 61 | bit offset 2 | No comment
+                    ::std::uint8_t unicode : 1; // offset 61 | bit offset 0 | No comment
+                    ::std::uint8_t utf8translations : 1; // offset 61 | bit offset 1 | No comment
+                    ::std::uint8_t dbcsBufferUsed : 1; // offset 61 | bit offset 2 | No comment
                 };
-                std::uint8_t recode_padding_0[1];
+                ::std::uint8_t recode_padding_0[1];
             };
         };
     };
     int1 mbBuffer[5]; // offset 62 | No comment
-    std::uint8_t recode_padding_1[5]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[5]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

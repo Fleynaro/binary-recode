@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _bcp47_section_delimiter : std::int32_t;
+enum class _bcp47_section_delimiter : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.e0d00817d5914b622875899b905e3cfae0fea410e94b10ec326c92eb7c2f980c">
 #ifndef RECODE_TYPE_DECL_a70025fb0d04531d
 #define RECODE_TYPE_DECL_a70025fb0d04531d
-enum class _bcp47_section_delimiter : std::int32_t {
+enum class _bcp47_section_delimiter : ::std::int32_t {
     normal = 0, // No comment
     end_of_string = 1, // No comment
     code_page = 2, // No comment

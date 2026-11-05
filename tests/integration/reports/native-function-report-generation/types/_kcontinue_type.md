@@ -33,14 +33,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _KCONTINUE_TYPE : std::int32_t;
+enum class _KCONTINUE_TYPE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.0255c5970ce2ff73db11b2053913d58e80cf8e964a620df28df05a02812fc616">
 #ifndef RECODE_TYPE_DECL_4326c6af5f47a692
 #define RECODE_TYPE_DECL_4326c6af5f47a692
-enum class _KCONTINUE_TYPE : std::int32_t {
+enum class _KCONTINUE_TYPE : ::std::int32_t {
     KCONTINUE_UNWIND = 0, // No comment
     KCONTINUE_RESUME = 1, // No comment
     KCONTINUE_LONGJUMP = 2, // No comment

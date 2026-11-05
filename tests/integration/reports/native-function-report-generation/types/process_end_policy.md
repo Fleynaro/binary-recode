@@ -29,14 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class process_end_policy : std::int32_t;
+enum class process_end_policy : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.2d1195f5e0371fae23bd2244133bfcc83a2748f14be0b67e8ab9d1b6d43a0317">
 #ifndef RECODE_TYPE_DECL_3ca2412b3470c234
 #define RECODE_TYPE_DECL_3ca2412b3470c234
-enum class process_end_policy : std::int32_t {
+enum class process_end_policy : ::std::int32_t {
     process_end_policy_terminate_process = 0, // No comment
     process_end_policy_exit_process = 1, // No comment
 };

@@ -44,14 +44,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class Tokens : std::int32_t;
+enum class Tokens : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.a039dfb9628b53ddaebcfe8ef0793e3fdf19867601295f00d192acef59050869">
 #ifndef RECODE_TYPE_DECL_77475d2ebd60de79
 #define RECODE_TYPE_DECL_77475d2ebd60de79
-enum class Tokens : std::int32_t {
+enum class Tokens : ::std::int32_t {
     TOK_basedLp = 0, // No comment
     TOK_cdecl = 1, // No comment
     TOK_pascal = 2, // No comment

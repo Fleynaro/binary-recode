@@ -34,14 +34,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __acrt_fenv_abstract_status : std::uint32_t;
+enum class __acrt_fenv_abstract_status : ::std::uint32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.d1aa01730e1048095f105f0fc710a526513d8a539eeacf458e280c0aabdd49b9">
 #ifndef RECODE_TYPE_DECL_c9b68b73e9bdef15
 #define RECODE_TYPE_DECL_c9b68b73e9bdef15
-enum class __acrt_fenv_abstract_status : std::uint32_t {
+enum class __acrt_fenv_abstract_status : ::std::uint32_t {
     inexact = 1, // No comment
     underflow = 2, // No comment
     overflow = 4, // No comment

@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class tagGLOBALOPT_EH_VALUES : std::int32_t;
+enum class tagGLOBALOPT_EH_VALUES : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.553b7079176c7e312fb118784dc86eaff911f0af911635e123faddbb6d26d7fa">
 #ifndef RECODE_TYPE_DECL_902b9564a91fca84
 #define RECODE_TYPE_DECL_902b9564a91fca84
-enum class tagGLOBALOPT_EH_VALUES : std::int32_t {
+enum class tagGLOBALOPT_EH_VALUES : ::std::int32_t {
     COMGLB_EXCEPTION_HANDLE = 0, // No comment
     COMGLB_EXCEPTION_DONOT_HANDLE_FATAL = 1, // No comment
     COMGLB_EXCEPTION_DONOT_HANDLE = 1, // No comment

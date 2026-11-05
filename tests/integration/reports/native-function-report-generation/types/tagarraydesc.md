@@ -44,9 +44,9 @@ struct tagTYPEDESC;
 struct alignas(4) tagARRAYDESC {
     tagTYPEDESC tdescElem; // offset 0 | No comment
     uint2 cDims; // offset 16 | No comment
-    std::uint8_t recode_padding_0[2]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[2]; // layout gap (synthetic)
     tagSAFEARRAYBOUND rgbounds[1]; // offset 20 | No comment
-    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

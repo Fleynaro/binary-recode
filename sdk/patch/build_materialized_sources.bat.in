@@ -1,0 +1,15 @@
+@echo off
+setlocal
+
+rem The dot prevents the quoted -S path from ending in a backslash, which CMD/CRT would treat as escaping the closing quote.
+set "BUILD_SOURCE=%~dp0."
+set "BUILD_BINARY=%~dp0.cmake-readonly-sources"
+
+cmake -S "%BUILD_SOURCE%" -B "%BUILD_BINARY%" -G "Visual Studio 18 2026" -A x64 -DRECODE_BUILD_READONLY_SOURCES_ONLY=ON
+if errorlevel 1 exit /b %errorlevel%
+
+cmake --build "%BUILD_BINARY%" --config Release --target ReCodeMaterializedSources --parallel 4 -- /verbosity:quiet
+if errorlevel 1 exit /b %errorlevel%
+
+echo Built "%BUILD_SOURCE%\bin\ReCodeMaterializedSources.exe"
+exit /b 0

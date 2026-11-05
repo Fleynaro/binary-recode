@@ -33,14 +33,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class DISPLAYCONFIG_SCANLINE_ORDERING : std::int32_t;
+enum class DISPLAYCONFIG_SCANLINE_ORDERING : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.2f442b4332bbe40cc994521528593a49ac0929b39b018312aa0a1242ccb531c7">
 #ifndef RECODE_TYPE_DECL_bb4cf6b699c33a1d
 #define RECODE_TYPE_DECL_bb4cf6b699c33a1d
-enum class DISPLAYCONFIG_SCANLINE_ORDERING : std::int32_t {
+enum class DISPLAYCONFIG_SCANLINE_ORDERING : ::std::int32_t {
     DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED = 0, // No comment
     DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE = 1, // No comment
     DISPLAYCONFIG_SCANLINE_ORDERING_INTERLACED = 2, // No comment

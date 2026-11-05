@@ -47,7 +47,7 @@ struct alignas(8) tagSAFEARRAY {
     uint2 fFeatures; // offset 2 | No comment
     uint4 cbElements; // offset 4 | No comment
     uint4 cLocks; // offset 8 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *pvData; // offset 16 | No comment
     tagSAFEARRAYBOUND rgsabound[1]; // offset 24 | No comment
 };

@@ -29,7 +29,7 @@ struct ITypeInfo;
 #define RECODE_TYPE_DECL_9d0eb04ac3eb31e3
 #pragma pack(push, 1)
 struct alignas(1) ITypeInfo {
-    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

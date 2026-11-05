@@ -36,7 +36,7 @@
 struct tagELEMDESC;
 struct tagVARDESC;
 struct tagVARIANT;
-enum class tagVARKIND : std::int32_t;
+enum class tagVARKIND : ::std::int32_t;
 
 #include "types/pdb/tagELEMDESC_be00501d9c05.h"
 #include "types/pdb/tagVARKIND_d3c21f273a31.h"
@@ -48,7 +48,7 @@ enum class tagVARKIND : std::int32_t;
 #pragma pack(push, 1)
 struct alignas(8) tagVARDESC {
     int4 memid; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     wchar_t *lpstrSchema; // offset 8 | No comment
     union {
         struct {
@@ -60,7 +60,7 @@ struct alignas(8) tagVARDESC {
     };
     tagELEMDESC elemdescVar; // offset 24 | No comment
     uint2 wVarFlags; // offset 56 | No comment
-    std::uint8_t recode_padding_1[2]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[2]; // layout gap (synthetic)
     tagVARKIND varkind; // offset 60 | No comment
 };
 #pragma pack(pop)

@@ -39,7 +39,7 @@ struct StringLiteral;
 struct alignas(4) StringLiteral {
     int1 *str; // offset 0 | No comment
     int4 len; // offset 8 | No comment
-    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

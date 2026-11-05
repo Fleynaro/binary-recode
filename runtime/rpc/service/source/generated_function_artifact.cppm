@@ -166,9 +166,9 @@ struct GeneratedFunctionCalleeDependency final {
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
-    // Version 7 stores function declaration maps produced by SourceMaterializationService. Version 9 records direct
-    // callee source dependencies so caller text is rebuilt when callees are discovered, renamed, namespaced, or moved.
-    static constexpr std::int64_t presentation_schema_version{9};
+    // Version 7 stores function declaration maps; version 9 records direct callee source dependencies; version 10
+    // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities for compilable C++.
+    static constexpr std::int64_t presentation_schema_version{10};
 
     /// Complete generated C source for this function.
     std::string source;

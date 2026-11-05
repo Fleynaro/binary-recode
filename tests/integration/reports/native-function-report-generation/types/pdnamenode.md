@@ -36,7 +36,7 @@ struct pDNameNode;
 #define RECODE_TYPE_DECL_d1969614fe9c41c1
 #pragma pack(push, 1)
 struct alignas(4) pDNameNode {
-    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     DName *me; // offset 8 | No comment
 };
 #pragma pack(pop)

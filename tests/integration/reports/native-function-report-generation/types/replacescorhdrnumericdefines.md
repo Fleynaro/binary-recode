@@ -52,14 +52,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class ReplacesCorHdrNumericDefines : std::int32_t;
+enum class ReplacesCorHdrNumericDefines : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.145c36ad03a8249b76023d8b5918d8b0eef01b6dbf57d05fe26ff7b522e845c8">
 #ifndef RECODE_TYPE_DECL_6b2ef64f21736779
 #define RECODE_TYPE_DECL_6b2ef64f21736779
-enum class ReplacesCorHdrNumericDefines : std::int32_t {
+enum class ReplacesCorHdrNumericDefines : ::std::int32_t {
     COMIMAGE_FLAGS_ILONLY = 1, // No comment
     COMIMAGE_FLAGS_32BITREQUIRED = 2, // No comment
     COMIMAGE_FLAGS_IL_LIBRARY = 4, // No comment

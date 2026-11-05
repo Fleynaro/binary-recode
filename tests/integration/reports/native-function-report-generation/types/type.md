@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 namespace UnwindMapEntry4 {
-enum class Type : std::int32_t;
+enum class Type : ::std::int32_t;
 } // namespace UnwindMapEntry4
 } // namespace FH4
 
@@ -44,7 +44,7 @@ namespace UnwindMapEntry4 {
 // <recode-type id="type.pdb.named.9193d6330c77dcc7e2b566ca8ec9f1e63dc93122c17362859db67b3360ba27a7">
 #ifndef RECODE_TYPE_DECL_43146cc45d6c7bb9
 #define RECODE_TYPE_DECL_43146cc45d6c7bb9
-enum class Type : std::int32_t {
+enum class Type : ::std::int32_t {
     NoUW = 0, // No comment
     DtorWithObj = 1, // No comment
     DtorWithPtrToObj = 2, // No comment

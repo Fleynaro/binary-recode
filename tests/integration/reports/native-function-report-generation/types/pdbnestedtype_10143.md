@@ -39,7 +39,7 @@ union PdbNestedType_10143;
 #pragma pack(push, 1)
 union alignas(4) PdbNestedType_10143 {
     int4 CookieOffset; // offset 0 | No comment
-    std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

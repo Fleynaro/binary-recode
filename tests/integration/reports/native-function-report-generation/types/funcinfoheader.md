@@ -51,16 +51,16 @@ struct alignas(1) FuncInfoHeader {
         struct {
             union {
                 struct {
-                    std::uint8_t isCatch : 1; // offset 0 | bit offset 0 | No comment
-                    std::uint8_t isSeparated : 1; // offset 0 | bit offset 1 | No comment
-                    std::uint8_t BBT : 1; // offset 0 | bit offset 2 | No comment
-                    std::uint8_t UnwindMap : 1; // offset 0 | bit offset 3 | No comment
-                    std::uint8_t TryBlockMap : 1; // offset 0 | bit offset 4 | No comment
-                    std::uint8_t EHs : 1; // offset 0 | bit offset 5 | No comment
-                    std::uint8_t NoExcept : 1; // offset 0 | bit offset 6 | No comment
-                    std::uint8_t reserved : 1; // offset 0 | bit offset 7 | No comment
+                    ::std::uint8_t isCatch : 1; // offset 0 | bit offset 0 | No comment
+                    ::std::uint8_t isSeparated : 1; // offset 0 | bit offset 1 | No comment
+                    ::std::uint8_t BBT : 1; // offset 0 | bit offset 2 | No comment
+                    ::std::uint8_t UnwindMap : 1; // offset 0 | bit offset 3 | No comment
+                    ::std::uint8_t TryBlockMap : 1; // offset 0 | bit offset 4 | No comment
+                    ::std::uint8_t EHs : 1; // offset 0 | bit offset 5 | No comment
+                    ::std::uint8_t NoExcept : 1; // offset 0 | bit offset 6 | No comment
+                    ::std::uint8_t reserved : 1; // offset 0 | bit offset 7 | No comment
                 };
-                std::uint8_t recode_padding_0[1];
+                ::std::uint8_t recode_padding_0[1];
             };
         };
         struct {

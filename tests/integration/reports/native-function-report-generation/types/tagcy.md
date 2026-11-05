@@ -41,10 +41,10 @@ union alignas(8) tagCY {
     uint4 Lo; // offset 0 | No comment
     int8 int64; // offset 0 | No comment
     struct {
-        std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
+        ::std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
         int4 Hi; // offset 4 | No comment
     };
-    std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

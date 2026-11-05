@@ -48,10 +48,10 @@ struct alignas(2) _UNWIND_INFO {
         struct {
             union {
                 struct {
-                    std::uint8_t Version : 3; // offset 0 | bit offset 0 | No comment
-                    std::uint8_t Flags : 5; // offset 0 | bit offset 3 | No comment
+                    ::std::uint8_t Version : 3; // offset 0 | bit offset 0 | No comment
+                    ::std::uint8_t Flags : 5; // offset 0 | bit offset 3 | No comment
                 };
-                std::uint8_t recode_padding_0[1];
+                ::std::uint8_t recode_padding_0[1];
             };
         };
     };
@@ -61,10 +61,10 @@ struct alignas(2) _UNWIND_INFO {
         struct {
             union {
                 struct {
-                    std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
-                    std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
+                    ::std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
+                    ::std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
                 };
-                std::uint8_t recode_padding_1[1];
+                ::std::uint8_t recode_padding_1[1];
             };
         };
     };

@@ -37,7 +37,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace __crt_stdio_output {
-enum class state : std::uint8_t;
+enum class state : ::std::uint8_t;
 } // namespace __crt_stdio_output
 
 #include "types/primitives.h"
@@ -46,7 +46,7 @@ namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.3af3fb62bef99c0f955f5d918df59d2e3c6773c0a4fa99d57761b2ed758563c2">
 #ifndef RECODE_TYPE_DECL_32862433f8dfb1d4
 #define RECODE_TYPE_DECL_32862433f8dfb1d4
-enum class state : std::uint8_t {
+enum class state : ::std::uint8_t {
     normal = 0, // No comment
     percent = 1, // No comment
     flag = 2, // No comment

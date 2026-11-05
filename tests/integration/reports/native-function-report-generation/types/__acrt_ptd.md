@@ -76,12 +76,12 @@ struct alignas(8) __acrt_ptd {
     __crt_signal_action_t *_pxcptacttab; // offset 0 | No comment
     _EXCEPTION_POINTERS *_tpxcptinfoptrs; // offset 8 | No comment
     int4 _tfpecode; // offset 16 | No comment
-    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     PdbFunctionType_4196 _terminate; // offset 24 | No comment
     int4 _terrno; // offset 32 | No comment
     uint4 _tdoserrno; // offset 36 | No comment
     uint4 _rand_state; // offset 40 | No comment
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     int1 *_strtok_token; // offset 48 | No comment
     uint1 *_mbstok_token; // offset 56 | No comment
     wchar_t *_wcstok_token; // offset 64 | No comment
@@ -99,9 +99,9 @@ struct alignas(8) __acrt_ptd {
     __crt_qualified_locale_data_downlevel *_setloc_downlevel_data; // offset 928 | No comment
     int4 _own_locale; // offset 936 | No comment
     uint1 _putch_buffer[5]; // offset 940 | No comment
-    std::uint8_t recode_padding_2[1]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[1]; // layout gap (synthetic)
     uint2 _putch_buffer_used; // offset 946 | No comment
-    std::uint8_t recode_padding_3[4]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_3[4]; // layout gap (synthetic)
     PdbFunctionType_4257 _thread_local_iph; // offset 952 | No comment
     __acrt_thread_parameter *_beginthread_context; // offset 960 | No comment
 };

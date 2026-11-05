@@ -39,7 +39,7 @@ union _dbl;
 union alignas(8) _dbl {
     double dbl; // offset 0 | No comment
     int4 lng[2]; // offset 0 | No comment
-    std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
+    ::std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

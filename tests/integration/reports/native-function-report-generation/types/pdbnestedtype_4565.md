@@ -41,7 +41,7 @@ struct PdbNestedType_4565;
 struct alignas(4) PdbNestedType_4565 {
     uint4 _value; // offset 0 | No comment
     bool _valid; // offset 4 | No comment
-    std::uint8_t recode_padding_0[3]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[3]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

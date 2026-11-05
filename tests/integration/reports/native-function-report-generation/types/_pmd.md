@@ -29,7 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _PMD;
+struct _PMD_1;
 
 #include "types/primitives.h"
 
@@ -37,18 +37,18 @@ struct _PMD;
 #ifndef RECODE_TYPE_DECL_3cd699ae9632251b
 #define RECODE_TYPE_DECL_3cd699ae9632251b
 #pragma pack(push, 1)
-struct alignas(4) _PMD {
+struct alignas(4) _PMD_1 {
     int4 mdisp; // offset 0 | No comment
     int4 pdisp; // offset 4 | No comment
     int4 vdisp; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_PMD) == 12, "ReCode type size mismatch: _PMD");
-static_assert(alignof(_PMD) == 4, "ReCode type alignment mismatch: _PMD");
-static_assert(offsetof(_PMD, mdisp) == 0, "ReCode field offset mismatch: mdisp");
-static_assert(offsetof(_PMD, pdisp) == 4, "ReCode field offset mismatch: pdisp");
-static_assert(offsetof(_PMD, vdisp) == 8, "ReCode field offset mismatch: vdisp");
+static_assert(sizeof(_PMD_1) == 12, "ReCode type size mismatch: _PMD_1");
+static_assert(alignof(_PMD_1) == 4, "ReCode type alignment mismatch: _PMD_1");
+static_assert(offsetof(_PMD_1, mdisp) == 0, "ReCode field offset mismatch: mdisp");
+static_assert(offsetof(_PMD_1, pdisp) == 4, "ReCode field offset mismatch: pdisp");
+static_assert(offsetof(_PMD_1, vdisp) == 8, "ReCode field offset mismatch: vdisp");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

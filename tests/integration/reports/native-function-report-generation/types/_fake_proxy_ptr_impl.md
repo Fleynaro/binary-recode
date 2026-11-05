@@ -21,18 +21,18 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std {
+namespace std_1 {
 struct _Fake_proxy_ptr_impl;
-} // namespace std
+} // namespace std_1
 
 
-namespace std {
+namespace std_1 {
 // <recode-type id="type.pdb.named.06b8360749ff8640abc6a1afbe5fa44e4305746d974c39c1b63b74f80219c485">
 #ifndef RECODE_TYPE_DECL_c9d1fa281b798240
 #define RECODE_TYPE_DECL_c9d1fa281b798240
 #pragma pack(push, 1)
 struct alignas(1) _Fake_proxy_ptr_impl {
-    std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -43,6 +43,6 @@ static_assert(alignof(_Fake_proxy_ptr_impl) == 1, "ReCode type alignment mismatc
 
 #endif // RECODE_TYPE_DECL_c9d1fa281b798240
 
-} // namespace std
+} // namespace std_1
 
 ```

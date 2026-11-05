@@ -37,14 +37,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _POWER_LIMIT_TYPES : std::int32_t;
+enum class _POWER_LIMIT_TYPES : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f35c9367f63026a549a4830d1688b0874f8e0af494bfe8e194bfca9de474d2ce">
 #ifndef RECODE_TYPE_DECL_d60e59e96642f8a4
 #define RECODE_TYPE_DECL_d60e59e96642f8a4
-enum class _POWER_LIMIT_TYPES : std::int32_t {
+enum class _POWER_LIMIT_TYPES : ::std::int32_t {
     PowerLimitContinuous = 0, // No comment
     PowerLimitType1 = 0, // No comment
     PowerLimitBurst = 1, // No comment

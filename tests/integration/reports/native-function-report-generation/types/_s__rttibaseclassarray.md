@@ -21,20 +21,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _s__RTTIBaseClassArray;
+struct _s__RTTIBaseClassArray_1;
 
 
 // <recode-type id="type.pdb.named.a803b6342cf185fc7dd24f053fbe0def4619539e29d5aa196a661c7243f36edd">
 #ifndef RECODE_TYPE_DECL_30a95995d591edb1
 #define RECODE_TYPE_DECL_30a95995d591edb1
 #pragma pack(push, 1)
-struct alignas(1) _s__RTTIBaseClassArray {
-    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
+struct alignas(1) _s__RTTIBaseClassArray_1 {
+    ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_s__RTTIBaseClassArray) == 4, "ReCode type size mismatch: _s__RTTIBaseClassArray");
-static_assert(alignof(_s__RTTIBaseClassArray) == 1, "ReCode type alignment mismatch: _s__RTTIBaseClassArray");
+static_assert(sizeof(_s__RTTIBaseClassArray_1) == 4, "ReCode type size mismatch: _s__RTTIBaseClassArray_1");
+static_assert(alignof(_s__RTTIBaseClassArray_1) == 1, "ReCode type alignment mismatch: _s__RTTIBaseClassArray_1");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

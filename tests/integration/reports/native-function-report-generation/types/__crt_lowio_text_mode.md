@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class __crt_lowio_text_mode : std::int8_t;
+enum class __crt_lowio_text_mode : ::std::int8_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c7d866dfb8c4ec861b31b0ad904ffc4d5c1f8b64892f2e898246f0ed39ac30ab">
 #ifndef RECODE_TYPE_DECL_e436bc921a68cd06
 #define RECODE_TYPE_DECL_e436bc921a68cd06
-enum class __crt_lowio_text_mode : std::int8_t {
+enum class __crt_lowio_text_mode : ::std::int8_t {
     ansi = 0, // No comment
     utf8 = 1, // No comment
     utf16le = 2, // No comment

@@ -31,14 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class AppPolicyWindowingModel : std::int32_t;
+enum class AppPolicyWindowingModel : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c1925dadd217aef06b93962dba5846b089fba46b027a58e1fa1aadd62174c946">
 #ifndef RECODE_TYPE_DECL_883c3ef5d7b560bb
 #define RECODE_TYPE_DECL_883c3ef5d7b560bb
-enum class AppPolicyWindowingModel : std::int32_t {
+enum class AppPolicyWindowingModel : ::std::int32_t {
     AppPolicyWindowingModel_None = 0, // No comment
     AppPolicyWindowingModel_Universal = 1, // No comment
     AppPolicyWindowingModel_ClassicDesktop = 2, // No comment

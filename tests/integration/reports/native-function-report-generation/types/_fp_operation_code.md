@@ -137,14 +137,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-enum class _FP_OPERATION_CODE : std::int32_t;
+enum class _FP_OPERATION_CODE : ::std::int32_t;
 
 #include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.5096394559fe8006b5d143f96e4f7dd198d88da024cf4b9987329d23671efd8f">
 #ifndef RECODE_TYPE_DECL_8c127476d0f74709
 #define RECODE_TYPE_DECL_8c127476d0f74709
-enum class _FP_OPERATION_CODE : std::int32_t {
+enum class _FP_OPERATION_CODE : ::std::int32_t {
     _FpCodeUnspecified = 0, // No comment
     _FpCodeAdd = 1, // No comment
     _FpCodeSubtract = 2, // No comment
