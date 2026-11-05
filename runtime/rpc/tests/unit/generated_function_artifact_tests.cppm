@@ -515,6 +515,54 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesCurrentGlobalOwnerPath) {
     EXPECT_EQ(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
 }
 
+/// Ensures a project Symbol is the generated identity when a decompiler varnode names the same RAM address.
+TEST(RuntimeRpcGeneratedFunctionArtifact, UsesProjectSymbolIdentityForKnownGlobalReferences) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function-canonical-global-identity"},
+                                    core::Address{ram, 0x140001000U}};
+    function.name = "function_canonical_global_identity";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "int FUN_140001000(void) { return engine_state; }\n";
+    core::DecompilationVarnodeProvenance global_varnode;
+    global_varnode.create_index = 1U;
+    global_varnode.space = "ram";
+    global_varnode.offset = global_address;
+    global_varnode.size = 4U;
+    global_varnode.high_variable_name = "engine_state";
+    decompilation.varnode_provenance.push_back(global_varnode);
+    core::DecompilationMarkupNode global_markup;
+    global_markup.id = 2U;
+    global_markup.element = "variable";
+    global_markup.content = "engine_state";
+    global_markup.selectable = true;
+    global_markup.varnode_ref = 1U;
+    decompilation.markup_nodes.push_back(global_markup);
+
+    core::Symbol project_symbol;
+    project_symbol.id = core::EntityId{"Symbols:306"};
+    project_symbol.kind = core::SymbolKind::data;
+    project_symbol.name = "engine_state";
+    project_symbol.address = core::Address{ram, global_address};
+    project_symbol.data_type = core::DataTypeId{"type.uint4"};
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {},
+        [&project_symbol](std::string_view space, std::uint64_t offset) -> const core::Symbol* {
+            return space == "ram" && offset == 0x140001100U ? std::addressof(project_symbol) : nullptr;
+        });
+
+    ASSERT_EQ(artifact.globals.size(), 1U);
+    EXPECT_EQ(artifact.globals.front().id, "Symbols:306");
+    const auto reference = std::ranges::find_if(artifact.entries, [](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("name").string() == "engine_state";
+    });
+    ASSERT_NE(reference, artifact.entries.end());
+    EXPECT_EQ(reference->at("entityId").string(), "Symbols:306");
+}
+
 /// Ensures a direct member use receives a stable field mapping even when native decompiler markup omits field nodes.
 TEST(RuntimeRpcGeneratedFunctionArtifact, MapsTypedMemberUsesWithoutNativeFieldMarkup) {
     const core::AddressSpaceId ram{"ram"};

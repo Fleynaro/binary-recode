@@ -741,7 +741,8 @@ public:
                     }
                 }
                 if (global) {
-                    symbol_id = global_symbol_id(varnode.space, global_offset);
+                    symbol_id = resolved_global_symbol_id(varnode.space, global_offset, data_symbol,
+                                                          named_global_symbol);
                 } else if (parameter_ordinal) {
                     symbol_id = function.key.entity.value() + ".parameter." + std::to_string(*parameter_ordinal);
                 } else if (!varnode.stable_symbol_identity.empty()) {
@@ -775,9 +776,9 @@ public:
                     }
                 }
                 if (global) {
-                    if (const auto rename = context.global_renames.find(*symbol_id);
-                        rename != context.global_renames.end())
-                        symbol_name = rename->second.second;
+                    if (const auto* rename = global_rename_for(context, *symbol_id, varnode.space,
+                                                               global_offset))
+                        symbol_name = rename->second;
                     else if (data_symbol != nullptr)
                         symbol_name = data_symbol->name;
                     else if (named_global_symbol != nullptr) {
@@ -814,9 +815,9 @@ public:
                             type_id = data_object->type.value();
                         else if (data_symbol != nullptr && data_symbol->data_type)
                             type_id = data_symbol->data_type->value();
-                        if (const auto type = context.global_type_overrides.find(*symbol_id);
-                            type != context.global_type_overrides.end())
-                            type_id = type->second;
+                        if (const auto* type = global_type_override_for(context, *symbol_id, varnode.space,
+                                                                        global_offset))
+                            type_id = *type;
                         if (type_id.empty())
                             type_id = primitive_global_type_id(varnode.size);
                     } else {
@@ -1153,19 +1154,18 @@ public:
                                            ? data_symbol->address->offset
                                            : varnode->offset;
             const auto* named_global_symbol = named_global_symbol_for(context, varnode->space, global_offset);
-            const auto id = global_symbol_id(varnode->space, global_offset);
-            const auto rename = context.global_renames.find(id);
-            const auto name = rename != context.global_renames.end()
-                                  ? rename->second.second
+            const auto id = resolved_global_symbol_id(varnode->space, global_offset, data_symbol,
+                                                       named_global_symbol);
+            const auto* rename = global_rename_for(context, id, varnode->space, global_offset);
+            const auto name = rename != nullptr
+                                  ? rename->second
                                   : data_symbol != nullptr ? data_symbol->name
                                   : named_global_symbol != nullptr ? named_global_symbol->name
                                                                    : varnode->high_variable_name;
             const auto namespace_name = data_symbol != nullptr ? data_symbol->namespace_name
                                         : named_global_symbol != nullptr ? named_global_symbol->namespace_name
                                                                          : std::string{};
-            const auto source_symbol_id = data_symbol != nullptr && data_symbol->data_type
-                                               ? data_symbol->id.value()
-                                               : id;
+            const auto source_symbol_id = id;
             const auto source_namespace = context.source_namespace_name
                                               ? context.source_namespace_name(namespace_name)
                                               : namespace_name;
@@ -1179,9 +1179,8 @@ public:
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
-            if (const auto override = context.global_type_overrides.find(id);
-                override != context.global_type_overrides.end())
-                type_id = override->second;
+            if (const auto* override = global_type_override_for(context, id, varnode->space, global_offset))
+                type_id = *override;
             const auto* declared_type = type_descriptor(context, type_id);
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
@@ -1858,7 +1857,8 @@ public:
                                                      : nullptr;
             std::string symbol_id;
             if (global) {
-                symbol_id = global_symbol_id(varnode->space, global_offset);
+                symbol_id = resolved_global_symbol_id(varnode->space, global_offset, data_symbol,
+                                                      named_global_symbol);
             } else if (parameter) {
                 symbol_id = function.key.entity.value() + ".parameter." + std::to_string(*parameter_ordinal);
             } else if (!varnode->stable_symbol_identity.empty()) {
@@ -1877,13 +1877,15 @@ public:
                 if (committed_variable != nullptr)
                     symbol_id = committed_variable->id.value();
             }
-            const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
+            const auto* global_rename = global ? global_rename_for(context, symbol_id, varnode->space,
+                                                                   global_offset)
+                                               : nullptr;
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
             auto symbol_name = varnode->high_variable_name;
             if (global) {
-                if (global_rename != context.global_renames.end())
-                    symbol_name = global_rename->second.second;
+                if (global_rename != nullptr)
+                    symbol_name = global_rename->second;
                 else if (data_symbol != nullptr)
                     symbol_name = data_symbol->name;
                 else if (named_global_symbol != nullptr)
@@ -2394,6 +2396,54 @@ private:
     /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::string global_symbol_id(std::string_view space, std::uint64_t offset) {
         return "global." + std::string(space) + "." + address_string(offset);
+    }
+
+    /// Uses a project's stable global identity when the decompiler's address resolves to a known symbol.
+    /// @param space Address-space name for the decompiler varnode.
+    /// @param offset Address of the selected global storage.
+    /// @param typed_symbol Most specific project data symbol covering the address, when available.
+    /// @param named_symbol Project data or label symbol at the selected storage start, when available.
+    /// @return Project symbol identity, or the synthetic address identity for an unmodeled global.
+    [[nodiscard]] static std::string resolved_global_symbol_id(std::string_view space, std::uint64_t offset,
+                                                               const core::Symbol* typed_symbol,
+                                                               const core::Symbol* named_symbol) {
+        if (typed_symbol != nullptr)
+            return typed_symbol->id.value();
+        if (named_symbol != nullptr)
+            return named_symbol->id.value();
+        return global_symbol_id(space, offset);
+    }
+
+    /// Looks up a global rename under its stable identity, retaining compatibility with old address-keyed overlays.
+    [[nodiscard]] static const std::pair<std::string, std::string>*
+    global_rename_for(const GeneratedFunctionArtifactBuildContext& context, const std::string& symbol_id,
+                      std::string_view space, std::uint64_t offset) {
+        if (context.global_renames.empty())
+            return nullptr;
+        if (const auto rename = context.global_renames.find(symbol_id); rename != context.global_renames.end())
+            return std::addressof(rename->second);
+        const auto address_id = global_symbol_id(space, offset);
+        if (symbol_id != address_id)
+            if (const auto rename = context.global_renames.find(address_id); rename != context.global_renames.end())
+                return std::addressof(rename->second);
+        return nullptr;
+    }
+
+    /// Looks up a global type override under its stable identity, retaining compatibility with old address-keyed overlays.
+    [[nodiscard]] static const std::string*
+    global_type_override_for(const GeneratedFunctionArtifactBuildContext& context, const std::string& symbol_id,
+                             std::string_view space, std::uint64_t offset) {
+        if (context.global_type_overrides.empty())
+            return nullptr;
+        if (const auto type = context.global_type_overrides.find(symbol_id);
+            type != context.global_type_overrides.end())
+            return std::addressof(type->second);
+        const auto address_id = global_symbol_id(space, offset);
+        if (symbol_id != address_id)
+            if (const auto type = context.global_type_overrides.find(address_id);
+                type != context.global_type_overrides.end())
+                return std::addressof(type->second);
+        return nullptr;
     }
 
     /// Maps an untyped global width to its emitted primitive type identity.

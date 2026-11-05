@@ -91,7 +91,10 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     const auto target_line = declaration.at("range").at("startLine").integer();
     ASSERT_GE(target_line, 0);
     std::string line;
+    std::string marker_line;
     for (std::int64_t line_index{}; line_index <= target_line && std::getline(input, line); ++line_index) {
+        if (line_index + 1 == target_line)
+            marker_line = line;
         if (line_index != target_line)
             continue;
         const auto start = static_cast<std::size_t>(declaration.at("range").at("startCharacter").integer());
@@ -99,6 +102,32 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
         ASSERT_LE(end, line.size());
         EXPECT_EQ(line.substr(start, end - start), declaration.at("name").string());
     }
+    EXPECT_EQ(marker_line, "// <recode-global id=\"" + global_id + "\">");
+
+    const auto dependency_id = result->at("dependencyEntityId").string();
+    ASSERT_NE(dependency_id, global_id);
+    const auto alias_map = service().handle(
+        "source/map", object({{"documentPath", global_file->at("absolutePath")}, {"globalId", dependency_id}}));
+    EXPECT_EQ(std::ranges::count_if(alias_map.at("entries").array(), [&](const auto& entry) {
+                  return entry.at("entityType").string() == "global" &&
+                         entry.at("entityId").string() == global_id &&
+                         entry.at("editTarget").string() == "name";
+              }),
+              1U) << alias_map.stringify();
+    EXPECT_FALSE(std::ranges::any_of(alias_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" &&
+               entry.at("entityId").string() == dependency_id;
+    })) << alias_map.stringify();
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", dependency_id}})).at("id").string(), global_id);
+
+    const auto resolved = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", global_file->at("absolutePath")},
+                {"line", declaration.at("range").at("startLine")},
+                {"character", declaration.at("range").at("startCharacter")},
+                {"globalId", dependency_id},
+                {"globalDeclarationText", line}}));
+    EXPECT_EQ(resolved.at("entityId").string(), global_id) << resolved.stringify();
     const auto rpc_span = std::ranges::find(captured.spans(), "rpc.source.map", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(rpc_span, captured.spans().end());
     EXPECT_TRUE(std::ranges::any_of(rpc_span->attributes, [](const auto& attribute) {

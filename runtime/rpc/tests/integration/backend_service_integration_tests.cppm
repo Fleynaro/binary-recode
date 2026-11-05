@@ -1037,17 +1037,39 @@ protected:
         }
     }
 
-    /// Builds the project symbol identity for one exported global without hard-coding compiler-dependent RVAs.
-    /// @param name Exact case-sensitive data name from the fixture PE export table.
-    /// @return Module-qualified RAM symbol ID at the export's preferred image address.
-    /// @throws std::runtime_error When the export address overflows the preferred image base.
+    /// Finds one fixture global's canonical project identity through the same bounded search used by the editor.
+    /// @param name Exact case-sensitive data name from the fixture binary.
+    /// @return Stable symbol identity returned by Global Search.
+    /// @throws std::runtime_error When Global Search does not return the requested fixture symbol.
     [[nodiscard]] static std::string global_id_for_export(std::string_view name) {
-        const auto image = service().handle("workspace/load", object({})).at("image");
-        const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
-        const auto relative_address = export_relative_address(name);
-        if (relative_address > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
-            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
-        return std::format("global.ram.0x{:X}", preferred_base + relative_address);
+        const auto search = service().handle(
+            "search/global", object({{"query", std::string{name}},
+                                     {"filter", "globals"},
+                                     {"requestId", "test-global-search-" + std::string{name}}}));
+        const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "globals" && entry.at("name").string() == name;
+        });
+        if (result == search.at("results").array().end())
+            throw std::runtime_error("Analyzer fixture global '" + std::string{name} + "' is not searchable");
+        return result->at("id").string();
+    }
+
+    /// Returns the address-backed dependency key retained for unresolved memory-reference edges.
+    /// @param name Exact case-sensitive data name from the fixture binary.
+    /// @return Dependency identity exposed by Global Search, or the canonical project ID as a fallback.
+    [[nodiscard]] static std::string global_dependency_id_for_export(std::string_view name) {
+        const auto search = service().handle(
+            "search/global", object({{"query", std::string{name}},
+                                     {"filter", "globals"},
+                                     {"requestId", "test-global-search-" + std::string{name}}}));
+        const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "globals" && entry.at("name").string() == name;
+        });
+        if (result == search.at("results").array().end())
+            throw std::runtime_error("Analyzer fixture global '" + std::string{name} + "' is not searchable");
+        const auto* dependency_id = result->find("dependencyEntityId");
+        return dependency_id != nullptr && dependency_id->is_string() ? dependency_id->string()
+                                                                       : result->at("id").string();
     }
 
     /// Returns a valid instruction listing entry for marker and navigation tests.

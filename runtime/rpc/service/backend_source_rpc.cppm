@@ -1319,7 +1319,7 @@ private:
     }
 
     /// Invalidates cached default.h files when declaration-rendering semantics change without project data edits.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version = 7;
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 8;
 
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue
@@ -3044,7 +3044,7 @@ public:
         std::string owner_member_id;
         if (const auto owner = generated_global_file_owner(query, entity_id, declaration_id, owner_member_id))
             relative_path = owner->relative_path;
-        return object({{"id", entity_id},
+        return object({{"id", declaration_id},
                        {"name", std::move(name)},
                        {"typeId", std::move(type_id)},
                        {"relativePath", std::move(relative_path)}});
@@ -6523,7 +6523,7 @@ public:
                                "A global assigned to the generated header is missing from its bounded inventory: " +
                                    member.entity_id};
             auto rendered_symbol = symbol->second;
-            rendered_symbol.id = preferred_global_declaration_id(member.entity_id);
+            rendered_symbol.id = member.entity_id;
             rendered_symbol.namespace_name =
                 global_source_text_context.source_namespace_name(rendered_symbol.namespace_name);
             member.entity_id = rendered_symbol.id;
@@ -7338,17 +7338,6 @@ public:
                                 aliases != context_.source_state.global_symbol_aliases_by_canonical.end())
                                 alias_ids = aliases->second;
                         }
-                        const auto append_alias_entry = [&] {
-                            if (alias_ids.empty() || entries.empty() ||
-                                entries.back().at("entityType").string() != "global")
-                                return;
-                            const auto canonical_entry = entries.back();
-                            for (const auto& alias_id : alias_ids) {
-                                auto alias_entry = canonical_entry.object();
-                                alias_entry.insert_or_assign("entityId", alias_id);
-                                entries.emplace_back(std::move(alias_entry));
-                            }
-                        };
                         auto declaration_start = line_end + 1U;
                         auto declaration_end = source.find('\n', declaration_start);
                         auto declaration_line = line_index + 1U;
@@ -7396,8 +7385,6 @@ public:
                                  {"entityId", id},
                                  {"name", symbol.name},
                                  {"editTarget", "name"}}));
-                            append_alias_entry();
-
                             if (type_id.empty())
                                 type_id = primitive_global_type_id(symbol.size);
                             if (type_id.empty())
@@ -7432,7 +7419,6 @@ public:
                                              {"typeId", type_id},
                                              {"typeKind", type_wire_kind(outer_type_kind)},
                                              {"editTarget", "type"}}));
-                                        append_alias_entry();
                                         // Keep the referenced type identity separate from the global's editable type
                                         // token for navigation.
                                         entries.push_back(object(
@@ -7809,17 +7795,6 @@ public:
                 aliases.emplace_back(symbol_id);
         }
         return canonical;
-    }
-
-    /// Selects one stable artifact identity for a canonical project global's visible declaration marker.
-    /// Generated-file ownership stays canonical in SQLite while address-based identities learned from decompilation
-    /// remain directly navigable in the materialized header.
-    [[nodiscard]] std::string preferred_global_declaration_id(std::string_view canonical_id) const {
-        std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
-        const auto aliases = context_.source_state.global_symbol_aliases_by_canonical.find(canonical_id);
-        return aliases == context_.source_state.global_symbol_aliases_by_canonical.end() || aliases->second.empty()
-                   ? std::string{canonical_id}
-                   : aliases->second.front();
     }
 
     /// Finds the member identity that actually owns one generated global declaration.
@@ -10159,7 +10134,7 @@ public:
                 throw RpcError{-32602, "The selected global does not belong to the requested generated header."};
             const auto global_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                      global_owner->relative_path;
-            const auto marker_id = preferred_global_declaration_id(declaration_member_id);
+            const auto marker_id = declaration_member_id;
             const auto marker = "// <recode-global id=\"" + marker_id + "\">";
             const auto find_declaration = [&]() -> std::optional<std::pair<std::uint32_t, std::string>> {
                 std::ifstream input{global_path, std::ios::binary};
@@ -10230,7 +10205,7 @@ public:
                          source_range(declaration->first, static_cast<std::uint32_t>(name_position), declaration->first,
                                       static_cast<std::uint32_t>(name_position + source_name.size()))},
                         {"entityType", "global"},
-                        {"entityId", selected_global_id->string()},
+                        {"entityId", declaration_id},
                         {"name", effective_name},
                         {"editTarget", "name"}}));
 
@@ -10271,7 +10246,7 @@ public:
                                                        declaration->first,
                                                        static_cast<std::uint32_t>(*type_position + type_token.size()))},
                                 {"entityType", "global"},
-                                {"entityId", selected_global_id->string()},
+                                {"entityId", declaration_id},
                                 {"name", effective_name},
                                 {"typeId", effective_type_id},
                                 {"typeKind", type_wire_kind(outer_kind)},

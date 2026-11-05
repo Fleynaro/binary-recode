@@ -1,0 +1,74 @@
+# Engine State CodeLens and Listing Navigation
+
+## Task Statement
+
+Investigate and fix the duplicate CodeLens controls and broken Listing navigation for the engine_state global shown in the user's running dev:extension:real:migration session. Determine where global.ram.0x140017AB4 comes from when Global Search and Listing identify the same address as Symbols:306, and fix it if it is an identity bug. Check the neighboring engine_static_cache global and consider whether other globals can be affected. The generated declaration, source map, and navigation flow must use one canonical source identity, with no migration-specific branch or table. Preserve migration performance. Use rpc-agent on the live project and correlated Grafana traces where useful.
+
+The user attached screenshots showing Global Search results for state, the engine_state global at 0x140017AB4, and the generated default_0001.h declaration. The declaration used global.ram.0x140017AB4 and showed duplicate “Edit Global | Go to References” CodeLens controls; clicking it did not navigate the Listing. The neighboring engine_static_cache declaration used Symbols:847 and navigated correctly.
+
+## Execution Timeline
+
+- 2026-11-05 20:22:09 UTC - Started the live-session investigation and created this report before editing.
+- 2026-11-05 20:25 UTC (approx.) - Found the active migration Extension Host with rpc-agent discover; verified backend TRACE configuration and startup logging.
+- 2026-11-05 20:31 UTC (approx.) - Compared Global Search, global/get, source/map, source/resolveSymbol, and Listing results. engine_state used Symbols:306 in Search/Listing but global.ram.0x140017AB4 in its generated marker; its type was ghidra.type.118, rendered as uint4_1. engine_static_cache used Symbols:847 and navigated correctly.
+- 2026-11-05 20:40 UTC (approx.) - Traced duplicate CodeLens controls to alias entries emitted at the same source range. Traced alias creation to function-artifact generation, which assigned address IDs to RAM varnodes even when a project Symbol existed.
+- 2026-11-05 20:43 UTC - Replayed the extension-shaped resolution RPC with the address ID and reproduced the navigation failure. Tempo trace 39868d435ad8efd924740e8da5bf8124 measured 6.74 ms end-to-end and a bounded 4.35 ms selected source-map lookup.
+- 2026-11-05 20:46-20:50 UTC (approx.) - Changed global artifact/source-map identity to the canonical project Symbol ID, removed duplicate alias source-map entries, updated frontend global-open/F12 flows to use the canonical ID, and added backend regression coverage. Bumped the generated-header manifest schema from 7 to 8.
+- 2026-11-05 21:01-21:06 UTC (approx.) - Built the RPC library in isolated build-global-identity-fix; avoided publishing over the backend executable loaded by the user's migration host.
+- 2026-11-05 21:06 UTC - A direct test-target build without VsDevCmd failed because MSVC could not find the Windows SDK and standard-library include paths. Re-ran under the Visual Studio Developer Command Prompt.
+- 2026-11-05 21:08-21:10 UTC (approx.) - First focused run passed three tests and exposed a missing requestId in the new Global Search test helper. Fixed the helper and reran all four tests successfully.
+- 2026-11-05 21:12-21:14 UTC (approx.) - Made the legacy address-override fallback lazy so the common empty-overlay path does not format an address ID. Rebuilt the backend and tests; all four focused regressions passed again.
+- 2026-11-05 21:15 UTC - Prepared the extension and launched a separate migration-profile Extension Development Host with the isolated backend. The user's original host/backend remained running.
+- 2026-11-05 21:16-21:19 UTC - Verified the new migration project through rpc-agent: Global Search returned Symbols:306; the old address ID normalized to Symbols:306 in global/get and source/resolveSymbol; source/map returned one canonical declaration entry.
+- 2026-11-05 21:19 UTC - CUA could inspect the new VS Code window but failed twice to activate it. Stopped UI input attempts; bounded RPC verification succeeded.
+- 2026-11-05 21:27 UTC - Removed the now-identity-only marker-ID wrapper so generated declarations use the canonical member ID directly.
+- 2026-11-05 21:28-21:29 UTC - The changed backend_source_rpc module compiled, but relinking recode-backend failed with LNK1168 because the isolated migration validation host had that executable open. The existing focused test executable was rerun and passed 4/4.
+- 2026-11-05 21:31 UTC - Rechecked both repository diffs with git diff --check; both passed. Confirmed the original backend (PID 40120) and isolated migration backend (PID 53000) remain live.
+
+## Implementation Details
+
+- runtime/rpc/service/source/function_artifact_builder.cppm now assigns a known RAM global the resolved project data Symbol or named Symbol ID. global.ram.0x... remains the fallback for an address that has no project Symbol. Legacy address-keyed rename/type overrides remain readable; address formatting happens only when an override map is nonempty and no canonical override matches. No per-reference database lookup was added.
+- runtime/rpc/service/backend_source_rpc.cppm emits one source-map identity per declaration and uses the canonical ID for generated markers, selected maps, and global/get. The manifest schema bump rewrites already materialized headers.
+- C:/RE/re-vscode/extension/src/generatedSource.ts uses the canonical ID returned by global/get for global source-map lookup and declaration matching.
+- runtime/rpc/tests/unit/generated_function_artifact_tests.cppm adds a known-Symbol varnode regression. runtime/rpc/tests/integration/backend_service_source_map_tests.cppm checks the single canonical entry, marker, legacy-alias input, and click resolution. Integration test helpers now use bounded Global Search for canonical IDs.
+- global.ram.0x140017AB4 was generated by decompiler RAM-varnode identity code; it was not a PE export ID. It still appears as dependencyEntityId in Global Search because reverse-reference rows are address keyed. It is no longer the declaration/source-map identity; the ordinary id is the only source/navigation identity. No migration-only behavior was added.
+
+## Problems and Resolutions
+
+- The first combined patch did not match one context block; splitting the patch resolved it.
+- An initial PowerShell JSON RPC call was malformed; retrying through rpc-agent call-base64 worked.
+- The broad Loki stats query scanned about 770,477 indexed entries / 238 MB; later trace checks used a shorter relative window. An absolute-time query returned no rows due to clock mismatch.
+- An exploratory workspace/load response contained 408 functions and about 4,528 lines. Later identity checks used indexed, bounded Global Search.
+- build.bat rpc could not publish into the main build directory because the live user backend held recode-backend.exe and abseil_dll.dll. The user process was left intact; compilation and tests used build-global-identity-fix.
+- The first direct cmake --build ... --target recode_runtime_rpc_tests attempt failed in 0.8 s because it was launched without VsDevCmd; rerunning under the Developer Command Prompt built the target successfully.
+- The first focused C++ run failed one test in 6.2 s because the newly added test helper omitted required requestId. The helper was corrected; the full focused filter then passed. One intermediate Ninja regeneration printed module-location disagreement diagnostics for unrelated analyzer modules but returned success; the final build completed normally.
+- An exploratory source/tree call returned the entire 356-function fixture inventory and produced about 270,000 tokens of tool output. It was unnecessary for identity verification; subsequent checks used selected global/get, source/map, and source/resolveSymbol calls.
+- CUA returned failed to activate captured window on both the initial attempt and one refreshed retry. No UI click was claimed as validated. The backend source-map and resolver responses independently verified one canonical entry and the correct target ID.
+- The final no-op-wrapper cleanup triggered an incremental relink while the isolated validation host was running. Compilation of backend_source_rpc.cppm succeeded, but both the combined backend/test target and the test target stopped when CMake tried to relink the in-use recode-backend.exe (LNK1168, 2.2 s on the second attempt). The wrapper removal changes no identity behavior; the immediately preceding executable and focused tests had already validated that behavior. A fresh executable build can complete after the validation host is closed.
+- A rpc-agent help probe was unsupported; the script reports discover, call, call-file, call-base64, encode-file, and api. A frontend test-file read initially used the wrong root-relative path; rg located it under extension/tests.
+
+## Validation
+
+- Before the fix, the live source/resolveSymbol request with globalId=global.ram.0x140017AB4 returned that same alias, while Listing identified the address as Symbols:306. engine_static_cache resolved to Symbols:847 at 0x140017AC8.
+- Tempo trace 39868d435ad8efd924740e8da5bf8124 showed the original request was bounded: 6.74 ms HTTP, 6.36 ms server, and 4.35 ms selected source-map work.
+- Frontend command pnpm --filter recode-vscode exec tsx --test tests/globalListingNavigation.test.ts passed 4/4 in 1.6 s. pnpm --filter recode-vscode typecheck passed in 2.6 s. pnpm run build:frontend passed in 13.6 s.
+- build.bat rpc_compile with RECODE_BUILD_DIR=C:\RE\re\build-global-identity-fix built the RPC library in about 4m36s (estimate from Ninja's elapsed build record).
+- The corrected Developer Command Prompt build of recode_runtime_rpc_tests passed in about 95 s; the incremental rebuild after adding requestId took about 31 s.
+- Focused filter: RuntimeRpcGeneratedFunctionArtifact.UsesProjectSymbolIdentityForKnownGlobalReferences, BackendServiceIntegrationTest.SelectedGlobalSourceMapUsesIndexedIdentityAndReturnsExactNameRange, BackendServiceIntegrationTest.GlobalHeaderSourceMapUsesOnePassMarkerAndTypeIndexes, and BackendServiceIntegrationTest.GlobalLocationMoveRegeneratesDependentImplementationIncludes. The first run passed 3/4 due to the test-fixture requestId omission (6.2 s); two corrected runs passed 4/4 (about 6.0 s each, about 3.0 s reported test time).
+- The isolated recode-backend plus RPC test build before the final wrapper cleanup passed in about 91 s. MSVC reported an existing C4834 warning in unchanged backend_service_search_tests.cppm:423. After the wrapper cleanup, the modified backend_source_rpc.cppm compiled; the final executable relink was blocked by the live validation host's file lock ([build log](../build-global-identity-fix/final-build.log)). The previously built focused test executable was rerun and passed all 4 tests in 6.1 s (3.1 s reported test time). The subsequent target retry failed on the same lock ([retry log](../build-global-identity-fix/tests-final.log)).
+- node tools/package-extension.mjs --prepare-only --real-backend passed (0.5 s). The migration launcher passed in 0.8 s with BINARY_RECODE_BACKEND_PATH set to the isolated executable. rpc-agent discover found the new live session as op_fbe49de01fa314f87345b796c0ed177a, PID 53000.
+- On that migration project, search/global returned id=Symbols:306 and address-backed dependencyEntityId=global.ram.0x140017AB4. global/get for the address ID returned canonical id=Symbols:306, typeId=ghidra.type.118, and relativePath=globals/default_0001.h. source/map queried by the old ID returned exactly one Symbols:306 name entry at zero-based line 1063. source/resolveSymbol for the same old ID returned Symbols:306. The generated header contains // <recode-global id="Symbols:306"> followed by extern uint4_1 engine_state;.
+- Full backend tests were not run; the focused filter directly covers identity, single-map-entry, navigation, and global-move paths.
+- The exact pnpm run dev:extension:real:migration wrapper was not used because it rebuilds/publishes to the locked main backend directory. Its frontend build, package preparation, and migration launcher stages were run separately with the isolated binary; the new migration-profile window remains open.
+
+## Performance and Process Reflection
+
+- Total elapsed time through 2026-11-05 21:31 UTC was about 69 minutes 16 seconds from report creation. Approximate effort: 26 minutes investigation, 9 minutes editing, 9 minutes in build/test commands, 13 minutes waiting for MSVC/module compilation and recovering the toolchain/build lock, and 12 minutes on frontend checks, migration launch, RPC/UI verification, and reporting. These are rounded milestone estimates; compilation and tool waits dominate the elapsed validation time.
+- The original failing resolution request took 6.74 ms end-to-end. The fix adds no database lookup to function artifact construction. With empty rename/type overlays, the compatibility fallback returns before formatting the synthetic address key.
+- Frontend test, typecheck, and production build each ran once. The focused C++ filter ran three times: once to reveal the helper defect, once after the fix, and once after the hot-path adjustment. No full suite was run because four direct focused regressions covered the behavior and a complete suite would be substantially broader.
+- The broad Loki query, workspace/load, and source/tree inventory call were avoidable. The first direct CMake test build also omitted VsDevCmd; using the repository wrapper's MSVC initialization from the outset would have saved a retry. No agents or additional worktrees were used.
+- The isolated build directory remains while its backend process is live in the validation migration host; the user's main backend binary was never terminated or replaced. The final marker-wrapper cleanup is compiled at module level but not relinked into the already-running validation executable.
+
+## Final Outcome
+
+Canonical project Symbol identity now flows from global artifact generation through generated headers, source maps, RPC resolution, and the extension's global-open/F12 code. For engine_state, the source declaration and only selected source-map entry use Symbols:306; global.ram.0x140017AB4 is reserved for the reverse-reference address key. The type remains uint4_1 (ghidra.type.118). Focused C++ tests, frontend checks, and live migration RPC verification passed. The final no-op-wrapper cleanup compiled, but its executable relink is pending because the validation migration host is still using that executable. The original user session remains intact, and the isolated migration-profile host is left open. The CodeLens count and mouse-driven Listing click could not be visually confirmed because window activation failed; source map and source/resolveSymbol confirm one entry and the canonical navigation target.

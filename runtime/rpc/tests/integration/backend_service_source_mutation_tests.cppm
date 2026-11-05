@@ -1093,9 +1093,10 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     ASSERT_NE(function_file, materialized_tree.at("files").array().end());
 
     const auto global_id = global_id_for_export("engine_state");
+    const auto dependency_id = global_dependency_id_for_export("engine_state");
     const auto global_dependents = service().handle(
         "function/dependents",
-        object({{"entityKind", "globalSymbol"}, {"entityId", global_id}, {"limit", std::int64_t{500}}}));
+        object({{"entityKind", "globalSymbol"}, {"entityId", dependency_id}, {"limit", std::int64_t{500}}}));
     EXPECT_TRUE(std::ranges::any_of(global_dependents.at("functions").array(), [&](const auto& id) {
         return id.string() == function_id;
     })) << global_dependents.stringify();

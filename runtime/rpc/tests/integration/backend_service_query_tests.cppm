@@ -352,7 +352,7 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     const auto response = high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
     const auto& values = response.at("values").array();
-    const auto engine_state_symbol_id = global_id_for_export("engine_state");
+    const auto engine_state_symbol_id = global_dependency_id_for_export("engine_state");
     const auto global = std::ranges::find_if(values, [&engine_state_symbol_id](const auto& value) {
         return value.find("symbolId") != nullptr && value.at("space").string() == "ram" &&
                value.at("symbolId").string() == engine_state_symbol_id;
@@ -761,7 +761,7 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
         stage = "checking a typed global Listing row";
         // Listing must also resolve types retained only by generated global declarations, not just persisted symbols.
         static_cast<void>(wait_for_generated_source_tree());
-        const auto global_id = global_id_for_export("engine_state");
+        const auto global_id = global_dependency_id_for_export("engine_state");
         const auto global_address = global_id.substr(std::string_view{"global.ram."}.size());
         const auto global_position = rpc("listing/resolvePosition",
                                          object({{"imageId", image}, {"address", global_address}}));
