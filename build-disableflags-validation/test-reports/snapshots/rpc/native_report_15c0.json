@@ -1,0 +1,80 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_1400015C0",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "3e17c21fc9e6aa89",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "call.0",
+      "calleeKey": "callee.49168",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.49168.result",
+            "typeId": "undefined4",
+            "value": {
+              "kind": "bytes",
+              "hex": "e8320100"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.uint4",
+        "value": {
+          "kind": "bytes",
+          "hex": "e8320100"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/recording-schema-cb4cb40b9dc637a6.schema.json"
+}

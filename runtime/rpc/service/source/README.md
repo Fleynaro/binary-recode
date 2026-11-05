@@ -128,13 +128,13 @@ stages the project-local Patch SDK. It does not enable or queue function
 decompilation. Project opening uses a compact indexed summary; users opt into
 project-wide work with the persistent task-queue coordinator or request one
 function interactively.
-Default global shards collapse exact namespace/name/address aliases to one
-declaration while retaining each durable symbol identity for lookup. An
-explicit project data type wins over inferred or untyped export metadata, then
-the project symbol's primary and source-priority ranks select among equally
-typed identities. Existing shard memberships are normalized during header
-repair, and the global-header manifest schema changes to republish files created
-by older renderers.
+Default global shards emit one declaration per address-backed global storage
+location while retaining each durable symbol identity for lookup. This also
+collapses GZF's demangled primary symbol and decorated non-primary alias at the
+same address. An explicit project data type wins first; primary and source
+priority select among equally typed identities. Existing shard memberships are
+normalized during header repair, and the global-header manifest schema changes
+to republish files created by older renderers.
 Each datatype binding renders to its own category-preserving header; a shared
 identity-to-header index keeps cross-type include resolution bounded as the type
 catalog grows. Pointer and array wrapper headers document their canonical type

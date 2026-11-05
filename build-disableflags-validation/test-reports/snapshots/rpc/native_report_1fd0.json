@@ -1,0 +1,98 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_140001FD0",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "069c5f81d6033008",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "undefined8",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "target.memory.0",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "target.memory.0",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "target.memory.0.cell.0",
+        "objectId": "target.memory.0",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": false,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "target.memory.0.cell.0"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "target.memory.0.cell.0",
+      "hex": "88c32dd0f77f0000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "offset": 0,
+        "hex": "78c32dd0f77f0000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [],
+    "values": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "hex": "78c32dd0f77f0000"
+      }
+    ],
+    "writeCells": [
+      "target.memory.0.cell.0"
+    ]
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/recording-schema-df1cf3f4bd24a74a.schema.json"
+}

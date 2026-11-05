@@ -1,0 +1,388 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_140001550",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "211df75c14a92d01",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [],
+  "layout": {
+    "objects": [
+      {
+        "id": "target.call.14.memory.0.instance.0",
+        "byteSize": 16,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.call.31.memory.0.instance.1",
+        "byteSize": 4,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.0",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.1",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.call.14.after_call.instance.0.target.call.14.memory.0.instance.0",
+        "objectId": "target.call.14.memory.0.instance.0",
+        "offset": 0
+      },
+      {
+        "id": "target.call.31.after_call.instance.1.target.call.31.memory.0.instance.1",
+        "objectId": "target.call.31.memory.0.instance.1",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.1",
+        "objectId": "target.memory.1",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.1",
+        "objectId": "target.memory.1",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "target.call.14.memory.0.cell.0.instance.0",
+        "objectId": "target.call.14.memory.0.instance.0",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.call.14.memory.0.cell.1.instance.0",
+        "objectId": "target.call.14.memory.0.instance.0",
+        "offset": 8,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.call.14.memory.0.cell.2.instance.0",
+        "objectId": "target.call.14.memory.0.instance.0",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.call.31.memory.0.cell.0.instance.1",
+        "objectId": "target.call.31.memory.0.instance.1",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": false,
+        "write": true
+      },
+      {
+        "id": "target.memory.0.cell.0",
+        "objectId": "target.memory.0",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.1.cell.0",
+        "objectId": "target.memory.1",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "target.call.14.memory.0.cell.0.instance.0",
+      "target.call.14.memory.0.cell.1.instance.0",
+      "target.call.14.memory.0.cell.2.instance.0",
+      "target.call.31.memory.0.cell.0.instance.1",
+      "target.memory.0.cell.0",
+      "target.memory.1.cell.0"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "target.call.14.memory.0.cell.0.instance.0",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.call.14.memory.0.cell.1.instance.0",
+      "hex": "0000000000000000"
+    },
+    {
+      "cellId": "target.call.14.memory.0.cell.2.instance.0",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.call.31.memory.0.cell.0.instance.1",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.memory.0.cell.0",
+      "hex": "306cc33efd7f0000"
+    },
+    {
+      "cellId": "target.memory.1.cell.0",
+      "hex": "0000000000000000"
+    }
+  ],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "call.14",
+      "calleeKey": "callee.49176",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.49176.arg.0",
+            "typeId": "undefined4",
+            "value": {
+              "kind": "bytes",
+              "hex": "40000000"
+            }
+          },
+          {
+            "id": "callee.49176.arg.1",
+            "typeId": "undefined8",
+            "value": {
+              "kind": "bytes",
+              "hex": "1000000000000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.49176.result",
+            "typeId": "undefined8",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.call.14.memory.0.instance.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 1,
+      "siteKey": "call.31",
+      "calleeKey": "callee.49176",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.49176.arg.0",
+            "typeId": "undefined4",
+            "value": {
+              "kind": "bytes",
+              "hex": "40000000"
+            }
+          },
+          {
+            "id": "callee.49176.arg.1",
+            "typeId": "undefined8",
+            "value": {
+              "kind": "bytes",
+              "hex": "1000000000000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.49176.result",
+            "typeId": "undefined8",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.call.31.memory.0.instance.1",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "postCalls": [
+    {
+      "ordinal": 0,
+      "siteKey": "call.14",
+      "schemaId": "target.call.14.after_call",
+      "instanceId": "target.call.14.after_call.instance.0",
+      "state": {
+        "bindings": [],
+        "values": [
+          {
+            "cellId": "target.call.14.memory.0.cell.0.instance.0",
+            "hex": "00000000"
+          },
+          {
+            "cellId": "target.call.14.memory.0.cell.1.instance.0",
+            "hex": "0000000000000000"
+          },
+          {
+            "cellId": "target.call.14.memory.0.cell.2.instance.0",
+            "hex": "00000000"
+          }
+        ],
+        "writeCells": [
+          "target.call.14.memory.0.cell.0.instance.0",
+          "target.call.14.memory.0.cell.1.instance.0",
+          "target.call.14.memory.0.cell.2.instance.0"
+        ]
+      }
+    },
+    {
+      "ordinal": 1,
+      "siteKey": "call.31",
+      "schemaId": "target.call.31.after_call",
+      "instanceId": "target.call.31.after_call.instance.1",
+      "state": {
+        "bindings": [],
+        "values": [
+          {
+            "cellId": "target.call.31.memory.0.cell.0.instance.1",
+            "hex": "00000000"
+          }
+        ],
+        "writeCells": [
+          "target.call.31.memory.0.cell.0.instance.1"
+        ]
+      }
+    }
+  ],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "target.call.14.memory.0.cell.0.instance.0",
+        "offset": 0,
+        "hex": "35010000"
+      },
+      {
+        "cellId": "target.call.14.memory.0.cell.1.instance.0",
+        "offset": 0,
+        "hex": "10654e85db010000"
+      },
+      {
+        "cellId": "target.call.14.memory.0.cell.2.instance.0",
+        "offset": 0,
+        "hex": "35010000"
+      },
+      {
+        "cellId": "target.call.31.memory.0.cell.0.instance.1",
+        "offset": 0,
+        "hex": "46020000"
+      },
+      {
+        "cellId": "target.memory.1.cell.0",
+        "offset": 0,
+        "hex": "f0674e85db010000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.uint4",
+        "value": {
+          "kind": "bytes",
+          "hex": "73030000"
+        }
+      }
+    ],
+    "values": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "hex": "306cc33efd7f0000"
+      },
+      {
+        "cellId": "target.memory.1.cell.0",
+        "hex": "f0674e85db010000"
+      }
+    ],
+    "writeCells": [
+      "target.memory.0.cell.0",
+      "target.memory.1.cell.0"
+    ]
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/recording-schema-d4721ec82c4be60c.schema.json"
+}

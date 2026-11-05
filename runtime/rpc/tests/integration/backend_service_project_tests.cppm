@@ -666,6 +666,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "One imported Ghidra global identity must produce one generated declaration";
     EXPECT_NE(engine_state_declaration.find("uint4_1 engine_state"), std::string::npos)
         << "The generated declaration must use the imported Ghidra data type: " << engine_state_declaration;
+    std::size_t disable_flags_declaration_count{};
+    std::string disable_flags_declaration;
+    std::istringstream disable_flags_header_lines{generated_global_text};
+    for (std::string line; std::getline(disable_flags_header_lines, line);) {
+        if (line.find("extern ") == std::string::npos || line.find("disableFlags") == std::string::npos)
+            continue;
+        ++disable_flags_declaration_count;
+        disable_flags_declaration = std::move(line);
+    }
+    EXPECT_EQ(disable_flags_declaration_count, 1U)
+        << "The demangled primary and decorated alias at one GZF address must produce one global declaration";
+    EXPECT_NE(disable_flags_declaration.find("disableFlags"), std::string::npos)
+        << "The primary Ghidra symbol must supply the generated C++ name";
+    EXPECT_EQ(generated_global_text.find("_disableFlags_UnDecorator_0KA"), std::string::npos)
+        << "A decorated alias must not be emitted as a second variable";
     EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
         << "A string-backed symbol remains addressable in the project but is not a generated global variable";
     const auto global_header_manifest_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
@@ -674,7 +689,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 7);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 9);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);

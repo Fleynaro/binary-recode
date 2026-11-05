@@ -1319,7 +1319,7 @@ private:
     }
 
     /// Invalidates cached default.h files when declaration-rendering semantics change without project data edits.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version = 8;
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 9;
 
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue
@@ -7479,7 +7479,7 @@ public:
         return result;
     }
 
-    /// Adds project data symbols and identifies IDs that refer to the same source-level global declaration.
+    /// Adds project data symbols and identifies IDs that refer to the same address-backed global declaration.
     /// The global-header renderer filters string-backed addresses without removing identities needed by source maps.
     /// @param symbols Map being assembled for the generated global header and editor source maps.
     /// @param metadata Bounded revision snapshot containing canonical data symbols and their type descriptors.
@@ -7502,13 +7502,12 @@ public:
             // The project symbol is authoritative for its identity; artifact-only discoveries still fill absent IDs.
             symbols.insert_or_assign(canonical.id, std::move(canonical));
         }
-        // GZF symbols and PE exports can name the same bytes under different durable IDs. The project model keeps
-        // both IDs, but a generated C++ file has only one variable declaration for an identical storage/name tuple.
+        // One address denotes one global storage location even when the archive preserves both a demangled primary
+        // symbol and its decorated non-primary alias. Keep the durable identities in the project model, but publish
+        // one source declaration for the address. This is source-neutral and does not infer globals from PE exports.
         struct GlobalDeclarationKey final {
             std::string_view space;
             std::uint64_t address{};
-            std::string_view namespace_name;
-            std::string_view name;
             bool operator==(const GlobalDeclarationKey&) const = default;
         };
         struct DuplicateGlobalGroup final {
@@ -7519,11 +7518,10 @@ public:
             std::string_view canonical_id;
         };
         const auto key_for = [](const GeneratedGlobalSymbol& symbol) {
-            return GlobalDeclarationKey{symbol.space, symbol.address, symbol.namespace_name, symbol.name};
+            return GlobalDeclarationKey{symbol.space, symbol.address};
         };
         const auto key_less = [](const GlobalDeclarationKey& left, const GlobalDeclarationKey& right) {
-            return std::tie(left.space, left.address, left.namespace_name, left.name) <
-                   std::tie(right.space, right.address, right.namespace_name, right.name);
+            return std::tie(left.space, left.address) < std::tie(right.space, right.address);
         };
         std::vector<const GeneratedGlobalSymbol*> ordered_symbols;
         ordered_symbols.reserve(symbols.size());
@@ -7561,8 +7559,7 @@ public:
         for (const auto& symbol : metadata.global_data_symbols) {
             if (symbol.kind != core::SymbolKind::data || !symbol.address || symbol.name.empty())
                 continue;
-            const GlobalDeclarationKey key{symbol.address->space.name(), symbol.address->offset, symbol.namespace_name,
-                                           symbol.name};
+            const GlobalDeclarationKey key{symbol.address->space.name(), symbol.address->offset};
             const auto group =
                 std::lower_bound(groups.begin(), groups.end(), key, [&](const auto& candidate, const auto& requested) {
                     return key_less(candidate.key, requested);
