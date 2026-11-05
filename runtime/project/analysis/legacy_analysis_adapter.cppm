@@ -622,25 +622,30 @@ public:
             std::map<std::string, core::DataTypeFileBinding> imported_type_files;
             for (auto& binding : pdb_type_graph.file_bindings)
                 imported_type_files.emplace(binding.id, std::move(binding));
+            // Read the current catalog once. Re-reading it from inside the imported-file loop made this pass
+            // quadratic in the number of PDB headers and opened a fresh SQLite snapshot for every binding.
+            std::vector<core::DataTypeFileBinding> current_type_files;
             if (snapshot.query)
-                for (const auto& current : snapshot.query->data_type_files())
-                    if (current.id == "type-file.pdb-universal" && !imported_type_files.contains(current.id)) {
-                        // Replace the former all-types umbrella binding so functions stop including unrelated PDB
-                        // declarations while individually bound headers become canonical.
-                        auto retired = current;
-                        retired.type_ids.clear();
-                        imported_type_files.emplace(retired.id, std::move(retired));
-                    }
+                current_type_files = snapshot.query->data_type_files();
+            std::ranges::sort(current_type_files, {}, &core::DataTypeFileBinding::id);
+            const auto find_current_type_file = [&](std::string_view id) -> const core::DataTypeFileBinding* {
+                const auto found = std::ranges::lower_bound(current_type_files, id, std::ranges::less{},
+                                                            &core::DataTypeFileBinding::id);
+                return found != current_type_files.end() && found->id == id ? std::addressof(*found) : nullptr;
+            };
+            if (const auto* current = find_current_type_file("type-file.pdb-universal");
+                current != nullptr && !imported_type_files.contains(current->id)) {
+                // Replace the former all-types umbrella binding so functions stop including unrelated PDB
+                // declarations while individually bound headers become canonical.
+                auto retired = *current;
+                retired.type_ids.clear();
+                imported_type_files.emplace(retired.id, std::move(retired));
+            }
             for (const auto& [file_id, binding] : imported_type_files) {
-                bool binding_changed = true;
-                if (snapshot.query)
-                    for (const auto& current : snapshot.query->data_type_files())
-                        if (current.id == file_id) {
-                            binding_changed = current.relative_path != binding.relative_path ||
-                                              current.type_ids != binding.type_ids ||
-                                              current.readonly != binding.readonly;
-                            break;
-                        }
+                const auto* current = find_current_type_file(file_id);
+                const bool binding_changed = current == nullptr || current->relative_path != binding.relative_path ||
+                                             current->type_ids != binding.type_ids ||
+                                             current->readonly != binding.readonly;
                 if (binding_changed)
                     promoted_mutations.push_back(core::events::type_file_state_changed(config.id, binding, correlation));
             }

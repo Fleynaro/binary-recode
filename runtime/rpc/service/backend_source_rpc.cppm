@@ -8226,7 +8226,8 @@ public:
                                 bool queue_missing_when_unavailable = true,
                                 bool force_rebuild_from_durable_input = false,
                                 source::GeneratedFunctionArtifactBuildMode build_mode =
-                                    source::GeneratedFunctionArtifactBuildMode::complete) const {
+                                    source::GeneratedFunctionArtifactBuildMode::complete,
+                                std::span<const core::Instruction> supplied_function_instructions = {}) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
@@ -8288,7 +8289,8 @@ public:
                             if (!signature)
                                 signature = durable_inferred_signature;
                             const auto durable_call_targets = durable_pcode_call_targets(envelope);
-                            auto dependency_query = context_.project_state.facade->query();
+                            auto dependency_query = project_query ? project_query
+                                                                  : context_.project_state.facade->query();
                             const auto current_dependencies =
                                 current_callee_source_dependencies(function, std::move(dependency_query),
                                                                    durable_call_targets);
@@ -8547,8 +8549,12 @@ public:
                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                             "source"};
             const bool reused_decompiler_snapshot = result != nullptr && !result->raw_instructions.empty();
+            const bool reused_report_snapshot = !reused_decompiler_snapshot &&
+                                                !supplied_function_instructions.empty();
             if (reused_decompiler_snapshot) {
                 source_map_instructions = result->raw_instructions;
+            } else if (reused_report_snapshot) {
+                source_map_instructions = supplied_function_instructions;
             } else {
                 source_map_owned_instructions = query->instructions_in(function.body);
                 source_map_instructions = source_map_owned_instructions;
@@ -8557,6 +8563,8 @@ public:
                                       static_cast<std::int64_t>(source_map_instructions.size()));
             source_map_span.attribute("recode.source.function.instructions_reused_from_decompiler",
                                       reused_decompiler_snapshot);
+            source_map_span.attribute("recode.source.function.instructions_reused_from_report",
+                                      reused_report_snapshot);
             source_map_span.result("function_instruction_snapshot_ready");
         }
         std::vector<core::Address> pcode_call_targets;
@@ -8706,8 +8714,8 @@ public:
                     return std::string{};
                 return context_.project_state.facade->register_name(space, offset, size);
             },
-            .called_functions = [this, source_map_instructions, pcode_call_targets](const auto& target) {
-                return called_functions(target, source_map_instructions, {}, pcode_call_targets);
+            .called_functions = [this, query, source_map_instructions, pcode_call_targets](const auto& target) {
+                return called_functions(target, source_map_instructions, query, pcode_call_targets);
             },
             .function_source_relative_path =
                 [this, query](const auto& target, std::string_view extension) {

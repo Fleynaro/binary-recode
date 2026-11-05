@@ -381,6 +381,77 @@ struct ProjectModelInstructionCursorPage final {
     bool has_more{};
 };
 
+/// Identifies one function row in the global SQLite order `(address_space, entry_address, function_id)`.
+struct ProjectModelFunctionCursor final {
+    /// Canonical address-space name used by the persisted composite function index.
+    std::string address_space;
+    /// Entry offset within `address_space`.
+    std::uint64_t entry_offset{};
+    /// Stable function identity used to continue through duplicate-entry rows.
+    std::string function_id;
+
+    /// Enables exact continuation-key validation.
+    bool operator==(const ProjectModelFunctionCursor&) const = default;
+};
+
+/// Requests a bounded keyset page of functions across all address spaces.
+struct ProjectModelFunctionCursorPageRequest final {
+    /// Exclusive continuation key from the preceding page; absent to start at the first indexed function.
+    std::optional<ProjectModelFunctionCursor> cursor;
+    /// Maximum function rows returned; must be from one through the shared project-model page limit.
+    std::size_t limit{};
+};
+
+/// Holds a bounded globally ordered function page and the continuation key selected by SQLite.
+struct ProjectModelFunctionCursorPage final {
+    /// At most `limit` function snapshots, ordered by address space, entry address, and stable identity.
+    std::vector<FunctionSnapshot> functions;
+    /// Durable event sequence aligned with `functions`.
+    std::vector<std::uint64_t> row_sequences;
+    /// Exclusive continuation key for the final returned function, absent when the page is empty.
+    std::optional<ProjectModelFunctionCursor> next_cursor;
+    /// True only when the provider found at least one row after this page without counting the full collection.
+    bool has_more{};
+};
+
+/// Validates one bounded globally ordered function cursor page.
+[[nodiscard]] inline Result<void> validate_project_model_function_cursor_page(
+    const ProjectModelFunctionCursorPage& page, const ProjectModelFunctionCursorPageRequest& request) {
+    if (request.limit == 0U || request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor && (request.cursor->address_space.empty() || request.cursor->function_id.empty() ||
+                            request.cursor->function_id.size() > 4096U)))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model function cursor request is outside its supported bounds"));
+    if (page.functions.size() > request.limit || page.row_sequences.size() != page.functions.size() ||
+        (page.has_more && page.functions.size() != request.limit) ||
+        (page.functions.empty() != !page.next_cursor))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model function cursor page has invalid row coverage"));
+
+    const auto key = [](const FunctionSnapshot& function) {
+        return std::tuple{std::string_view{function.key.entry.space.name()}, function.key.entry.offset,
+                          std::string_view{function.key.entity.value()}};
+    };
+    std::optional<std::tuple<std::string_view, std::uint64_t, std::string_view>> previous;
+    if (request.cursor)
+        previous = std::tuple{std::string_view{request.cursor->address_space}, request.cursor->entry_offset,
+                              std::string_view{request.cursor->function_id}};
+    for (const auto& function : page.functions) {
+        const auto current = key(function);
+        if (std::get<0>(current).empty() || std::get<2>(current).empty() || (previous && !(*previous < current)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model function cursor rows are unordered"));
+        previous = current;
+    }
+    if (previous &&
+        page.next_cursor != std::optional<ProjectModelFunctionCursor>{ProjectModelFunctionCursor{
+                                std::string{std::get<0>(*previous)}, std::get<1>(*previous),
+                                std::string{std::get<2>(*previous)}}})
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model function cursor has an invalid continuation key"));
+    return {};
+}
+
 /// Validates one bounded global instruction cursor page against its request and stable row order.
 [[nodiscard]] inline Result<void> validate_project_model_instruction_cursor_page(
     const ProjectModelInstructionCursorPage& page, const ProjectModelInstructionCursorPageRequest& request) {
@@ -1773,6 +1844,17 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot page instructions across address spaces by keyset cursor"));
+    }
+
+    /// Returns a bounded keyset page of functions ordered across all address spaces.
+    /// @param request Exclusive function cursor and bounded row limit.
+    /// @return Typed function snapshots with durable sequences and a continuation key.
+    [[nodiscard]] virtual Result<ProjectModelFunctionCursorPage>
+    project_model_function_cursor_page(const ProjectModelFunctionCursorPageRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot page functions across address spaces by keyset cursor"));
     }
 
     /// Returns one bounded page from an exact function or symbol name-and-namespace search.

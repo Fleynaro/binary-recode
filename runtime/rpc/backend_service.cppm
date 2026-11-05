@@ -3574,10 +3574,17 @@ private:
                 return function;
             },
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
+            .prepare_function_snapshot = [this](core::FunctionSnapshot& function) {
+                apply_function_source_overlays(function);
+            },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
             .function_metadata =
-                [this, project_query](const core::FunctionSnapshot& function) {
-                    return function_metadata(function, project_query);
+                [this, project_query](
+                    const core::FunctionSnapshot& function,
+                    std::shared_ptr<const core::contracts::IProjectQuery> report_query) {
+                    // Batch report rendering already holds this revision-pinned query; reuse it instead of opening
+                    // and replaying a fresh projection snapshot for every selected function.
+                    return function_metadata(function, report_query ? std::move(report_query) : project_query);
                 },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
             .low_pcode_operations =
@@ -3610,10 +3617,15 @@ private:
             .symbol_names_mutex = &source_state_.symbol_names_mutex,
             .source_revision = source_state_.source_revision,
             .generated_source =
-                [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit) {
+                [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit,
+                                      std::span<const core::Instruction> report_instructions,
+                                      std::shared_ptr<const core::contracts::IProjectQuery> report_query) {
+                    // Source construction and its callee-dependency check are part of the same report page; reuse
+                    // that page's immutable query snapshot for every function instead of reopening it per artifact.
                     const auto artifact = source_rpc_.generated_function_artifact(
-                        function, nullptr, &cache_hit, project_query, nullptr, true, false,
-                        source::GeneratedFunctionArtifactBuildMode::source_text);
+                        function, nullptr, &cache_hit,
+                        report_query ? std::move(report_query) : project_query, nullptr, true, false,
+                        source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions);
                     if (!artifact)
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return artifact->source;
@@ -3659,6 +3671,7 @@ private:
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return source_rpc_.type_mutation_result(std::move(id), revision, std::move(affected_type_id));
                 },
+            .project_function_count = &query_state_.project_function_count,
         }};
     }
 

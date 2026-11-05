@@ -506,7 +506,68 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     static_cast<void>(wait_for_generated_source_tree());
-    const auto reports = service().handle("function/reports/generate", object({}));
+    // Keep each RPC bounded while the E2E fixture intentionally consumes the complete 356-function corpus for its
+    // oracle snapshots. Production callers can stop after any page without materializing the whole catalog.
+    constexpr std::int64_t function_report_page_size{16};
+    JsonValue::Array all_function_reports;
+    JsonValue total_local_function_count;
+    JsonValue total_function_count;
+    std::optional<JsonValue> function_cursor;
+    std::optional<std::string> previous_function_cursor;
+    std::set<std::string, std::less<>> enumerated_function_ids;
+    std::size_t function_report_page_count{};
+    std::chrono::nanoseconds function_report_page_duration{};
+    std::chrono::nanoseconds maximum_function_report_page_duration{};
+    while (true) {
+        auto request = object({{"limit", function_report_page_size}});
+        if (function_cursor)
+            request.object().emplace("cursor", *function_cursor);
+        const auto page_started_at = std::chrono::steady_clock::now();
+        const auto page = service().handle("function/reports/generate", request);
+        const auto page_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - page_started_at);
+        EXPECT_LT(page_elapsed, std::chrono::seconds{3})
+            << "A bounded function-report page must complete within the 3-second RPC limit";
+        function_report_page_duration += page_elapsed;
+        maximum_function_report_page_duration = std::max(maximum_function_report_page_duration, page_elapsed);
+        ++function_report_page_count;
+        EXPECT_LE(page.at("reports").array().size(), static_cast<std::size_t>(function_report_page_size));
+        EXPECT_EQ(page.at("generatedFunctionCount").integer(),
+                  static_cast<std::int64_t>(page.at("reports").array().size()));
+        if (function_report_page_count == 1U) {
+            total_local_function_count = page.at("totalLocalFunctionCount");
+            total_function_count = page.at("totalFunctionCount");
+        } else {
+            EXPECT_EQ(page.at("totalLocalFunctionCount").stringify(), total_local_function_count.stringify());
+            EXPECT_EQ(page.at("totalFunctionCount").integer(), total_function_count.integer());
+        }
+        for (const auto& report : page.at("reports").array()) {
+            EXPECT_TRUE(enumerated_function_ids.emplace(report.at("functionId").string()).second)
+                << "The keyset cursor returned one function more than once";
+            all_function_reports.push_back(report);
+        }
+        if (!page.at("hasMore").boolean())
+            break;
+        ASSERT_TRUE(page.at("nextCursor").is_object()) << page.stringify();
+        const auto cursor_key = page.at("nextCursor").stringify();
+        ASSERT_NE(cursor_key, previous_function_cursor.value_or(std::string{}))
+            << "A function-report page with more rows must advance its exclusive cursor";
+        previous_function_cursor = cursor_key;
+        function_cursor = page.at("nextCursor");
+    }
+    const auto average_function_report_page_duration = function_report_page_duration / function_report_page_count;
+    EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
+        << "Average bounded function-report pages should complete below 1 second";
+    const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},
+                                 {"totalFunctionCount", std::move(total_function_count)},
+                                 {"generatedFunctionCount", static_cast<std::int64_t>(all_function_reports.size())},
+                                 {"reports", JsonValue{std::move(all_function_reports)}}});
+    std::cout << "Function report page RPC latency: average="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(average_function_report_page_duration).count()
+              << " ms, maximum="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(maximum_function_report_page_duration).count()
+              << " ms across " << function_report_page_count << " pages ("
+              << enumerated_function_ids.size() << " unique local reports)\n";
     const auto workspace = service().handle("workspace/load", object({}));
     const auto& image = workspace.at("image");
 

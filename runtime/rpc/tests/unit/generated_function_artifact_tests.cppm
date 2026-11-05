@@ -1099,7 +1099,8 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
         .facade = project.facade(),
         .find_function = find_function,
         // A stable minimal signature lets this test focus on caller/callee relationship rendering.
-        .function_metadata = [](const core::FunctionSnapshot& function) {
+        .function_metadata = [](const core::FunctionSnapshot& function,
+                                std::shared_ptr<const core::contracts::IProjectQuery>) {
             return object({{"signature", "void " + function.name + "(void)"}});
         },
         .address_string = address_string,
@@ -1108,7 +1109,9 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
         .parameter_symbol_names = parameter_symbol_names,
         .source_revision = source_revision,
         // A minimal source body keeps decompilation output from obscuring the relationship assertions.
-        .generated_source = [](const core::FunctionSnapshot& function, bool& cache_hit) {
+        .generated_source = [](const core::FunctionSnapshot& function, bool& cache_hit,
+                               std::span<const core::Instruction>,
+                               std::shared_ptr<const core::contracts::IProjectQuery>) {
             cache_hit = false;
             return "void " + function.name + "(void)\n{\n  return;\n}\n";
         },

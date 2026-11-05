@@ -2791,7 +2791,8 @@ public:
     /// @return Coherent reference/listing readers, or a checkpoint, storage, or database diagnostic.
     [[nodiscard]] core::Result<SqliteProjectQuerySnapshot> query_snapshot(core::Revision revision) const {
         telemetry::Span span{"storage.sqlite_projection.query_snapshot", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "storage"};
+                             telemetry::SpanKind::internal, "storage", nullptr,
+                             telemetry::detailed_span_enabled("storage.sqlite_projection.query_snapshot", "storage")};
         span.attribute("recode.project.id", project_ ? project_->value() : std::string{});
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision.value));
         if (!project_) {
@@ -8934,7 +8935,9 @@ public:
     [[nodiscard]] core::Result<std::vector<std::optional<core::Revision>>>
     event_sequences(const core::ProjectId& project, std::span<const core::EventId> event_ids) const override {
         telemetry::Span span{"storage.sqlite_event_log_index.event_sequences", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "storage"};
+                             telemetry::SpanKind::internal, "storage", nullptr,
+                             telemetry::detailed_span_enabled("storage.sqlite_event_log_index.event_sequences",
+                                                              "storage")};
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.event_store.index.requested_count", static_cast<std::int64_t>(event_ids.size()));
         if (!connection_ || !project_ || *project_ != project) {

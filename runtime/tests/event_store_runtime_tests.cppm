@@ -501,6 +501,50 @@ TEST(RuntimeInfrastructureTest, EventLogCachesFrameMemberOffsetsForSqliteSequenc
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(third_indexed_count->value));
     EXPECT_EQ(std::get<std::int64_t>(third_indexed_count->value), 0);
 
+    // Extending one cached frame a member at a time exercises the moved-vector accounting path. The
+    // implementation should retain the growing prefix within its 8 MiB budget rather than charging every
+    // previous capacity again and eventually rescanning the prefix from the beginning.
+    event_store::AppendOnlyLogOptions sequential_options;
+    sequential_options.verify_retained_payloads_on_open = false;
+    sequential_options.projection_index = reopened_projection;
+    sequential_options.indexed_project = project;
+    const auto sequential_opened = event_store::AppendOnlyLog::open(log_path, std::move(sequential_options));
+    ASSERT_TRUE(sequential_opened) << (sequential_opened ? "" : sequential_opened.error().message);
+    const auto sequential_log = *sequential_opened;
+    ASSERT_TRUE(reopened_projection->attach_event_store(sequential_log));
+    for (std::size_t index{}; index < event_count; ++index) {
+        if (index + 1U == event_count) {
+            std::vector<telemetry::CapturedSpanRecord> final_index_spans;
+            {
+                telemetry::SpanCaptureScope spans{"event_store.frame_member_index"};
+                const auto result = sequential_log->read_event(project, appended->batch.events[index].event_id);
+                ASSERT_TRUE(result) << (result ? "" : result.error().message);
+                ASSERT_TRUE(*result);
+                EXPECT_EQ((**result).event_id, appended->batch.events[index].event_id);
+                final_index_spans = spans.spans();
+            }
+            const auto final_index_span = std::ranges::find(final_index_spans, "event_store.frame_member_index",
+                                                            &telemetry::CapturedSpanRecord::name);
+            ASSERT_NE(final_index_span, final_index_spans.end());
+            const auto final_cache_bytes = find_attribute(
+                final_index_span->attributes, "recode.event_store.read.frame_member_index.cache_bytes");
+            ASSERT_NE(final_cache_bytes, final_index_span->attributes.end());
+            ASSERT_TRUE(std::holds_alternative<std::int64_t>(final_cache_bytes->value));
+            EXPECT_LE(std::get<std::int64_t>(final_cache_bytes->value), 8 * 1024 * 1024);
+            const auto final_cache_frames = find_attribute(
+                final_index_span->attributes, "recode.event_store.read.frame_member_index.cached_frame_count");
+            ASSERT_NE(final_cache_frames, final_index_span->attributes.end());
+            ASSERT_TRUE(std::holds_alternative<std::int64_t>(final_cache_frames->value));
+            EXPECT_EQ(std::get<std::int64_t>(final_cache_frames->value), 1);
+        } else {
+            const auto result = sequential_log->read_event(project, appended->batch.events[index].event_id);
+            ASSERT_TRUE(result) << (result ? "" : result.error().message);
+            ASSERT_TRUE(*result);
+            EXPECT_EQ((**result).event_id, appended->batch.events[index].event_id);
+        }
+    }
+    sequential_log->close();
+
     {
         std::fstream bytes(log_path, std::ios::binary | std::ios::in | std::ios::out);
         ASSERT_TRUE(bytes);

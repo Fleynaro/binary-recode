@@ -1079,6 +1079,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorW
     };
     std::size_t captured_span_count{};
     {
+        telemetry::SqliteQuerySpanCaptureScope capture_sql_statements;
         telemetry::SpanCaptureScope captured_spans;
         const auto persisted = projection_store.persist_batch(events);
         ASSERT_FALSE(persisted);
@@ -1629,7 +1630,7 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto log = event_store::AppendOnlyLog::open(directory / "events.log");
     ASSERT_TRUE(log) << (log ? "" : log.error().message);
     auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-        database_path, storage::SqliteConnectionOptions{}, *object_store);
+        database_path, storage::SqliteConnectionOptions{}, *object_store, *log);
     ASSERT_TRUE(projection_store->open(project));
     auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
     auto bus = std::make_shared<event_bus::EventBus>();
@@ -3299,6 +3300,85 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
         *second_instruction_cursor, second_instruction_cursor_request));
     ASSERT_EQ(second_instruction_cursor->instructions.size(), 1U);
     EXPECT_EQ(second_instruction_cursor->instructions.front().key.address, first.key.address);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Pins lagging model reads to the durable SQLite checkpoint without waiting or hydrating duplicate model maps.
+TEST(RuntimeInfrastructureTest, SqliteSnapshotUsesDurableCheckpointDuringModelLag) {
+    const auto directory = temporary_project_path("sqlite-snapshot-revision-wait");
+    const core::ProjectId project{"sqlite-snapshot-revision-wait-project"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"revision-wait-function"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1400U}};
+    function.name = "revision_wait_function";
+    const auto draft = core::events::function_state_changed(
+        project, function, core::CorrelationId{"sqlite-snapshot-revision-wait-correlation"});
+    const auto appended = (*log)->append(project, std::span{&draft, 1U});
+    ASSERT_TRUE(appended) << (appended ? "" : appended.error().message);
+    ASSERT_TRUE(projection_store->persist_batch(appended->batch.events));
+    const auto checkpoint = projection_store->checkpoint_state(project);
+    ASSERT_TRUE(checkpoint) << (checkpoint ? "" : checkpoint.error().message);
+    ASSERT_TRUE(*checkpoint);
+    EXPECT_GT((**checkpoint).revision.value, projection->checkpoint().value);
+
+    std::vector<telemetry::CapturedSpanRecord> spans;
+    std::shared_ptr<const core::contracts::IProjectQuery> consistent_snapshot;
+    const auto started = std::chrono::steady_clock::now();
+    {
+        telemetry::SpanCaptureScope captured;
+        consistent_snapshot = projection->pinned_snapshot();
+        spans = captured.spans();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_NE(consistent_snapshot, nullptr);
+    EXPECT_LT(elapsed, std::chrono::seconds{1});
+    const auto durable_function = consistent_snapshot->function_by_identity(function.key.entity.value());
+    ASSERT_TRUE(durable_function) << (durable_function ? "" : durable_function.error().message);
+    ASSERT_TRUE(*durable_function);
+    EXPECT_EQ((**durable_function).name, function.name);
+    EXPECT_EQ(consistent_snapshot->current_revision(), (**checkpoint).revision);
+    EXPECT_EQ(std::ranges::count(spans, "storage.sqlite_projection.query_snapshot",
+                                 &telemetry::CapturedSpanRecord::name),
+              2);
+    const auto snapshot_span = std::ranges::find(spans, "projection.query_snapshot",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(snapshot_span, spans.end());
+    const auto durable_attempts = std::ranges::find_if(snapshot_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.projection.snapshot.durable_checkpoint_attempt_count";
+    });
+    ASSERT_NE(durable_attempts, snapshot_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(durable_attempts->value));
+    EXPECT_EQ(std::get<std::int64_t>(durable_attempts->value), 1);
+    const auto durable_revision = std::ranges::find_if(snapshot_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.projection.snapshot.durable_checkpoint_revision";
+    });
+    ASSERT_NE(durable_revision, snapshot_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(durable_revision->value));
+    EXPECT_EQ(std::get<std::int64_t>(durable_revision->value),
+              static_cast<std::int64_t>((**checkpoint).revision.value));
+    const auto fallback_copy = std::ranges::find_if(snapshot_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.projection.snapshot.project_wide_fallback_copy";
+    });
+    ASSERT_NE(fallback_copy, snapshot_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(fallback_copy->value));
+    EXPECT_FALSE(std::get<bool>(fallback_copy->value));
+
+    const auto advanced = projection->advance_from_durable_checkpoint(**checkpoint);
+    ASSERT_TRUE(advanced) << (advanced ? "" : advanced.error().message);
+    ASSERT_TRUE(*advanced);
+    const auto current = projection->function_by_identity(function.key.entity.value());
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    ASSERT_TRUE(*current);
+    EXPECT_EQ((**current).name, function.name);
+
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }

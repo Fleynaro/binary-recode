@@ -24,6 +24,26 @@ TEST(ObservabilityTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) 
     EXPECT_NE(first, second);
 }
 
+/// Verifies hot paths can create an explicit no-op span without attaching a context or changing the operation ID.
+TEST(ObservabilityTelemetryTest, DisabledSpanDoesNotAttachToTheCurrentContext) {
+    const core::OperationId operation_id{"op_noop_span_parent"};
+    telemetry::ContextScope operation_scope{telemetry::create_root_context(operation_id)};
+    const auto previous_operation_id = telemetry::current_operation_id();
+    telemetry::Span span{"test.disabled_span", {}, telemetry::SpanKind::client, "test", nullptr, false};
+    EXPECT_FALSE(span.valid());
+    EXPECT_EQ(telemetry::current_operation_id(), previous_operation_id);
+}
+
+/// Verifies focused SQLite query-span capture is scoped and restores the process-wide setting afterwards.
+TEST(ObservabilityTelemetryTest, SqliteQuerySpanCaptureScopeEnablesOnlyItsLifetime) {
+    const bool process_setting = telemetry::sqlite_query_spans_enabled();
+    {
+        telemetry::SqliteQuerySpanCaptureScope scoped_capture;
+        EXPECT_TRUE(telemetry::sqlite_query_spans_enabled());
+    }
+    EXPECT_EQ(telemetry::sqlite_query_spans_enabled(), process_setting);
+}
+
 /// Verifies W3C extraction preserves a valid parent and independent operation identity while rejecting malformed input.
 TEST(ObservabilityTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContext) {
     const core::OperationId operation_id{"op_test_operation"};
@@ -126,6 +146,21 @@ TEST(ObservabilityTelemetryTest, SpanCaptureScopeFiltersAnExactNameSet) {
     EXPECT_EQ(captured.spans()[0].name, "test.capture.child");
     EXPECT_EQ(captured.spans()[1].name, "test.capture.parent");
     EXPECT_EQ(captured.truncated_span_count(), 0U);
+}
+
+/// Verifies a named test capture can enable one otherwise-default-off high-volume detail span.
+TEST(ObservabilityTelemetryTest, DetailedSpanGateHonorsExactCaptureAndTraceFallback) {
+    telemetry::initialize("observability-detailed-span-gate-test");
+    if (!telemetry::enabled(telemetry::Severity::error, "test"))
+        GTEST_SKIP() << "Backend telemetry is disabled in this process";
+
+    const bool trace_fallback = telemetry::enabled(telemetry::Severity::trace, "test");
+    {
+        telemetry::SpanCaptureScope captured{"test.capture.selected_detail"};
+        EXPECT_TRUE(telemetry::detailed_span_enabled("test.capture.selected_detail", "test"));
+        EXPECT_EQ(telemetry::detailed_span_enabled("test.capture.other_detail", "test"), trace_fallback);
+    }
+    EXPECT_EQ(telemetry::detailed_span_enabled("test.capture.selected_detail", "test"), trace_fallback);
 }
 
 } // namespace

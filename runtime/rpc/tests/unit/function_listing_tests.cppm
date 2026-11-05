@@ -676,7 +676,9 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
         .variable_renames = variable_renames,
         .parameter_symbol_names = parameter_symbol_names,
         .source_revision = source_revision,
-        .generated_source = [&generator_called](const core::FunctionSnapshot&, bool& cache_hit) {
+        .generated_source = [&generator_called](const core::FunctionSnapshot&, bool& cache_hit,
+                                                std::span<const core::Instruction>,
+                                                std::shared_ptr<const core::contracts::IProjectQuery>) {
             generator_called = true;
             cache_hit = false;
             return std::string{"void generated(void) {}"};
@@ -728,7 +730,9 @@ TEST(RuntimeRpcFunction, DecompilerGetReturnsQueuedStatusWhenSourceIsAcceptedByT
         .variable_renames = variable_renames,
         .parameter_symbol_names = parameter_symbol_names,
         .source_revision = source_revision,
-        .generated_source = [&queue_requested](const core::FunctionSnapshot&, bool&) -> std::string {
+        .generated_source = [&queue_requested](const core::FunctionSnapshot&, bool&,
+                                               std::span<const core::Instruction>,
+                                               std::shared_ptr<const core::contracts::IProjectQuery>) -> std::string {
             queue_requested = true;
             throw recode::runtime::rpc::RpcError{
                 -32001, "Function source is queued for asynchronous generation: function.queued-source"};

@@ -72,6 +72,16 @@ struct SqliteEntityEventCursorPage final {
     std::vector<core::events::EventEnvelope> events;
 };
 
+/// Carries one bounded globally ordered function page selected by the current entry index.
+struct SqliteEntityFunctionCursorPage final {
+    /// Exclusive continuation key for the last verified function.
+    std::optional<contracts::ProjectModelFunctionCursor> next_cursor;
+    /// True when the indexed query found a row beyond the returned page.
+    bool has_more{};
+    /// Authoritative current function events for only the returned rows.
+    std::vector<core::events::EventEnvelope> events;
+};
+
 /// Identifies one bounded SQL-selected type or field result before its parent event is hydrated.
 struct SqliteTypeTextSearchMatch final {
     /// Stable identity of the selected type or field result.
@@ -653,6 +663,86 @@ public:
         span.attribute("recode.storage.sqlite.page.has_more", has_more);
         span.result(events->empty() ? "empty" : has_more ? "cursor_page_returned_more" : "cursor_page_reached_end");
         return SqliteEntityEventCursorPage{request.kind, std::move(next_cursor), has_more, std::move(*events)};
+    }
+
+    /// Reads a bounded global function page by the `(project, space, entry, entity)` SQLite index.
+    /// @param request Exclusive global function cursor and maximum page size.
+    /// @return Verified function events and the last indexed key, or an argument, integrity, or storage error.
+    [[nodiscard]] core::Result<SqliteEntityFunctionCursorPage>
+    function_cursor_page(const contracts::ProjectModelFunctionCursorPageRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_cursor_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        span.attribute("recode.storage.sqlite.index", "function_current_by_entry");
+        if (!connection_ || !event_store_ || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor && (request.cursor->address_space.empty() || request.cursor->function_id.empty() ||
+                                request.cursor->function_id.size() > 4096U))) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed global function cursor request is outside its supported bounds");
+            span.fail(error, "validate_function_cursor");
+            return std::unexpected(error);
+        }
+
+        const auto sql = request.cursor
+                             ? "SELECT event_id,entity_id,space,entry_key FROM function_current_by_entry "
+                               "WHERE project_id=? AND (space,entry_key,entity_id)>(?,?,?) "
+                               "ORDER BY space,entry_key,entity_id LIMIT ?;"
+                             : "SELECT event_id,entity_id,space,entry_key FROM function_current_by_entry "
+                               "WHERE project_id=? ORDER BY space,entry_key,entity_id LIMIT ?;";
+        std::vector<std::string> parameters{project_.value()};
+        if (request.cursor) {
+            parameters.push_back(request.cursor->address_space);
+            parameters.push_back(padded_decimal(request.cursor->entry_offset));
+            parameters.push_back(request.cursor->function_id);
+        }
+        parameters.push_back(std::to_string(request.limit + 1U));
+        const auto selected = connection_->query_text_rows_without_span(sql, parameters);
+        if (!selected) {
+            span.fail(selected.error(), "read_function_cursor_rows");
+            return std::unexpected(selected.error());
+        }
+        const auto has_more = selected->size() > request.limit;
+        const auto selected_count = std::min(request.limit, selected->size());
+        std::vector<std::vector<std::string>> references;
+        references.reserve(selected_count);
+        std::optional<contracts::ProjectModelFunctionCursor> next_cursor;
+        for (std::size_t index{}; index < selected_count; ++index) {
+            const auto& row = selected->at(index);
+            if (row.size() != 4U || row[0].empty() || row[1].empty() || row[2].empty() || row[3].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Global function cursor returned a malformed indexed row");
+                span.fail(error, "validate_function_cursor_row");
+                return std::unexpected(error);
+            }
+            references.push_back({row[0], row[1]});
+            if (index + 1U == selected_count) {
+                std::uint64_t offset{};
+                const auto first_nonzero = row[3].find_first_not_of('0');
+                const auto decimal = first_nonzero == std::string::npos ? std::string_view{"0"}
+                                                                        : std::string_view{row[3]}.substr(first_nonzero);
+                const auto [end, parse_error] =
+                    std::from_chars(decimal.data(), decimal.data() + decimal.size(), offset);
+                if (parse_error != std::errc{} || end != decimal.data() + decimal.size()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Global function cursor has an invalid entry key");
+                    span.fail(error, "parse_function_cursor_entry");
+                    return std::unexpected(error);
+                }
+                next_cursor = contracts::ProjectModelFunctionCursor{row[2], offset, row[1]};
+            }
+        }
+        auto events = read_verified_events(references, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_function_cursor_events");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.attribute("recode.storage.sqlite.page.has_more", has_more);
+        span.result(events->empty() ? "empty" : has_more ? "function_cursor_more" : "function_cursor_end");
+        return SqliteEntityFunctionCursorPage{std::move(next_cursor), has_more, std::move(*events)};
     }
 
     /// Reads all direct instruction events in global address order with one bounded composite-index cursor page.
