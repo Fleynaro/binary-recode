@@ -4420,9 +4420,9 @@ public:
                 if (!chunked_instructions && (!has_mapped_regions || executable_address(address)))
                     instructions.push_back(fact);
             } else if (fact.kind == AddressRow::Kind::function_entry) {
-                if (!has_mapped_regions || executable_address(address))
+                if (has_mapped_regions && executable_address(address))
                     function_entries.push_back(fact.address);
-            } else {
+            } else if (has_mapped_regions || !fact.imported_external) {
                 symbols.push_back(fact);
             }
         }
@@ -4781,6 +4781,12 @@ public:
             });
             std::erase_if(functions, [&](const core::FunctionSnapshot& function) {
                 return !executable_address(function.key.entry);
+            });
+        } else {
+            // Address-only function declarations in unmapped spaces have no bytes or executable Listing location.
+            functions.clear();
+            std::erase_if(symbols, [](const core::Symbol& symbol) {
+                return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
             });
         }
 

@@ -303,6 +303,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_GE(shared_cache_budget->snapshot().total.resident_bytes, listing_range_pressure_target)
         << "The fixture must place the normal interactive listing admission above its retained-cache share";
     const auto workspace = migration_service.handle("workspace/load", object({}));
+    const auto external_functions = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM functions WHERE space='ghidra-external';");
+    ASSERT_TRUE(external_functions.has_value()) << (external_functions ? "" : external_functions.error().message);
+    ASSERT_GT(*external_functions, 0U) << "The GZF fixture must exercise imported external function addresses";
+    const auto listing_start = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", std::int64_t{0}}, {"count", std::int64_t{32}}}));
+    ASSERT_TRUE(listing_start.at("entries").is_array()) << listing_start.stringify();
+    EXPECT_FALSE(std::ranges::any_of(listing_start.at("entries").array(), [](const auto& entry) {
+        const auto& address = entry.at("address").string();
+        return address.starts_with("EXTERNAL:") || address.starts_with("ghidra-external:") ||
+               address.starts_with("ghidra-key:");
+    })) << "Unmapped external import declarations must not appear in the Listing: "
+        << listing_start.stringify();
     const auto position = migration_service.handle(
         "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
                                             {"address", "0x140001000"}}));

@@ -961,7 +961,7 @@ public:
             return std::unexpected(rank_schema.error());
         }
         if (rank_schema->empty() || rank_schema->size() != 1U || rank_schema->front().size() != 1U ||
-            rank_schema->front().front() != "2") {
+            rank_schema->front().front() != "3") {
             const std::vector<std::string> project_value{project.value()};
             const auto checkpoint_rows = connection_->query_text_rows(
                 "SELECT 1 FROM projection_checkpoint WHERE project_id=? LIMIT 1;", project_value);
@@ -990,7 +990,7 @@ public:
                 }
             }
             const auto updated_schema = connection_->execute_cached(
-                "INSERT INTO listing_rank_schema_state(project_id,version) VALUES(?,2) "
+                "INSERT INTO listing_rank_schema_state(project_id,version) VALUES(?,3) "
                 "ON CONFLICT(project_id) DO UPDATE SET version=excluded.version;",
                 std::array<SqliteParameter, 1>{project.value()});
             if (!updated_schema) {
@@ -4045,7 +4045,12 @@ private:
             owned_symbol_rows = std::move(*selected);
             symbol_rows = &owned_symbol_rows;
         }
-        std::vector<std::pair<std::uint64_t, bool>> symbol_addresses;
+        struct SymbolAddressFact final {
+            std::uint64_t address{};
+            bool has_imported_external{};
+            bool has_non_imported{};
+        };
+        std::vector<SymbolAddressFact> symbol_addresses;
         symbol_addresses.reserve(symbol_rows->size());
         for (const auto& row : *symbol_rows) {
             if (row.size() != 3U)
@@ -4056,7 +4061,7 @@ private:
             const auto imported = parse_value(row[2], "imported symbol count");
             if (!address || !count || !imported)
                 return std::unexpected(!address ? address.error() : !count ? count.error() : imported.error());
-            symbol_addresses.emplace_back(*address, *imported != 0U);
+            symbol_addresses.push_back(SymbolAddressFact{*address, *imported != 0U, *count > *imported});
         }
 
         const bool has_mapped_regions = !regions.empty();
@@ -4067,8 +4072,8 @@ private:
                 return region.executable && region.start <= address && address <= region.end;
             });
         };
-        // PE mappings constrain executable rows when present. Portable migrated Listings have no PE memory map, so
-        // their imported chunk stream and function entries define the visible code rows directly.
+        // Instructions can be imported without a memory map, but function declarations require a mapped executable
+        // address to represent code in the Listing. Unmapped imported declarations remain searchable as symbols.
         std::erase_if(instruction_intervals, [&](const AddressInterval& interval) {
             return !executable_address(interval.start);
         });
@@ -4078,7 +4083,7 @@ private:
                 ++instruction_rows_count;
         std::uint64_t function_header_rows{};
         for (const auto& [address, count] : function_entries)
-            if (executable_address(address))
+            if (has_mapped_regions && executable_address(address))
                 function_header_rows += count;
 
         std::ranges::sort(instruction_intervals, [](const AddressInterval& left, const AddressInterval& right) {
@@ -4107,12 +4112,16 @@ private:
         std::uint64_t data_rows{};
         std::vector<std::uint64_t> symbol_coverage;
         symbol_coverage.reserve(symbol_addresses.size());
-        for (const auto& [address, has_imported_external] : symbol_addresses) {
+        for (const auto& symbol : symbol_addresses) {
+            const auto address = symbol.address;
+            const auto has_imported_external = symbol.has_imported_external;
+            if (!has_mapped_regions && !symbol.has_non_imported)
+                continue;
             symbol_coverage.push_back(address);
             const auto entry = std::ranges::lower_bound(
                 function_entries, address, {}, [](const auto& value) { return value.first; });
             // Keep data-row suppression aligned with the visible function-header rule for this scope.
-            const bool function_entry = entry != function_entries.end() && entry->first == address &&
+            const bool function_entry = has_mapped_regions && entry != function_entries.end() && entry->first == address &&
                                         executable_address(address);
             if ((!function_entry || has_imported_external) && !instruction_covers(address))
                 ++data_rows;
