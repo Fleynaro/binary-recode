@@ -41,28 +41,10 @@ struct PdbNestedType_7025;
 #define RECODE_TYPE_DECL_acd59d1694f6c57b
 #pragma pack(push, 1)
 struct alignas(8) PdbNestedType_7025 {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint64_t Depth : 16; // offset 0 | bit offset 0 | No comment
-                    ::std::uint64_t Sequence : 48; // offset 0 | bit offset 16 | No comment
-                };
-                ::std::uint8_t recode_padding_0[8];
-            };
-        };
-    };
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint64_t Reserved : 4; // offset 8 | bit offset 0 | No comment
-                    ::std::uint64_t NextEntry : 60; // offset 8 | bit offset 4 | No comment
-                };
-                ::std::uint8_t recode_padding_1[8];
-            };
-        };
-    };
+    ::std::uint64_t Depth : 16; // offset 0 | bit offset 0 | No comment
+    ::std::uint64_t Sequence : 48; // offset 0 | bit offset 16 | No comment
+    ::std::uint64_t Reserved : 4; // offset 8 | bit offset 0 | No comment
+    ::std::uint64_t NextEntry : 60; // offset 8 | bit offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

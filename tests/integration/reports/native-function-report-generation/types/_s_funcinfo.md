@@ -46,17 +46,8 @@ struct _s_FuncInfo;
 #define RECODE_TYPE_DECL_57bc938753bc2081
 #pragma pack(push, 1)
 struct alignas(4) _s_FuncInfo {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint32_t magicNumber : 29; // offset 0 | bit offset 0 | No comment
-                    ::std::uint32_t bbtFlags : 3; // offset 0 | bit offset 29 | No comment
-                };
-                ::std::uint8_t recode_padding_0[4];
-            };
-        };
-    };
+    ::std::uint32_t magicNumber : 29; // offset 0 | bit offset 0 | No comment
+    ::std::uint32_t bbtFlags : 3; // offset 0 | bit offset 29 | No comment
     int4 maxState; // offset 4 | No comment
     int4 dispUnwindMap; // offset 8 | No comment
     uint4 nTryBlocks; // offset 12 | No comment

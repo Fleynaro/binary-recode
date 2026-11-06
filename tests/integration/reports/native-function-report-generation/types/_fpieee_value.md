@@ -38,18 +38,10 @@ struct _FPIEEE_VALUE;
 #pragma pack(push, 1)
 struct alignas(4) _FPIEEE_VALUE {
     ::std::uint8_t recode_padding_0[16]; // layout gap (synthetic)
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint32_t OperandValid : 1; // offset 16 | bit offset 0 | No comment
-                    ::std::uint32_t Format : 4; // offset 16 | bit offset 1 | No comment
-                };
-                ::std::uint8_t recode_padding_1[4];
-            };
-        };
-    };
-    ::std::uint8_t recode_padding_2[12]; // trailing layout gap (synthetic)
+    ::std::uint32_t OperandValid : 1; // offset 16 | bit offset 0 | No comment
+    ::std::uint32_t Format : 4; // offset 16 | bit offset 1 | No comment
+    ::std::uint32_t : 27; // trailing synthetic bit padding
+    ::std::uint8_t recode_padding_1[12]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

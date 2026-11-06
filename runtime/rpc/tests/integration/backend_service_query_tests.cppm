@@ -352,13 +352,14 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     const auto response = high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
     const auto& values = response.at("values").array();
-    const auto engine_state_symbol_id = global_dependency_id_for_export("engine_state");
+    const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto global = std::ranges::find_if(values, [&engine_state_symbol_id](const auto& value) {
         return value.find("symbolId") != nullptr && value.at("space").string() == "ram" &&
                value.at("symbolId").string() == engine_state_symbol_id;
     });
 
-    ASSERT_NE(global, values.end()) << "the decompiler did not retain the referenced global's RAM storage";
+    ASSERT_NE(global, values.end()) << response.at("values").stringify()
+                                    << "the decompiler did not retain the referenced global's RAM storage";
     EXPECT_EQ(global->at("symbolId").string(), engine_state_symbol_id);
     EXPECT_EQ(global->at("size").integer(), 4);
     EXPECT_FALSE(global->at("symbolName").string().empty());

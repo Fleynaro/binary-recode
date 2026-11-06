@@ -59,7 +59,6 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
-
     // The matching project symbol and BRANCHIND input are the two canonical facts the decompiler adapter combines.
     const auto import_results = service().handle(
         "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
@@ -294,7 +293,6 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
-
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> member_namespaces{{
         {"0x140001070", "add", "demangle_fixture::Calculator"},
         {"0x140001E90", "Asset", "engine::Asset"},

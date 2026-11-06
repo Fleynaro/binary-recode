@@ -2872,8 +2872,8 @@ public:
         return result;
     }
 
-    /// Resolves only indexed current data symbols associated with a bounded set of source-name collision candidates.
-    /// @param candidates Source-safe bases and exact spellings used by one commit chunk.
+    /// Resolves only indexed current data symbols associated with bounded source-name collision candidates.
+    /// @param candidates Source-safe bases and exact legacy spellings selected by one commit chunk.
     /// @return Matching current symbols, including legacy rows that predate persisted collision metadata.
     [[nodiscard]] core::Result<std::vector<contracts::ProjectModelSymbolCollisionMember>>
     symbol_collision_members(std::span<const contracts::ProjectModelSymbolCollisionCandidate> candidates) const {
@@ -2926,35 +2926,36 @@ public:
                 parameters.push_back(unique_candidates[offset + index].source_name);
             }
             sql += ") "
-                   "SELECT requested.source_name_base,s.entity_id,s.name,"
+                   "SELECT requested.source_name_base,scoped.namespace,s.entity_id,s.name,"
                    "s.source_name,s.source_name_base,CAST(s.source_name_suffix AS TEXT),s.space,"
                    "CAST(s.address AS TEXT) "
                    "FROM requested JOIN global_symbol_names s ON s.source_name_base=requested.source_name_base "
+                   "JOIN symbols scoped ON scoped.entity_id=s.entity_id "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base<>'' "
                    "UNION ALL "
-                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,s.source_name_base,'0',"
+                   "SELECT requested.source_name_base,s.namespace,s.entity_id,s.name,s.name,s.source_name_base,'0',"
                    "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
                    "FROM requested JOIN symbols s ON s.name=requested.source_name "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
                    "UNION ALL "
-                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,'', '0',"
+                   "SELECT requested.source_name_base,s.namespace,s.entity_id,s.name,s.name,'','0',"
                    "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
                    "FROM requested JOIN symbols s ON s.name=requested.source_name_base "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
                    "UNION ALL "
-                   "SELECT requested.source_name_base,s.entity_id,s.name,s.name,'', '0',"
+                   "SELECT requested.source_name_base,s.namespace,s.entity_id,s.name,s.name,'','0',"
                    "COALESCE(s.space,''),COALESCE(CAST(s.address AS TEXT),'') "
                    "FROM requested JOIN symbols s ON s.name='$'||requested.source_name_base "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
-                   "ORDER BY 1,2 LIMIT ?;";
+                   "ORDER BY 1,2,3 LIMIT ?;";
             parameters.push_back(project_.value());
             parameters.push_back(project_.value());
             parameters.push_back(project_.value());
@@ -2968,14 +2969,14 @@ public:
                 return std::unexpected(rows.error());
             }
             for (const auto& row : *rows) {
-                if (row.size() != 8U || row[0].empty() || row[1].empty() || row[2].empty() ||
-                    row[3].empty() || row[5].empty() || row[6].empty() || row[7].empty()) {
+                if (row.size() != 9U || row[0].empty() || row[2].empty() || row[3].empty() ||
+                    row[4].empty() || row[6].empty() || row[7].empty() || row[8].empty()) {
                     const auto error = core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol collision index returned a malformed row");
                     span.fail(error, "validate_symbol_collision_member");
                     return std::unexpected(error);
                 }
-                if (!seen_members.emplace(row[1]).second)
+                if (!seen_members.emplace(row[2]).second)
                     continue;
                 if (result.size() >= contracts::maximum_project_model_symbol_collision_member_count) {
                     const auto error = core::Error::make(
@@ -2987,19 +2988,19 @@ public:
                 }
                 std::uint32_t suffix{};
                 const auto [end, parse_error] =
-                    std::from_chars(row[5].data(), row[5].data() + row[5].size(), suffix);
-                if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                    std::from_chars(row[6].data(), row[6].data() + row[6].size(), suffix);
+                if (parse_error != std::errc{} || end != row[6].data() + row[6].size()) {
                     const auto error = core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol collision index contains an invalid suffix");
                     span.fail(error, "parse_symbol_collision_suffix");
                     return std::unexpected(error);
                 }
-                result.push_back({row[0], row[1], row[2], row[3], row[4], suffix, row[6], row[7]});
+                result.push_back({row[0], row[1], row[2], row[3], row[4], row[5], suffix, row[7], row[8]});
             }
         }
         std::ranges::sort(result, [](const auto& left, const auto& right) {
-            return std::tie(left.source_name_base, left.symbol_id) <
-                   std::tie(right.source_name_base, right.symbol_id);
+            return std::tie(left.namespace_name, left.source_name_base, left.symbol_id) <
+                   std::tie(right.namespace_name, right.source_name_base, right.symbol_id);
         });
         span.attribute("recode.storage.sqlite.symbol_collision.query_count", static_cast<std::int64_t>(query_count));
         span.attribute("recode.storage.sqlite.symbol_collision.member_count",
@@ -3009,10 +3010,10 @@ public:
     }
 
     /// Resolves exact current symbol-name owners through the existing (name, namespace, identity) index.
-    /// @param names Candidate names that one bounded commit may assign.
-    /// @return Existing owners in deterministic name and identity order.
+    /// @param names Candidate namespace/name pairs that one bounded commit may assign.
+    /// @return Existing owners in deterministic namespace, name, and identity order.
     [[nodiscard]] core::Result<std::vector<contracts::ProjectModelSymbolNameOwner>>
-    symbol_name_owners(std::span<const std::string> names) const {
+    symbol_name_owners(std::span<const contracts::ProjectModelSymbolNameOwnerCandidate> names) const {
         telemetry::Span span{"storage.sqlite_entity_query.symbol_name_owners", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project_.value());
@@ -3025,48 +3026,53 @@ public:
             span.fail(error, "validate_symbol_name_owner_lookup");
             return std::unexpected(error);
         }
-        std::vector<std::string> unique_names;
+        std::vector<contracts::ProjectModelSymbolNameOwnerCandidate> unique_names;
         unique_names.reserve(names.size());
-        std::unordered_set<std::string> seen_names;
+        std::set<std::pair<std::string, std::string>> seen_names;
         for (const auto& name : names) {
-            if (name.empty() || name.size() > 4096U) {
+            if (name.name.empty() || name.name.size() > 4096U || name.namespace_name.size() > 4096U) {
                 const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Symbol name-owner lookup contains an invalid name");
                 span.fail(error, "validate_symbol_name_owner");
                 return std::unexpected(error);
             }
-            if (seen_names.emplace(name).second)
+            if (seen_names.emplace(name.namespace_name, name.name).second)
                 unique_names.push_back(name);
         }
         const auto variable_limit = connection_->variable_limit();
         const auto name_chunk_size =
-            std::max<std::size_t>(1U, std::min<std::size_t>(16'000U, variable_limit > 4U
-                                                                          ? variable_limit - 4U
+            std::max<std::size_t>(1U, std::min<std::size_t>(8'000U, variable_limit > 4U
+                                                                          ? (variable_limit - 4U) / 2U
                                                                           : 1U));
         std::vector<contracts::ProjectModelSymbolNameOwner> result;
         std::size_t query_count{};
         for (std::size_t offset{}; offset < unique_names.size(); offset += name_chunk_size) {
             const auto count = std::min(name_chunk_size, unique_names.size() - offset);
-            std::string sql{"WITH requested(name) AS (VALUES "};
+            std::string sql{"WITH requested(namespace_name,name) AS (VALUES "};
             std::vector<std::string> parameters;
-            parameters.reserve(count + 4U);
+            parameters.reserve(count * 2U + 4U);
             for (std::size_t index{}; index < count; ++index) {
                 if (index != 0U)
                     sql.push_back(',');
-                sql += "(?)";
-                parameters.push_back(unique_names[offset + index]);
+                sql += "(?,?)";
+                parameters.push_back(unique_names[offset + index].namespace_name);
+                parameters.push_back(unique_names[offset + index].name);
             }
-            sql += ") SELECT requested.name,s.entity_id FROM requested "
-                   "JOIN global_symbol_names s ON s.name=requested.name "
+            sql += ") SELECT requested.name,requested.namespace_name,s.entity_id FROM requested "
+                   "JOIN global_symbol_names g ON g.name=requested.name "
+                   "JOIN symbols s ON s.entity_id=g.entity_id AND s.name=requested.name "
+                   "AND s.namespace=requested.namespace_name "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "UNION ALL "
-                   "SELECT requested.name,s.entity_id FROM requested JOIN symbols s ON s.name=requested.name "
+                   "SELECT requested.name,requested.namespace_name,s.entity_id FROM requested "
+                   "JOIN symbols s ON s.name=requested.name AND s.namespace=requested.namespace_name "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
                    "UNION ALL "
-                   "SELECT requested.name,s.entity_id FROM requested JOIN symbols s ON s.name='$'||requested.name "
+                   "SELECT requested.name,requested.namespace_name,s.entity_id FROM requested "
+                   "JOIN symbols s ON s.name='$'||requested.name AND s.namespace=requested.namespace_name "
                    "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
                    "AND current.entity_id=s.entity_id "
                    "WHERE s.source_name_base='' AND s.kind='data' AND s.address IS NOT NULL "
@@ -3083,13 +3089,13 @@ public:
                 return std::unexpected(rows.error());
             }
             for (const auto& row : *rows) {
-                if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                if (row.size() != 3U || row[0].empty() || row[2].empty()) {
                     const auto error = core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol name-owner index returned a malformed row");
                     span.fail(error, "validate_symbol_name_owner_row");
                     return std::unexpected(error);
                 }
-                result.push_back({row[0], row[1]});
+                result.push_back({row[0], row[1], row[2]});
                 if (result.size() > contracts::maximum_project_model_symbol_collision_member_count) {
                     const auto error = core::Error::make(
                         core::DiagnosticCode::resource_mismatch,

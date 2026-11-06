@@ -363,7 +363,7 @@ struct EmbeddedMediaRecord {
 struct PdbSymbolRecord {
     /// Preferred-image address resolved from the PDB section and offset.
     Address address{};
-    /// Original symbol spelling preserved for navigation and identity.
+    /// Original PDB symbol spelling preserved for navigation and identity.
     std::string name;
     /// Namespace path decoded from PDB metadata, when the provider supplies one.
     std::string namespace_name;
@@ -379,6 +379,8 @@ struct PdbSymbolRecord {
     bool no_return{};
     /// CodeView TPI identity for the data declaration or procedure signature when it is available.
     std::uint32_t type_index{};
+    /// Normalized unqualified source name for project materialization when it differs from the original spelling.
+    std::string display_name;
 };
 
 /// Describes one CodeView member or base-class edge in a PDB type graph.

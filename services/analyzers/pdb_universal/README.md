@@ -14,11 +14,11 @@ can be represented independently from the target architecture.
 The analyzer applies function and global variable names with `imported` source
 priority, allowing readable PDB procedure names to replace same-priority
 decorated labels while retaining those labels as secondary symbols. This
-matches Ghidra's PDB function symbol applier. Qualified CodeView procedure
+matches Ghidra's PDB symbol appliers. Qualified CodeView function and global
 spellings are split into a basename and namespace path with template-aware
 scope parsing; whitespace and local-scope labels follow Ghidra's PDB symbol
-normalization so reports and decompiler declarations use scoped function
-identities. It also imports the explicit
+normalization so reports, generated global declarations, and decompiler
+declarations retain scoped identities. It also imports the explicit
 CodeView `CV_PROCFLAGS.IsNoReturn` bit from procedure records. For ordinary
 procedures, it applies supported
 `LF_PROCEDURE` return types, argument types, calling conventions, and variadic
@@ -89,6 +89,8 @@ should be closed before claiming universal PDB type coverage.
 - [`../../../runtime/rpc/backend_service.cppm`](../../../runtime/rpc/backend_service.cppm) consumes identity-matched PDB procedure and member signatures when analyzed function records are absent.
 - [`../../test_snapshots/tests/integration/backend_service_snapshot_tests.cppm`](../../test_snapshots/tests/integration/backend_service_snapshot_tests.cppm) verifies PDB-only callback and virtual member targets retain checked explicit arguments and receiver values.
 - [`tests/data/`](tests/data/) contains the PE/PDB fixture, source, and checked-in behavior report.
+- [`../../../runtime/rpc/tests/integration/backend_service_report_tests.cppm`](../../../runtime/rpc/tests/integration/backend_service_report_tests.cppm) verifies qualified PDB data-symbol names resolve to generated global declarations and scoped C++ names.
+- [`../../../runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) materializes a qualified PDB data symbol as its normalized basename plus namespace while retaining the original spelling in the analyzer record.
 - [`CMakeLists.txt`](CMakeLists.txt) defines the `analyzer_pdb_universal` library and CTest target.
 - [`build.bat`](build.bat) selects the focused build from `build.bat`.
 - [`../README.md`](../README.md) documents the analyzer feature family.

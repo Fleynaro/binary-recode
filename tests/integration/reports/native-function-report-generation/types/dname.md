@@ -52,26 +52,22 @@ struct alignas(4) DName {
     DNameNode *node; // offset 0 | No comment
     union {
         struct {
-            union {
-                struct {
-                    ::std::uint32_t stat : 8; // offset 8 | bit offset 0 | No comment
-                    ::std::uint32_t isIndir : 1; // offset 8 | bit offset 8 | No comment
-                    ::std::uint32_t isAUDC : 1; // offset 8 | bit offset 9 | No comment
-                    ::std::uint32_t isAUDTThunk : 1; // offset 8 | bit offset 10 | No comment
-                    ::std::uint32_t isArrayType : 1; // offset 8 | bit offset 11 | No comment
-                    ::std::uint32_t NoTE : 1; // offset 8 | bit offset 12 | No comment
-                    ::std::uint32_t pinPtr : 1; // offset 8 | bit offset 13 | No comment
-                    ::std::uint32_t comArray : 1; // offset 8 | bit offset 14 | No comment
-                    ::std::uint32_t vcallThunk : 1; // offset 8 | bit offset 15 | No comment
-                };
-                ::std::uint8_t recode_padding_0[4];
-            };
+            ::std::uint32_t stat : 8; // offset 8 | bit offset 0 | No comment
+            ::std::uint32_t isIndir : 1; // offset 8 | bit offset 8 | No comment
+            ::std::uint32_t isAUDC : 1; // offset 8 | bit offset 9 | No comment
+            ::std::uint32_t isAUDTThunk : 1; // offset 8 | bit offset 10 | No comment
+            ::std::uint32_t isArrayType : 1; // offset 8 | bit offset 11 | No comment
+            ::std::uint32_t NoTE : 1; // offset 8 | bit offset 12 | No comment
+            ::std::uint32_t pinPtr : 1; // offset 8 | bit offset 13 | No comment
+            ::std::uint32_t comArray : 1; // offset 8 | bit offset 14 | No comment
+            ::std::uint32_t vcallThunk : 1; // offset 8 | bit offset 15 | No comment
+            ::std::uint32_t : 16; // trailing synthetic bit padding
         };
         struct {
             uint4 value; // offset 8 | No comment
         };
     };
-    ::std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

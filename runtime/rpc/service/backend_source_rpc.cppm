@@ -9059,11 +9059,52 @@ public:
                                             telemetry::SpanKind::internal, "source"};
         const auto global_address_index_started = std::chrono::steady_clock::now();
         std::vector<std::uint64_t> global_address_offsets;
+        std::vector<std::uint64_t> constant_address_candidates;
         global_address_offsets.reserve(result->varnode_provenance.size());
+        constant_address_candidates.reserve(std::min<std::size_t>(result->varnode_provenance.size(), 128U));
         for (const auto& varnode : result->varnode_provenance) {
-            if (varnode.space != "ram" || varnode.high_variable_name.empty())
-                continue;
-            global_address_offsets.push_back(varnode.offset);
+            if (varnode.space == "ram" && !varnode.high_variable_name.empty())
+                global_address_offsets.push_back(varnode.offset);
+            else if (varnode.space == "const" && varnode.size >= sizeof(std::uint32_t))
+                constant_address_candidates.push_back(varnode.offset);
+        }
+        std::ranges::sort(global_address_offsets);
+        global_address_offsets.erase(std::unique(global_address_offsets.begin(), global_address_offsets.end()),
+                                     global_address_offsets.end());
+        std::ranges::sort(constant_address_candidates);
+        constant_address_candidates.erase(
+            std::unique(constant_address_candidates.begin(), constant_address_candidates.end()),
+            constant_address_candidates.end());
+        constexpr auto maximum_global_symbol_ranges = core::contracts::maximum_project_model_symbol_address_ranges;
+        if (!constant_address_candidates.empty() && global_address_offsets.size() < maximum_global_symbol_ranges) {
+            // Only address constants that fall in mapped program memory can denote a global. One indexed range
+            // query returns at most 512 memory regions, then binary search filters this function's candidate values.
+            const core::AddressSpaceId ram_space{"ram"};
+            const core::AddressRange candidate_extent{
+                core::Address{ram_space, constant_address_candidates.front()},
+                core::Address{ram_space, constant_address_candidates.back()}};
+            auto mapped_regions = query->memory_regions_in_range(candidate_extent, 512U);
+            if (mapped_regions) {
+                const auto is_mapped_address = [&](std::uint64_t offset) {
+                    auto region = std::ranges::upper_bound(*mapped_regions, offset, {}, [](const auto& candidate) {
+                        return candidate.range.start.offset;
+                    });
+                    if (region == mapped_regions->begin())
+                        return false;
+                    --region;
+                    return region->range.contains(core::Address{ram_space, offset});
+                };
+                const auto remaining_symbol_ranges = maximum_global_symbol_ranges - global_address_offsets.size();
+                std::set<std::uint64_t> selected_offsets(global_address_offsets.begin(), global_address_offsets.end());
+                std::size_t added_constant_ranges{};
+                for (const auto offset : constant_address_candidates) {
+                    if (!is_mapped_address(offset) || !selected_offsets.emplace(offset).second)
+                        continue;
+                    global_address_offsets.push_back(offset);
+                    if (++added_constant_ranges >= remaining_symbol_ranges)
+                        break;
+                }
+            }
         }
         std::ranges::sort(global_address_offsets);
         global_address_offsets.erase(std::unique(global_address_offsets.begin(), global_address_offsets.end()),

@@ -486,6 +486,16 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     ASSERT_NE(scalar_destructor, nullptr);
     EXPECT_EQ(scalar_destructor->name, "`scalar_deleting_destructor'");
     EXPECT_EQ(scalar_destructor->namespace_name, "std::bad_exception");
+
+    const auto vftable_record = std::ranges::find_if(context.pdb_symbols(), [](const auto& symbol) {
+        return !symbol.function && symbol.name == "engine::Asset::`vftable'";
+    });
+    ASSERT_NE(vftable_record, context.pdb_symbols().end());
+    EXPECT_EQ(vftable_record->namespace_name, "engine::Asset");
+    EXPECT_EQ(vftable_record->display_name, "`vftable'");
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [](const auto& symbol) {
+        return symbol.demangled_name == "`vftable'" && symbol.namespace_name == "engine::Asset";
+    }));
 }
 
 /// Verifies PDB application imports TPI type graph nodes, names, and ordinary procedure ABI facts together.

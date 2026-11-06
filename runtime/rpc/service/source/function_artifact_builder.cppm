@@ -1376,50 +1376,99 @@ public:
         };
         std::map<std::string, GeneratedGlobalSymbol> globals;
         std::map<std::uint64_t, std::string> global_names_by_markup;
-        for (const auto& node : result->markup_nodes) {
-            if (!node.varnode_ref)
-                continue;
-            const auto* varnode = find_markup_varnode(*node.varnode_ref);
-            if (varnode == nullptr || varnode->space != "ram" || varnode->high_variable_name.empty())
-                continue;
-            const auto* data_symbol = typed_global_symbol_for(context, varnode->space, varnode->offset);
+        std::map<std::string, std::string, std::less<>> global_names_by_native_name;
+        std::set<std::string, std::less<>> ambiguous_global_native_names;
+        std::set<std::string, std::less<>> non_global_native_names;
+        const auto global_address_space_for_varnode = [](const core::DecompilationVarnodeProvenance& varnode)
+            -> std::string_view {
+            // Ghidra can retain absolute program addresses as const-space varnodes in High P-Code.
+            return varnode.space == "ram" || varnode.space == "const" ? std::string_view{"ram"} : std::string_view{};
+        };
+        const auto resolve_global_varnode = [&](const core::DecompilationVarnodeProvenance& varnode,
+                                                bool allow_synthetic,
+                                                std::string* native_source_name = nullptr) -> std::optional<std::string> {
+            const auto global_space = global_address_space_for_varnode(varnode);
+            if (global_space.empty() || (allow_synthetic && varnode.high_variable_name.empty()))
+                return std::nullopt;
+            const auto* data_symbol = typed_global_symbol_for(context, global_space, varnode.offset);
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
-                                           : varnode->offset;
-            const auto* named_global_symbol = named_global_symbol_for(context, varnode->space, global_offset);
-            const auto id = resolved_global_symbol_id(varnode->space, global_offset, data_symbol,
+                                           : varnode.offset;
+            const auto* named_global_symbol = named_global_symbol_for(context, global_space, global_offset);
+            if (data_symbol == nullptr && named_global_symbol == nullptr && !allow_synthetic)
+                return std::nullopt;
+            const auto id = resolved_global_symbol_id(global_space, global_offset, data_symbol,
                                                        named_global_symbol);
-            const auto* rename = global_rename_for(context, id, varnode->space, global_offset);
+            const auto* rename = global_rename_for(context, id, global_space, global_offset);
+            const auto original_name = !varnode.high_variable_name.empty()
+                                           ? varnode.high_variable_name
+                                       : rename != nullptr ? rename->first
+                                       : data_symbol != nullptr ? data_symbol->name
+                                       : named_global_symbol != nullptr ? named_global_symbol->name
+                                                                       : std::string{};
+            if (native_source_name != nullptr)
+                *native_source_name = original_name;
             const auto name = rename != nullptr
                                   ? rename->second
                                   : data_symbol != nullptr ? data_symbol->name
                                   : named_global_symbol != nullptr ? named_global_symbol->name
-                                                                   : varnode->high_variable_name;
+                                                                   : varnode.high_variable_name;
             const auto namespace_name = data_symbol != nullptr ? data_symbol->namespace_name
                                         : named_global_symbol != nullptr ? named_global_symbol->namespace_name
                                                                          : std::string{};
-            const auto source_symbol_id = id;
             const auto source_namespace = context.source_namespace_name
                                               ? context.source_namespace_name(namespace_name)
                                               : namespace_name;
-            global_names_by_markup.insert_or_assign(
-                node.id, context.materialization_service->source_global_qualified_name(name, source_namespace,
-                                                                                       source_symbol_id));
+            const auto qualified_name = context.materialization_service->source_global_qualified_name(
+                name, source_namespace, id);
             std::string type_id;
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
-            const auto* data_object = data_object_for(context, varnode->space, varnode->offset);
+            const auto* data_object = data_object_for(context, global_space, varnode.offset);
             if (data_object != nullptr)
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
-            if (const auto* override = global_type_override_for(context, id, varnode->space, global_offset))
+            if (const auto* override = global_type_override_for(context, id, global_space, global_offset))
                 type_id = *override;
             const auto* declared_type = type_descriptor(context, type_id);
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
-                                         : varnode->size;
-            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, global_offset,
-                                                          global_size, namespace_name});
+                                         : varnode.size;
+            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), std::string{global_space},
+                                                          global_offset, global_size, namespace_name});
+            return qualified_name;
+        };
+        // Native source can name a global without giving its token a Clang markup node. Resolve the bounded set of
+        // this function's global varnodes as well, so those references still acquire their namespace and header.
+        for (const auto& varnode : result->varnode_provenance) {
+            if (global_address_space_for_varnode(varnode).empty()) {
+                if (!varnode.high_variable_name.empty())
+                    non_global_native_names.emplace(varnode.high_variable_name);
+                continue;
+            }
+            std::string native_source_name;
+            const auto qualified_name = resolve_global_varnode(varnode, false, &native_source_name);
+            if (!qualified_name || native_source_name.empty())
+                continue;
+            if (ambiguous_global_native_names.contains(native_source_name))
+                continue;
+            const auto [existing_name, inserted] =
+                global_names_by_native_name.try_emplace(native_source_name, *qualified_name);
+            if (!inserted && existing_name->second != *qualified_name) {
+                global_names_by_native_name.erase(existing_name);
+                ambiguous_global_native_names.emplace(native_source_name);
+            }
+        }
+        for (const auto& name : non_global_native_names)
+            global_names_by_native_name.erase(name);
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto* varnode = find_markup_varnode(*node.varnode_ref);
+            if (varnode == nullptr || varnode->high_variable_name.empty())
+                continue;
+            if (const auto qualified_name = resolve_global_varnode(*varnode, true))
+                global_names_by_markup.insert_or_assign(node.id, *qualified_name);
         }
         for (auto& [unused, global] : globals) {
             static_cast<void>(unused);
@@ -1431,14 +1480,25 @@ public:
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         std::vector<core::SourceMaterializationFunctionTextEdit> final_source_edits;
+        std::set<std::string, std::less<>> markup_global_names;
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
+            const auto* varnode = find_markup_varnode(*node.varnode_ref);
+            if (varnode != nullptr && !global_address_space_for_varnode(*varnode).empty() &&
+                !varnode->high_variable_name.empty())
+                markup_global_names.emplace(varnode->high_variable_name);
             const auto rendered_name = global_names_by_markup.find(node.id);
             if (rendered_name == global_names_by_markup.end() || rendered_name->second == node.content)
                 continue;
             final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                           node.content, rendered_name->second, {}});
+        }
+        for (const auto& [native_name, qualified_name] : global_names_by_native_name) {
+            if (qualified_name == native_name || markup_global_names.contains(native_name))
+                continue;
+            final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
+                                          native_name, qualified_name, {}});
         }
 
         // Only transformed names require a source rewrite; valid native identifiers keep the existing fast path.

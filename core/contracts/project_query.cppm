@@ -143,7 +143,6 @@ struct ProjectModelSymbolCollisionCandidate final {
     std::string source_name_base;
     /// Exact provider spelling used to find symbols written before collision metadata existed.
     std::string source_name;
-
     /// Supports deterministic provider and query comparisons.
     friend bool operator==(const ProjectModelSymbolCollisionCandidate&,
                            const ProjectModelSymbolCollisionCandidate&) = default;
@@ -153,6 +152,8 @@ struct ProjectModelSymbolCollisionCandidate final {
 struct ProjectModelSymbolCollisionMember final {
     /// Candidate base that selected this current symbol.
     std::string source_name_base;
+    /// Namespace that scopes this symbol's source-name collision group.
+    std::string namespace_name;
     /// Stable current symbol identity.
     std::string symbol_id;
     /// Project-level name currently visible in search, Listing, and generated source.
@@ -177,11 +178,25 @@ struct ProjectModelSymbolCollisionMember final {
 struct ProjectModelSymbolNameOwner final {
     /// Exact current symbol name selected from the SQLite name index.
     std::string name;
+    /// Namespace that scopes the exact symbol name.
+    std::string namespace_name;
     /// Stable current symbol identity owning that name.
     std::string symbol_id;
 
     /// Supports deterministic provider and query comparisons.
     friend bool operator==(const ProjectModelSymbolNameOwner&, const ProjectModelSymbolNameOwner&) = default;
+};
+
+/// Selects one exact symbol-name and namespace pair for a bounded owner lookup.
+struct ProjectModelSymbolNameOwnerCandidate final {
+    /// Exact source name to check.
+    std::string name;
+    /// Namespace in which the name must be unique.
+    std::string namespace_name;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelSymbolNameOwnerCandidate&,
+                           const ProjectModelSymbolNameOwnerCandidate&) = default;
 };
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
@@ -2509,7 +2524,7 @@ public:
     }
 
     /// Resolves the current address-backed data symbols that collide with a set of source-safe global names.
-    /// @param candidates Unique source-name bases and exact legacy spellings selected by one commit chunk.
+    /// @param candidates Unique source-name bases, exact legacy spellings, and namespaces selected by one commit chunk.
     /// @return Only matching current symbol rows from indexed collision/name lookups, or a storage/argument error.
     [[nodiscard]] virtual Result<std::vector<ProjectModelSymbolCollisionMember>>
     symbol_collision_members_checked(std::span<const ProjectModelSymbolCollisionCandidate> candidates) const {
@@ -2519,10 +2534,10 @@ public:
     }
 
     /// Resolves current owners for a bounded set of exact candidate names.
-    /// @param names Names that a collision assignment may use.
+    /// @param names Exact names and namespaces that a collision assignment may use.
     /// @return Existing current name owners in deterministic order, or a storage/argument error.
     [[nodiscard]] virtual Result<std::vector<ProjectModelSymbolNameOwner>>
-    symbol_name_owners_checked(std::span<const std::string> names) const {
+    symbol_name_owners_checked(std::span<const ProjectModelSymbolNameOwnerCandidate> names) const {
         static_cast<void>(names);
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported, "This project query provider cannot check indexed symbol-name owners"));

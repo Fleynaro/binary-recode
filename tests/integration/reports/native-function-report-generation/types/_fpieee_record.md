@@ -48,18 +48,10 @@ struct _FPIEEE_VALUE;
 #define RECODE_TYPE_DECL_fc2dec1c16789a34
 #pragma pack(push, 1)
 struct alignas(4) _FPIEEE_RECORD {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint32_t RoundingMode : 2; // offset 0 | bit offset 0 | No comment
-                    ::std::uint32_t Precision : 3; // offset 0 | bit offset 2 | No comment
-                    ::std::uint32_t Operation : 12; // offset 0 | bit offset 5 | No comment
-                };
-                ::std::uint8_t recode_padding_0[4];
-            };
-        };
-    };
+    ::std::uint32_t RoundingMode : 2; // offset 0 | bit offset 0 | No comment
+    ::std::uint32_t Precision : 3; // offset 0 | bit offset 2 | No comment
+    ::std::uint32_t Operation : 12; // offset 0 | bit offset 5 | No comment
+    ::std::uint32_t : 15; // trailing synthetic bit padding
     _FPIEEE_EXCEPTION_FLAGS Cause; // offset 4 | No comment
     _FPIEEE_EXCEPTION_FLAGS Enable; // offset 8 | No comment
     _FPIEEE_EXCEPTION_FLAGS Status; // offset 12 | No comment

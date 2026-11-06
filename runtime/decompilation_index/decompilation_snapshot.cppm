@@ -1045,22 +1045,65 @@ public:
         }
 
         // Native HighSymbols preserve address-backed globals even when the imported reference projection has no
-        // XREF row for a LOAD/STORE. Index those stable identities from the same structured snapshot used by source
-        // generation, so a later global rename/type edit can enqueue only actual users.
+        // XREF row for a LOAD/STORE. Resolve their exact RAM addresses through the indexed symbol projection so
+        // dependency edges use the same canonical identity as source generation and global mutations.
+        std::set<std::uint64_t> high_global_offsets;
+        for (const auto& varnode : decompilation.varnode_provenance)
+            if (varnode.space == "ram" && !varnode.high_variable_name.empty())
+                high_global_offsets.insert(varnode.offset);
+
+        std::map<std::uint64_t, std::vector<std::string>> project_global_identities_by_offset;
+        constexpr std::size_t symbol_address_range_batch_size{
+            core::contracts::maximum_project_model_symbol_address_ranges};
+        const std::vector<std::uint64_t> high_global_offset_list{high_global_offsets.begin(), high_global_offsets.end()};
+        for (std::size_t offset{}; offset < high_global_offset_list.size();
+             offset += symbol_address_range_batch_size) {
+            const auto count = std::min(symbol_address_range_batch_size, high_global_offset_list.size() - offset);
+            std::vector<core::AddressRange> exact_global_ranges;
+            exact_global_ranges.reserve(count);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto address = core::Address{core::AddressSpaceId{"ram"}, high_global_offset_list[offset + index]};
+                exact_global_ranges.push_back({address, address});
+            }
+            const auto project_symbols = query.named_data_symbols_in_address_ranges(exact_global_ranges);
+            if (!project_symbols) {
+                // Preserve the raw-address dependency below, but do not claim complete project-symbol identity
+                // coverage when a provider cannot resolve the indexed global rows.
+                extraction_complete = false;
+                continue;
+            }
+            for (const auto& symbol : *project_symbols) {
+                if (!symbol.address || symbol.address->space.name() != "ram")
+                    continue;
+                project_global_identities_by_offset[symbol.address->offset].push_back(symbol.id.value());
+            }
+        }
+
+        // Retain the raw address identity as well: pre-type memory references use it, while the canonical project
+        // identity lets a rename/type edit find HighSymbols even when no imported XREF row exists.
         std::set<std::string, std::less<>> indexed_global_identities;
         for (const auto& varnode : decompilation.varnode_provenance) {
             if (varnode.space != "ram" || varnode.high_variable_name.empty())
                 continue;
-            // Keep this wire identity aligned with GeneratedFunctionArtifactBuilder::global_symbol_id.
-            const auto global_identity =
+            const auto raw_global_identity =
                 std::format("global.{}.0x{:X}", varnode.space, varnode.offset);
-            if (!indexed_global_identities.insert(global_identity).second)
-                continue;
-            const auto site_identity =
+            const auto site_identity_prefix =
                 function_identity + ":high-symbol-global:" + std::to_string(varnode.create_index);
-            const DependencyAccessSite site{site_identity, global_identity, {}, {}, varnode.create_index};
-            dependencies.dependencies.push_back(FunctionDependency{
-                {DependencyEntityKind::global_symbol, global_identity, {}}, "high_symbol_global", site});
+            const auto add_global_identity = [&](const std::string& identity) {
+                if (!indexed_global_identities.insert(identity).second)
+                    return;
+                // Each canonical alias is a separate dependency edge; keep access-site IDs distinct so their
+                // stable target identities cannot be mistaken for conflicting evidence at one site.
+                const auto site_identity = site_identity_prefix + ":" + identity;
+                const DependencyAccessSite site{site_identity, identity, {}, {}, varnode.create_index};
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::global_symbol, identity, {}}, "high_symbol_global", site});
+            };
+            add_global_identity(raw_global_identity);
+            if (const auto symbols = project_global_identities_by_offset.find(varnode.offset);
+                symbols != project_global_identities_by_offset.end())
+                for (const auto& identity : symbols->second)
+                    add_global_identity(identity);
         }
 
         const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths_with_lookup(

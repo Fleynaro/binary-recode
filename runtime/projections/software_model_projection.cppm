@@ -3987,10 +3987,11 @@ public:
     }
 
     /// Resolves exact current symbol-name owners through the indexed SQLite symbol-name key.
-    /// @param names Candidate names that one bounded commit may assign.
+    /// @param names Candidate namespace/name pairs that one bounded commit may assign.
     /// @return Existing owners only; absent names do not appear in the result.
     [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelSymbolNameOwner>>
-    symbol_name_owners_checked(std::span<const std::string> names) const override {
+    symbol_name_owners_checked(
+        std::span<const core::contracts::ProjectModelSymbolNameOwnerCandidate> names) const override {
         if (names.size() > core::contracts::maximum_project_model_symbol_name_owner_lookup_count)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Symbol name-owner lookup exceeds its supported bounds"));

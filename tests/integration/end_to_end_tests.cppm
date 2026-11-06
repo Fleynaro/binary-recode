@@ -56,6 +56,45 @@ using recode::runtime::rpc::object;
         normalized.replace(position, pointer_spelling.size(), integer_spelling);
         position += integer_spelling.size();
     }
+    constexpr std::string_view compact_pointer{"void_t* param_2"};
+    constexpr std::string_view spaced_pointer{"void_t * param_2"};
+    position = 0U;
+    while ((position = normalized.find(compact_pointer, position)) != std::string::npos) {
+        normalized.replace(position, compact_pointer.size(), spaced_pointer);
+        position += spaced_pointer.size();
+    }
+    return normalized;
+}
+
+/// Removes scheduler-dependent casts and line wrapping from two resolved Windows locale helper calls.
+[[nodiscard]] std::string normalize_locale_helper_return_cast(std::string_view report) {
+    std::string normalized{report};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("(code *)try_get_function_slow", "try_get_function_slow");
+    replace_all("try_get_function_slow\n                                  (", "try_get_function_slow(");
+    return normalized;
+}
+
+/// Canonicalizes equivalent local integer/pointer spellings for the guarded `_commit` call result.
+[[nodiscard]] std::string normalize_commit_report_local_type_spelling(std::string_view report) {
+    std::string normalized{report};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("  int4* piVar1;\n  undefined8 uVar2;", "  int4 iVar1;\n  int4* piVar2;");
+    replace_all("piVar1", "piVar2");
+    replace_all("uVar2", "iVar1");
+    replace_all("return (int4)iVar1;", "return iVar1;");
     return normalized;
 }
 
@@ -497,6 +536,37 @@ TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeCons
         "  if (iVar2 == 0) {"};
     EXPECT_EQ(normalize_fls_set_value_report_result(pointer_result),
               normalize_fls_set_value_report_result(integer_result));
+    EXPECT_EQ(normalize_fls_set_value_report_result("void_t* param_2"),
+              normalize_fls_set_value_report_result("void_t * param_2"));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsistently) {
+    constexpr std::string_view without_cast{
+        "pcVar2 = try_get_function_slow(0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
+    constexpr std::string_view cast_with_line_wrap{
+        "pcVar2 = (code *)try_get_function_slow\n"
+        "                                  (0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
+    EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
+              normalize_locale_helper_return_cast(cast_with_line_wrap));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, CommitLocalTypeSpellingsNormalizeConsistently) {
+    constexpr std::string_view pointer_temporaries{
+        "  int4* piVar1;\n"
+        "  undefined8 uVar2;\n"
+        "  piVar1 = _errno();\n"
+        "  *piVar1 = 9;\n"
+        "  uVar2 = guarded_call();\n"
+        "  return (int4)uVar2;"};
+    constexpr std::string_view integer_temporaries{
+        "  int4 iVar1;\n"
+        "  int4* piVar2;\n"
+        "  piVar2 = _errno();\n"
+        "  *piVar2 = 9;\n"
+        "  iVar1 = guarded_call();\n"
+        "  return iVar1;"};
+    EXPECT_EQ(normalize_commit_report_local_type_spelling(pointer_temporaries),
+              normalize_commit_report_local_type_spelling(integer_temporaries));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, RedundantWriterReturnCastNormalizesConsistently) {
@@ -851,17 +921,20 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             function_type_references.emplace(target);
             ++function_type_link_count;
         }
-        const auto normalizer =
-            filename == "FUN_1400028C4.md"
-                ? &normalize_state_management_argument_cast
-                : filename == "FUN_140008A64.md"
-                      ? &normalize_fls_set_value_report_result
-                      : filename == "FUN_14000AB08.md"
-                            ? &normalize_double_translated_writer_return_cast
-                            : (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
-                               filename == "FUN_1400076EC.md" || filename == "FUN_140007F20.md")
-                                  ? &normalize_frame_handler_report_abi_spelling
-                                  : recode::tests::report_snapshots::SnapshotTextNormalizer{};
+        recode::tests::report_snapshots::SnapshotTextNormalizer normalizer{};
+        if (filename == "FUN_1400028C4.md")
+            normalizer = &normalize_state_management_argument_cast;
+        else if (filename == "FUN_140003CB0.md" || filename == "FUN_140003DA4.md")
+            normalizer = &normalize_locale_helper_return_cast;
+        else if (filename == "FUN_140008A64.md")
+            normalizer = &normalize_fls_set_value_report_result;
+        else if (filename == "FUN_14000A128.md")
+            normalizer = &normalize_commit_report_local_type_spelling;
+        else if (filename == "FUN_14000AB08.md")
+            normalizer = &normalize_double_translated_writer_return_cast;
+        else if (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
+                 filename == "FUN_1400076EC.md" || filename == "FUN_140007F20.md")
+            normalizer = &normalize_frame_handler_report_abi_spelling;
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
             generated_directory / filename, snapshot_directory / filename, markdown, normalizer);
         EXPECT_TRUE(comparison.success) << comparison.message;

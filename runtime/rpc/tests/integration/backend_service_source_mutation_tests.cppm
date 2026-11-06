@@ -1596,7 +1596,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         "search/global", object({{"query", cleaned_renamed_global_name}, {"filter", "globals"},
                                   {"requestId", "global-rename-search"}}));
     EXPECT_TRUE(std::ranges::any_of(renamed_global_search.at("results").array(), [&](const auto& result) {
-        return result.at("dependencyEntityId").string() == global_id &&
+        return result.at("id").string() == global_id &&
                result.at("name").string().ends_with(cleaned_renamed_global_name);
     })) << "Global rename must update the durable project symbol used by Global Search: "
         << renamed_global_search.stringify();
@@ -1680,13 +1680,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
         EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
-        EXPECT_NE(source.find("lol"), std::string::npos) << source;
+        EXPECT_NE(source.find(cleaned_renamed_global_name), std::string::npos) << source;
         EXPECT_EQ(source.find(original_name), std::string::npos) << source;
         const auto updated_map =
             service().handle("source/map", object({{"documentPath", referenced_file->at("absolutePath")}}));
         EXPECT_TRUE(std::ranges::any_of(updated_map.at("entries").array(), [&](const auto& entry) {
             return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
-                   entry.at("name").string() == "lol";
+                   entry.at("name").string() == cleaned_renamed_global_name;
         }));
     }
 

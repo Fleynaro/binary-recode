@@ -1273,7 +1273,7 @@ public:
                 core::Symbol symbol;
                 symbol.id = core::EntityId{core::make_identifier("pdb", pdb_symbol.address)};
                 symbol.address = core::Address{core::AddressSpaceId{"ram"}, pdb_symbol.address};
-                symbol.name = pdb_symbol.name;
+                symbol.name = pdb_symbol.display_name.empty() ? pdb_symbol.name : pdb_symbol.display_name;
                 symbol.namespace_name = pdb_symbol.namespace_name;
                 symbol.kind = core::SymbolKind::data;
                 symbol.primary = true;
@@ -1285,8 +1285,12 @@ public:
                 promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
             }
             std::set<std::string> pdb_symbol_names;
-            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
-                pdb_symbol_names.insert(std::to_string(pdb_symbol.address) + "\n" + pdb_symbol.name);
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
+                const auto address_prefix = std::to_string(pdb_symbol.address) + "\n";
+                pdb_symbol_names.insert(address_prefix + pdb_symbol.name);
+                if (!pdb_symbol.display_name.empty())
+                    pdb_symbol_names.insert(address_prefix + pdb_symbol.display_name);
+            }
             std::map<legacy::Address, const legacy::ExternalSymbol*> external_symbols_by_address;
             for (const auto& external_symbol : legacy_context.external_symbols())
                 external_symbols_by_address.try_emplace(external_symbol.iat_address, &external_symbol);

@@ -6720,12 +6720,14 @@ private:
             std::string name;
             std::string source_name;
             std::string source_name_base;
+            std::string namespace_name;
             std::string address_space;
             std::string address;
             std::uint32_t source_name_suffix{};
         };
         struct Location final {
             std::string source_name_base;
+            std::string namespace_name;
             std::string location_key;
             std::string address_space;
             std::string address;
@@ -6740,6 +6742,7 @@ private:
         struct SymbolAssignment final {
             std::string source_name;
             std::string source_name_base;
+            std::string namespace_name;
             std::string name;
             std::uint32_t suffix{};
         };
@@ -6788,6 +6791,7 @@ private:
             auto source_name_base = read("source_name_base");
             if (source_name_base.empty())
                 source_name_base = core::source_symbol_identifier(source_name);
+            auto namespace_name = read("namespace");
             std::uint32_t suffix{};
             const auto serialized_suffix = read("source_name_suffix");
             if (!serialized_suffix.empty()) {
@@ -6812,7 +6816,7 @@ private:
             if (unique_candidates.emplace(source_name_base, source_name).second)
                 candidates.push_back({source_name_base, source_name});
             incoming.push_back({index, id, std::move(name), std::move(source_name), std::move(source_name_base),
-                                std::move(address_space), std::move(address), suffix});
+                                std::move(namespace_name), std::move(address_space), std::move(address), suffix});
         }
         if (incoming.empty()) {
             span.result("no_global_data_symbols");
@@ -6836,10 +6840,11 @@ private:
         span.attribute("recode.project.symbol_name.current_member_count",
                        static_cast<std::int64_t>(selected_members->size()));
 
-        std::map<std::string, std::map<std::string, Location, std::less<>>, std::less<>> groups;
+        using CollisionGroupKey = std::pair<std::string, std::string>;
+        std::map<CollisionGroupKey, std::map<std::string, Location, std::less<>>> groups;
         std::unordered_map<std::string, core::contracts::ProjectModelSymbolCollisionMember> current_by_id;
-        std::unordered_map<std::string, std::pair<std::string, std::string>> current_location_by_id;
-        std::map<std::string, std::uint32_t, std::less<>> group_max_suffix;
+        std::unordered_map<std::string, std::pair<CollisionGroupKey, std::string>> current_location_by_id;
+        std::map<CollisionGroupKey, std::uint32_t> group_max_suffix;
         const auto make_location_key = [](std::string_view address_space, std::string_view address) {
             std::string key;
             key.reserve(address_space.size() + address.size() + 1U);
@@ -6850,8 +6855,10 @@ private:
         };
         for (const auto& member : *selected_members) {
             const auto location_key = make_location_key(member.address_space, member.address);
-            auto& location = groups[member.source_name_base][location_key];
+            const CollisionGroupKey group_key{member.namespace_name, member.source_name_base};
+            auto& location = groups[group_key][location_key];
             location.source_name_base = member.source_name_base;
+            location.namespace_name = member.namespace_name;
             location.location_key = location_key;
             location.address_space = member.address_space;
             location.address = member.address;
@@ -6859,10 +6866,8 @@ private:
             if (member.source_name_suffix != 0U &&
                 (location.suffix == 0U || member.source_name_suffix < location.suffix))
                 location.suffix = member.source_name_suffix;
-            group_max_suffix[member.source_name_base] =
-                std::max(group_max_suffix[member.source_name_base], member.source_name_suffix);
-            current_location_by_id.insert_or_assign(
-                member.symbol_id, std::pair{member.source_name_base, location_key});
+            group_max_suffix[group_key] = std::max(group_max_suffix[group_key], member.source_name_suffix);
+            current_location_by_id.insert_or_assign(member.symbol_id, std::pair{group_key, location_key});
             current_by_id.insert_or_assign(member.symbol_id, member);
         }
 
@@ -6872,21 +6877,25 @@ private:
         incoming_by_id.reserve(incoming.size());
         for (const auto& symbol : incoming) {
             const auto location_key = make_location_key(symbol.address_space, symbol.address);
+            const CollisionGroupKey group_key{symbol.namespace_name, symbol.source_name_base};
             if (const auto current_location = current_location_by_id.find(symbol.id);
                 current_location != current_location_by_id.end()) {
-                const auto& [old_base, old_key] = current_location->second;
-                if (old_base == symbol.source_name_base && old_key != location_key) {
-                    if (auto base = groups.find(old_base); base != groups.end()) {
-                        if (auto old = base->second.find(old_key); old != base->second.end()) {
+                const auto& [old_group, old_key] = current_location->second;
+                if (old_group != group_key || old_key != location_key) {
+                    if (auto old_group_it = groups.find(old_group); old_group_it != groups.end()) {
+                        if (auto old = old_group_it->second.find(old_key); old != old_group_it->second.end()) {
                             old->second.symbol_ids.erase(symbol.id);
                             if (old->second.symbol_ids.empty())
-                                base->second.erase(old);
+                                old_group_it->second.erase(old);
                         }
+                        if (old_group_it->second.empty())
+                            groups.erase(old_group_it);
                     }
                 }
             }
-            auto& location = groups[symbol.source_name_base][location_key];
+            auto& location = groups[group_key][location_key];
             location.source_name_base = symbol.source_name_base;
+            location.namespace_name = symbol.namespace_name;
             location.location_key = location_key;
             location.address_space = symbol.address_space;
             location.address = symbol.address;
@@ -6895,15 +6904,14 @@ private:
             if (const auto current = current_by_id.find(symbol.id);
                 current != current_by_id.end() &&
                 current->second.source_name_base == symbol.source_name_base &&
+                current->second.namespace_name == symbol.namespace_name &&
                 current->second.source_name == symbol.source_name) {
                 suffix = std::max(suffix, current->second.source_name_suffix);
             }
             if (suffix != 0U && (location.suffix == 0U || suffix < location.suffix))
                 location.suffix = suffix;
-            group_max_suffix[symbol.source_name_base] =
-                std::max(group_max_suffix[symbol.source_name_base], suffix);
-            current_location_by_id.insert_or_assign(
-                symbol.id, std::pair{symbol.source_name_base, location_key});
+            group_max_suffix[group_key] = std::max(group_max_suffix[group_key], suffix);
+            current_location_by_id.insert_or_assign(symbol.id, std::pair{group_key, location_key});
             incoming_ids.emplace(symbol.id);
             incoming_by_id.insert_or_assign(symbol.id, &symbol);
         }
@@ -6911,12 +6919,15 @@ private:
         std::vector<LocationPlan> plans;
         std::unordered_map<std::string, SymbolAssignment> assignment_by_id;
         assignment_by_id.reserve(selected_members->size() + incoming.size());
-        for (auto& [source_name_base, locations] : groups) {
+        for (auto& [group_key, locations] : groups) {
+            const auto& [namespace_name, source_name_base] = group_key;
             const bool collides = locations.size() > 1U;
+            if (!collides && !locations.empty() && locations.begin()->second.suffix != 0U)
+                locations.begin()->second.suffix = 0U;
             bool has_assigned_suffix = std::ranges::any_of(locations, [](const auto& item) {
                 return item.second.suffix != 0U;
             });
-            auto next_suffix = group_max_suffix[source_name_base];
+            auto next_suffix = group_max_suffix[group_key];
             if (collides && !has_assigned_suffix) {
                 next_suffix = 0U;
                 for (auto& [location_key, location] : locations) {
@@ -6957,8 +6968,8 @@ private:
                         source_name = source_name_base;
                     const auto desired_name = location.suffix == 0U ? source_name_base : name;
                     assignment_by_id.insert_or_assign(
-                        symbol_id, SymbolAssignment{std::move(source_name), source_name_base, desired_name,
-                                                    location.suffix});
+                        symbol_id, SymbolAssignment{std::move(source_name), source_name_base, namespace_name,
+                                                    desired_name, location.suffix});
                 }
             }
         }
@@ -6971,8 +6982,9 @@ private:
                 "One global-symbol collision frame requires too many exact name checks"));
         span.attribute("recode.project.symbol_name.owner_probe_location_count",
                        static_cast<std::int64_t>(plans.size()));
-        std::map<std::string, std::string, std::less<>> reserved_names;
-        for (const auto& [source_name_base, locations] : groups) {
+        std::map<std::pair<std::string, std::string>, std::string> reserved_names;
+        for (const auto& [group_key, locations] : groups) {
+            const auto& [namespace_name, source_name_base] = group_key;
             for (const auto& [location_key, location] : locations) {
                 if (location.suffix == 0U) {
                     for (const auto& symbol_id : location.symbol_ids) {
@@ -6980,8 +6992,9 @@ private:
                         if (assignment != assignment_by_id.end()) {
                             const auto source_identifier =
                                 core::source_symbol_identifier(assignment->second.source_name);
-                            reserved_names.try_emplace(source_identifier,
-                                                       source_name_base + "\x1f" + location_key);
+                            reserved_names.try_emplace(
+                                std::pair{namespace_name, source_identifier},
+                                namespace_name + "\x1f" + source_name_base + "\x1f" + location_key);
                         }
                     }
                 }
@@ -6992,8 +7005,8 @@ private:
         pending_plans.reserve(plans.size());
         for (auto& plan : plans)
             pending_plans.push_back(&plan);
-        std::map<std::string, std::vector<std::string>, std::less<>> owners_by_name;
-        std::set<std::string, std::less<>> checked_names;
+        std::map<std::pair<std::string, std::string>, std::vector<std::string>> owners_by_name;
+        std::set<std::pair<std::string, std::string>> checked_names;
         constexpr std::size_t maximum_name_conflict_probe_rounds{64U};
         std::size_t probe_round{};
         while (!pending_plans.empty()) {
@@ -7001,21 +7014,22 @@ private:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_mismatch,
                     "Global symbol name suffix allocation encountered too many occupied candidates"));
-            std::vector<std::string> names_to_check;
+            std::vector<core::contracts::ProjectModelSymbolNameOwnerCandidate> names_to_check;
             for (const auto* plan : pending_plans) {
                 const auto name = plan->location->source_name_base + "_" +
                                   std::to_string(plan->location->suffix);
-                if (checked_names.emplace(name).second)
-                    names_to_check.push_back(name);
+                const auto candidate_key = std::pair{plan->location->namespace_name, name};
+                if (checked_names.emplace(candidate_key).second)
+                    names_to_check.push_back({name, plan->location->namespace_name});
             }
             if (!names_to_check.empty()) {
                 auto owners = query->symbol_name_owners_checked(names_to_check);
                 if (!owners)
                     return std::unexpected(owners.error());
                 for (const auto& name : names_to_check)
-                    owners_by_name.try_emplace(name);
+                    owners_by_name.try_emplace(std::pair{name.namespace_name, name.name});
                 for (const auto& owner : *owners)
-                    owners_by_name[owner.name].push_back(owner.symbol_id);
+                    owners_by_name[{owner.namespace_name, owner.name}].push_back(owner.symbol_id);
             }
 
             std::vector<LocationPlan*> retry_plans;
@@ -7023,12 +7037,14 @@ private:
                 const auto candidate = plan->location->source_name_base + "_" +
                                        std::to_string(plan->location->suffix);
                 const auto location_identity =
-                    plan->location->source_name_base + "\x1f" + plan->location->location_key;
+                    plan->location->namespace_name + "\x1f" + plan->location->source_name_base + "\x1f" +
+                    plan->location->location_key;
+                const auto scoped_candidate = std::pair{plan->location->namespace_name, candidate};
                 bool conflict{};
-                if (const auto reserved = reserved_names.find(candidate);
+                if (const auto reserved = reserved_names.find(scoped_candidate);
                     reserved != reserved_names.end() && reserved->second != location_identity)
                     conflict = true;
-                if (const auto owners = owners_by_name.find(candidate); owners != owners_by_name.end()) {
+                if (const auto owners = owners_by_name.find(scoped_candidate); owners != owners_by_name.end()) {
                     for (const auto& owner_id : owners->second) {
                         if (plan->location->symbol_ids.contains(owner_id))
                             continue;
@@ -7053,7 +7069,7 @@ private:
                         }
                     retry_plans.push_back(plan);
                 } else {
-                    reserved_names.insert_or_assign(candidate, location_identity);
+                    reserved_names.insert_or_assign(scoped_candidate, location_identity);
                 }
             }
             pending_plans = std::move(retry_plans);
@@ -7090,9 +7106,10 @@ private:
                 current_symbols_to_rename.insert_or_assign(symbol.id.value(), std::move(symbol));
         }
 
-        std::map<std::string, const core::events::EventDraft*, std::less<>> cause_by_base;
+        std::map<CollisionGroupKey, const core::events::EventDraft*> cause_by_base;
         for (const auto& symbol : incoming)
-            cause_by_base.try_emplace(symbol.source_name_base, &drafts[symbol.draft_index]);
+            cause_by_base.try_emplace(CollisionGroupKey{symbol.namespace_name, symbol.source_name_base},
+                                      &drafts[symbol.draft_index]);
         std::vector<core::events::EventDraft> normalized;
         normalized.reserve(drafts.size() + identities_to_refresh.size());
         for (const auto& member : *selected_members) {
@@ -7107,7 +7124,8 @@ private:
             symbol.source_name = assignment->second.source_name;
             symbol.source_name_base = assignment->second.source_name_base;
             symbol.source_name_suffix = assignment->second.suffix;
-            const auto cause = cause_by_base.find(assignment->second.source_name_base);
+            const auto cause = cause_by_base.find(
+                CollisionGroupKey{assignment->second.namespace_name, assignment->second.source_name_base});
             if (cause == cause_by_base.end())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
@@ -7650,12 +7668,15 @@ private:
         for (const auto& member : *same_base_members) {
             if (member.symbol_id == command.symbol.value())
                 continue;
+            if (member.namespace_name != symbol.namespace_name)
+                continue;
             if (member.address_space != target_space || member.address != target_address)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument, "A global variable with that name already exists"));
         }
 
-        const std::array<std::string, 2U> requested_names{command.name, source_name_base};
+        const std::array<core::contracts::ProjectModelSymbolNameOwnerCandidate, 2U> requested_names{{
+            {command.name, symbol.namespace_name}, {source_name_base, symbol.namespace_name}}};
         auto exact_name_owners = query->symbol_name_owners_checked(requested_names);
         if (!exact_name_owners)
             return std::unexpected(exact_name_owners.error());

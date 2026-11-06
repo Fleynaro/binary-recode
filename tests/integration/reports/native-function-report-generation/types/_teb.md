@@ -312,12 +312,7 @@ struct alignas(8) _TEB {
     uint4 MuiImpersonation; // offset 6120 | No comment
     union {
         struct {
-            union {
-                struct {
-                    ::std::uint16_t SpareCrossTebBits : 16; // offset 6124 | bit offset 0 | No comment
-                };
-                ::std::uint8_t recode_padding_5[2];
-            };
+            ::std::uint16_t SpareCrossTebBits : 16; // offset 6124 | bit offset 0 | No comment
         };
         struct {
             uint2 CrossTebFlags; // offset 6124 | No comment
@@ -325,27 +320,22 @@ struct alignas(8) _TEB {
     };
     union {
         struct {
-            union {
-                struct {
-                    ::std::uint16_t SafeThunkCall : 1; // offset 6126 | bit offset 0 | No comment
-                    ::std::uint16_t InDebugPrint : 1; // offset 6126 | bit offset 1 | No comment
-                    ::std::uint16_t HasFiberData : 1; // offset 6126 | bit offset 2 | No comment
-                    ::std::uint16_t SkipThreadAttach : 1; // offset 6126 | bit offset 3 | No comment
-                    ::std::uint16_t WerInShipAssertCode : 1; // offset 6126 | bit offset 4 | No comment
-                    ::std::uint16_t RanProcessInit : 1; // offset 6126 | bit offset 5 | No comment
-                    ::std::uint16_t ClonedThread : 1; // offset 6126 | bit offset 6 | No comment
-                    ::std::uint16_t SuppressDebugMsg : 1; // offset 6126 | bit offset 7 | No comment
-                    ::std::uint16_t DisableUserStackWalk : 1; // offset 6126 | bit offset 8 | No comment
-                    ::std::uint16_t RtlExceptionAttached : 1; // offset 6126 | bit offset 9 | No comment
-                    ::std::uint16_t InitialThread : 1; // offset 6126 | bit offset 10 | No comment
-                    ::std::uint16_t SessionAware : 1; // offset 6126 | bit offset 11 | No comment
-                    ::std::uint16_t LoadOwner : 1; // offset 6126 | bit offset 12 | No comment
-                    ::std::uint16_t LoaderWorker : 1; // offset 6126 | bit offset 13 | No comment
-                    ::std::uint16_t SkipLoaderInit : 1; // offset 6126 | bit offset 14 | No comment
-                    ::std::uint16_t SkipFileAPIBrokering : 1; // offset 6126 | bit offset 15 | No comment
-                };
-                ::std::uint8_t recode_padding_6[2];
-            };
+            ::std::uint16_t SafeThunkCall : 1; // offset 6126 | bit offset 0 | No comment
+            ::std::uint16_t InDebugPrint : 1; // offset 6126 | bit offset 1 | No comment
+            ::std::uint16_t HasFiberData : 1; // offset 6126 | bit offset 2 | No comment
+            ::std::uint16_t SkipThreadAttach : 1; // offset 6126 | bit offset 3 | No comment
+            ::std::uint16_t WerInShipAssertCode : 1; // offset 6126 | bit offset 4 | No comment
+            ::std::uint16_t RanProcessInit : 1; // offset 6126 | bit offset 5 | No comment
+            ::std::uint16_t ClonedThread : 1; // offset 6126 | bit offset 6 | No comment
+            ::std::uint16_t SuppressDebugMsg : 1; // offset 6126 | bit offset 7 | No comment
+            ::std::uint16_t DisableUserStackWalk : 1; // offset 6126 | bit offset 8 | No comment
+            ::std::uint16_t RtlExceptionAttached : 1; // offset 6126 | bit offset 9 | No comment
+            ::std::uint16_t InitialThread : 1; // offset 6126 | bit offset 10 | No comment
+            ::std::uint16_t SessionAware : 1; // offset 6126 | bit offset 11 | No comment
+            ::std::uint16_t LoadOwner : 1; // offset 6126 | bit offset 12 | No comment
+            ::std::uint16_t LoaderWorker : 1; // offset 6126 | bit offset 13 | No comment
+            ::std::uint16_t SkipLoaderInit : 1; // offset 6126 | bit offset 14 | No comment
+            ::std::uint16_t SkipFileAPIBrokering : 1; // offset 6126 | bit offset 15 | No comment
         };
         struct {
             uint2 SameTebFlags; // offset 6126 | No comment

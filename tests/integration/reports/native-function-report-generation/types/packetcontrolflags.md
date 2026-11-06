@@ -38,19 +38,11 @@ struct PacketControlFlags;
 #define RECODE_TYPE_DECL_b1412fc09d41e247
 #pragma pack(push, 1)
 struct alignas(4) PacketControlFlags {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | Control enabled
-                    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | Packet mode
-                    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | Retry count
-                    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | Payload class
-                };
-                ::std::uint8_t recode_padding_0[4];
-            };
-        };
-    };
+    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | Control enabled
+    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | Packet mode
+    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | Retry count
+    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | Payload class
+    ::std::uint32_t : 16; // trailing synthetic bit padding
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -108,19 +100,11 @@ struct PacketControlFlags;
 #define RECODE_TYPE_DECL_73ebae8af0b706f4
 #pragma pack(push, 1)
 struct alignas(4) PacketControlFlags {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | No comment
-                    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | No comment
-                    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | No comment
-                    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | No comment
-                };
-                ::std::uint8_t recode_padding_0[4];
-            };
-        };
-    };
+    ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | No comment
+    ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | No comment
+    ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | No comment
+    ::std::uint32_t payload_class : 8; // offset 0 | bit offset 8 | No comment
+    ::std::uint32_t : 16; // trailing synthetic bit padding
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

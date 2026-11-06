@@ -44,30 +44,12 @@ struct _UNWIND_INFO;
 #define RECODE_TYPE_DECL_5587b035498c620d
 #pragma pack(push, 1)
 struct alignas(2) _UNWIND_INFO {
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint8_t Version : 3; // offset 0 | bit offset 0 | No comment
-                    ::std::uint8_t Flags : 5; // offset 0 | bit offset 3 | No comment
-                };
-                ::std::uint8_t recode_padding_0[1];
-            };
-        };
-    };
+    ::std::uint8_t Version : 3; // offset 0 | bit offset 0 | No comment
+    ::std::uint8_t Flags : 5; // offset 0 | bit offset 3 | No comment
     uint1 SizeOfProlog; // offset 1 | No comment
     uint1 CountOfCodes; // offset 2 | No comment
-    union {
-        struct {
-            union {
-                struct {
-                    ::std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
-                    ::std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
-                };
-                ::std::uint8_t recode_padding_1[1];
-            };
-        };
-    };
+    ::std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
+    ::std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
     _UNWIND_CODE UnwindCode[1]; // offset 4 | No comment
 };
 #pragma pack(pop)

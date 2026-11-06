@@ -219,13 +219,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_TRUE(pe_input_events.has_value()) << (pe_input_events ? "" : pe_input_events.error().message);
     EXPECT_EQ(*pe_input_events, 0U) << "Migration must not publish PE loader input events";
     const auto repeated_global_names = (*database)->query_text_rows(
-        "SELECT name,COUNT(DISTINCT space||':'||CAST(address AS TEXT)) FROM symbols "
-        "WHERE kind='data' AND address IS NOT NULL GROUP BY name "
+        "SELECT namespace,name,COUNT(DISTINCT space||':'||CAST(address AS TEXT)) FROM symbols "
+        "WHERE kind='data' AND address IS NOT NULL GROUP BY namespace,name "
         "HAVING COUNT(DISTINCT space||':'||CAST(address AS TEXT))>1 LIMIT 1;");
     ASSERT_TRUE(repeated_global_names.has_value())
         << (repeated_global_names ? "" : repeated_global_names.error().message);
     EXPECT_TRUE(repeated_global_names->empty())
-        << "Distinct migrated global addresses must not retain the same project-level name";
+        << "Distinct migrated global addresses must not retain the same name within one namespace";
     const auto suffixed_global = (*database)->query_text_rows(
         "SELECT name,source_name_base,CAST(source_name_suffix AS TEXT),space,printf('0x%X',address),"
         "namespace,entity_id "
@@ -645,16 +645,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(global_projection.has_value())
         << (global_projection ? "" : global_projection.error().message);
     const auto suffixed_globals = (*global_projection)->query_text_rows(
-        "SELECT name FROM global_symbol_names WHERE source_name_suffix>0 ORDER BY source_name_base,"
-        "source_name_suffix LIMIT 8;");
+        "SELECT entity_id,name FROM global_symbol_names WHERE source_name_suffix>0 "
+        "ORDER BY source_name_base,source_name_suffix LIMIT 128;");
     ASSERT_TRUE(suffixed_globals.has_value()) << (suffixed_globals ? "" : suffixed_globals.error().message);
     ASSERT_FALSE(suffixed_globals->empty())
         << "The archive fixture must exercise repeated global names";
+    std::map<std::string, std::string, std::less<>> suffixed_names_by_id;
     for (const auto& row : *suffixed_globals) {
-        ASSERT_EQ(row.size(), 1U);
-        EXPECT_NE(generated_global_text.find(row[0]), std::string::npos)
-            << "The materialized global header must use the same canonical name as Global Search: " << row[0];
+        ASSERT_EQ(row.size(), 2U);
+        suffixed_names_by_id.emplace(row[0], row[1]);
     }
+    std::size_t materialized_suffixed_global_count{};
+    std::istringstream suffixed_global_lines{generated_global_text};
+    constexpr std::string_view global_marker_prefix{"// <recode-global id=\""};
+    constexpr std::string_view global_marker_suffix{"\">"};
+    for (std::string line; std::getline(suffixed_global_lines, line);) {
+        const auto marker = line.find(global_marker_prefix);
+        if (marker == std::string::npos)
+            continue;
+        const auto id_start = marker + global_marker_prefix.size();
+        const auto id_end = line.find(global_marker_suffix, id_start);
+        if (id_end == std::string::npos)
+            continue;
+        const auto selected = suffixed_names_by_id.find(line.substr(id_start, id_end - id_start));
+        if (selected == suffixed_names_by_id.end())
+            continue;
+        ++materialized_suffixed_global_count;
+        EXPECT_NE(generated_global_text.find(selected->second), std::string::npos)
+            << "A materialized canonical global must use its Global Search name: " << selected->second;
+    }
+    EXPECT_GT(materialized_suffixed_global_count, 0U)
+        << "At least one collision-suffixed canonical global should be materialized";
     std::size_t engine_state_declaration_count{};
     std::string engine_state_declaration;
     std::istringstream global_header_lines{generated_global_text};

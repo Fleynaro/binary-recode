@@ -203,7 +203,7 @@ namespace {
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {},
     std::span<const core::FunctionSnapshot> callees = {},
-    std::function<std::optional<std::string>(std::string_view)> global_file_path = {},
+    std::function<std::optional<std::string>(const core::GeneratedGlobalSymbol&)> global_file_path = {},
     std::map<std::string, std::string> local_symbol_names = {},
     source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete,
     std::function<std::string(std::string_view)> source_namespace_name = {}) {
@@ -587,8 +587,10 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesCurrentGlobalOwnerPath) {
     decompilation.markup_nodes.push_back(global_markup);
 
     const auto artifact = build_named_function_artifact(
-        function, decompilation, {}, nullptr, {}, {}, {}, [](std::string_view global_id) {
-            EXPECT_EQ(global_id, "global.ram.0x140001100");
+        function, decompilation, {}, nullptr, {}, {}, {}, [global_address](const core::GeneratedGlobalSymbol& global) {
+            EXPECT_EQ(global.id, "global.ram.0x140001100");
+            EXPECT_EQ(global.space, "ram");
+            EXPECT_EQ(global.address, global_address);
             return std::optional<std::string>{"globals/custom/engine_state.h"};
         });
 
@@ -643,6 +645,51 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesProjectSymbolIdentityForKnownGloba
     });
     ASSERT_NE(reference, artifact.entries.end());
     EXPECT_EQ(reference->at("entityId").string(), "Symbols:306");
+}
+
+/// Ensures an unmarked address constant resolves through its project symbol to a namespace and header.
+TEST(RuntimeRpcGeneratedFunctionArtifact, QualifiesUnmarkedNamespacedConstantGlobalReferences) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001200U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"unmarked-namespaced-global"},
+                                    core::Address{ram, 0x140001000U}};
+    function.name = "unmarked_namespaced_global";
+
+    core::Symbol global_symbol;
+    global_symbol.id = core::EntityId{"pdb-vftable"};
+    global_symbol.name = "vftable";
+    global_symbol.namespace_name = "engine::Asset";
+    global_symbol.kind = core::SymbolKind::data;
+    global_symbol.address = core::Address{ram, global_address};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void) { vftable = 0; }\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U,
+        .space = "const",
+        .offset = global_address,
+        .size = 8U,
+    });
+    const auto find_global = [&global_symbol](std::string_view space, std::uint64_t offset) {
+        return space == "ram" && offset == global_address ? std::addressof(global_symbol) : nullptr;
+    };
+    const auto render_namespace = [](std::string_view name_space) {
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+    };
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {}, find_global, {},
+        [](const core::GeneratedGlobalSymbol& global) {
+            EXPECT_EQ(global.id, "pdb-vftable");
+            EXPECT_EQ(global.namespace_name, "engine::Asset");
+            return std::optional<std::string>{"globals/default.h"};
+        }, {}, source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
+
+    ASSERT_EQ(artifact.globals.size(), 1U);
+    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("engine::Asset_1::vftable"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("{ vftable = 0; }"), std::string::npos) << artifact.source;
 }
 
 /// Ensures a direct member use receives a stable field mapping even when native decompiler markup omits field nodes.

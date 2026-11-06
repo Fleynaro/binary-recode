@@ -85,6 +85,16 @@ separate key, and a persisted source-only presentation is rebuilt from retained
 native input before a graph request can use it. Durable source-only reads copy
 the source and signature directly rather than reconstructing graph DTO arrays
 they do not consume.
+The builder resolves namespaced globals from the current function's bounded
+varnode provenance as well as selectable markup nodes. When native C has a
+global token without a markup node, it rewrites that token only if the name
+maps to one global identity and no local varnode uses the same spelling; the
+resolved global also contributes its assigned header dependency.
+Address constants in `const` space are checked at their exact RAM offsets when
+they fall inside a mapped memory region. They join the same batched indexed
+symbol and data-object lookup, capped by its 128-address-range contract. A
+persisted project symbol must exist there before the constant can become a
+global reference; ordinary constants remain unchanged.
 Function-scoped renames, local type bindings, and local symbol names are stored
 in ordered maps shared across generated functions. The builder locates each
 function's contiguous key-prefix range with `lower_bound`, so these lookups cost
