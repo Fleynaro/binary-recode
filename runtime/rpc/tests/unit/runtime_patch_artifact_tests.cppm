@@ -72,6 +72,9 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     const std::string target_text{std::istreambuf_iterator<char>{target_input}, std::istreambuf_iterator<char>{}};
     EXPECT_NE(target_text.find("types/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("materialized-type-headers"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("EXCLUDE_FROM_ALL TRUE"), std::string::npos) << target_text;
 
     std::ifstream batch_input{batch_path, std::ios::binary};
     const std::string batch_text{std::istreambuf_iterator<char>{batch_input}, std::istreambuf_iterator<char>{}};

@@ -401,11 +401,13 @@ public:
             return "recode_function_type_" + source_identifier(type.id);
         if (type.kind == core::DataTypeKind::boolean)
             return "bool";
+        const auto recovered_name = type.source_name.empty() ? std::string_view{type.name}
+                                                              : std::string_view{type.source_name};
         // Built-in keywords are valid C type spellings and must not be escaped as user-defined identifiers.
         // GZF may preserve these descriptors as unknown/typedef nodes, so their semantic name is also authoritative.
-        if (type.name == "wchar_t" || type.name == "char8_t" || type.name == "char16_t" || type.name == "char32_t" ||
-            type.name == "float" || type.name == "double")
-            return type.name;
+        if (recovered_name == "wchar_t" || recovered_name == "char8_t" || recovered_name == "char16_t" ||
+            recovered_name == "char32_t" || recovered_name == "float" || recovered_name == "double")
+            return std::string{recovered_name};
         if (type.source_archive && *type.source_archive == "ghidra.gzf") {
             if (type.kind == core::DataTypeKind::void_type)
                 return "void_t";
@@ -486,6 +488,13 @@ public:
         return source_identifier(leaf);
     }
 
+    /// Reports host C runtime functions whose declarations use C language linkage in the MSVC/UCRT headers.
+    /// @param name Unqualified function name from the project model.
+    /// @return True for CRT declarations that must remain compatible with their host header declarations.
+    [[nodiscard]] static bool requires_host_c_linkage(std::string_view name) noexcept {
+        return name == "abort" || name == "_free_base" || name == "_malloc_base";
+    }
+
     /// Builds the source spelling from a function's preserved namespace path and compilable leaf name.
     /// @param name Original function name, optionally already namespace-qualified.
     /// @param name_space Explicit namespace metadata when available.
@@ -562,19 +571,20 @@ public:
     /// @param name_space Source category or namespace path joined with `::`.
     /// @return Sanitized namespace path, or an empty string for global scope.
     [[nodiscard]] static std::string source_namespace_name(std::string_view name_space) {
-        return source_namespace_name(name_space, [](std::string_view, std::string_view) { return false; });
+        return source_namespace_name(name_space,
+                                    [](std::string_view, std::string_view, std::string_view) { return false; });
     }
 
-    /// Disambiguates only namespace components that collide with a type in the same enclosing C++ scope.
+    /// Disambiguates namespace components that collide with a declaration in the same enclosing C++ scope.
     ///
-    /// The resolver is expected to use an exact indexed type-name lookup. Candidate spellings follow the same
+    /// The resolver is expected to use exact, indexed name lookups. Candidate spellings follow the same
     /// readable `_1`, `_2`, ... convention as project globals; a leading underscore is moved behind a safe prefix.
     /// @param name_space Original namespace path from the project model.
-    /// @param type_exists_in_scope Exact `(parent namespace, type name)` lookup.
+    /// @param declaration_exists_in_scope Exact `(parent namespace, original component, emitted identifier)` lookup.
     /// @return The source namespace path with only actual type collisions renamed.
     template <typename CollisionResolver>
     [[nodiscard]] static std::string source_namespace_name(std::string_view name_space,
-                                                           const CollisionResolver& type_exists_in_scope) {
+                                                           const CollisionResolver& declaration_exists_in_scope) {
         std::string result;
         std::string original_parent;
         const auto append_component = [&](std::size_t begin, std::size_t end) {
@@ -586,7 +596,7 @@ public:
                 const bool collides_with_host_namespace = original_parent.empty() && component == "std";
                 const bool collides_with_host_type = original_parent.empty() && is_host_global_type_name(component);
                 if (collides_with_host_namespace || collides_with_host_type ||
-                    type_exists_in_scope(original_parent, component)) {
+                    declaration_exists_in_scope(original_parent, component, identifier)) {
                     auto base = identifier;
                     if (!base.empty() && base.front() == '_')
                         base = "recode_scope_" + base;
@@ -595,7 +605,7 @@ public:
                         const bool candidate_is_host_type =
                             original_parent.empty() && is_host_global_type_name(candidate);
                         if (candidate != "std" && !candidate_is_host_type &&
-                            !type_exists_in_scope(original_parent, candidate)) {
+                            !declaration_exists_in_scope(original_parent, candidate, candidate)) {
                             identifier = std::move(candidate);
                             break;
                         }
@@ -1017,7 +1027,7 @@ public:
             std::optional<std::uint32_t> result;
             // GZF may record wchar_t as one byte even when ReCode emits the compiler's native wchar_t keyword.
             // Use the project's compiler ABI for that declaration; an unknown compiler keeps the archive size.
-            if (type->name == "wchar_t" && target_wchar_size != 0U)
+            if ((type->name == "wchar_t" || type->source_name == "wchar_t") && target_wchar_size != 0U)
                 result = target_wchar_size;
             else {
                 switch (type->kind) {

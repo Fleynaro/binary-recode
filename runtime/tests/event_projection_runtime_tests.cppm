@@ -3181,7 +3181,7 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRo
         return symbol.id == original.id;
     });
     ASSERT_NE(restored, restored_symbols.end());
-    EXPECT_EQ(restored->name, "before-batch");
+    EXPECT_EQ(restored->name, core::source_symbol_identifier("before-batch"));
     const auto restored_types = projection->data_types();
     ASSERT_EQ(restored_types.size(), 1U);
     EXPECT_EQ(restored_types.front().id, type.id);
@@ -3198,7 +3198,7 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRo
         return symbol.id == original.id;
     });
     ASSERT_NE(retried, retried_symbols.end());
-    EXPECT_EQ(retried->name, "tentative-batch-value");
+    EXPECT_EQ(retried->name, core::source_symbol_identifier("tentative-batch-value"));
     ASSERT_TRUE(projection->apply(removal));
     EXPECT_EQ(projection->checkpoint().value, 5U);
     EXPECT_TRUE(projection->data_types().empty());
@@ -3962,7 +3962,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     EXPECT_EQ(row_projection_span_count, 0U);
     EXPECT_EQ(pinned->symbols().size(), symbol_count);
     const core::contracts::ProjectModelNameSearch shared_symbols{
-        core::contracts::ProjectModelNameSearchKind::symbols, "shared-name", "shared"};
+        core::contracts::ProjectModelNameSearchKind::symbols, "shared_name", "shared"};
     const auto first_named_symbol = pinned->project_model_name_search_page(shared_symbols, 0U, 1U);
     ASSERT_TRUE(first_named_symbol) << (first_named_symbol ? "" : first_named_symbol.error().message);
     ASSERT_TRUE(core::contracts::validate_project_model_name_search_page(
@@ -3989,7 +3989,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_TRUE(access_scoped_symbols)
         << (access_scoped_symbols ? "" : access_scoped_symbols.error().message);
     ASSERT_EQ(access_scoped_symbols->size(), 1U);
-    EXPECT_EQ(access_scoped_symbols->front().name, "indexed-data-symbol");
+    EXPECT_EQ(access_scoped_symbols->front().name, core::source_symbol_identifier("indexed-data-symbol"));
     const auto sqlite = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
     ASSERT_TRUE(sqlite) << (sqlite ? "" : sqlite.error().message);
     const auto instruction_cursor_plan = (*sqlite)->query_text_rows(
@@ -4269,13 +4269,13 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         return value.id == core::EntityId{"indexed-symbol-0"};
     });
     ASSERT_NE(original_symbol, stable_symbols.end());
-    EXPECT_EQ(original_symbol->name, "indexed-name-0");
+    EXPECT_EQ(original_symbol->name, core::source_symbol_identifier("indexed-name-0"));
     const auto current_symbols = projection->symbols();
     const auto updated_symbol = std::ranges::find_if(current_symbols, [](const auto& value) {
         return value.id == core::EntityId{"indexed-symbol-0"};
     });
     ASSERT_NE(updated_symbol, current_symbols.end());
-    EXPECT_EQ(updated_symbol->name, "updated-indexed-name");
+    EXPECT_EQ(updated_symbol->name, core::source_symbol_identifier("updated-indexed-name"));
     EXPECT_TRUE(pinned->data_type(removed_type.id));
     EXPECT_FALSE(projection->data_type(removed_type.id));
     const auto stable_type_files = pinned->data_type_files();
@@ -4460,7 +4460,7 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRejectsDivergentHistoryAtTheSa
     EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
     const auto symbols = projection->symbols();
     ASSERT_EQ(symbols.size(), 1U);
-    EXPECT_EQ(symbols.front().name, "Replacement branch");
+    EXPECT_EQ(symbols.front().name, core::source_symbol_identifier("Replacement branch"));
     const auto checkpoint = projection_store->checkpoint_state(project);
     ASSERT_TRUE(checkpoint);
     ASSERT_TRUE(*checkpoint);
@@ -4520,7 +4520,8 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlit
         EXPECT_EQ(recovery->events_persisted_to_sqlite, 2U);
         EXPECT_EQ(projection->symbols().size(), expected_symbols.size());
         for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
-            EXPECT_EQ(projection->symbols()[index].name, expected_symbols[index].name);
+            EXPECT_EQ(projection->symbols()[index].name,
+                      core::source_symbol_identifier(expected_symbols[index].name));
     }
 
     {
@@ -4542,7 +4543,8 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlit
     EXPECT_EQ(corrupt_recovery->events_persisted_to_sqlite, 2U);
     ASSERT_EQ(recovered_projection->symbols().size(), expected_symbols.size());
     for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
-        EXPECT_EQ(recovered_projection->symbols()[index].name, expected_symbols[index].name);
+        EXPECT_EQ(recovered_projection->symbols()[index].name,
+                  core::source_symbol_identifier(expected_symbols[index].name));
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }
@@ -4590,7 +4592,7 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsUnsupportedSqliteSchem
         EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
         EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
         ASSERT_EQ(projection->symbols().size(), 1U);
-        EXPECT_EQ(projection->symbols().front().name, expected_symbol.name);
+        EXPECT_EQ(projection->symbols().front().name, core::source_symbol_identifier(expected_symbol.name));
         auto version_reader = storage::SqliteConnection::open(database_path);
         ASSERT_TRUE(version_reader);
         const auto stored_version = (*version_reader)->scalar_u64("PRAGMA user_version;");

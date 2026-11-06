@@ -37,6 +37,8 @@ struct GeneratedSourceTextContext final {
     std::function<std::string(std::string_view, std::string)> source_type_declaration;
     /// Callback that resolves one type's generated header through its stable file identity.
     std::function<std::optional<std::string>(std::string_view)> find_type_file_path;
+    /// Callback that resolves a named project type's generated header when native source retained only its spelling.
+    std::function<std::optional<std::string>(std::string_view)> find_type_file_path_by_source_name;
     /// Callback that identifies selected string data by address so it stays a literal instead of a global declaration.
     std::function<bool(std::string_view, std::uint64_t)> is_string_data_at_address;
 };
@@ -283,6 +285,12 @@ public:
         };
         std::set<std::string> dependencies;
         std::set<std::string> include_dependencies;
+        const auto current_path = std::filesystem::path{relative_path}.generic_string();
+        const auto dependency_is_omitted = [&](std::string_view dependency_path) {
+            const auto owner = context.omitted_type_file_dependencies.find(current_path);
+            return owner != context.omitted_type_file_dependencies.end() &&
+                   owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
+        };
         /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
         /// Typedefs and function aliases still need their headers even when reached through a pointer wrapper.
         std::set<std::pair<std::string, bool>> visited_dependencies;
@@ -306,6 +314,14 @@ public:
                                    type->kind == core::DataTypeKind::enumeration;
             if (by_value || !aggregate)
                 include_dependencies.insert(type->id);
+            // When a cycle forces this alias header edge to be omitted, collect the alias's own dependencies too.
+            // Its C++ spelling may be expanded through a primitive/pointer target below, which still needs its
+            // defining header even though the typedef's owning header cannot be included here.
+            if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
+                const auto type_path = type_file_path(context, type->id);
+                if (type_path && dependency_is_omitted(*type_path))
+                    add_dependency(type->element_type, by_value);
+            }
         };
         for (const auto& type : types) {
             if (!type.element_type.empty())
@@ -322,12 +338,6 @@ public:
         std::map<std::string, const core::DataTypeDescriptor*> declarations_by_id;
         for (const auto& type : types)
             declarations_by_id.emplace(type.id, &type);
-        const auto current_path = std::filesystem::path{relative_path}.generic_string();
-        const auto dependency_is_omitted = [&](std::string_view dependency_path) {
-            const auto owner = context.omitted_type_file_dependencies.find(current_path);
-            return owner != context.omitted_type_file_dependencies.end() &&
-                   owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
-        };
         const auto declaration_available = [&](std::string_view type_id) {
             if (declarations_by_id.contains(std::string{type_id}))
                 return true;
@@ -908,11 +918,42 @@ public:
                          target->source_archive && *target->source_archive == "ghidra.gzf") ||
                         (pointer_target != nullptr && pointer_target->kind == core::DataTypeKind::function_definition &&
                          pointer_target->source_archive && *pointer_target->source_archive == "ghidra.gzf");
+                    const auto target_path = target == nullptr ? std::nullopt : type_file_path(context, target->id);
+                    const auto has_self_contained_alias_target = [&](const auto& self, std::string_view id,
+                                                                      std::set<std::string>& visited) -> bool {
+                        const auto* candidate = context.find_type ? context.find_type(id) : nullptr;
+                        if (candidate == nullptr || !visited.emplace(candidate->id).second)
+                            return false;
+                        if (candidate->kind == core::DataTypeKind::pointer)
+                            return self(self, candidate->element_type, visited);
+                        if (candidate->kind == core::DataTypeKind::typedef_type)
+                            return candidate->source_archive && *candidate->source_archive == "ghidra.gzf" &&
+                                   self(self, candidate->element_type, visited);
+                        return candidate->kind == core::DataTypeKind::void_type ||
+                               candidate->kind == core::DataTypeKind::boolean ||
+                               candidate->kind == core::DataTypeKind::signed_integer ||
+                               candidate->kind == core::DataTypeKind::unsigned_integer ||
+                               candidate->kind == core::DataTypeKind::floating_point;
+                    };
+                    std::set<std::string> alias_target_path;
+                    alias_target_path.emplace(type.id);
+                    const bool omitted_typedef_dependency =
+                        !is_gzf_function_type && target != nullptr && target->kind == core::DataTypeKind::typedef_type &&
+                        !target->element_type.empty() && context.source_type_declaration && target_path &&
+                        dependency_is_omitted(*target_path) &&
+                        has_self_contained_alias_target(has_self_contained_alias_target, target->element_type,
+                                                        alias_target_path);
+                    // An omitted edge in a cyclic header graph cannot provide the referenced typedef's name. Keep the
+                    // canonical declaration for this typedef, but spell a simple imported alias through its target so
+                    // the owning header does not depend on a later include to define that name (for example,
+                    // HLOCAL = HANDLE = void_t*).
                     const auto aliased_type =
                         is_gzf_function_type
                             ? context.source_type_declaration(
                                   type.element_type,
                                   target->kind == core::DataTypeKind::function_definition ? "*" : std::string{})
+                        : omitted_typedef_dependency
+                            ? context.source_type_declaration(target->element_type, {})
                             : context.source_type_spelling(type.element_type);
                     result += "using " + type_name + " = " + aliased_type + ";\n";
                     break;
@@ -1260,29 +1301,109 @@ public:
     /// Resolves canonical function and declaration types to generated header dependencies.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
+    /// @param signature Effective signature used by the declaration renderer, including source-recovered signatures.
     /// @param context Generation options and project facts used to build source artifacts.
     [[nodiscard]] static std::vector<std::string>
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
+                                  const std::optional<core::FunctionSignature>& signature,
                                   const GeneratedSourceTextContext& context) {
-        if (context.data_type_files.empty() && context.type_file_paths_by_id.empty() && !context.find_type_file_path)
+        if (context.data_type_files.empty() && context.type_file_paths_by_id.empty() && !context.find_type_file_path &&
+            !context.find_type_file_path_by_source_name)
             return {};
 
+        const auto source_start = function_body_start(source);
+        const auto source_open_brace = source.find('{', source_start);
+        const auto source_declaration =
+            source.substr(source_start, source_open_brace == std::string_view::npos ? std::string_view::npos
+                                                                                    : source_open_brace - source_start);
         std::set<std::string> referenced_types;
-        if (function.signature) {
-            referenced_types.insert(function.signature->return_type.value());
-            for (const auto& parameter : function.signature->parameters)
+        const auto& effective_signature = signature ? signature : function.signature;
+        if (effective_signature) {
+            referenced_types.insert(effective_signature->return_type.value());
+            for (const auto& parameter : effective_signature->parameters)
                 referenced_types.insert(parameter.type.value());
+        }
+        // Legacy native results can have a complete C prototype without any stored FunctionSignature. Retain the
+        // parsed declaration spellings as bounded type dependencies so unknown pointer IDs can still resolve to the
+        // generated headers that define their pointee names.
+        const auto parameter_open = source_declaration.find('(');
+        if (parameter_open != std::string_view::npos) {
+            std::size_t parenthesis_depth{};
+            auto parameter_close = std::string_view::npos;
+            for (auto cursor = parameter_open; cursor < source_declaration.size(); ++cursor) {
+                if (source_declaration[cursor] == '(') {
+                    ++parenthesis_depth;
+                } else if (source_declaration[cursor] == ')' && parenthesis_depth > 0U && --parenthesis_depth == 0U) {
+                    parameter_close = cursor;
+                    break;
+                }
+            }
+            if (parameter_close != std::string_view::npos) {
+                if (const auto parameters = TypeRendering::parse_source_parameters(
+                        source_declaration.substr(parameter_open + 1U, parameter_close - parameter_open - 1U));
+                    parameters)
+                    for (const auto& parameter : *parameters)
+                        referenced_types.insert(parameter.type_spelling);
+            }
         }
         for (const auto& variable : function.variables)
             referenced_types.insert(variable.type.value());
 
         const auto& bindings = context.data_type_files;
         std::set<std::string> include_paths;
-        const auto source_start = function_body_start(source);
-        const auto source_open_brace = source.find('{', source_start);
-        const auto source_declaration =
-            source.substr(source_start, source_open_brace == std::string_view::npos ? std::string_view::npos
-                                                                                    : source_open_brace - source_start);
+        /// Extracts a simple pointee spelling from an unresolved native pointer identity such as
+        /// `_EXCEPTION_POINTERS*`. These IDs can survive when the analyzer's signature lacks a canonical type ID.
+        const auto unresolved_pointer_pointee_name = [](std::string_view type_id) -> std::optional<std::string> {
+            const auto trim = [](std::string_view value) {
+                const auto first = value.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    return std::string_view{};
+                const auto last = value.find_last_not_of(" \t\r\n");
+                return value.substr(first, last - first + 1U);
+            };
+            auto spelling = trim(type_id);
+            bool pointer{};
+            while (!spelling.empty() && spelling.back() == '*') {
+                pointer = true;
+                spelling.remove_suffix(1U);
+                spelling = trim(spelling);
+            }
+            if (!pointer)
+                return std::nullopt;
+
+            for (const auto qualifier : {std::string_view{"const "}, std::string_view{"volatile "},
+                                         std::string_view{"struct "}, std::string_view{"class "},
+                                         std::string_view{"union "}}) {
+                if (spelling.starts_with(qualifier)) {
+                    spelling = trim(spelling.substr(qualifier.size()));
+                    break;
+                }
+            }
+            if (spelling.empty())
+                return std::nullopt;
+
+            bool expect_identifier = true;
+            for (std::size_t index{}; index < spelling.size(); ++index) {
+                const auto value = static_cast<unsigned char>(spelling[index]);
+                const bool identifier_character = std::isalnum(value) != 0 || spelling[index] == '_';
+                if (identifier_character) {
+                    if (expect_identifier && std::isdigit(value) != 0)
+                        return std::nullopt;
+                    expect_identifier = false;
+                    continue;
+                }
+                if (spelling[index] == ':' && index + 1U < spelling.size() && spelling[index + 1U] == ':' &&
+                    !expect_identifier) {
+                    ++index;
+                    expect_identifier = true;
+                    continue;
+                }
+                return std::nullopt;
+            }
+            if (expect_identifier)
+                return std::nullopt;
+            return std::string{spelling};
+        };
         /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
         /// Checks exact identifier tokens before deciding whether a primitive alias is used in a declaration.
         const auto contains_identifier = [](std::string_view text, std::string_view identifier) {
@@ -1315,7 +1436,17 @@ public:
                     break;
                 type_id = type->element_type;
             }
-            if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::pointer ||
+            if (!type) {
+                if (context.find_type_file_path_by_source_name) {
+                    const auto pointee_name = unresolved_pointer_pointee_name(referenced_id);
+                    if (pointee_name) {
+                        if (const auto path = context.find_type_file_path_by_source_name(*pointee_name))
+                            include_paths.insert(std::filesystem::path{*path}.generic_string());
+                    }
+                }
+                continue;
+            }
+            if (type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::pointer ||
                 type->kind == core::DataTypeKind::array)
                 continue;
 
@@ -1387,6 +1518,22 @@ public:
     render_function_declaration(const core::FunctionSnapshot& function, std::string_view source,
                                 const std::optional<core::FunctionSignature>& signature,
                                 const GeneratedSourceTextContext& context) {
+        const bool use_host_c_linkage = function.namespace_name.empty() &&
+                                        function.name.find("::") == std::string::npos &&
+                                        !(signature && signature->this_call) &&
+                                        TypeRendering::requires_host_c_linkage(function.name);
+        const auto with_host_c_linkage = [use_host_c_linkage](std::string declaration) {
+            if (!use_host_c_linkage)
+                return declaration;
+
+            constexpr std::string_view c_linkage_prefix = "extern \"C\" ";
+            if (declaration.starts_with(c_linkage_prefix))
+                declaration.erase(0U, c_linkage_prefix.size());
+            if (declaration.starts_with("extern "))
+                declaration.erase(0U, std::string_view{"extern "}.size());
+            declaration.insert(0U, c_linkage_prefix);
+            return declaration;
+        };
         const auto source_start = function_body_start(source);
         const auto open_brace = source.find('{', source_start);
         if (open_brace == std::string_view::npos || open_brace == 0U)
@@ -1397,6 +1544,9 @@ public:
         const auto last_line_break = source.rfind('\n', declaration_end - 1U);
         auto declaration_start =
             last_line_break == std::string_view::npos ? source_start : std::max(source_start, last_line_break + 1U);
+        bool inside_block_comment{};
+        static_cast<void>(declaration_scan_line_is_comment(
+            source.substr(declaration_start, declaration_end - declaration_start), inside_block_comment));
         while (declaration_start > source_start) {
             const auto previous_line_end = declaration_start - 1U;
             if (previous_line_end == 0U)
@@ -1407,8 +1557,7 @@ public:
                                                  : std::max(source_start, previous_line_break + 1U);
             const auto previous_line = source.substr(previous_line_start, previous_line_end - previous_line_start);
             const auto first = previous_line.find_first_not_of(" \t\r");
-            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
-                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+            if (first == std::string_view::npos || declaration_scan_line_is_comment(previous_line, inside_block_comment))
                 break;
             declaration_start = previous_line_start;
         }
@@ -1438,13 +1587,14 @@ public:
                 rebuilt.push_back(' ');
                 rebuilt += emitted_name;
                 rebuilt.append(declaration.substr(open_parenthesis));
-                return omit_unknown_calling_convention(std::move(rebuilt));
+                return with_host_c_linkage(omit_unknown_calling_convention(std::move(rebuilt)));
             }
 
             // Locate the native spelling first because the canonical project name may differ from the emitted token.
             std::string native_name;
             std::size_t native_name_start = std::string::npos;
             std::size_t native_name_end = open_parenthesis;
+        bool native_qualification_matches_function_namespace{};
             if (!function.name.empty()) {
                 native_name_start = declaration.rfind(function.name);
                 if (native_name_start != std::string::npos) {
@@ -1475,22 +1625,64 @@ public:
                     --native_name_start;
                 }
                 if (native_name_start == native_name_end)
-                    return omit_unknown_calling_convention(std::move(declaration));
+                    return with_host_c_linkage(omit_unknown_calling_convention(std::move(declaration)));
                 native_name = declaration.substr(native_name_start, native_name_end - native_name_start);
+            }
+
+            const bool member_function = signature && signature->this_call;
+            // Native C output can keep the original namespace qualification even though generated free-function
+            // declarations are placed inside a namespace wrapper. Replace the matching original scope with the
+            // leaf so it is not resolved again relative to that wrapper. Method qualifications remain intact because
+            // their class scope is part of the member declarator.
+            if (!member_function && !function.namespace_name.empty() && native_name_start >= 2U &&
+                declaration.substr(native_name_start - 2U, 2U) == "::") {
+                auto qualified_start = native_name_start;
+                while (qualified_start >= 2U && declaration.substr(qualified_start - 2U, 2U) == "::") {
+                    auto segment_start = qualified_start - 2U;
+                    while (segment_start > 0U) {
+                        const auto character = static_cast<unsigned char>(declaration[segment_start - 1U]);
+                        if (std::isalnum(character) == 0 && declaration[segment_start - 1U] != '_')
+                            break;
+                        --segment_start;
+                    }
+                    if (segment_start == qualified_start - 2U)
+                        break;
+                    qualified_start = segment_start;
+                }
+                const auto native_namespace =
+                    std::string_view{declaration}.substr(qualified_start, native_name_start - qualified_start - 2U);
+                if (native_namespace == function.namespace_name) {
+                    native_name_start = qualified_start;
+                    native_name = declaration.substr(native_name_start, native_name_end - native_name_start);
+                    native_qualification_matches_function_namespace = true;
+                }
             }
 
             // A snapshot FUN_<address> label is only a fallback; do not erase a better name already known natively.
             const bool has_project_name =
                 !function.name.empty() && function.name != std::format("FUN_{:X}", function.key.entry.offset);
-            const std::string function_name = has_project_name ? function.name : native_name;
-            const bool member_function = signature && signature->this_call;
+            std::string function_name = has_project_name ? function.name : native_name;
+            if (!has_project_name && native_qualification_matches_function_namespace) {
+                const auto native_namespace_separator = function_name.rfind("::");
+                if (native_namespace_separator != std::string::npos)
+                    function_name.erase(0U, native_namespace_separator + 2U);
+            }
+            const auto emitted_function_name = [&] {
+                if (!member_function && native_qualification_matches_function_namespace)
+                    return TypeRendering::source_function_identifier(function_name);
+                return TypeRendering::source_function_declaration_name(
+                    function_name, function.namespace_name, member_function, context.source_namespace_name);
+            }();
             if (!signature || !context.source_type_declaration) {
                 // Keep native ABI text when no project prototype exists, but make its name a legal C++ identifier.
                 const auto emitted_name = TypeRendering::source_function_declaration_name(
                     function_name, function.namespace_name, member_function, context.source_namespace_name);
-                if (native_name != emitted_name)
-                    declaration.replace(native_name_start, native_name_end - native_name_start, emitted_name);
-                return omit_unknown_calling_convention(std::move(declaration));
+                const auto replacement_name = !member_function && native_qualification_matches_function_namespace
+                                                  ? TypeRendering::source_function_identifier(function_name)
+                                                  : emitted_name;
+                if (native_name != replacement_name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, replacement_name);
+                return with_host_c_linkage(omit_unknown_calling_convention(std::move(declaration)));
             }
 
             const auto original_prefix = declaration.substr(0U, native_name_start);
@@ -1539,39 +1731,44 @@ public:
                     convention.clear();
             }
 
-            const auto emitted_function_name = TypeRendering::source_function_declaration_name(
-                function_name, function.namespace_name, member_function, context.source_namespace_name);
-            auto result =
-                render_signature_type_declaration(signature->return_type.value(), emitted_function_name, context);
-            if (result.empty()) {
-                // A missing type descriptor must not undo the name correction that remains possible from source text.
-                if (native_name != emitted_function_name)
-                    declaration.replace(native_name_start, native_name_end - native_name_start, emitted_function_name);
-                return omit_unknown_calling_convention(std::move(declaration));
-            }
-            if (!convention.empty()) {
-                const auto rendered_name = result.rfind(emitted_function_name);
-                if (rendered_name != std::string::npos)
-                    result.insert(rendered_name, convention + " ");
-            }
-            result.insert(0U, declaration_prefix);
-            result.push_back('(');
+            std::string function_declarator;
+            if (!convention.empty())
+                function_declarator = convention + " ";
+            function_declarator += emitted_function_name;
+            function_declarator.push_back('(');
             for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
                 if (index != 0U)
-                    result += ", ";
+                    function_declarator += ", ";
                 const auto& parameter = signature->parameters[index];
-                result += render_signature_type_declaration(parameter.type.value(),
-                                                            TypeRendering::source_identifier(parameter.name), context);
+                function_declarator += render_signature_type_declaration(
+                    parameter.type.value(), TypeRendering::source_identifier(parameter.name), context);
             }
             if (signature->variadic) {
                 if (!signature->parameters.empty())
-                    result += ", ";
-                result += "...";
+                    function_declarator += ", ";
+                function_declarator += "...";
             } else if (signature->parameters.empty()) {
-                result += "void";
+                function_declarator += "void";
             }
-            result.push_back(')');
-            return result;
+            function_declarator.push_back(')');
+
+            // Place the function's own parameter list inside the return type declarator. Appending it after a
+            // pointer-to-function return type produces `(*name)(callback_args)(function_args)`, which is not a
+            // function returning a callback. Passing `name(function_args)` lets nested pointer/array precedence
+            // render the valid form `(*name(function_args))(callback_args)`.
+            auto result = render_signature_type_declaration(signature->return_type.value(),
+                                                            std::move(function_declarator), context);
+            if (result.empty()) {
+                // A missing type descriptor must not undo the name correction that remains possible from source text.
+                const auto replacement_name = !member_function && native_qualification_matches_function_namespace
+                                                  ? TypeRendering::source_function_identifier(function_name)
+                                                  : emitted_function_name;
+                if (native_name != replacement_name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, replacement_name);
+                return with_host_c_linkage(omit_unknown_calling_convention(std::move(declaration)));
+            }
+            result.insert(0U, declaration_prefix);
+            return with_host_c_linkage(std::move(result));
         }
         return {};
     }
@@ -1600,6 +1797,9 @@ public:
         const auto last_line_break = source.rfind('\n', declaration_end - 1U);
         auto declaration_start =
             last_line_break == std::string_view::npos ? source_start : std::max(source_start, last_line_break + 1U);
+        bool inside_block_comment{};
+        static_cast<void>(declaration_scan_line_is_comment(
+            source.substr(declaration_start, declaration_end - declaration_start), inside_block_comment));
         while (declaration_start > source_start) {
             const auto previous_line_end = declaration_start - 1U;
             if (previous_line_end == 0U)
@@ -1610,8 +1810,7 @@ public:
                                                  : std::max(source_start, previous_line_break + 1U);
             const auto previous_line = source.substr(previous_line_start, previous_line_end - previous_line_start);
             const auto first = previous_line.find_first_not_of(" \t\r");
-            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
-                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+            if (first == std::string_view::npos || declaration_scan_line_is_comment(previous_line, inside_block_comment))
                 break;
             declaration_start = previous_line_start;
         }
@@ -1624,14 +1823,69 @@ public:
 
     /// Finds the beginning of the decompiler-owned function body within the generated namespace wrapper.
     /// @param source Complete materialized function text, optionally wrapped in project namespaces.
-    /// @return Byte offset after the function marker; unmarked focused renderer inputs start at zero.
+    /// @return Byte offset after the function marker or leading generated namespace wrappers; unwrapped inputs start at zero.
     [[nodiscard]] static std::size_t function_body_start(std::string_view source) noexcept {
         constexpr std::string_view marker_prefix{"// <recode-function id=\""};
         const auto marker = source.rfind(marker_prefix);
-        if (marker == std::string_view::npos)
-            return 0U;
-        const auto line_end = source.find('\n', marker + marker_prefix.size());
-        return line_end == std::string_view::npos ? source.size() : line_end + 1U;
+        const bool has_marker = marker != std::string_view::npos;
+        std::size_t line_start{};
+        if (has_marker) {
+            const auto line_end = source.find('\n', marker + marker_prefix.size());
+            line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+        }
+
+        // RPC artifacts may be rendered before the marker is added, or may carry a marker before their namespace
+        // wrapper. Skip the leading preamble and every wrapper after that boundary so the first brace belongs to
+        // the function definition rather than to a namespace.
+        bool inside_generated_namespace{};
+        while (line_start < source.size()) {
+            const auto line_end = source.find('\n', line_start);
+            const auto line_length = (line_end == std::string_view::npos ? source.size() : line_end) - line_start;
+            const auto line = source.substr(line_start, line_length);
+            const auto first = line.find_first_not_of(" \t\r");
+            const auto trimmed = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+            if (trimmed.empty() || trimmed.starts_with("#include") || trimmed.starts_with("#pragma") ||
+                trimmed.starts_with("//")) {
+                line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (trimmed.starts_with("namespace ")) {
+                const auto open_brace = trimmed.find('{');
+                if (open_brace != std::string_view::npos) {
+                    inside_generated_namespace = true;
+                    line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+
+                // Accept the common formatting where a namespace's opening brace starts on the next line.
+                // A namespace alias has no following standalone brace and is handled as an ordinary declaration.
+                auto next_line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                while (next_line_start < source.size()) {
+                    const auto next_line_end = source.find('\n', next_line_start);
+                    const auto next_line_length =
+                        (next_line_end == std::string_view::npos ? source.size() : next_line_end) - next_line_start;
+                    const auto next_line = source.substr(next_line_start, next_line_length);
+                    const auto next_first = next_line.find_first_not_of(" \t\r");
+                    const auto next_trimmed = next_first == std::string_view::npos
+                                                  ? std::string_view{}
+                                                  : next_line.substr(next_first);
+                    if (next_trimmed.empty() || next_trimmed.starts_with("//") || next_trimmed.starts_with("/*")) {
+                        next_line_start =
+                            next_line_end == std::string_view::npos ? source.size() : next_line_end + 1U;
+                        continue;
+                    }
+                    if (next_trimmed == "{") {
+                        inside_generated_namespace = true;
+                        line_start = next_line_end == std::string_view::npos ? source.size() : next_line_end + 1U;
+                    }
+                    break;
+                }
+                if (inside_generated_namespace)
+                    continue;
+            }
+            return inside_generated_namespace || has_marker ? line_start : 0U;
+        }
+        return has_marker ? line_start : 0U;
     }
 
     /// Produces a compilable read-only declaration header corresponding to one generated function implementation.
@@ -1644,7 +1898,7 @@ public:
                                                             std::string_view source,
                                                             const std::optional<core::FunctionSignature>& signature,
                                                             const GeneratedSourceTextContext& context) {
-        auto type_includes = function_type_header_includes(function, source, context);
+        auto type_includes = function_type_header_includes(function, source, signature, context);
         const bool uses_imported_functions = source.find("__imp_") != std::string_view::npos;
         // Every recovered function may use a compiler-spec primitive that is absent from its typed signature, so
         // make the stable project prelude a direct dependency of each read-only function declaration.
@@ -1691,6 +1945,36 @@ public:
     }
 
 private:
+    /// Distinguishes block-comment continuation lines from pointer declarators that begin with `*`.
+    /// @param line One source line visited while walking a wrapped declaration backwards.
+    /// @param inside_block_comment State carried from later lines in the declaration.
+    /// @return True when the line is a comment; updates the state for the preceding line.
+    [[nodiscard]] static bool declaration_scan_line_is_comment(std::string_view line, bool& inside_block_comment) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos)
+            return true;
+        const auto content = line.substr(first);
+        if (content.starts_with("//") || content.starts_with("/*"))
+            return true;
+
+        auto search_position = content.size();
+        while (search_position >= 2U) {
+            const auto maximum_token_start = search_position - 2U;
+            const auto open = content.rfind("/*", maximum_token_start);
+            const auto close = content.rfind("*/", maximum_token_start);
+            if (open == std::string_view::npos && close == std::string_view::npos)
+                break;
+            const auto token = close != std::string_view::npos && (open == std::string_view::npos || close > open)
+                                   ? close
+                                   : open;
+            inside_block_comment = token == close;
+            if (token == 0U)
+                break;
+            search_position = token;
+        }
+        return content.starts_with("*") && inside_block_comment;
+    }
+
     /// Removes the decompiler's `default` label from a function declarator before it becomes C++ header text.
     /// @param declaration One trimmed function declaration copied from canonical decompiler output.
     /// @return The same declaration with an unknown calling-convention marker omitted.

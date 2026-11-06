@@ -638,6 +638,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(generated_global_shard_count, 0U);
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    EXPECT_EQ(generated_global_text.find("extern uint1 _guard_dispatch_icall;"), std::string::npos)
+        << "A data-symbol classification at a function entry must not emit an overlapping global declaration";
     auto global_projection = storage::SqliteConnection::open_readonly(
         project_root / ".recode" / "runtime" / "projection.sqlite");
     ASSERT_TRUE(global_projection.has_value())
@@ -689,7 +691,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 9);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 10);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);

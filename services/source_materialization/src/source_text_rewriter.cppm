@@ -126,7 +126,57 @@ public:
     [[nodiscard]] static bool rewrite_function_declaration(std::string& source, std::string_view declaration) {
         if (declaration.empty())
             return false;
-        const auto open_brace = source.find('{');
+
+        // Generated definitions may already sit inside namespace wrappers. Skip only the leading preamble and
+        // wrapper openings so the first remaining brace belongs to the function and the edit cannot consume a
+        // namespace declaration or marker.
+        const auto function_start = [&] {
+            std::size_t line_start{};
+            while (line_start < source.size()) {
+                const auto line_end = source.find('\n', line_start);
+                const auto line_length = (line_end == std::string::npos ? source.size() : line_end) - line_start;
+                const auto line = std::string_view{source}.substr(line_start, line_length);
+                const auto first = line.find_first_not_of(" \t\r");
+                const auto trimmed = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+                if (trimmed.empty() || trimmed.starts_with("#include") || trimmed.starts_with("#pragma") ||
+                    trimmed.starts_with("//") || trimmed.starts_with("/*")) {
+                    line_start = line_end == std::string::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+                if (trimmed.starts_with("namespace ") || trimmed.starts_with("inline namespace ")) {
+                    if (trimmed.find('{') != std::string_view::npos) {
+                        line_start = line_end == std::string::npos ? source.size() : line_end + 1U;
+                        continue;
+                    }
+
+                    auto next_line_start = line_end == std::string::npos ? source.size() : line_end + 1U;
+                    bool found_opening_brace{};
+                    while (next_line_start < source.size()) {
+                        const auto next_line_end = source.find('\n', next_line_start);
+                        const auto next_length =
+                            (next_line_end == std::string::npos ? source.size() : next_line_end) - next_line_start;
+                        const auto next_line = std::string_view{source}.substr(next_line_start, next_length);
+                        const auto next_first = next_line.find_first_not_of(" \t\r");
+                        const auto next_trimmed =
+                            next_first == std::string_view::npos ? std::string_view{} : next_line.substr(next_first);
+                        if (next_trimmed.empty() || next_trimmed.starts_with("//") || next_trimmed.starts_with("/*")) {
+                            next_line_start = next_line_end == std::string::npos ? source.size() : next_line_end + 1U;
+                            continue;
+                        }
+                        if (next_trimmed == "{") {
+                            line_start = next_line_end == std::string::npos ? source.size() : next_line_end + 1U;
+                            found_opening_brace = true;
+                        }
+                        break;
+                    }
+                    if (found_opening_brace)
+                        continue;
+                }
+                return line_start;
+            }
+            return line_start;
+        }();
+        const auto open_brace = source.find('{', function_start);
         if (open_brace == std::string::npos)
             return false;
         auto declaration_end = open_brace;
@@ -134,19 +184,25 @@ public:
                std::string_view{" \t\r\n"}.find(source[declaration_end - 1U]) != std::string_view::npos)
             --declaration_end;
         const auto last_line_break = source.rfind('\n', declaration_end == 0U ? 0U : declaration_end - 1U);
-        auto declaration_start = last_line_break == std::string::npos ? 0U : last_line_break + 1U;
+        auto declaration_start =
+            last_line_break == std::string::npos ? function_start : std::max(function_start, last_line_break + 1U);
+        bool inside_block_comment{};
+        static_cast<void>(declaration_scan_line_is_comment(
+            std::string_view{source}.substr(declaration_start, declaration_end - declaration_start),
+            inside_block_comment));
         // A wrapped prototype spans several nonempty lines; comments and blank lines remain outside the replacement.
-        while (declaration_start != 0U) {
+        while (declaration_start > function_start) {
             const auto previous_line_end = declaration_start - 1U;
-            if (previous_line_end == 0U)
+            if (previous_line_end <= function_start)
                 break;
             const auto previous_line_break = source.rfind('\n', previous_line_end - 1U);
-            const auto previous_line_start = previous_line_break == std::string::npos ? 0U : previous_line_break + 1U;
+            const auto previous_line_start = previous_line_break == std::string::npos
+                                                 ? function_start
+                                                 : std::max(function_start, previous_line_break + 1U);
             const auto previous_line = std::string_view{source}.substr(
                 previous_line_start, previous_line_end - previous_line_start);
             const auto first = previous_line.find_first_not_of(" \t\r");
-            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
-                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+            if (first == std::string_view::npos || declaration_scan_line_is_comment(previous_line, inside_block_comment))
                 break;
             declaration_start = previous_line_start;
         }
@@ -1020,6 +1076,36 @@ public:
     }
 
 private:
+    /// Distinguishes block-comment continuation lines from pointer declarators that begin with `*`.
+    /// @param line One source line visited while walking a wrapped declaration backwards.
+    /// @param inside_block_comment State carried from later lines in the declaration.
+    /// @return True when the line is a comment; updates the state for the preceding line.
+    [[nodiscard]] static bool declaration_scan_line_is_comment(std::string_view line, bool& inside_block_comment) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos)
+            return true;
+        const auto content = line.substr(first);
+        if (content.starts_with("//") || content.starts_with("/*"))
+            return true;
+
+        auto search_position = content.size();
+        while (search_position >= 2U) {
+            const auto maximum_token_start = search_position - 2U;
+            const auto open = content.rfind("/*", maximum_token_start);
+            const auto close = content.rfind("*/", maximum_token_start);
+            if (open == std::string_view::npos && close == std::string_view::npos)
+                break;
+            const auto token = close != std::string_view::npos && (open == std::string_view::npos || close > open)
+                                   ? close
+                                   : open;
+            inside_block_comment = token == close;
+            if (token == 0U)
+                break;
+            search_position = token;
+        }
+        return content.starts_with("*") && inside_block_comment;
+    }
+
     /// Visits code identifier matches while skipping comments, string literals, and character literals.
     /// Returning false from the visitor stops scanning.
     template <typename Visitor>

@@ -120,6 +120,65 @@ TEST(SourceMaterializationTextRewrite, ReconcilesFunctionDeclarationAndPreserves
     EXPECT_NE(rewritten->source.find("    return a;"), std::string::npos);
 }
 
+TEST(SourceMaterializationTextRewrite, RewritesOnlyTheFunctionDeclarationInsideNamespaceWrappers) {
+    const source::SourceMaterializationService materializer;
+    const std::string original =
+        "namespace recode_scope___FrameHandler3_1 {\n"
+        "// <recode-function id=\"FUN_140006550\">\n"
+        "int4 __FrameHandler3::GetRangeOfTrysToCheck(int4 value)\n"
+        "{\n"
+        "    return value;\n"
+        "}\n"
+        "} // namespace recode_scope___FrameHandler3_1\n";
+
+    auto rewritten = materializer.rewrite_function_declaration(
+        original, "std::int32_t recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(std::int32_t value)", 1024U);
+
+    ASSERT_TRUE(rewritten.has_value());
+    ASSERT_TRUE(rewritten->changed);
+    EXPECT_NE(rewritten->source.find("namespace recode_scope___FrameHandler3_1 {\n"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find("// <recode-function id=\"FUN_140006550\">\n"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find(
+                  "std::int32_t recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(std::int32_t value)"),
+              std::string::npos)
+        << rewritten->source;
+    EXPECT_EQ(rewritten->source.find("int4 __FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find("    return value;\n"), std::string::npos) << rewritten->source;
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsWrappedPointerDeclaratorsInsideMultilineFunctionDeclarations) {
+    const source::SourceMaterializationService materializer;
+    const std::string original =
+        "namespace recode_scope___FrameHandler3_1 {\n"
+        "// <recode-function id=\"FUN_140006550\">\n"
+        "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
+        "__FrameHandler3::GetRangeOfTrysToCheck\n"
+        "          (std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator\n"
+        "           *rethidden,__FrameHandler3::TryBlockMap* param_1,int param_2)\n"
+        "{\n"
+        "    return rehidden;\n"
+        "}\n"
+        "} // namespace recode_scope___FrameHandler3_1\n";
+
+    auto rewritten = materializer.rewrite_function_declaration(
+        original,
+        "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl "
+        "GetRangeOfTrysToCheck(std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator "
+        "*rethidden,__FrameHandler3::TryBlockMap* param_1,int param_2)",
+        4096U);
+
+    ASSERT_TRUE(rewritten.has_value());
+    ASSERT_TRUE(rewritten->changed) << rewritten->source;
+    EXPECT_EQ(rewritten->source.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find("GetRangeOfTrysToCheck(std::pair___FrameHandler3"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find("    return rehidden;\n"), std::string::npos) << rewritten->source;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsWhitespaceEquivalentFunctionDeclarationStable) {
     const source::SourceMaterializationService materializer;
     const std::string original = "int* foo ( int value )\n{\n    return value;\n}\n";

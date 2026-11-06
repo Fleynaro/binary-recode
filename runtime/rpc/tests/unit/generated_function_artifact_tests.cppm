@@ -237,6 +237,7 @@ namespace {
         return result;
     };
     const source::GeneratedSourceTextContext text_context{
+        .source_namespace_name = source_namespace_name,
         .find_type = find_type,
         .source_type_declaration = source_type_declaration,
     };
@@ -332,6 +333,87 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesFunctionNamesWithoutSynthetic
     EXPECT_EQ(artifact.source.find("namespace recode_function_namespace_"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("recode_encoded_"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("void $fun("), std::string::npos) << artifact.source;
+}
+
+/// Replaces archive-era function namespace wrappers with the collision-resolved namespace while preserving the body.
+TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesArchivedNamespaceWrappersAgainstResolvedFunctionNamespace) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"archived-namespace-function"},
+                                     core::Address{ram, 0x140001080U}};
+    function.name = "guarded_call_fixture";
+    function.namespace_name = "recode_scope___crt_seh_guarded_call_void_1";
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention.name = "__thiscall";
+    signature.this_call = true;
+    function.signature = signature;
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "namespace __crt_seh_guarded_call_void {\n"
+        "void_t __thiscall guarded_call_fixture(void)\n"
+        "{\n"
+        "  int body_marker = 17;\n"
+        "  (void)body_marker;\n"
+        "  return;\n"
+        "}\n"
+        "} // namespace __crt_seh_guarded_call_void\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("recode_scope___crt_seh_guarded_call_void_1"), std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("namespace __crt_seh_guarded_call_void {"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("int body_marker = 17;\n  (void)body_marker;\n  return;"), std::string::npos)
+        << artifact.source;
+}
+
+/// Rewrites a qualified native free-function definition into its collision-resolved namespace and preserves its body.
+TEST(RuntimeRpcGeneratedFunctionArtifact, RewritesNativeFreeFunctionQualificationInsideResolvedNamespace) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"resolved-free-function"}, core::Address{ram, 0x140001090U}};
+    function.name = "GetRangeOfTrysToCheck";
+    function.namespace_name = "__FrameHandler3";
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"pair_pointer"};
+    signature.calling_convention.name = "__cdecl";
+    signature.parameters = {
+        core::FunctionParameter{.name = "rethidden", .type = core::DataTypeId{"pair_pointer"}},
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"try_block_map_pointer"}},
+    };
+    function.signature = signature;
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "namespace __FrameHandler3 {\n"
+        "pair_pointer * __cdecl\n"
+        "__FrameHandler3::GetRangeOfTrysToCheck(pair_pointer *rethidden, try_block_map_pointer param_1)\n"
+        "{\n"
+        "  return rehidden;\n"
+        "}\n"
+        "} // namespace __FrameHandler3\n";
+
+    const auto render_namespace = [](std::string_view name_space) {
+        return name_space == "__FrameHandler3" ? std::string{"recode_scope___FrameHandler3_1"}
+                                                : std::string{name_space};
+    };
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
+
+    EXPECT_NE(artifact.source.find("namespace recode_scope___FrameHandler3_1"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("__cdecl GetRangeOfTrysToCheck("), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("return rehidden;"), std::string::npos) << artifact.source;
 }
 
 /// Queue file publication keeps final source and ABI while avoiding debugger-only graph materialization.

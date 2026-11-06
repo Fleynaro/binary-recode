@@ -333,6 +333,146 @@ namespace rpc = recode::runtime::rpc;
 
 namespace function_artifact_builder_detail {
 
+struct NamespaceWrapperLine final {
+    std::string name;
+    std::size_t content_start{};
+    std::size_t content_end{};
+    std::size_t next_line_start{};
+};
+
+/// Parses the next named namespace opening after blank lines, comments, and includes.
+/// @param source Function source being scanned.
+/// @param scan_start Position from which to find the next leading wrapper.
+/// @return Namespace name and source offsets for its opening line.
+[[nodiscard]] std::optional<NamespaceWrapperLine> next_namespace_wrapper_line(std::string_view source,
+                                                                              std::size_t scan_start = 0U) {
+    for (auto line_start = scan_start; line_start < source.size();) {
+        const auto line_end = source.find('\n', line_start);
+        const auto line_limit = line_end == std::string_view::npos ? source.size() : line_end;
+        const auto first = source.find_first_not_of(" \t\r", line_start);
+        if (first == std::string_view::npos || first >= line_limit) {
+            if (line_end == std::string_view::npos)
+                return std::nullopt;
+            line_start = line_end + 1U;
+            continue;
+        }
+
+        auto content = source.substr(first, line_limit - first);
+        if (content.starts_with("//") || content.starts_with("#include")) {
+            if (line_end == std::string_view::npos)
+                return std::nullopt;
+            line_start = line_end + 1U;
+            continue;
+        }
+        constexpr std::string_view namespace_prefix{"namespace "};
+        constexpr std::string_view inline_namespace_prefix{"inline namespace "};
+        if (content.starts_with(inline_namespace_prefix))
+            content.remove_prefix(inline_namespace_prefix.size());
+        else if (content.starts_with(namespace_prefix))
+            content.remove_prefix(namespace_prefix.size());
+        else
+            return std::nullopt;
+
+        while (!content.empty() && (content.back() == ' ' || content.back() == '\t' || content.back() == '\r'))
+            content.remove_suffix(1U);
+        if (!content.ends_with('{'))
+            return std::nullopt;
+        content.remove_suffix(1U);
+        while (!content.empty() && (content.back() == ' ' || content.back() == '\t' || content.back() == '\r'))
+            content.remove_suffix(1U);
+        if (content.empty() || content.find_first_of(" \t\r\n{}") != std::string_view::npos)
+            return std::nullopt;
+        return NamespaceWrapperLine{std::string{content}, first, line_limit,
+                                    line_end == std::string_view::npos ? source.size() : line_end + 1U};
+    }
+    return std::nullopt;
+}
+
+/// Removes only complete leading namespace wrappers, leaving every declaration and function-body byte intact.
+/// @param source Function source whose leading namespace scopes should be normalized by the caller.
+/// @return True when at least one matching opening and closing namespace pair was removed.
+[[nodiscard]] bool strip_leading_namespace_wrappers(std::string& source) {
+    std::vector<NamespaceWrapperLine> wrappers;
+    for (std::size_t scan_start{}; scan_start < source.size();) {
+        auto wrapper = next_namespace_wrapper_line(source, scan_start);
+        if (!wrapper)
+            break;
+        scan_start = wrapper->next_line_start;
+        wrappers.push_back(std::move(*wrapper));
+    }
+    if (wrappers.empty())
+        return false;
+
+    std::vector<std::pair<std::size_t, std::size_t>> lines_to_remove;
+    lines_to_remove.reserve(wrappers.size() * 2U);
+    for (const auto& wrapper : wrappers)
+        lines_to_remove.emplace_back(wrapper.content_start, wrapper.content_end);
+
+    auto suffix_limit = source.size();
+    for (auto wrapper = wrappers.begin(); wrapper != wrappers.end(); ++wrapper) {
+        const auto closing_line_limit = source.find_last_not_of(" \t\r\n", suffix_limit == 0U ? 0U : suffix_limit - 1U);
+        if (closing_line_limit == std::string::npos || closing_line_limit >= suffix_limit)
+            return false;
+        auto closing_line_start = source.rfind('\n', closing_line_limit);
+        closing_line_start = closing_line_start == std::string::npos ? 0U : closing_line_start + 1U;
+        const auto newline = source.find('\n', closing_line_start);
+        const auto closing_line_end = newline == std::string::npos ? suffix_limit : std::min(newline, suffix_limit);
+        auto closing_content_end = closing_line_end;
+        while (closing_content_end > closing_line_start &&
+               (source[closing_content_end - 1U] == ' ' || source[closing_content_end - 1U] == '\t' ||
+                source[closing_content_end - 1U] == '\r'))
+            --closing_content_end;
+        const auto closing_line = std::string_view{source}.substr(closing_line_start,
+                                                                  closing_content_end - closing_line_start);
+        const auto first = closing_line.find_first_not_of(" \t");
+        if (first == std::string_view::npos ||
+            closing_line.substr(first) != "} // namespace " + wrapper->name)
+            return false;
+        lines_to_remove.emplace_back(closing_line_start + first, closing_line_end);
+        suffix_limit = closing_line_start;
+    }
+
+    std::ranges::sort(lines_to_remove, std::greater<>{});
+    for (const auto& [start, end] : lines_to_remove)
+        source.erase(start, end - start);
+    return true;
+}
+
+/// Checks whether the function token in a native declaration is explicitly class- or namespace-qualified.
+/// @param source Native source containing the declaration.
+/// @param function_name Emitted unqualified function token.
+/// @return True when the token is immediately preceded by `::` in its declarator.
+[[nodiscard]] bool declaration_function_name_is_qualified(std::string_view source, std::string_view function_name) {
+    if (function_name.empty())
+        return false;
+    const auto declaration_end = source.find('(');
+    if (declaration_end == std::string_view::npos)
+        return false;
+    const auto name_position = source.rfind(function_name, declaration_end);
+    if (name_position == std::string_view::npos || name_position < 2U)
+        return false;
+    return source.substr(name_position - 2U, 2U) == "::";
+}
+
+/// Checks whether a qualified declaration already names its function through the resolved output namespace.
+/// @param source Native source containing the declaration.
+/// @param function_name Emitted unqualified function token.
+/// @param name_space Collision-resolved output namespace.
+/// @return True when the function token is preceded by the complete resolved namespace path.
+[[nodiscard]] bool declaration_function_name_uses_namespace(std::string_view source, std::string_view function_name,
+                                                             std::string_view name_space) {
+    if (function_name.empty() || name_space.empty())
+        return false;
+    const auto declaration_end = source.find('(');
+    if (declaration_end == std::string_view::npos)
+        return false;
+    const auto name_position = source.rfind(function_name, declaration_end);
+    if (name_position == std::string_view::npos)
+        return false;
+    const auto expected_prefix = std::string{name_space} + "::";
+    return source.substr(0U, name_position).ends_with(expected_prefix);
+}
+
 /// Inline helper used only in translation units with call sites whose decompiler arity conflicts with the prototype.
 [[nodiscard]] std::string_view recovered_call_arity_adapter_source() noexcept {
     return R"cpp(#include <utility>
@@ -1257,26 +1397,39 @@ public:
         const auto declaration_limit = first_declarator_parenthesis == std::string::npos
                                            ? source_request.source.size()
                                            : first_declarator_parenthesis;
-        bool source_already_has_namespace{};
-        for (auto line_start = std::size_t{}; line_start < declaration_limit;) {
-            const auto line_end = source_request.source.find('\n', line_start);
-            const auto line_limit = line_end == std::string::npos ? source_request.source.size() : line_end;
-            const auto first = source_request.source.find_first_not_of(" \t\r", line_start);
-            if (first != std::string::npos && first < line_limit) {
-                const auto line = std::string_view{source_request.source}.substr(first, line_limit - first);
-                if (line.starts_with("namespace ") || line.starts_with("inline namespace ") ||
-                    line.starts_with("namespace{")) {
-                    source_already_has_namespace = true;
-                    break;
-                }
+        const auto source_namespace_wrapper =
+            function_artifact_builder_detail::next_namespace_wrapper_line(source_request.source).has_value();
+        auto member_function = artifact.signature && artifact.signature->this_call;
+        if (source_namespace_wrapper) {
+            const auto function_token = context.materialization_service->source_function_identifier(
+                context.function_source_name(function));
+            const bool qualified_member_definition =
+                member_function && function_artifact_builder_detail::declaration_function_name_is_qualified(
+                                      source_request.source, function_token);
+            const bool already_qualified_to_resolved_namespace =
+                qualified_member_definition && function_artifact_builder_detail::declaration_function_name_uses_namespace(
+                                                  source_request.source, function_token,
+                                                  source_request.function_namespace);
+            const bool preserve_enclosing_member_scope =
+                qualified_member_definition && !already_qualified_to_resolved_namespace;
+            const bool stripped_wrappers = !preserve_enclosing_member_scope &&
+                                           function_artifact_builder_detail::strip_leading_namespace_wrappers(
+                                               source_request.source);
+            if (stripped_wrappers && already_qualified_to_resolved_namespace) {
+                // A fully qualified declaration is valid at global scope; keeping its namespace wrapper would
+                // resolve the qualified name relative to that wrapper and duplicate the namespace path.
+                source_request.function_namespace.clear();
+            } else if (stripped_wrappers) {
+                // Decompiled free functions can carry an archive-era namespace wrapper. Remove only those wrapper
+                // lines, then let composition add the current collision-resolved namespace from function metadata.
+                if (member_function && !qualified_member_definition)
+                    member_function = false;
+            } else if (!stripped_wrappers) {
+                // Keep a wrapper with no matching closing line intact; it may be a valid enclosing class scope.
+                source_request.function_namespace.clear();
             }
-            if (line_end == std::string::npos)
-                break;
-            line_start = line_end + 1U;
         }
-        if (source_already_has_namespace)
-            source_request.function_namespace.clear();
-        source_request.member_function = artifact.signature && artifact.signature->this_call;
+        source_request.member_function = member_function;
         const auto declaration_function_name = context.materialization_service->source_function_declaration_name(
             function.name, function.namespace_name, source_request.member_function);
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;

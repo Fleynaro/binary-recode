@@ -167,8 +167,9 @@ struct GeneratedFunctionCalleeDependency final {
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
     // Version 7 stores function declaration maps; version 9 records direct callee source dependencies; version 10
-    // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities for compilable C++.
-    static constexpr std::int64_t presentation_schema_version{10};
+    // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities; version 11 removes
+    // native free-function qualifications that conflict with collision-resolved source namespaces.
+    static constexpr std::int64_t presentation_schema_version{11};
 
     /// Complete generated C source for this function.
     std::string source;

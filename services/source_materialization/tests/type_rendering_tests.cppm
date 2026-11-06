@@ -318,21 +318,71 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"), "internal_state");
 }
 
-/// Verifies only actual namespace/type collisions get readable numeric suffixes, skipping occupied candidates.
-TEST(SourceMaterializationTypeRendering, AddsNumericSuffixesOnlyForNamespaceTypeCollisions) {
-    const auto has_type = [](std::string_view parent, std::string_view name) {
-        return (parent.empty() && (name == "DName" || name == "DName_1")) ||
-               (parent == "engine" && (name == "Asset" || name == "Entity"));
+/// Verifies namespace collisions with declarations get readable numeric suffixes, skipping occupied candidates.
+TEST(SourceMaterializationTypeRendering, AddsNumericSuffixesForNamespaceDeclarationCollisions) {
+    const auto has_type = [](std::string_view parent, std::string_view, std::string_view emitted_identifier) {
+        return (parent.empty() && (emitted_identifier == "DName" || emitted_identifier == "DName_1")) ||
+               (parent == "engine" && (emitted_identifier == "Asset" || emitted_identifier == "Entity"));
     };
     EXPECT_EQ(source::TypeRendering::source_namespace_name("DName", has_type), "DName_2");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Asset::detail", has_type),
               "engine::Asset_1::detail");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Entity", has_type), "engine::Entity_1");
-    const auto has_underscored_type = [](std::string_view parent, std::string_view name) {
-        return parent.empty() && name == "_CONTEXT";
+    const auto has_underscored_type = [](std::string_view parent, std::string_view,
+                                         std::string_view emitted_identifier) {
+        return parent.empty() && emitted_identifier == "_CONTEXT";
     };
     EXPECT_EQ(source::TypeRendering::source_namespace_name("_CONTEXT", has_underscored_type),
               "recode_scope__CONTEXT_1");
+    const auto has_function = [](std::string_view parent, std::string_view name, std::string_view) {
+        return parent.empty() && name == "_commit";
+    };
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("_commit", has_function), "recode_scope__commit_1");
+
+    const auto has_sanitized_type = [](std::string_view parent, std::string_view original_component,
+                                       std::string_view emitted_identifier) {
+        return parent == "__crt_cached_ptd_host" && original_component == "cached<int>" &&
+               emitted_identifier == "cached_int";
+    };
+    EXPECT_EQ(source::TypeRendering::source_namespace_name(
+                  "__crt_cached_ptd_host::cached<int>", has_sanitized_type),
+              "recode_scope___crt_cached_ptd_host_1::cached_int_1");
+}
+
+/// Verifies template type namespaces cannot reuse an identifier already occupied by a sibling type.
+TEST(SourceMaterializationTypeRendering, DisambiguatesSanitizedTemplateNamespaceAgainstTypeName) {
+    core::DataTypeDescriptor cached_int;
+    cached_int.id = "type.cached_int";
+    cached_int.name = "cached_int";
+    cached_int.namespace_name = "__crt_cached_ptd_host";
+    cached_int.kind = core::DataTypeKind::structure;
+    cached_int.size = 1U;
+    cached_int.alignment = 1U;
+
+    core::DataTypeDescriptor guard;
+    guard.id = "type.cached_guard";
+    guard.name = "guard";
+    guard.namespace_name = "__crt_cached_ptd_host::cached<int>";
+    guard.kind = core::DataTypeKind::structure;
+    guard.size = 1U;
+    guard.alignment = 1U;
+
+    const auto render_namespace = [](std::string_view name_space) {
+        return source::TypeRendering::source_namespace_name(
+            name_space, [](std::string_view parent, std::string_view original_component,
+                           std::string_view emitted_identifier) {
+                return parent == "__crt_cached_ptd_host" && original_component == "cached<int>" &&
+                       emitted_identifier == "cached_int";
+            });
+    };
+    const source::GeneratedSourceTextContext context{.source_namespace_name = render_namespace};
+    const std::array declarations{cached_int, guard};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/__crt_cached_ptd_host.h", context);
+
+    EXPECT_NE(header.find("namespace cached_int_1 {"), std::string::npos) << header;
+    EXPECT_NE(header.find("guard {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("namespace cached_int {"), std::string::npos) << header;
 }
 
 /// Verifies type and global namespaces come from stored metadata rather than synthetic function wrappers.
@@ -621,7 +671,8 @@ TEST(SourceMaterializationTypeRendering, PreservesBuiltinFloatingAndWideCharacte
 
     core::DataTypeDescriptor wide_character_type;
     wide_character_type.id = "ghidra.type.wchar";
-    wide_character_type.name = "wchar_t";
+    wide_character_type.name = "wchar_t_";
+    wide_character_type.source_name = "wchar_t";
     wide_character_type.kind = core::DataTypeKind::unknown;
     wide_character_type.size = 2U;
     wide_character_type.source_archive = "ghidra.gzf";
@@ -758,6 +809,35 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_EQ(qsort_declaration, "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
                                  "int4 (__cdecl *param_4)(void_t *, void_t *))");
 
+    core::FunctionSnapshot recovered_abort;
+    recovered_abort.name = "abort";
+    core::FunctionSignature abort_signature;
+    abort_signature.return_type = core::DataTypeId{void_type.id};
+    abort_signature.calling_convention = {"__cdecl", "windows"};
+    abort_signature.no_return = true;
+    recovered_abort.signature = abort_signature;
+    const auto abort_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        recovered_abort, "extern [[noreturn]] void_t __cdecl abort(void) { }", recovered_abort.signature, context);
+    EXPECT_EQ(abort_declaration, "extern \"C\" [[noreturn]] void_t __cdecl abort(void)");
+    const auto abort_definition = source::GeneratedSourceTextBuilder::render_function_definition(
+        recovered_abort, "extern [[noreturn]] void_t __cdecl abort(void) { }", recovered_abort.signature, context);
+    EXPECT_TRUE(abort_definition.starts_with("extern \"C\" [[noreturn]] void_t __cdecl abort(void) {"))
+        << abort_definition;
+
+    core::FunctionSnapshot get_callback;
+    get_callback.name = "get_callback";
+    core::FunctionSignature callback_return_signature;
+    callback_return_signature.return_type = core::DataTypeId{callback_pointer.id};
+    callback_return_signature.calling_convention = {"__cdecl", "windows"};
+    callback_return_signature.parameters = {
+        {"param_1", core::DataTypeId{ulong64.id}, {}, 0U, false},
+    };
+    get_callback.signature = callback_return_signature;
+    const auto callback_return_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        get_callback, "int4 get_callback(void) { }", get_callback.signature, context);
+    EXPECT_EQ(callback_return_declaration,
+              "int4 (__cdecl *__cdecl get_callback(uint8 param_1))(void_t *, void_t *)");
+
     const std::array type_rows{int4, uint8, void_type, callback, callback_alias};
     const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
     const auto type_marker_end = header.find("// </recode-type>");
@@ -891,6 +971,125 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     EXPECT_EQ(scoped_header.find("namespace std;"), std::string::npos) << scoped_header;
 }
 
+/// Verifies a native qualified declaration supplies the read-only header prototype when no signature was analyzed.
+TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithoutAnalyzedSignature) {
+    core::FunctionSnapshot function;
+    function.name = "GetRangeOfTrysToCheck";
+    function.namespace_name = "__FrameHandler3";
+    const auto render_namespace = [](std::string_view name_space) {
+        return name_space == "__FrameHandler3" ? std::string{"recode_scope___FrameHandler3_1"}
+                                                : source::TypeRendering::source_namespace_name(name_space);
+    };
+    const source::GeneratedSourceTextContext context{.source_namespace_name = render_namespace};
+    const std::string unmarked_source{
+        "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
+        "namespace recode_scope___FrameHandler3_1\n"
+        "{\n"
+        "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
+        "__FrameHandler3::GetRangeOfTrysToCheck\n"
+        "  (std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator *rethidden,\n"
+        "   __FrameHandler3::TryBlockMap* param_1,int param_2,\n"
+        "   _xDISPATCHER_CONTEXT* param_3,_s_FuncInfo* param_4,int param_5)\n"
+        "{ return rethidden; }\n"
+        "}\n"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, unmarked_source, std::nullopt, context);
+
+    EXPECT_NE(header.find("std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator"),
+              std::string::npos)
+        << header;
+    const auto function_name = header.find("GetRangeOfTrysToCheck");
+    ASSERT_NE(function_name, std::string::npos) << header;
+    EXPECT_NE(header.find('(', function_name), std::string::npos) << header;
+    EXPECT_NE(header.find("param_1"), std::string::npos) << header;
+    EXPECT_EQ(header.find("void GetRangeOfTrysToCheck();"), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace recode_scope___FrameHandler3_1"), std::string::npos) << header;
+    EXPECT_EQ(header.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos) << header;
+    EXPECT_NE(header.find("__cdecl GetRangeOfTrysToCheck"), std::string::npos) << header;
+
+    const source::GeneratedSourceTextContext unchanged_namespace_context{
+        .source_namespace_name = [](std::string_view name_space) { return std::string{name_space}; },
+    };
+    const auto unchanged_namespace_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, unmarked_source, std::nullopt, unchanged_namespace_context);
+    EXPECT_NE(unchanged_namespace_header.find("namespace __FrameHandler3"), std::string::npos)
+        << unchanged_namespace_header;
+    EXPECT_EQ(unchanged_namespace_header.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos)
+        << unchanged_namespace_header;
+    EXPECT_NE(unchanged_namespace_header.find("__cdecl GetRangeOfTrysToCheck"), std::string::npos)
+        << unchanged_namespace_header;
+
+    const auto definition = source::GeneratedSourceTextBuilder::render_function_definition(
+        function, unmarked_source, std::nullopt, context);
+    ASSERT_FALSE(definition.empty());
+    EXPECT_EQ(definition.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << definition;
+    EXPECT_EQ(definition.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos)
+        << definition;
+    const auto original_namespace_close = unmarked_source.rfind('}');
+    ASSERT_NE(original_namespace_close, std::string::npos) << unmarked_source;
+    const auto original_function_close = unmarked_source.rfind('}', original_namespace_close - 1U);
+    ASSERT_NE(original_function_close, std::string::npos) << unmarked_source;
+    const auto original_function_open = unmarked_source.rfind('{', original_function_close);
+    ASSERT_NE(original_function_open, std::string::npos) << unmarked_source;
+    const auto rendered_namespace_close = definition.rfind('}');
+    ASSERT_NE(rendered_namespace_close, std::string::npos) << definition;
+    const auto rendered_function_close = definition.rfind('}', rendered_namespace_close - 1U);
+    ASSERT_NE(rendered_function_close, std::string::npos) << definition;
+    const auto rendered_function_open = definition.rfind('{', rendered_function_close);
+    ASSERT_NE(rendered_function_open, std::string::npos) << definition;
+    EXPECT_EQ(definition.substr(rendered_function_open, rendered_function_close - rendered_function_open + 1U),
+              unmarked_source.substr(original_function_open, original_function_close - original_function_open + 1U));
+
+    const std::string marked_source{
+        "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
+        "// <recode-function id=\"FUN_140006550\">\n"
+        "namespace recode_scope___FrameHandler3_1\n"
+        "{\n"
+        "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
+        "__FrameHandler3::GetRangeOfTrysToCheck\n"
+        "  (std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator *rethidden,\n"
+        "   __FrameHandler3::TryBlockMap* param_1,int param_2,\n"
+        "   _xDISPATCHER_CONTEXT* param_3,_s_FuncInfo* param_4,int param_5)\n"
+        "{ return rethidden; }\n"
+        "}\n"};
+    const auto marked_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, marked_source, std::nullopt, context);
+    EXPECT_NE(marked_header.find("param_1"), std::string::npos) << marked_header;
+    EXPECT_EQ(marked_header.find("void GetRangeOfTrysToCheck();"), std::string::npos) << marked_header;
+    EXPECT_EQ(marked_header.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << marked_header;
+
+    const std::string materialized_source{
+        "// Generated by ReCode C++23 source projection.\n"
+        "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
+        "namespace recode_scope___FrameHandler3_1 {\n"
+        "// <recode-function id=\"FUN_140006550\">\n"
+        "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
+        "__FrameHandler3::GetRangeOfTrysToCheck\n"
+        "          (std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator\n"
+        "           *rethidden,__FrameHandler3::TryBlockMap* param_1,int param_2,\n"
+        "          _xDISPATCHER_CONTEXT* param_3,_s_FuncInfo* param_4,int param_5)\n"
+        "{ return rethidden; }\n"
+        "} // namespace recode_scope___FrameHandler3_1\n"};
+    const auto materialized_body_start =
+        source::GeneratedSourceTextBuilder::function_body_start(materialized_source);
+    ASSERT_EQ(materialized_source.substr(materialized_body_start, 9U), "std::pair") << materialized_source;
+    const auto materialized_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        function, materialized_source, std::nullopt, context);
+    ASSERT_FALSE(materialized_declaration.empty()) << materialized_source.substr(materialized_body_start);
+    const auto materialized_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, materialized_source, std::nullopt, context);
+    EXPECT_NE(materialized_header.find("std::pair___FrameHandler3_TryBlockMap_iterator"), std::string::npos)
+        << materialized_header;
+    EXPECT_NE(materialized_header.find("__cdecl GetRangeOfTrysToCheck"), std::string::npos)
+        << materialized_header;
+    EXPECT_EQ(materialized_header.find("void GetRangeOfTrysToCheck();"), std::string::npos)
+        << materialized_header;
+    EXPECT_EQ(materialized_header.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos)
+        << materialized_header;
+}
+
 /// Verifies member-like recovered functions are declared inside their collision-free emitted namespace.
 TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirEmittedNamespace) {
     core::DataTypeDescriptor integer;
@@ -924,8 +1123,8 @@ TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirE
     };
     const auto render_namespace = [](std::string_view name_space) {
         return source::TypeRendering::source_namespace_name(
-            name_space, [](std::string_view parent, std::string_view name) {
-                return parent == "demangle_fixture" && name == "Calculator";
+            name_space, [](std::string_view parent, std::string_view name, std::string_view emitted_identifier) {
+                return parent == "demangle_fixture" && name == "Calculator" && emitted_identifier == "Calculator";
             });
     };
     const source::GeneratedSourceTextContext context{
@@ -991,7 +1190,9 @@ TEST(SourceMaterializationTypeRendering, QualifiesStandardTypesInsideRecoveredSt
     const source::TypeRendering::SourceNamespaceNameRenderer render_namespace = [](std::string_view name_space) {
         return source::TypeRendering::source_namespace_name(
             name_space,
-            [](std::string_view parent, std::string_view name) { return parent.empty() && name == "ClassDataTypes"; });
+            [](std::string_view parent, std::string_view name, std::string_view emitted_identifier) {
+                return parent.empty() && name == "ClassDataTypes" && emitted_identifier == "ClassDataTypes";
+            });
     };
     const source::GeneratedSourceTextContext context{
         .source_namespace_name = render_namespace,
@@ -1086,6 +1287,40 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand
     EXPECT_NE(header.find("#include \"types/ghidra/Entity.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
     EXPECT_NE(header.find(entity_source_name + "* entity"), std::string::npos) << header;
+}
+
+/// Verifies native pointer spellings still include a matching project type file when no stable signature type ID exists.
+TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesUnknownPointerTypeBySourceName) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    const auto resolve = [&void_type](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == void_type.id ? std::addressof(void_type) : nullptr;
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+        .find_type_file_path_by_source_name = [](std::string_view name) -> std::optional<std::string> {
+            if (name == "_EXCEPTION_POINTERS")
+                return "types/ghidra/_root/composite_data_types.h";
+            return std::nullopt;
+        },
+    };
+
+    core::FunctionSnapshot function;
+    function.name = "filt0";
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, "void filt0(_EXCEPTION_POINTERS* param_1) { return; }", std::nullopt, context);
+    EXPECT_NE(header.find("#include \"types/ghidra/_root/composite_data_types.h\""), std::string::npos)
+        << header;
 }
 
 /// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.
@@ -1191,6 +1426,85 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     EXPECT_NE(second_header.find(first_name + " first;"), std::string::npos) << second_header;
     EXPECT_NE(second_header.find(second_name + " {"), std::string::npos) << second_header;
     EXPECT_EQ(second_header.find("// <recode-type id=\"type.cycle.first\">"), std::string::npos) << second_header;
+}
+
+/// Verifies an omitted cycle include still leaves simple imported typedef aliases self-contained.
+TEST(SourceMaterializationTypeRendering, ExpandsPrimitiveAliasAcrossOmittedTypeHeaderCycle) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.cycle.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    void_type.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "type.cycle.void-pointer";
+    void_pointer.name = "void_pointer";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+
+    core::DataTypeDescriptor handle;
+    handle.id = "type.cycle.handle";
+    handle.name = "HANDLE";
+    handle.namespace_name = "winnt_h";
+    handle.kind = core::DataTypeKind::typedef_type;
+    handle.element_type = void_pointer.id;
+    handle.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor hlocal;
+    hlocal.id = "type.cycle.hlocal";
+    hlocal.name = "HLOCAL";
+    hlocal.namespace_name = "WinDef_h";
+    hlocal.kind = core::DataTypeKind::typedef_type;
+    hlocal.element_type = handle.id;
+    hlocal.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor holder;
+    holder.id = "type.cycle.holder";
+    holder.name = "HandleHolder";
+    holder.namespace_name = "winnt_h";
+    holder.kind = core::DataTypeKind::structure;
+    holder.size = 8U;
+    holder.alignment = 8U;
+    holder.fields = {core::DataTypeField{
+        .id = "field.cycle.holder", .name = "value", .type_id = hlocal.id, .offset = 0U, .length = 8U}};
+
+    const std::vector<core::DataTypeDescriptor> types{void_type, void_pointer, handle, hlocal, holder};
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {void_type.id}, false, 0U},
+        core::DataTypeFileBinding{"type-file.windef", "types/windef.h", {hlocal.id}, false, 0U},
+        core::DataTypeFileBinding{"type-file.winnt", "types/winnt.h", {handle.id, holder.id}, false, 0U},
+    };
+    const auto dependency_plan =
+        source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(bindings, types);
+    ASSERT_TRUE(dependency_plan.omitted_dependencies.contains("types/windef.h"));
+    EXPECT_TRUE(dependency_plan.omitted_dependencies.at("types/windef.h").contains("types/winnt.h"));
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .omitted_type_file_dependencies = dependency_plan.omitted_dependencies,
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array windef_types{hlocal};
+    const std::array winnt_types{handle, holder};
+    const auto windef_header =
+        source::GeneratedSourceTextBuilder::render_type_file(windef_types, "types/windef.h", context);
+    const auto winnt_header =
+        source::GeneratedSourceTextBuilder::render_type_file(winnt_types, "types/winnt.h", context);
+    EXPECT_EQ(windef_header.find("#include \"types/winnt.h\""), std::string::npos) << windef_header;
+    EXPECT_NE(windef_header.find("using HLOCAL = void_t *;"), std::string::npos) << windef_header;
+    EXPECT_NE(windef_header.find("#include \"types/primitives.h\""), std::string::npos) << windef_header;
+    EXPECT_NE(winnt_header.find("#include \"types/windef.h\""), std::string::npos) << winnt_header;
 }
 
 /// Verifies namespaced globals, punctuation-heavy identifiers, incomplete arrays, and function pointers stay valid.

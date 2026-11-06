@@ -135,6 +135,11 @@ same address. An explicit project data type wins first; primary and source
 priority select among equally typed identities. Existing shard memberships are
 normalized during header repair, and the global-header manifest schema changes
 to republish files created by older renderers.
+When rendering a selected shard, runtime omits global declarations whose exact
+address is also a local function entry. It resolves only the addresses in that
+shard through bounded batches of the indexed function-entry query, preventing
+misclassified code/data overlaps from redeclaring a function while preserving
+the original symbol records and identities in the project.
 Each datatype binding renders to its own category-preserving header; a shared
 identity-to-header index keeps cross-type include resolution bounded as the type
 catalog grows. Pointer and array wrapper headers document their canonical type

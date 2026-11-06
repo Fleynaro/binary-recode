@@ -194,7 +194,8 @@ TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayField
 
     core::DataTypeDescriptor wchar_type;
     wchar_type.id = "ghidra.type.wchar";
-    wchar_type.name = "wchar_t";
+    wchar_type.name = "wchar_t_";
+    wchar_type.source_name = "wchar_t";
     wchar_type.kind = core::DataTypeKind::unknown;
     wchar_type.size = 1U;
     wchar_type.alignment = 1U;
@@ -434,6 +435,119 @@ TEST(SourceMaterializationService, RemovesPaddingAroundEveryFunctionDefinition) 
             << function_id;
     }
     EXPECT_NE(content.find("    int value = 1;\n\n    return;"), std::string::npos);
+}
+
+TEST(SourceMaterializationService, QualifiesComposedFunctionNamespaceAgainstTypeCollision) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.function_artifacts = {
+        {"function.main",
+         "namespace game {\nvoid update(void)\n{\n    return;\n}\n} // namespace game\n",
+         std::nullopt},
+    };
+
+    core::DataTypeDescriptor colliding_type;
+    colliding_type.id = "type.game-namespace-collision";
+    colliding_type.name = "game";
+    colliding_type.kind = core::DataTypeKind::structure;
+    input.types = {colliding_type};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& content = result->files.front().content;
+    EXPECT_NE(content.find("namespace game_1 {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace game {"), std::string::npos) << content;
+    EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
+    EXPECT_NE(content.find("return;"), std::string::npos) << content;
+}
+
+TEST(SourceMaterializationService, StripsArchivedNamespaceBeforeApplyingCollisionResolvedNamespace) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions.front().namespace_name = "__crt_seh_guarded_call<void>";
+    input.function_artifacts = {
+        {"function.main",
+         "namespace __crt_seh_guarded_call_void {\nvoid update(void)\n{\n    return;\n}\n} // namespace __crt_seh_guarded_call_void\n",
+         std::nullopt},
+    };
+
+    core::DataTypeDescriptor colliding_type;
+    colliding_type.id = "type.seh-namespace-collision";
+    colliding_type.name = "__crt_seh_guarded_call_void";
+    colliding_type.kind = core::DataTypeKind::structure;
+    input.types = {colliding_type};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& content = result->files.front().content;
+    EXPECT_NE(content.find("namespace recode_scope___crt_seh_guarded_call_void_1 {"), std::string::npos)
+        << content;
+    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
+    EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
+    EXPECT_NE(content.find("return;"), std::string::npos) << content;
+}
+
+TEST(SourceMaterializationService, PreservesProjectResolvedNamespaceFromFunctionArtifact) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions.front().namespace_name = "__crt_seh_guarded_call<void>";
+    input.function_artifacts = {
+        {"function.main",
+         "namespace __crt_seh_guarded_call_void {\nvoid update(void)\n{\n    return;\n}\n} // namespace __crt_seh_guarded_call_void\n",
+         std::nullopt, "recode_scope___crt_seh_guarded_call_void_1"},
+    };
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& content = result->files.front().content;
+    EXPECT_NE(content.find("namespace recode_scope___crt_seh_guarded_call_void_1 {"), std::string::npos)
+        << content;
+    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
+    EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
+    EXPECT_NE(content.find("return;"), std::string::npos) << content;
+}
+
+TEST(SourceMaterializationService, ReplacesAStaleLeadingNamespaceWrapperWithFunctionMetadataNamespace) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions.front().namespace_name = "current_scope";
+    core::FunctionSignature this_call_signature;
+    this_call_signature.this_call = true;
+    input.function_artifacts = {
+        {"function.main",
+         "namespace __crt_seh_guarded_call_void {\nvoid update(void)\n{\n    return;\n}\n} // namespace __crt_seh_guarded_call_void\n",
+         this_call_signature},
+    };
+
+    core::DataTypeDescriptor colliding_type;
+    colliding_type.id = "type.current-namespace-collision";
+    colliding_type.name = "current_scope";
+    colliding_type.kind = core::DataTypeKind::structure;
+    input.types = {colliding_type};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& content = result->files.front().content;
+    EXPECT_NE(content.find("namespace current_scope_1 {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
+    EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
+    EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
 
 TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArtifactsAndTheirIncludes) {

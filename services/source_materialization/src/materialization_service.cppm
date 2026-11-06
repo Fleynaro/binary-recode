@@ -694,10 +694,11 @@ public:
         }
         const auto render_namespace = [&exact_source_type_names](std::string_view name_space) {
             return TypeRendering::source_namespace_name(
-                name_space, [&exact_source_type_names](std::string_view parent, std::string_view name) {
+                name_space, [&exact_source_type_names](std::string_view parent, std::string_view,
+                                                        std::string_view source_name) {
                     std::string key{parent};
                     key.push_back('\0');
-                    key.append(name);
+                    key.append(source_name);
                     return exact_source_type_names.contains(key);
                 });
         };
@@ -1028,6 +1029,7 @@ private:
             add(sizeof(artifact));
             add(artifact.function_id.size());
             add(artifact.source.size());
+            add(artifact.resolved_namespace.size());
             if (artifact.signature) {
                 add(sizeof(*artifact.signature));
                 add(artifact.signature->comment.size());
@@ -1783,6 +1785,41 @@ private:
                 if (const auto position = body.rfind(closing); position != std::string::npos)
                     body.erase(position, closing.size());
         };
+        const auto leading_function_namespace = [](std::string_view body) {
+            std::istringstream lines{std::string{body}};
+            std::string line;
+            while (std::getline(lines, line)) {
+                const auto first = line.find_first_not_of(" \t\r");
+                if (first == std::string::npos)
+                    continue;
+                const auto content = std::string_view{line}.substr(first);
+                if (content.starts_with("//") || content.starts_with("#include"))
+                    continue;
+                if (!content.starts_with("namespace ") || !content.ends_with("{"))
+                    return std::string{};
+                const auto name_begin = std::string_view{"namespace "}.size();
+                auto name_end = content.size() - 1U;
+                while (name_end > name_begin && (content[name_end - 1U] == ' ' || content[name_end - 1U] == '\t'))
+                    --name_end;
+                return name_end <= name_begin ? std::string{}
+                                              : std::string{content.substr(name_begin, name_end - name_begin)};
+            }
+            return std::string{};
+        };
+        const auto strip_leading_function_namespace_wrappers =
+            [&strip_function_namespace, &leading_function_namespace](std::string& body) {
+            while (true) {
+                const auto wrapped_namespace = leading_function_namespace(body);
+                if (wrapped_namespace.empty())
+                    return;
+                const auto opening = TypeRendering::open_source_namespace(wrapped_namespace);
+                const auto closing = TypeRendering::close_source_namespace(wrapped_namespace);
+                if (opening.empty() || closing.empty() || body.find(opening) == std::string::npos ||
+                    body.rfind(closing) == std::string::npos)
+                    return;
+                strip_function_namespace(body, wrapped_namespace);
+            }
+        };
 
         struct RenderedDefinition final {
             std::string entity_id;
@@ -1840,14 +1877,43 @@ private:
             definition = remove_source_includes(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(definition));
-            const bool member_function = signature && signature->this_call;
-            const auto qualified_name =
-                TypeRendering::source_qualified_function_name(mapped_function.name, mapped_function.namespace_name);
+            const bool member_function = signature && signature->this_call &&
+                                         leading_function_namespace(definition).empty();
+            auto original_namespace = mapped_function.namespace_name;
+            const auto function_name_separator = mapped_function.name.rfind("::");
+            if (function_name_separator != std::string::npos) {
+                const auto embedded_namespace = mapped_function.name.substr(0U, function_name_separator);
+                if (original_namespace.empty() || embedded_namespace == original_namespace ||
+                    embedded_namespace.starts_with(original_namespace + "::") ||
+                    original_namespace.starts_with(embedded_namespace + "::"))
+                    original_namespace = embedded_namespace;
+            }
+            // Stored artifacts can still carry namespace wrappers from earlier renderers. Strip the archived
+            // spelling (which may begin with reserved underscores), the sanitized spelling, and any prior
+            // collision-resolved spelling before wrapping the unchanged definition with the current namespace.
+            if (!member_function) {
+                strip_function_namespace(definition, original_namespace);
+                const auto sanitized_original_namespace = TypeRendering::source_namespace_name(original_namespace);
+                if (sanitized_original_namespace != original_namespace)
+                    strip_function_namespace(definition, sanitized_original_namespace);
+                strip_leading_function_namespace_wrappers(definition);
+            }
+            const auto resolved_namespace =
+                artifact != artifacts_by_id.end() ? std::string_view{artifact->second->resolved_namespace}
+                                                  : std::string_view{};
+            const auto qualified_name = resolved_namespace.empty()
+                                            ? TypeRendering::source_qualified_function_name(
+                                                  mapped_function.name, mapped_function.namespace_name,
+                                                  render_context.source_namespace_name)
+                                            : TypeRendering::source_qualified_function_name(
+                                                  TypeRendering::source_function_identifier(mapped_function.name),
+                                                  resolved_namespace);
             const auto namespace_separator = qualified_name.rfind("::");
             const auto name_space = !member_function && namespace_separator != std::string::npos
                                         ? qualified_name.substr(0U, namespace_separator)
                                         : std::string{};
-            strip_function_namespace(definition, name_space);
+            if (!member_function && !name_space.empty() && name_space != original_namespace)
+                strip_function_namespace(definition, name_space);
             static_cast<void>(SourceTextRewriter::normalize_function_definition_whitespace(definition));
             const auto name = namespace_separator == std::string::npos
                                   ? qualified_name

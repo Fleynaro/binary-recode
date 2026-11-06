@@ -91,10 +91,10 @@
 | ram | 5368713248 | filler_engine_b |  | false | false | decoded | 4 | ram:5368713248-5368713263 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: type.undefined8 filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713328 | _add_Calculator_demangle_fixture_QEAAHHH_Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713360 | _scale_Calculator_demangle_fixture_SAHH_Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713392 | _combine_overload_fixture_YAHHH_Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713408 | _combine_overload_fixture_YAMMM_Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | C source: type.undefined8 callback_rotate(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: type.undefined8 callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
@@ -155,10 +155,10 @@
 | 7 | MemoryStateChanged | project_memory | .pdata |
 | 8 | MemoryStateChanged | project_memory | .rsrc |
 | 9 | MemoryStateChanged | project_memory | .reloc |
-| 10 | SymbolStateChanged | symbol | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |
-| 11 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAHHH@Z |
-| 12 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAMMM@Z |
-| 13 | SymbolStateChanged | symbol | ?scale@Calculator@demangle_fixture@@SAHH@Z |
+| 10 | SymbolStateChanged | symbol | _add_Calculator_demangle_fixture_QEAAHHH_Z |
+| 11 | SymbolStateChanged | symbol | _combine_overload_fixture_YAHHH_Z |
+| 12 | SymbolStateChanged | symbol | _combine_overload_fixture_YAMMM_Z |
+| 13 | SymbolStateChanged | symbol | _scale_Calculator_demangle_fixture_SAHH_Z |
 | 14 | SymbolStateChanged | symbol | abort_path_one |
 | 15 | SymbolStateChanged | symbol | abort_path_three |
 | 16 | SymbolStateChanged | symbol | abort_path_two |
@@ -208,10 +208,10 @@
 | 65 | SymbolStateChanged | symbol | LoadStringW · USER32.dll |
 | 66 | ListingChunkPublished | sleigh |  |
 | 67 | FunctionStateChanged | sleigh | fixture_entry |
-| 68 | FunctionStateChanged | sleigh | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |
-| 69 | FunctionStateChanged | sleigh | ?combine@overload_fixture@@YAHHH@Z |
-| 70 | FunctionStateChanged | sleigh | ?combine@overload_fixture@@YAMMM@Z |
-| 71 | FunctionStateChanged | sleigh | ?scale@Calculator@demangle_fixture@@SAHH@Z |
+| 68 | FunctionStateChanged | sleigh | _add_Calculator_demangle_fixture_QEAAHHH_Z |
+| 69 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAHHH_Z |
+| 70 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAMMM_Z |
+| 71 | FunctionStateChanged | sleigh | _scale_Calculator_demangle_fixture_SAHH_Z |
 | 72 | FunctionStateChanged | sleigh | abort_path_one |
 | 73 | FunctionStateChanged | sleigh | abort_path_three |
 | 74 | FunctionStateChanged | sleigh | abort_path_two |
@@ -275,10 +275,10 @@
 | ram | 5368713248 | 5368713263 | filler_engine_b | decoded | sleigh |
 | ram | 5368713280 | 5368713295 | filler_engine_c | decoded | sleigh |
 | ram | 5368713312 | 5368713327 | filler_engine_d | decoded | sleigh |
-| ram | 5368713328 | 5368713344 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z | decoded | sleigh |
-| ram | 5368713360 | 5368713375 | ?scale@Calculator@demangle_fixture@@SAHH@Z | decoded | sleigh |
-| ram | 5368713392 | 5368713397 | ?combine@overload_fixture@@YAHHH@Z | decoded | sleigh |
-| ram | 5368713408 | 5368713424 | ?combine@overload_fixture@@YAMMM@Z | decoded | sleigh |
+| ram | 5368713328 | 5368713344 | _add_Calculator_demangle_fixture_QEAAHHH_Z | decoded | sleigh |
+| ram | 5368713360 | 5368713375 | _scale_Calculator_demangle_fixture_SAHH_Z | decoded | sleigh |
+| ram | 5368713392 | 5368713397 | _combine_overload_fixture_YAHHH_Z | decoded | sleigh |
+| ram | 5368713408 | 5368713424 | _combine_overload_fixture_YAMMM_Z | decoded | sleigh |
 | ram | 5368713440 | 5368713443 | callback_add | decoded | sleigh |
 | ram | 5368713456 | 5368713461 | callback_rotate | decoded | sleigh |
 | ram | 5368713472 | 5368713486 | callback_mask | decoded | sleigh |
@@ -329,7 +329,7 @@
 
 | Space | Address | Name | Namespace | Priority |
 | --- | --- | --- | --- | --- |
-| ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | 0 |
+| ram | 5368713328 | _add_Calculator_demangle_fixture_QEAAHHH_Z |  | 0 |
 | ram | 5368713456 | callback_rotate |  | 0 |
 | ram | 5368714048 | engine_abort |  | 0 |
 | ram | 5368718008 | engine_au |  | 0 |
@@ -340,7 +340,7 @@
 | ram | 5368717408 | engine_format |  | 0 |
 | ram | 5368717808 | engine_gif |  | 0 |
 | ram | 5368721456 | engine_global_ticks |  | 0 |
-| ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | 0 |
+| ram | 5368713392 | _combine_overload_fixture_YAHHH_Z |  | 0 |
 | ram | 5368717976 | engine_midi |  | 0 |
 | ram | 5368717460 | engine_non_ascii |  | 0 |
 | ram | 5368717856 | engine_png |  | 0 |
@@ -351,7 +351,7 @@
 | ram | 5368717776 | engine_table_sentinel |  | 0 |
 | ram | 5368714448 | engine_tick |  | 0 |
 | ram | 5368717448 | engine_unterminated |  | 0 |
-| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | 0 |
+| ram | 5368713408 | _combine_overload_fixture_YAMMM_Z |  | 0 |
 | ram | 5368717928 | engine_wave |  | 0 |
 | ram | 5368713216 | filler_engine_a |  | 0 |
 | ram | 5368713248 | filler_engine_b |  | 0 |
@@ -362,7 +362,7 @@
 | ram | 5368713600 | mutual_alpha |  | 0 |
 | ram | 5368713648 | mutual_beta |  | 0 |
 | ram | 5368713504 | overloaded_sum |  | 0 |
-| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | 0 |
+| ram | 5368713360 | _scale_Calculator_demangle_fixture_SAHH_Z |  | 0 |
 | ram | 5368713520 | overloaded_sum_float |  | 0 |
 | ram | 5368713552 | recursive_score |  | 0 |
 | ram | 5368714224 | resource_lookup |  | 0 |

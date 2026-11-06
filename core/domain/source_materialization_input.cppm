@@ -24,6 +24,9 @@ struct SourceMaterializationFunctionArtifact final {
     std::string source;
     /// Effective signature captured for this rendering generation, including session overlays when applicable.
     std::optional<FunctionSignature> signature;
+    /// Namespace already resolved against project-wide C++ symbol collisions by the runtime caller.
+    /// Empty requests the materializer to resolve the namespace from the bounded file inputs itself.
+    std::string resolved_namespace;
 };
 
 /// One ordered source-only edit applied to a decompiled function before it is published as C++.

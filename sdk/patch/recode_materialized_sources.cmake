@@ -40,11 +40,58 @@ endforeach()
 list(LENGTH RECODE_MATERIALIZED_TYPE_HEADERS RECODE_MATERIALIZED_TYPE_HEADER_COUNT)
 message(STATUS "Compiling ${RECODE_MATERIALIZED_TYPE_HEADER_COUNT} standalone materialized type headers.")
 
-# Generated global headers currently contain declarations without initial values. Materialize matching
-# zero-initialized storage as bounded per-shard translation units so the executable can link every function.
+# Keep a declaration-only target available so type, global, and function headers can be checked without parsing any
+# recovered function bodies. It is excluded from ALL because the executable target already compiles type headers and
+# large materialized projects should pay for the extra function-header pass only when explicitly requested.
+file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/functions/*.h"
+)
+set(RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES)
+foreach(function_header IN LISTS RECODE_MATERIALIZED_FUNCTION_HEADERS)
+    file(RELATIVE_PATH function_header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${function_header}")
+    file(TO_CMAKE_PATH "${function_header_relative_path}" function_header_relative_path)
+    # Edit Function headers are not part of the canonical read-only materialized source project.
+    if(NOT function_header_relative_path MATCHES "(^|/)build/")
+        set(function_header_source
+            "${CMAKE_CURRENT_BINARY_DIR}/materialized-function-headers/${function_header_relative_path}.cpp")
+        get_filename_component(function_header_source_directory "${function_header_source}" DIRECTORY)
+        file(MAKE_DIRECTORY "${function_header_source_directory}")
+        file(WRITE "${function_header_source}"
+            "// Generated function-header compile check.\n#include \"${function_header_relative_path}\"\n")
+        list(APPEND RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES "${function_header_source}")
+    endif()
+endforeach()
+
 file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/globals/*.h"
 )
+set(RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES)
+foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADERS)
+    file(RELATIVE_PATH global_header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
+    file(TO_CMAKE_PATH "${global_header_relative_path}" global_header_relative_path)
+    set(global_header_source
+        "${CMAKE_CURRENT_BINARY_DIR}/materialized-global-headers/${global_header_relative_path}.cpp")
+    get_filename_component(global_header_source_directory "${global_header_source}" DIRECTORY)
+    file(MAKE_DIRECTORY "${global_header_source_directory}")
+    file(WRITE "${global_header_source}"
+        "// Generated global-header compile check.\n#include \"${global_header_relative_path}\"\n")
+    list(APPEND RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES "${global_header_source}")
+endforeach()
+
+add_library(ReCodeMaterializedHeaders OBJECT
+    ${RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES}
+    ${RECODE_MATERIALIZED_TYPE_SOURCES}
+    ${RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES}
+)
+set_target_properties(ReCodeMaterializedHeaders PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_compile_features(ReCodeMaterializedHeaders PRIVATE cxx_std_23)
+target_compile_definitions(ReCodeMaterializedHeaders PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
+target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
+
+# Generated global headers currently contain declarations without initial values. Materialize matching
+# zero-initialized storage as bounded per-shard translation units so the executable can link every function.
 set(RECODE_MATERIALIZED_GLOBAL_SOURCES)
 set(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT 0)
 foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADERS)

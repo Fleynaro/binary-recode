@@ -1319,7 +1319,7 @@ private:
     }
 
     /// Invalidates cached default.h files when declaration-rendering semantics change without project data edits.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version = 9;
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 10;
 
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue
@@ -5110,13 +5110,47 @@ public:
             key += TypeRendering::source_name(type);
             exact_source_type_names.emplace(std::move(key));
         }
-        const auto render_source_tree_namespace = [&exact_source_type_names](std::string_view name_space) {
+        auto source_tree_function_namespace_collisions =
+            std::make_shared<std::unordered_map<std::string, bool>>();
+        source_tree_function_namespace_collisions->reserve(64U);
+        const auto render_source_tree_namespace = [&exact_source_type_names, query,
+                                                   source_tree_function_namespace_collisions](std::string_view name_space) {
             return TypeRendering::source_namespace_name(
-                name_space, [&exact_source_type_names](std::string_view parent, std::string_view name) {
+                name_space, [&exact_source_type_names, query,
+                             source_tree_function_namespace_collisions](std::string_view parent,
+                                                                        std::string_view name,
+                                                                        std::string_view emitted_identifier) {
                     std::string key{parent};
                     key.push_back('\0');
-                    key.append(name);
-                    return exact_source_type_names.contains(key);
+                    key.append(emitted_identifier);
+                    if (exact_source_type_names.contains(key))
+                        return true;
+                    if (const auto cached = source_tree_function_namespace_collisions->find(key);
+                        cached != source_tree_function_namespace_collisions->end())
+                        return cached->second;
+                    const auto function_exists = [&](std::string_view candidate) {
+                        const auto function = query->project_model_name_search_page(
+                            core::contracts::ProjectModelNameSearch{
+                                .kind = core::contracts::ProjectModelNameSearchKind::functions,
+                                .name = std::string{candidate},
+                                .namespace_name = std::string{parent},
+                            },
+                            0U, 1U);
+                        if (!function) {
+                            if (function.error().code == core::DiagnosticCode::unsupported)
+                                return false;
+                            throw RpcError{-32001,
+                                           "Unable to check a source-tree namespace/function collision: " +
+                                               function.error().message};
+                        }
+                        return function->total_count != 0U;
+                    };
+                    bool exists = function_exists(name);
+                    if (!exists && emitted_identifier != name)
+                        exists = function_exists(emitted_identifier);
+                    if (source_tree_function_namespace_collisions->size() < 512U)
+                        source_tree_function_namespace_collisions->try_emplace(std::move(key), exists);
+                    return exists;
                 });
         };
         const auto source_tree_type_names = TypeRendering::index_source_type_names(types);
@@ -5693,22 +5727,70 @@ public:
         };
         auto namespace_cache = std::make_shared<std::unordered_map<std::string, std::string>>();
         namespace_cache->reserve(32U);
-        const auto render_namespace = [namespace_query, namespace_cache](std::string_view name_space) {
+        auto namespace_declaration_collision_cache =
+            std::make_shared<std::unordered_map<std::string, bool>>();
+        namespace_declaration_collision_cache->reserve(64U);
+        const auto render_namespace = [namespace_query, namespace_cache,
+                                       namespace_declaration_collision_cache](std::string_view name_space) {
             const auto key = std::string{name_space};
             if (const auto cached = namespace_cache->find(key); cached != namespace_cache->end())
                 return cached->second;
             const auto rendered = TypeRendering::source_namespace_name(
-                name_space, [namespace_query](std::string_view parent, std::string_view name) {
+                name_space, [namespace_query, namespace_declaration_collision_cache](std::string_view parent,
+                                                                                       std::string_view name,
+                                                                                       std::string_view emitted_identifier) {
                     if (!namespace_query)
                         return false;
-                    const auto type = namespace_query->data_type_by_name(parent, name);
-                    if (!type) {
-                        if (type.error().code == core::DiagnosticCode::unsupported)
-                            return false;
-                        throw RpcError{-32001,
-                                       "Unable to check a recovered namespace/type collision: " + type.error().message};
+                    std::string key{parent};
+                    key.push_back('\0');
+                    key.append(emitted_identifier);
+                    if (const auto cached = namespace_declaration_collision_cache->find(key);
+                        cached != namespace_declaration_collision_cache->end())
+                        return cached->second;
+
+                    const auto type_exists = [&](std::string_view candidate) {
+                        const auto type = namespace_query->data_type_by_name(parent, candidate);
+                        if (!type) {
+                            if (type.error().code == core::DiagnosticCode::unsupported)
+                                return false;
+                            throw RpcError{-32001,
+                                           "Unable to check a recovered namespace/type collision: " +
+                                               type.error().message};
+                        }
+                        return type->has_value();
+                    };
+                    bool exists = type_exists(name);
+                    if (!exists && emitted_identifier != name)
+                        exists = type_exists(emitted_identifier);
+                    if (exists) {
+                        if (namespace_declaration_collision_cache->size() < 512U)
+                            namespace_declaration_collision_cache->try_emplace(std::move(key), true);
+                        return true;
                     }
-                    return type->has_value();
+
+                    const auto function_exists = [&](std::string_view candidate) {
+                        const auto function = namespace_query->project_model_name_search_page(
+                            core::contracts::ProjectModelNameSearch{
+                                .kind = core::contracts::ProjectModelNameSearchKind::functions,
+                                .name = std::string{candidate},
+                                .namespace_name = std::string{parent},
+                            },
+                            0U, 1U);
+                        if (!function) {
+                            if (function.error().code == core::DiagnosticCode::unsupported)
+                                return false;
+                            throw RpcError{-32001,
+                                           "Unable to check a recovered namespace/function collision: " +
+                                               function.error().message};
+                        }
+                        return function->total_count != 0U;
+                    };
+                    exists = function_exists(name);
+                    if (!exists && emitted_identifier != name)
+                        exists = function_exists(emitted_identifier);
+                    if (namespace_declaration_collision_cache->size() < 512U)
+                        namespace_declaration_collision_cache->try_emplace(std::move(key), exists);
+                    return exists;
                 });
             // This cache lives for one bounded source-rendering context and retains at most 256 namespace paths.
             if (namespace_cache->size() < 256U)
@@ -5811,6 +5893,51 @@ public:
                 if (!binding->has_value())
                     return std::nullopt;
                 return binding->value().relative_path;
+            },
+            .find_type_file_path_by_source_name = [namespace_query](std::string_view spelling)
+                -> std::optional<std::string> {
+                if (!namespace_query || spelling.empty())
+                    return std::nullopt;
+                const auto namespace_separator = spelling.rfind("::");
+                const auto name_space = namespace_separator == std::string_view::npos
+                                            ? std::string_view{}
+                                            : spelling.substr(0U, namespace_separator);
+                const auto name = namespace_separator == std::string_view::npos
+                                      ? spelling
+                                      : spelling.substr(namespace_separator + 2U);
+                auto descriptor = namespace_query->data_type_by_name(name_space, name);
+                if (!descriptor) {
+                    if (descriptor.error().code == core::DiagnosticCode::unsupported)
+                        return std::nullopt;
+                    throw RpcError{-32001,
+                                   "Unable to resolve a generated type header by source spelling: " +
+                                       descriptor.error().message};
+                }
+                if (!descriptor->has_value() && name_space.empty()) {
+                    descriptor = namespace_query->data_type_by_unqualified_name(name);
+                    if (!descriptor) {
+                        if (descriptor.error().code == core::DiagnosticCode::unsupported)
+                            return std::nullopt;
+                        throw RpcError{-32001,
+                                       "Unable to resolve a generated type header by unqualified source spelling: " +
+                                           descriptor.error().message};
+                    }
+                }
+                if (!descriptor->has_value())
+                    return std::nullopt;
+                const std::array type_ids{(**descriptor).id};
+                const auto memberships = namespace_query->data_type_file_paths_for_types(type_ids);
+                if (!memberships) {
+                    if (memberships.error().code == core::DiagnosticCode::unsupported)
+                        return std::nullopt;
+                    throw RpcError{-32001,
+                                   "Unable to resolve generated type-header membership for source spelling: " +
+                                       memberships.error().message};
+                }
+                const auto membership = std::ranges::find(*memberships, (**descriptor).id,
+                                                          &core::contracts::ProjectModelTypeFilePath::type_id);
+                return membership == memberships->end() ? std::nullopt
+                                                        : std::optional<std::string>{membership->relative_path};
             },
             .is_string_data_at_address =
                 [metadata](std::string_view space, std::uint64_t address) {
@@ -6510,6 +6637,43 @@ public:
         rendered_global_members.reserve(input.file.members.size());
         owner_type_ids.reserve(effective_symbols.size());
         pending_type_ids.reserve(effective_symbols.size());
+        // A recovered data symbol whose address is also an exact code entry is an overlapping data/code
+        // interpretation, not storage that can be declared alongside the function. Resolve the bounded file's
+        // distinct addresses through the function-entry index before rendering declarations.
+        std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> global_addresses_by_space;
+        for (const auto& member : input.file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                member.role != core::GeneratedSourceEntityRole::declaration)
+                continue;
+            const auto symbol = effective_symbols.find(member.entity_id);
+            if (symbol == effective_symbols.end())
+                continue;
+            const auto& global = symbol->second;
+            global_addresses_by_space[global.space].try_emplace(
+                global.address, core::Address{core::AddressSpaceId{global.space}, global.address});
+        }
+        std::set<std::pair<std::string, std::uint64_t>> function_entry_addresses;
+        constexpr auto function_entry_lookup_batch_size =
+            core::contracts::maximum_function_prototype_lookup_batch_size;
+        for (const auto& [space, address_index] : global_addresses_by_space) {
+            std::vector<core::Address> addresses;
+            addresses.reserve(address_index.size());
+            for (const auto& [offset, address] : address_index) {
+                static_cast<void>(offset);
+                addresses.push_back(address);
+            }
+            for (std::size_t offset{}; offset < addresses.size(); offset += function_entry_lookup_batch_size) {
+                const auto count = std::min(function_entry_lookup_batch_size, addresses.size() - offset);
+                const auto prototypes = query->function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!prototypes)
+                    throw RpcError{-32001, "Unable to resolve global/function address overlaps: " +
+                                               prototypes.error().message};
+                for (const auto& prototype : *prototypes)
+                    function_entry_addresses.emplace(prototype.entry.space.name(), prototype.entry.offset);
+            }
+            static_cast<void>(space);
+        }
         const auto enqueue_global_type = [&](std::string_view type_id) {
             if (!type_id.empty() && owner_type_ids.emplace(type_id).second)
                 pending_type_ids.emplace_back(type_id);
@@ -6523,6 +6687,8 @@ public:
                 throw RpcError{-32001,
                                "A global assigned to the generated header is missing from its bounded inventory: " +
                                    member.entity_id};
+            if (function_entry_addresses.contains({symbol->second.space, symbol->second.address}))
+                continue;
             auto rendered_symbol = symbol->second;
             rendered_symbol.id = member.entity_id;
             rendered_symbol.namespace_name =
@@ -9179,6 +9345,14 @@ public:
         }
         if (input.functions.size() != function_ids.size())
             throw RpcError{-32001, "A function assigned to the generated implementation no longer exists."};
+        const auto function_source_text_context = generated_source_text_context(query, {}, false);
+        const auto resolved_function_namespace = [&function_source_text_context](
+                                                     const core::FunctionSnapshot& function) {
+            const auto qualified_name = TypeRendering::source_qualified_function_name(
+                function.name, function.namespace_name, function_source_text_context.source_namespace_name);
+            const auto separator = qualified_name.rfind("::");
+            return separator == std::string::npos ? std::string{} : qualified_name.substr(0U, separator);
+        };
 
         std::vector<core::GeneratedSourceFileMember> declaration_members;
         declaration_members.reserve(function_ids.size());
@@ -9232,20 +9406,24 @@ public:
                         throw RpcError{-32001,
                                        "A prepared function artifact is unavailable for implementation output."};
                     input.function_artifacts.push_back(
-                        {member.entity_id, prepared->second->source, prepared->second->signature});
+                        {member.entity_id, prepared->second->source, prepared->second->signature,
+                         resolved_function_namespace(*function->second)});
                     continue;
                 }
             }
             if (replacement_member && *replacement_member == member && !replacement_text.empty()) {
                 input.function_artifacts.push_back(
-                    {member.entity_id, std::string{replacement_text}, function->second->signature});
+                    {member.entity_id, std::string{replacement_text}, function->second->signature,
+                     resolved_function_namespace(*function->second)});
                 continue;
             }
             const auto artifact = generated_function_artifact(*function->second);
             if (!artifact || artifact->source.empty())
                 throw RpcError{
                     -32001, "A function assigned to the generated implementation has no decompilation-index artifact."};
-            input.function_artifacts.push_back({member.entity_id, artifact->source, artifact->signature});
+            input.function_artifacts.push_back(
+                {member.entity_id, artifact->source, artifact->signature,
+                 resolved_function_namespace(*function->second)});
         }
 
         std::set<std::string, std::less<>> referenced_function_headers;
