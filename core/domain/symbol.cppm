@@ -44,6 +44,10 @@ export namespace recode::core {
             previous_was_replacement = true;
         }
     }
+    // A trailing replacement separator has no identifier component on its right. Removing only that replacement
+    // keeps authored underscores intact while mapping names such as `call<int>` to `call_int`.
+    if (previous_was_replacement && !identifier.empty() && identifier.back() == '_')
+        identifier.pop_back();
     if (identifier.empty())
         identifier = "unnamed";
     if (ascii_digit(static_cast<unsigned char>(identifier.front())))

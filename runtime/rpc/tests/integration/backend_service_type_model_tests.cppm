@@ -35,11 +35,17 @@ namespace telemetry = recode::observability::telemetry;
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
 TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    auto struct_descriptor = structure_descriptor("type.rpc.struct", "RpcStruct", "type-file.rpc.struct");
+    struct_descriptor.object()["name"] = "Rpc<Struct>";
     const auto struct_create = service().handle(
-        "type/create", object({{"type", structure_descriptor("type.rpc.struct", "RpcStruct", "type-file.rpc.struct")},
+        "type/create", object({{"type", std::move(struct_descriptor)},
                                {"relativePath", "types/rpc-struct.h"}}));
     EXPECT_EQ(struct_create.at("entityId").string(), "type.rpc.struct");
+    EXPECT_EQ(struct_create.at("type").at("name").string(), "Rpc_Struct");
+    EXPECT_EQ(struct_create.stringify().find("Rpc<Struct>"), std::string::npos)
+        << "The original spelling is retained in event provenance, not returned by ordinary type RPCs";
     const auto struct_detail = service().handle("type/get", object({{"typeId", "type.rpc.struct"}}));
+    EXPECT_EQ(struct_detail.at("name").string(), "Rpc_Struct");
     EXPECT_EQ(struct_detail.at("fields").array().size(), 2U);
     EXPECT_EQ(struct_detail.at("fields").array().front().at("typeName").string(), "uint32_t");
     // Opening one type must preserve its exact editor file binding without loading every project header binding.

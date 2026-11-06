@@ -444,12 +444,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
         "source/renameSymbol", object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "RpcMutationStruct"}}));
     EXPECT_EQ(rename.at("entityId").string(), "type.rpc.mutation.struct");
     EXPECT_FALSE(rename.at("changedFiles").array().empty());
-    expect_rpc_error(
-        [&] {
-            return service().handle("source/renameSymbol",
-                                    object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "not-valid!"}}));
-        },
-        -32602, "valid C++ identifier");
+    const auto normalized_type_rename = service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "not-valid!"}}));
+    EXPECT_EQ(normalized_type_rename.at("renamedTo").string(), "not_valid");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("name")
+                  .string(),
+              "not_valid");
+    EXPECT_EQ(normalized_type_rename.stringify().find("not-valid!"), std::string::npos);
 
     const auto type_comment = service().handle(
         "source/setComment", object({{"symbolId", "type.rpc.mutation.struct"}, {"comment", "Mutation test comment"}}));
@@ -482,7 +486,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
                   .front()
                   .at("typeName")
                   .string(),
-              "RpcMutationStruct*");
+              "not_valid*");
     const auto array_field =
         service().handle("source/setSymbolType",
                          object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.array"}}));
@@ -544,7 +548,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
     const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", "type.rpc.mutation.struct"}}));
     EXPECT_EQ(refreshed.at("entityId").string(), "type.rpc.mutation.struct");
     const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}));
-    EXPECT_EQ(detail.at("name").string(), "RpcMutationStruct");
+    EXPECT_EQ(detail.at("name").string(), "not_valid");
     EXPECT_EQ(detail.at("comment").string(), "Mutation test comment");
     EXPECT_EQ(detail.at("fields").array().front().at("typeId").string(), "type.uint64");
     EXPECT_EQ(detail.at("fields").array().front().at("name").string(), "primary");

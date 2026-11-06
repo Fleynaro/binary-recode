@@ -944,6 +944,7 @@ private:
             add(sizeof(type));
             add(type.id.size());
             add(type.name.size());
+            add(type.source_name.size());
             add(type.namespace_name.size());
             add(type.declaration.size());
             add(type.comment.size());
@@ -999,6 +1000,7 @@ private:
             add(sizeof(function));
             add(function.key.entity.value().size());
             add(function.name.size());
+            add(function.source_name.size());
             add(function.namespace_name.size());
             for (const auto& variable : function.variables) {
                 add(sizeof(variable));

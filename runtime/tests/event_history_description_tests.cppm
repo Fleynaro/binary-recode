@@ -66,7 +66,7 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     core::DataTypeDescriptor type;
     type.id = "type-packet-control-flags";
     type.path = "/packet/PacketControlFlags";
-    type.name = "PacketControlFlags";
+    type.name = "Packet<ControlFlags>";
     type.kind = core::DataTypeKind::structure;
     type.size = 4U;
     type.alignment = 4U;
@@ -90,6 +90,18 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     EXPECT_NE(initial_page->items.front().description.find("1 member"), std::string::npos);
     EXPECT_NE(initial_page->items.front().description.find("reserved"), std::string::npos);
     EXPECT_NE(initial_page->items.front().description.find("byte offset 0"), std::string::npos);
+    const auto initial_detail = projection_store.event_history_detail(
+        initial_page->items.front().event_id, initial_page->snapshot_sequence);
+    ASSERT_TRUE(initial_detail);
+    ASSERT_TRUE(*initial_detail);
+    EXPECT_TRUE(std::ranges::any_of((*initial_detail)->fields, [](const auto& field) {
+        return field.key == "name" && field.value == "Packet_ControlFlags";
+    }));
+    EXPECT_FALSE(std::ranges::any_of((*initial_detail)->fields, [](const auto& field) {
+        return field.key == "source_name";
+    }));
+    EXPECT_NE((*initial_detail)->payload.find("Packet<ControlFlags>"), std::string::npos)
+        << "The original spelling remains available only in the explicit raw payload view";
 
     type.revision = 2U;
     type.fields.front().name = "control";

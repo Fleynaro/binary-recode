@@ -9,6 +9,7 @@ import recode.core.diagnostics;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
 import recode.core.identifiers;
+import recode.core.symbol;
 
 export namespace recode::core::events {
 
@@ -17,10 +18,62 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
 /// Active event schema for generated type-file snapshots and both type removal tombstones.
 inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versions::type_file_state_changed};
 
+/// Returns a C++-safe type identifier while preserving genuine C++ builtin type specifiers.
+/// @param name Provider spelling for the type leaf.
+/// @param kind Semantic type category used to distinguish builtin spellings from user-defined identifiers.
+[[nodiscard]] inline std::string source_data_type_identifier(std::string_view name, DataTypeKind kind) {
+    static const std::set<std::string_view> builtin_spellings{
+        "void", "bool", "char", "signed char", "unsigned char", "wchar_t", "char8_t", "char16_t", "char32_t",
+        "short", "short int", "signed short", "signed short int", "unsigned short", "unsigned short int", "int",
+        "signed", "signed int", "unsigned", "unsigned int", "long", "long int", "signed long",
+        "signed long int", "unsigned long", "unsigned long int", "long long", "long long int", "signed long long",
+        "signed long long int", "unsigned long long", "unsigned long long int", "float", "double", "long double"};
+    const bool builtin_category = kind == DataTypeKind::void_type || kind == DataTypeKind::boolean ||
+                                  kind == DataTypeKind::signed_integer || kind == DataTypeKind::unsigned_integer ||
+                                  kind == DataTypeKind::floating_point;
+    if (builtin_category && builtin_spellings.contains(name))
+        return std::string{name};
+    return source_symbol_identifier(name);
+}
+
+/// Parses the stable type-kind token used by type snapshot events.
+/// @param value Serialized kind key from a type event.
+/// @return Parsed data-type category, or no value for an unsupported token.
+[[nodiscard]] inline std::optional<DataTypeKind> parse_data_type_kind(std::string_view value) noexcept {
+    if (value == "void")
+        return DataTypeKind::void_type;
+    if (value == "boolean")
+        return DataTypeKind::boolean;
+    if (value == "signed_integer")
+        return DataTypeKind::signed_integer;
+    if (value == "unsigned_integer")
+        return DataTypeKind::unsigned_integer;
+    if (value == "floating_point")
+        return DataTypeKind::floating_point;
+    if (value == "pointer")
+        return DataTypeKind::pointer;
+    if (value == "array")
+        return DataTypeKind::array;
+    if (value == "structure")
+        return DataTypeKind::structure;
+    if (value == "union")
+        return DataTypeKind::union_type;
+    if (value == "typedef")
+        return DataTypeKind::typedef_type;
+    if (value == "enumeration")
+        return DataTypeKind::enumeration;
+    if (value == "function_definition")
+        return DataTypeKind::function_definition;
+    if (value == "unknown")
+        return DataTypeKind::unknown;
+    return std::nullopt;
+}
+
 /// Validates the exact key set emitted by the active complete type-descriptor schema.
 /// @param fields Decoded key-value payload fields from one type event.
 /// @return True only when declared child counts match all indexed fields and no unsupported key exists.
-[[nodiscard]] inline bool has_supported_type_event_fields_v2(const std::map<std::string, std::string>& fields) {
+[[nodiscard]] inline bool has_supported_type_event_fields_impl(const std::map<std::string, std::string>& fields,
+                                                               bool require_source_name) {
     const auto unsigned_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
         const auto iterator = fields.find(std::string{key});
         if (iterator == fields.end() || iterator->second.empty())
@@ -39,7 +92,8 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     if (fields.size() < required_fields.size() ||
         !std::ranges::all_of(required_fields, [&](std::string_view field) {
             return fields.contains(std::string{field});
-        }))
+        }) ||
+        (require_source_name && !fields.contains("source_name")))
         return false;
     const auto field_count = unsigned_field("field_count");
     const auto enum_count = unsigned_field("enum_count");
@@ -53,6 +107,8 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     std::set<std::string> expected;
     for (const auto field : required_fields)
         expected.emplace(field);
+    if (require_source_name)
+        expected.emplace("source_name");
     for (std::uint64_t index = 0; index < *field_count; ++index) {
         const auto prefix = "field." + std::to_string(index) + ".";
         for (const auto field : {"id", "name", "type_id", "offset", "length", "bit_offset", "bit_size",
@@ -87,6 +143,23 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     }
     return fields.size() == expected.size() &&
            std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
+}
+
+/// Validates a historical complete type-descriptor event that predates source-name provenance.
+[[nodiscard]] inline bool has_supported_type_event_fields_v2(const std::map<std::string, std::string>& fields) {
+    return has_supported_type_event_fields_impl(fields, false);
+}
+
+/// Validates the active complete type-descriptor event including original-name provenance.
+[[nodiscard]] inline bool has_supported_type_event_fields_v3(const std::map<std::string, std::string>& fields) {
+    return has_supported_type_event_fields_impl(fields, true);
+}
+
+/// Validates an event version and its exact payload field set, including supported historical type events.
+[[nodiscard]] inline bool has_supported_type_event_schema(std::uint32_t version,
+                                                          const std::map<std::string, std::string>& fields) {
+    return (version == 2U && has_supported_type_event_fields_v2(fields)) ||
+           (version == type_event_schema_version && has_supported_type_event_fields_v3(fields));
 }
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
@@ -132,7 +205,11 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     };
     add("id", type.id);
     add("path", type.path);
-    add("name", type.name);
+    auto source_name = type.source_name;
+    if (source_name.empty() || source_data_type_identifier(source_name, type.kind) != type.name)
+        source_name = type.name;
+    add("name", source_data_type_identifier(source_name, type.kind));
+    add("source_name", source_name);
     add("namespace", type.namespace_name);
     add("kind", data_type_kind_name(type.kind));
     add("size", std::to_string(type.size));

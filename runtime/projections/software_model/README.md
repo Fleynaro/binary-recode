@@ -4,6 +4,8 @@ This package separates immutable project queries from event reduction while
 keeping the event-backed rows and synchronization owned by the parent
 [`SoftwareModelProjection`](../software_model_projection.cppm).
 
+Function, type, and symbol reducers restore legacy or current event spellings into a canonical C++-safe `name` and keep `source_name` only as internal provenance. Query DTOs and ordinary search results consume the canonical value.
+
 ## Modules and navigation
 
 - [`query.cppm`](query.cppm) implements the read-only `IProjectQuery` copy and

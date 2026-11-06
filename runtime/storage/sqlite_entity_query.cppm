@@ -1418,7 +1418,11 @@ public:
                     }
                     address.emplace(core::Address{core::AddressSpaceId{row[4]}, offset});
                 }
-                result.rows.push_back({row[0], row[1], row[2], row[3], std::move(address), row[6], group, timestamp});
+                // Older projection checkpoints may still carry the pre-canonical SQL spelling. Normalize the
+                // selected row at the query boundary; this stays bounded by the requested page and avoids a
+                // project-wide migration on the interactive open path.
+                result.rows.push_back({row[0], core::source_symbol_identifier(row[1]), row[2], row[3],
+                                       std::move(address), row[6], group, timestamp});
             }
         }
 

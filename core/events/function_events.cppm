@@ -12,6 +12,7 @@ import recode.core.fact_state;
 import recode.core.variable;
 import recode.core.digest;
 import recode.core.identifiers;
+import recode.core.symbol;
 
 export namespace recode::core::events {
 
@@ -21,7 +22,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
 /// Validates the exact field set emitted by the active function snapshot format, including committed variables.
 /// @param fields Decoded key-value payload from one FunctionStateChanged event.
 /// @return True only when all declared child fields and explicit knowledge states are consistent and no extras exist.
-[[nodiscard]] inline bool has_supported_function_event_fields_v3(const std::map<std::string, std::string>& fields) {
+[[nodiscard]] inline bool has_supported_function_event_fields_impl(
+    const std::map<std::string, std::string>& fields, bool require_source_name) {
     const auto count_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
         const auto iterator = fields.find(std::string{key});
         if (iterator == fields.end() || iterator->second.empty())
@@ -47,7 +49,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     if (fields.size() < fixed_fields.size() ||
         !std::ranges::all_of(fixed_fields, [&](std::string_view field) {
             return fields.contains(std::string{field});
-        }))
+        }) ||
+        (require_source_name && !fields.contains("source_name")))
         return false;
     const auto body_range_count = count_field("body_range_count");
     const auto block_count = count_field("block_count");
@@ -80,6 +83,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     std::set<std::string> expected;
     for (const auto field : fixed_fields)
         expected.emplace(field);
+    if (require_source_name)
+        expected.emplace("source_name");
     if (*thunk_target_state == std::to_underlying(FactState::present))
         for (const auto field : {"thunk_target_id", "thunk_target_space", "thunk_target_entry"})
             expected.emplace(field);
@@ -194,6 +199,25 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
            std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
 }
 
+/// Validates a historical function snapshot event that predates source-name provenance.
+[[nodiscard]] inline bool has_supported_function_event_fields_v3(
+    const std::map<std::string, std::string>& fields) {
+    return has_supported_function_event_fields_impl(fields, false);
+}
+
+/// Validates the active function snapshot event including original-name provenance.
+[[nodiscard]] inline bool has_supported_function_event_fields_v4(
+    const std::map<std::string, std::string>& fields) {
+    return has_supported_function_event_fields_impl(fields, true);
+}
+
+/// Validates an event version and its exact payload fields, including supported historical function events.
+[[nodiscard]] inline bool has_supported_function_event_schema(
+    std::uint32_t version, const std::map<std::string, std::string>& fields) {
+    return (version == 3U && has_supported_function_event_fields_v3(fields)) ||
+           (version == function_event_schema_version && has_supported_function_event_fields_v4(fields));
+}
+
 /// Computes a process-stable fingerprint for the CFG topology of one function snapshot.
 /// @param function Function snapshot whose basic-block graph participates in event idempotency.
 /// @return Decimal FNV-1a fingerprint, stable across process launches and standard-library implementations.
@@ -290,7 +314,12 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     fields.emplace("id", function.key.entity.value());
     fields.emplace("space", function.key.entry.space.name());
     fields.emplace("entry", std::to_string(function.key.entry.offset));
-    fields.emplace("name", function.name);
+    auto source_name = function.source_name;
+    if (source_name.empty() || source_symbol_identifier(source_name) != function.name)
+        source_name = function.name;
+    const auto canonical_name = source_symbol_identifier(source_name);
+    fields.emplace("name", canonical_name);
+    fields.emplace("source_name", source_name);
     fields.emplace("namespace", function.namespace_name);
     fields.emplace("end", end);
     fields.emplace("status", function.analysis_status);
@@ -471,9 +500,9 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     if (idempotency_key.empty()) {
         // Changed termination or CFG facts must not be deduplicated against an older function snapshot.
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);
-        idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
+        idempotency_key = "function-" + function.key.entity.value() + "-" + canonical_name + "-" + source +
                           "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function) +
-                          "-snapshot-sha256-v3-" + sha256_digest_hex(payload);
+                          "-snapshot-sha256-v4-" + sha256_digest_hex(payload);
     }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged",
                       function_event_schema_version, correlation, std::nullopt, source,

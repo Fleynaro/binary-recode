@@ -5280,8 +5280,17 @@ public:
         // a DTO revision ahead of the project command sequence.
         const auto requested_name = type.name;
         const auto current_type = projection_->data_type(type.id);
+        if (type.source_name.empty())
+            type.source_name = current_type && requested_name == current_type->name
+                                   ? current_type->source_name
+                                   : requested_name;
+        else if (current_type && requested_name != current_type->name &&
+                 requested_name != core::events::source_data_type_identifier(type.source_name, type.kind))
+            type.source_name = requested_name;
+        if (type.source_name.empty())
+            type.source_name = requested_name;
+        type.name = core::events::source_data_type_identifier(type.source_name, type.kind);
         type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
-        type.name = requested_name;
         auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
         const auto correlation = core::CorrelationId{core::make_identifier("type", next_operation_++)};
         const auto event = core::events::type_state_changed(config_.id, type, correlation);
@@ -5305,8 +5314,17 @@ public:
         const auto count = file ? 2U : 1U;
         const auto requested_name = type.name;
         const auto current_type = projection_->data_type(type.id);
+        if (type.source_name.empty())
+            type.source_name = current_type && requested_name == current_type->name
+                                   ? current_type->source_name
+                                   : requested_name;
+        else if (current_type && requested_name != current_type->name &&
+                 requested_name != core::events::source_data_type_identifier(type.source_name, type.kind))
+            type.source_name = requested_name;
+        if (type.source_name.empty())
+            type.source_name = requested_name;
+        type.name = core::events::source_data_type_identifier(type.source_name, type.kind);
         type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
-        type.name = requested_name;
         auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
         if (file) {
             const auto current_file = projection_->data_type_files();
@@ -6797,7 +6815,7 @@ private:
             // A symbol copied for an explicit rename can carry stale collision metadata. Detect that case before
             // retaining its previous source-name group and let the new spelling enter its own indexed group.
             const auto expected_name =
-                suffix == 0U ? source_name : source_name_base + "_" + std::to_string(suffix);
+                suffix == 0U ? source_name_base : source_name_base + "_" + std::to_string(suffix);
             if (name != expected_name) {
                 source_name = name;
                 source_name_base = core::source_symbol_identifier(source_name);
@@ -6952,7 +6970,7 @@ private:
                         source_name = incoming_symbol->second->source_name;
                     if (source_name.empty())
                         source_name = source_name_base;
-                    const auto desired_name = location.suffix == 0U ? source_name : name;
+                    const auto desired_name = location.suffix == 0U ? source_name_base : name;
                     assignment_by_id.insert_or_assign(
                         symbol_id, SymbolAssignment{std::move(source_name), source_name_base, desired_name,
                                                     location.suffix});
@@ -7541,7 +7559,8 @@ private:
         if (!current)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Cannot rename an unknown function"));
-        current->name = command.name;
+        current->source_name = command.name;
+        current->name = core::source_symbol_identifier(command.name);
         const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
                                                                  command.source, request.id.value());
         const auto function_id = current->key.entity.value();
@@ -7675,9 +7694,9 @@ private:
             }
         }
 
-        symbol.name = command.name;
-        symbol.source_name.clear();
-        symbol.source_name_base.clear();
+        symbol.source_name = command.name;
+        symbol.source_name_base = source_name_base;
+        symbol.name = source_name_base;
         symbol.source_name_suffix = 0U;
         const auto draft = core::events::symbol_state_changed(config_.id, symbol, request.correlation,
                                                                request.id.value());
@@ -7686,9 +7705,11 @@ private:
         const auto committed = commit(std::span{&draft, 1U}, expected);
         if (!committed)
             return std::unexpected(committed.error());
+        const auto updated_symbol = projection_->symbol_by_identity(command.symbol.value());
+        const auto result_name = updated_symbol ? updated_symbol->name : source_name_base;
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.name},
+                                                core::contracts::CommandResult{result_name},
                                                 {},
                                                 committed->committed_revision,
                                                 {}};
@@ -7952,9 +7973,13 @@ private:
     /// @return Completed command response or the commit diagnostic.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
-        const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
+        auto function = command.function;
+        if (function.source_name.empty() || core::source_symbol_identifier(function.source_name) != function.name)
+            function.source_name = function.name;
+        function.name = core::source_symbol_identifier(function.source_name);
+        const auto draft = core::events::function_state_changed(config_.id, function, request.correlation,
                                                                  "user", request.id.value());
-        const auto function_id = command.function.key.entity.value();
+        const auto function_id = function.key.entity.value();
         std::vector<decompilation_index::DependencyKey> refresh_keys{
             {decompilation_index::DependencyEntityKind::function, function_id, {}}};
         std::vector<std::string> direct_refresh_functions{function_id};
@@ -7963,7 +7988,7 @@ private:
         if (!committed)
             return std::unexpected(committed.error());
         return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.function}, {},
+                                                core::contracts::CommandResult{std::move(function)}, {},
                                                 committed->committed_revision, {}};
     }
 

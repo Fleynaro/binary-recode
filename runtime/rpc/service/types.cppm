@@ -559,9 +559,9 @@ public:
             type.id = id->string();
         }
         const auto name = descriptor_string(*source, "name", type.name);
-        if (name.empty() || !std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
-            throw RpcError{-32602, "Type name must be a valid C++ identifier"};
-        type.name = name;
+        if (name.empty() || name.size() > 4096U)
+            throw RpcError{-32602, "Type name must contain 1 to 4096 bytes"};
+        type.source_name = base && name == base->name && !base->source_name.empty() ? base->source_name : name;
         const auto namespace_name = descriptor_string(*source, "namespaceName", type.namespace_name);
         if (!namespace_name.empty()) {
             const std::regex namespace_pattern("[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*");
@@ -575,6 +575,7 @@ public:
                 throw RpcError{-32602, "type.kind must be a string"};
             type.kind = parse_type_kind(kind->string());
         }
+        type.name = core::events::source_data_type_identifier(type.source_name, type.kind);
         if (const auto* size = source->find("size"); size != nullptr) {
             if (!size->is_number() || size->integer() < 0 ||
                 static_cast<std::uint64_t>(size->integer()) > std::numeric_limits<std::uint32_t>::max())

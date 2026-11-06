@@ -4,7 +4,8 @@ See [Project events and SQLite projection](EVENTS_AND_SQLITE_PROJECTION.md) for 
 
 The active versions are centralized in [`format_versions.cppm`](format_versions.cppm) and
 [`../../core/events/schema_registry.cppm`](../../core/events/schema_registry.cppm). Unsupported event, object-pack,
-manifest, and chunk versions fail without conversion. SQLite records projection schema 15 and resolver 13 in
+manifest, and chunk versions fail without conversion; explicitly supported historical function/type event schemas
+are replayed into the current canonical name fields. SQLite records projection schema 16 and resolver 14 in
 `PRAGMA user_version`; when the
 database is unversioned, incomplete, or from another schema, the runtime deletes the disposable projection and
 rebuilds it from the active event log.

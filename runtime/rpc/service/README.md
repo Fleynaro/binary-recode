@@ -78,7 +78,9 @@ algorithms live in the `source/` child package.
   validation, CRUD, impact queries, member rebinding, and source-mutation
   responses. It commits canonical changes through `ProjectFacade` and asks the
   backend for type display names, durable timestamps, and the refreshed source
-  tree through narrow callbacks.
+  tree through narrow callbacks. Recovered type names are accepted as source
+  spellings, normalized before persistence, and returned only in their
+  C++-identifier-safe form; the original remains internal event provenance.
 - [`listing_row.cppm`](listing_row.cppm) defines the complete `ListingRow`
   value and its shared address projection over borrowed function, instruction,
   symbol, and bounded PE memory-region snapshots. Rows keep narrow indexes, so

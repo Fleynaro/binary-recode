@@ -1366,6 +1366,7 @@ private:
         add_string(type.id);
         add_string(type.path);
         add_string(type.name);
+        add_string(type.source_name);
         add_string(type.namespace_name);
         add_string(type.element_type);
         add_string(type.declaration);

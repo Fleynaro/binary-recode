@@ -2636,7 +2636,9 @@ struct ProjectTypeSnapshot final {
         const auto name = separator == std::string_view::npos ? source_name : source_name.substr(separator + 2U);
         if (name.empty())
             return std::nullopt;
-        auto loaded = query->data_type_by_name(name_space, name);
+        const auto source_safe_name =
+            core::events::source_data_type_identifier(name, core::DataTypeKind::signed_integer);
+        auto loaded = query->data_type_by_name(name_space, source_safe_name);
         if (!loaded)
             throw std::runtime_error("Unable to resolve a canonical data type by exact name: " +
                                      loaded.error().message);
@@ -2704,9 +2706,13 @@ private:
             return;
         if (type.namespace_name.empty()) {
             remember_name_alias_locked(type.name, type.id);
+            if (!type.source_name.empty() && type.source_name != type.name)
+                remember_name_alias_locked(type.source_name, type.id);
             return;
         }
         remember_name_alias_locked(type.namespace_name + "::" + type.name, type.id);
+        if (!type.source_name.empty() && type.source_name != type.name)
+            remember_name_alias_locked(type.namespace_name + "::" + type.source_name, type.id);
     }
 
     /// Stores a directly queried exact spelling within the same bounded alias cache.
@@ -2720,7 +2726,8 @@ private:
     /// Estimates the owned strings and child rows retained for one decoded type descriptor.
     [[nodiscard]] static std::size_t estimate_bytes(const core::DataTypeDescriptor& type) {
         std::size_t bytes = sizeof(type) + type.id.size() + type.path.size() + type.name.size() +
-                            type.namespace_name.size() + type.element_type.size() + type.declaration.size() +
+                            type.source_name.size() + type.namespace_name.size() + type.element_type.size() +
+                            type.declaration.size() +
                             type.comment.size() + (type.source_archive ? type.source_archive->size() : 0U) +
                             type.file_id.size();
         for (const auto& field : type.fields)

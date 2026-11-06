@@ -114,11 +114,19 @@ public:
         /// Commits a changed type together with the file binding that owns its canonical ID.
         const auto upsert_type_with_binding = [&](core::DataTypeDescriptor type) {
             std::optional<core::DataTypeFileBinding> binding;
-            for (const auto& candidate : context.facade->query()->data_type_files()) {
-                if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
-                    binding = candidate;
-                    break;
-                }
+            const auto query = context.facade->query();
+            if (!query)
+                return core::Result<core::Revision>{std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unsupported, "Type mutation requires a current project query"))};
+            const std::array<std::string, 1U> type_ids{type.id};
+            const auto paths = query->data_type_file_paths_for_types(type_ids);
+            if (!paths)
+                return core::Result<core::Revision>{std::unexpected(paths.error())};
+            if (!paths->empty()) {
+                const auto file = query->data_type_file_by_path(paths->front().relative_path);
+                if (!file)
+                    return core::Result<core::Revision>{std::unexpected(file.error())};
+                binding = std::move(*file);
             }
             return context.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
         };
@@ -678,37 +686,38 @@ public:
         }
         if (operation == "rename") {
             const auto name = required_string(params, "newName");
-            if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
-                throw RpcError{-32602, "newName must be a valid C++ identifier"};
+            if (name.empty() || name.size() > 4096U)
+                throw RpcError{-32602, "newName must contain 1 to 4096 bytes"};
+            const bool name_is_cpp_identifier = std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*"));
             bool found_symbol = false;
             if (context.facade) {
-                for (auto type : context.facade->query()->data_types()) {
-                    if (type.id == id) {
-                        if (std::ranges::any_of(context.facade->query()->data_types(), [&](const auto& candidate) {
-                                return candidate.id != id && candidate.name == name;
-                            }))
-                            throw RpcError{-32602, "A data type with that name already exists"};
-                        type.name = name;
-                        const auto canonical_name = type.name;
-                        std::optional<core::DataTypeFileBinding> binding;
-                        for (const auto& candidate : context.facade->query()->data_type_files()) {
-                            if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
-                                binding = candidate;
-                                break;
-                            }
-                        }
-                        const auto revision =
-                            context.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
-                        if (!revision)
-                            throw RpcError{-32001, revision.error().message};
-                        auto result = type_mutation_result(context, id, revision->value, id);
-                        result.object().emplace("renamedTo", name);
-                        result.object().emplace("canonicalNameBeforeCommit", canonical_name);
-                        return result;
-                    }
+                const auto query = context.facade->query();
+                if (!query)
+                    throw RpcError{-32001, "The project query is unavailable while renaming a symbol"};
+                if (auto type = query->data_type(id)) {
+                    const auto canonical_name = core::events::source_data_type_identifier(name, type->kind);
+                    const auto same_name = query->data_type_by_name(type->namespace_name, canonical_name);
+                    if (!same_name)
+                        throw RpcError{-32001, "Unable to check the type name before rename: " +
+                                                   same_name.error().message};
+                    if (*same_name && (*same_name)->id != type->id)
+                        throw RpcError{-32602, "A data type with that name already exists"};
+                    type->source_name = name;
+                    type->name = canonical_name;
+                    const auto revision = upsert_type_with_binding(std::move(*type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    auto result = type_mutation_result(context, id, revision->value, id);
+                    result.object().emplace("renamedTo", canonical_name);
+                    result.object().emplace("canonicalNameBeforeCommit", canonical_name);
+                    return result;
+                }
+                for (auto type : query->data_types()) {
                     const auto field =
                         std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
                     if (field != type.fields.end()) {
+                        if (!name_is_cpp_identifier)
+                            throw RpcError{-32602, "newName must be a valid C++ identifier for a type field"};
                         if (std::ranges::any_of(type.fields, [&](const auto& candidate) {
                                 return candidate.id != id && candidate.name == name;
                             }))
@@ -723,6 +732,8 @@ public:
                     const auto enum_value = std::ranges::find_if(
                         type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
                     if (enum_value != type.enum_values.end()) {
+                        if (!name_is_cpp_identifier)
+                            throw RpcError{-32602, "newName must be a valid C++ identifier for an enum value"};
                         if (std::ranges::any_of(type.enum_values, [&](const auto& candidate) {
                                 return candidate.id != id && candidate.name == name;
                             }))
@@ -739,6 +750,8 @@ public:
                             std::ranges::find_if(type.function_signature->parameters,
                                                  [&](const auto& candidate) { return candidate.id == id; });
                         if (parameter != type.function_signature->parameters.end()) {
+                            if (!name_is_cpp_identifier)
+                                throw RpcError{-32602, "newName must be a valid C++ identifier for a signature parameter"};
                             if (std::ranges::any_of(type.function_signature->parameters, [&](const auto& candidate) {
                                     return candidate.id != id && candidate.name == name;
                                 }))
@@ -771,6 +784,8 @@ public:
                 }
             }
             if (known_parameter_name) {
+                if (!name_is_cpp_identifier)
+                    throw RpcError{-32602, "newName must be a valid C++ identifier for a parameter"};
                 const auto owner_function_id = persist_parameter_name(context, id, name);
                 // The complete signature now carries the selected spelling, so a text-only rename overlay is stale.
                 context.variable_renames.erase(id);
@@ -810,6 +825,8 @@ public:
                 }
             }
             if (known_local) {
+                if (!name_is_cpp_identifier)
+                    throw RpcError{-32602, "newName must be a valid C++ identifier for a local variable"};
                 telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
                 span.attribute("recode.symbol.kind", std::string{"local"});
@@ -944,6 +961,8 @@ public:
                     for (const auto& variable : function.variables) {
                         if (variable.id.value() != id)
                             continue;
+                        if (!name_is_cpp_identifier)
+                            throw RpcError{-32602, "newName must be a valid C++ identifier for a local variable"};
                         const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
                             return candidate.id.value() != id && candidate.name == name;
                         });
@@ -969,6 +988,8 @@ public:
                                 function.key.entity.value() + ".parameter." + std::to_string(index);
                             if (parameter_id != id)
                                 continue;
+                            if (!name_is_cpp_identifier)
+                                throw RpcError{-32602, "newName must be a valid C++ identifier for a parameter"};
                             const auto duplicate =
                                 std::ranges::any_of(function.signature->parameters,
                                                     [&](const auto& candidate) { return candidate.name == name; });

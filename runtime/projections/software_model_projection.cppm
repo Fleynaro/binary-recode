@@ -5718,8 +5718,7 @@ public:
                 return std::unexpected(id.error());
             erase_row(type_files_, *id, journal);
         } else if (event.event_type == "TypeStateChanged") {
-            if (event.schema_version != core::events::type_event_schema_version ||
-                !core::events::has_supported_type_event_fields_v2(fields))
+            if (!core::events::has_supported_type_event_schema(event.schema_version, fields))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
             auto id = require("id");
@@ -5732,32 +5731,14 @@ public:
             if (!id || !name || !kind || !size || !alignment || !field_count || !enum_count)
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid type state event"));
-            const auto parse_kind = [](std::string_view value) -> std::optional<core::DataTypeKind> {
-                static const std::map<std::string_view, core::DataTypeKind> values{
-                    {"void", core::DataTypeKind::void_type},
-                    {"boolean", core::DataTypeKind::boolean},
-                    {"signed_integer", core::DataTypeKind::signed_integer},
-                    {"unsigned_integer", core::DataTypeKind::unsigned_integer},
-                    {"floating_point", core::DataTypeKind::floating_point},
-                    {"pointer", core::DataTypeKind::pointer},
-                    {"array", core::DataTypeKind::array},
-                    {"structure", core::DataTypeKind::structure},
-                    {"union", core::DataTypeKind::union_type},
-                    {"typedef", core::DataTypeKind::typedef_type},
-                    {"enumeration", core::DataTypeKind::enumeration},
-                    {"function_definition", core::DataTypeKind::function_definition},
-                    {"unknown", core::DataTypeKind::unknown},
-                };
-                const auto iterator = values.find(value);
-                return iterator == values.end() ? std::nullopt : std::optional{iterator->second};
-            };
-            const auto parsed_kind = parse_kind(*kind);
+            const auto parsed_kind = core::events::parse_data_type_kind(*kind);
             if (!parsed_kind)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Type state event contains an unknown kind"));
             core::DataTypeDescriptor type;
             type.id = std::move(*id);
-            type.name = std::move(*name);
+            type.source_name = fields.contains("source_name") ? fields.at("source_name") : *name;
+            type.name = core::events::source_data_type_identifier(type.source_name, *parsed_kind);
             type.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
             type.kind = *parsed_kind;
             type.size = static_cast<std::uint32_t>(*size);
@@ -6061,8 +6042,7 @@ public:
             replace_row(instructions_, instruction_address, std::move(instruction), journal);
             replace_row(instruction_sequences_, instruction_address, event.global_sequence, journal);
         } else if (event.event_type == "FunctionStateChanged") {
-            if (event.schema_version != core::events::function_event_schema_version ||
-                !core::events::has_supported_function_event_fields_v3(fields))
+            if (!core::events::has_supported_function_event_schema(event.schema_version, fields))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Function event schema is unsupported"));
             auto id = require("id");
@@ -6095,7 +6075,8 @@ public:
             core::FunctionSnapshot function;
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
-            function.name = std::move(*name);
+            function.source_name = fields.contains("source_name") ? fields.at("source_name") : *name;
+            function.name = core::source_symbol_identifier(function.source_name);
             function.namespace_name = std::move(*name_space);
             function.analysis_status = std::move(*status);
             function.no_return = *no_return == "1";
@@ -6411,8 +6392,8 @@ public:
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid symbol state event"));
             core::Symbol symbol;
             symbol.id = core::EntityId{std::move(*id)};
-            symbol.name = std::move(*name);
-            symbol.source_name = fields.contains("source_name") ? fields.at("source_name") : symbol.name;
+            symbol.source_name = fields.contains("source_name") ? fields.at("source_name") : *name;
+            symbol.name = core::source_symbol_identifier(*name);
             symbol.source_name_base = fields.contains("source_name_base")
                                           ? fields.at("source_name_base")
                                           : core::source_symbol_identifier(symbol.name);

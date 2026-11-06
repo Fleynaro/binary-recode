@@ -835,11 +835,12 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const core::contracts::CommandRequest rename{
         core::CommandId{"rename-command"}, config.id, core::CorrelationId{"rename-correlation"}, std::nullopt,
         facade->state().revision,
-        core::contracts::RenameFunction{selected.key, "entry_renamed", "user"}};
+        core::contracts::RenameFunction{selected.key, "entry<renamed>", "user"}};
     const auto renamed = facade->execute(rename);
     ASSERT_TRUE(renamed) << (renamed ? "" : renamed.error().message);
     ASSERT_TRUE(facade->query()->function_at(selected.key.entry));
     EXPECT_EQ(facade->query()->function_at(selected.key.entry)->name, "entry_renamed");
+    EXPECT_EQ(facade->query()->function_at(selected.key.entry)->source_name, "entry<renamed>");
 
     auto decompilation = facade->decompile(selected.key);
     const auto result = decompilation.get();
@@ -1342,12 +1343,16 @@ TEST(ProjectRuntimeTest, CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly) 
     // A canonical type write has no registered analysis trigger and must not start background work by itself.
     core::DataTypeDescriptor marker;
     marker.id = "automatic-analysis-unrelated-type";
-    marker.name = "AutomaticAnalysisUnrelatedType";
+    marker.name = "Automatic<Analysis>UnrelatedType";
     marker.kind = core::DataTypeKind::structure;
     marker.size = 1U;
     marker.alignment = 1U;
     const auto unrelated_commit = session->upsert_data_type(marker);
     ASSERT_TRUE(unrelated_commit) << (unrelated_commit ? "" : unrelated_commit.error().message);
+    const auto stored_marker = session->query()->data_type(marker.id);
+    ASSERT_TRUE(stored_marker);
+    EXPECT_EQ(stored_marker->name, "Automatic_Analysis_UnrelatedType");
+    EXPECT_EQ(stored_marker->source_name, "Automatic<Analysis>UnrelatedType");
     {
         std::unique_lock lock(observed_mutex);
         EXPECT_FALSE(observed_condition.wait_for(lock, std::chrono::milliseconds{150},

@@ -293,6 +293,8 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     EXPECT_EQ(source::TypeRendering::source_identifier("__query_new_handler$fin$0"), "__query_new_handlerfin0");
     EXPECT_EQ(source::TypeRendering::source_identifier("`quoted'"), "quoted");
     EXPECT_EQ(source::TypeRendering::source_identifier("operator()"), "operator_");
+    EXPECT_EQ(source::TypeRendering::source_identifier("xxx<yy>"), "xxx_yy");
+    EXPECT_EQ(source::TypeRendering::source_identifier("crt_seh_guarded_call<int>"), "crt_seh_guarded_call_int");
     EXPECT_EQ(source::TypeRendering::source_identifier("1st-option"), "n_1st_option");
     EXPECT_EQ(source::TypeRendering::source_identifier("_fclose_internal"), "_fclose_internal");
     EXPECT_EQ(source::TypeRendering::source_identifier("__crt_cached_ptd_host"), "__crt_cached_ptd_host");

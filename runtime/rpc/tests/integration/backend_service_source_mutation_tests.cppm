@@ -1579,7 +1579,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                                               std::chrono::system_clock::now().time_since_epoch())
                                               .count();
     const auto rename_started_at = std::chrono::steady_clock::now();
-    const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
+    const std::string raw_renamed_global_name{"lo<l>"};
+    const std::string cleaned_renamed_global_name{"lo_l"};
+    const auto renamed = service().handle(
+        "source/renameSymbol", object({{"symbolId", global_id}, {"newName", raw_renamed_global_name}}));
     const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
     EXPECT_EQ(renamed.at("entityId").string(), global_id);
     EXPECT_LT(rename_elapsed, std::chrono::seconds{5})
@@ -1590,11 +1593,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_TRUE(std::ranges::any_of(renamed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
     const auto renamed_global_search = service().handle(
-        "search/global", object({{"query", "lol"}, {"filter", "globals"}, {"requestId", "global-rename-search"}}));
+        "search/global", object({{"query", cleaned_renamed_global_name}, {"filter", "globals"},
+                                  {"requestId", "global-rename-search"}}));
     EXPECT_TRUE(std::ranges::any_of(renamed_global_search.at("results").array(), [&](const auto& result) {
-        return result.at("dependencyEntityId").string() == global_id && result.at("name").string().ends_with("lol");
+        return result.at("dependencyEntityId").string() == global_id &&
+               result.at("name").string().ends_with(cleaned_renamed_global_name);
     })) << "Global rename must update the durable project symbol used by Global Search: "
         << renamed_global_search.stringify();
+    EXPECT_EQ(renamed_global_search.stringify().find(raw_renamed_global_name), std::string::npos)
+        << "Ordinary search results must not expose the original source spelling";
     const auto other_global_name = std::ranges::find_if(global_entries, [&](const auto& entry) {
         return entry.at("entityType").string() == "global" && entry.at("editTarget").string() == "name" &&
                entry.at("entityId").string() != global_id;
@@ -1604,14 +1611,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         [&] {
             return service().handle("source/renameSymbol",
                                     object({{"symbolId", other_global_name->at("entityId").string()},
-                                            {"newName", "lol"}}));
+                                            {"newName", raw_renamed_global_name}}));
         },
         -32602, "already exists");
     std::ifstream renamed_global_header(global_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(renamed_global_header);
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
                                               std::istreambuf_iterator<char>());
-    EXPECT_NE(renamed_global_contents.find("extern uint8 lol"), std::string::npos) << renamed_global_contents;
+    EXPECT_NE(renamed_global_contents.find("extern uint8 " + cleaned_renamed_global_name), std::string::npos)
+        << renamed_global_contents;
     const auto renamed_global_marker = "// <recode-global id=\"" + global_id + "\">";
     const auto renamed_global_begin = renamed_global_contents.find(renamed_global_marker);
     ASSERT_NE(renamed_global_begin, std::string::npos) << renamed_global_contents;
@@ -1621,6 +1629,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         renamed_global_begin, renamed_global_end - renamed_global_begin);
     EXPECT_EQ(selected_global_declaration.find(original_name), std::string_view::npos)
         << selected_global_declaration;
+    EXPECT_EQ(renamed_global_contents.find(raw_renamed_global_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));

@@ -30,6 +30,8 @@ struct FunctionSnapshot {
     FunctionKey key;
     /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Original provider or user spelling retained for event provenance and exceptional fallback.
+    std::string source_name;
     /// Namespace containing the symbol or data type.
     std::string namespace_name;
     /// Address ranges occupied by the function's instructions.

@@ -6212,12 +6212,11 @@ private:
         for (const auto& decoded_event : events) {
             const auto* event = decoded_event.envelope;
             if (event == nullptr || event->event_type != "FunctionStateChanged" ||
-                event->schema_version != core::events::function_event_schema_version ||
                 event->aggregate_kind != "function")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Function projection batch contains a non-function event"));
             const auto& fields = decoded_event.fields;
-            if (!core::events::has_supported_function_event_fields_v3(fields))
+            if (!core::events::has_supported_function_event_schema(event->schema_version, fields))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Function event schema or field set is unsupported"));
             const auto field = [&fields](std::string_view key) -> std::string_view {
@@ -6230,7 +6229,8 @@ private:
             const auto entry = parse_number(field("entry"));
             const auto end = parse_number(field("end"));
             const auto range_count = parse_number(field("body_range_count"));
-            row.name = field("name");
+            const auto source_name = field("source_name").empty() ? field("name") : field("source_name");
+            row.name = core::source_symbol_identifier(source_name);
             row.name_space = field("namespace");
             row.status = field("status");
             row.source_service = event->source_service;
@@ -6448,9 +6448,9 @@ private:
             row.id = field("id");
             row.address_space = field("address_space");
             row.address = field("address");
-            row.name = field("name");
             row.name_space = field("namespace");
-            row.source_name = field("source_name").empty() ? row.name : std::string{field("source_name")};
+            row.source_name = field("source_name").empty() ? std::string{field("name")}
+                                                              : std::string{field("source_name")};
             row.source_name_base = field("source_name_base").empty()
                                        ? core::source_symbol_identifier(row.source_name)
                                        : std::string{field("source_name_base")};
@@ -6462,6 +6462,8 @@ private:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
             }
+            row.name = name_suffix == 0U ? row.source_name_base
+                                         : row.source_name_base + "_" + std::to_string(name_suffix);
             if (row.source_name.empty() || row.source_name_base.empty() ||
                 (name_suffix != 0U &&
                  row.name != row.source_name_base + "_" + std::to_string(name_suffix)))
@@ -6905,6 +6907,7 @@ private:
         struct TypeRow final {
             std::string id;
             const detail::DecodedProjectionEvent* latest_event{};
+            std::string name;
         };
         if (events.empty())
             return {};
@@ -6915,12 +6918,11 @@ private:
         type_by_id.reserve(events.size());
         for (const auto& decoded_event : events) {
             const auto* event = decoded_event.envelope;
-            if (event == nullptr || event->event_type != "TypeStateChanged" ||
-                event->schema_version != core::events::type_event_schema_version || event->aggregate_kind != "type")
+            if (event == nullptr || event->event_type != "TypeStateChanged" || event->aggregate_kind != "type")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type projection batch contains a non-type event"));
             const auto& fields = decoded_event.fields;
-            if (!core::events::has_supported_type_event_fields_v2(fields))
+            if (!core::events::has_supported_type_event_schema(event->schema_version, fields))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
             const auto id = fields.find("id");
@@ -6932,6 +6934,19 @@ private:
                 types.push_back(TypeRow{id->second, &decoded_event});
             else
                 types[found->second].latest_event = &decoded_event;
+        }
+
+        for (auto& type : types) {
+            const auto& fields = type.latest_event->fields;
+            const auto source_name_field = fields.find("source_name");
+            const auto& source_name = source_name_field == fields.end() || source_name_field->second.empty()
+                                          ? fields.at("name")
+                                          : source_name_field->second;
+            const auto kind = core::events::parse_data_type_kind(fields.at("kind"));
+            if (!kind)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Type event contains an unknown kind"));
+            type.name = core::events::source_data_type_identifier(source_name, *kind);
         }
 
         const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
@@ -7020,7 +7035,7 @@ private:
             if (size_text.empty() || size_error != std::errc{} || size_end != size_text.data() + size_text.size())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type event contains an invalid size"));
-            detail::append_sqlite_parameters(type_rows, SqliteTextView{type.id}, SqliteTextView{fields.at("name")},
+            detail::append_sqlite_parameters(type_rows, SqliteTextView{type.id}, SqliteTextView{type.name},
                                      SqliteTextView{fields.at("kind")}, sqlite_integer_or_text(size), std::string{},
                                      sqlite_integer_or_text(event.global_sequence));
             detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()}, SqliteTextView{"type"},
@@ -7100,7 +7115,7 @@ private:
         for (const auto& type : types) {
             const auto& event = *type.latest_event->envelope;
             const auto& fields = type.latest_event->fields;
-            const auto& type_name = fields.at("name");
+            const auto& type_name = type.name;
             const auto& type_namespace = fields.at("namespace");
             const auto& type_path = fields.at("path");
             const auto& type_comment = fields.at("comment");
@@ -8013,8 +8028,7 @@ private:
         const bool function_event = event.event_type == "FunctionStateChanged";
         const bool direct_instruction_event = event.event_type == "ListingStateChanged";
         if (function_event &&
-            (event.schema_version != core::events::function_event_schema_version ||
-             !core::events::has_supported_function_event_fields_v3(fields)))
+            !core::events::has_supported_function_event_schema(event.schema_version, fields))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Function event schema or field set is unsupported"));
         if (direct_instruction_event &&
@@ -8038,8 +8052,7 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Symbol event schema or field set is unsupported"));
         if (event.event_type == "TypeStateChanged" &&
-            (event.schema_version != core::events::type_event_schema_version ||
-             !core::events::has_supported_type_event_fields_v2(fields)))
+            !core::events::has_supported_type_event_schema(event.schema_version, fields))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
         std::optional<core::GeneratedSourceFile> generated_source_file;
@@ -9434,7 +9447,7 @@ private:
         if (!schema_version || *schema_version > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite type history schema version is malformed"));
-        if (row[1] == "TypeStateChanged" &&
+        if (row[1] == "TypeStateChanged" && *schema_version != 2U &&
             *schema_version != core::events::type_event_schema_version)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt,
@@ -9576,8 +9589,24 @@ private:
         if (is_field_payload_event(event_type)) {
             const auto& decoded = decoded_values();
             fields.reserve(decoded.size());
-            for (const auto& [key, value] : decoded)
-                fields.push_back(EventHistoryField{key, value});
+            for (const auto& [key, value] : decoded) {
+                if (key == "source_name")
+                    continue;
+                if (key == "name" && event_type == "TypeStateChanged") {
+                    const auto kind_field = decoded.find("kind");
+                    const auto kind = kind_field == decoded.end()
+                                          ? std::optional<core::DataTypeKind>{}
+                                          : core::events::parse_data_type_kind(kind_field->second);
+                    fields.push_back(EventHistoryField{
+                        key, core::events::source_data_type_identifier(
+                                 value, kind.value_or(core::DataTypeKind::unknown))});
+                } else if (key == "name" && (event_type == "FunctionStateChanged" ||
+                                              event_type == "SymbolStateChanged")) {
+                    fields.push_back(EventHistoryField{key, core::source_symbol_identifier(value)});
+                } else {
+                    fields.push_back(EventHistoryField{key, value});
+                }
+            }
             return fields;
         }
         return fields;
@@ -9590,7 +9619,7 @@ private:
         static constexpr std::array allowed{
             "name", "old_name", "new_name", "symbol", "namespace", "kind", "type", "status", "state",
             "mnemonic", "assembly", "reason", "message", "relative_path", "scope", "operation", "producer",
-            "format_id", "source_name",
+            "format_id",
             "producer version", "reference count"};
         return std::ranges::find(allowed, name) != allowed.end();
     }

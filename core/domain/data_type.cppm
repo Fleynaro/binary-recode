@@ -121,6 +121,8 @@ struct DataTypeDescriptor {
     std::string path;
     /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Original provider or user spelling retained for event provenance and exceptional fallback.
+    std::string source_name;
     /// Optional C++ namespace path, stored without the final `::` separator or type identifier.
     std::string namespace_name;
     /// Kind discriminator for the represented value.

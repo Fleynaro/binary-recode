@@ -151,6 +151,14 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                                      std::string idempotency_key = {}) {
     if (idempotency_key.empty())
         idempotency_key = "symbol-" + symbol.id.value();
+    const auto source_name = symbol.source_name.empty() ? symbol.name : symbol.source_name;
+    const auto source_name_base = symbol.source_name_base.empty() ? source_symbol_identifier(source_name)
+                                                                  : symbol.source_name_base;
+    const auto safe_name = symbol.kind == SymbolKind::data && symbol.address
+                               ? (symbol.source_name_suffix == 0U
+                                      ? source_name_base
+                                      : source_name_base + "_" + std::to_string(symbol.source_name_suffix))
+                               : source_symbol_identifier(source_name);
     return EventDraft{project,
                       "symbol",
                       symbol.id.value(),
@@ -164,7 +172,7 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                      {"address", symbol.address ? std::to_string(symbol.address->offset) : ""},
                                      {"address_space", symbol.address ? std::string{symbol.address->space.name()} : ""},
                                      {"external_identity", symbol.external_identity},
-                                     {"name", symbol.name},
+                                     {"name", safe_name},
                                      {"namespace", symbol.namespace_name},
                                      {"kind", std::string{symbol_kind_key(symbol.kind)}},
                                      {"primary", symbol.primary ? "1" : "0"},
@@ -173,10 +181,8 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                      {"data_type", symbol.data_type ? symbol.data_type->value() : ""},
                                      {"comment", symbol.comment},
                                      {"supersedes", symbol.supersedes_symbol_id ? symbol.supersedes_symbol_id->value() : ""},
-                                     {"source_name", symbol.source_name.empty() ? symbol.name : symbol.source_name},
-                                     {"source_name_base", symbol.source_name_base.empty()
-                                                                  ? source_symbol_identifier(symbol.name)
-                                                                  : symbol.source_name_base},
+                                     {"source_name", source_name},
+                                     {"source_name_base", source_name_base},
                                      {"source_name_suffix", std::to_string(symbol.source_name_suffix)}})};
 }
 

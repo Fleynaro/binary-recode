@@ -38,13 +38,13 @@ inline constexpr std::uint32_t analyzer_reference_set_part{1U};
 /// Active schema for atomic activation of staged analyzer reference parts.
 inline constexpr std::uint32_t analyzer_reference_set_manifest{1U};
 /// Active schema for compact function snapshots and committed variable facts.
-inline constexpr std::uint32_t function_state_changed{3U};
+inline constexpr std::uint32_t function_state_changed{4U};
 /// Active schema for complete symbol snapshots.
 inline constexpr std::uint32_t symbol_state_changed{4U};
 /// Active schema for symbol removal tombstones.
 inline constexpr std::uint32_t symbol_removed{1U};
 /// Active schema for canonical data type snapshots.
-inline constexpr std::uint32_t type_state_changed{2U};
+inline constexpr std::uint32_t type_state_changed{3U};
 /// Active schema for generated type file snapshots.
 inline constexpr std::uint32_t type_file_state_changed{1U};
 /// Active schema for data type removal tombstones.
@@ -112,10 +112,10 @@ inline constexpr std::array active_event_schemas{
     return found == active_event_schemas.end() ? std::nullopt : std::optional{found->version};
 }
 
-/// Rejects unknown event families and versions without decoding a superseded payload shape.
+/// Rejects unknown event families and versions without decoding an unsupported payload shape.
 /// @param event_type Case-sensitive durable event spelling from an event envelope or draft.
 /// @param schema_version Payload schema version recorded by that event.
-/// @return Success only for the one version registered for the event family.
+/// @return Success for the active version or an explicitly supported historical version.
 [[nodiscard]] inline Result<void> validate_active_event_schema(std::string_view event_type,
                                                                std::uint32_t schema_version) {
     const auto active_version = active_event_schema_version(event_type);
@@ -125,7 +125,10 @@ inline constexpr std::array active_event_schemas{
                                               std::string{event_type},
             "Recreate the project from its primary inputs with the current runtime."));
     const bool supported_legacy_memory_snapshot = event_type == "MemoryStateChanged" && schema_version == 2U;
-    if (schema_version != *active_version && !supported_legacy_memory_snapshot)
+    const bool supported_legacy_function_snapshot = event_type == "FunctionStateChanged" && schema_version == 3U;
+    const bool supported_legacy_type_snapshot = event_type == "TypeStateChanged" && schema_version == 2U;
+    if (schema_version != *active_version && !supported_legacy_memory_snapshot &&
+        !supported_legacy_function_snapshot && !supported_legacy_type_snapshot)
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "Event " + std::string{event_type} + " uses unsupported schema version " +
