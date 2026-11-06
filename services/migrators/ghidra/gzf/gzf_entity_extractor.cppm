@@ -20,6 +20,7 @@ import recode.core.operand;
 import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
+import recode.services.migrators.ghidra.gzf.bitfield_type_id;
 import recode.services.migrators.ghidra.gzf.type_file_grouping;
 import sleigh_runtime;
 
@@ -6847,7 +6848,9 @@ private:
                     const auto field_type = unsigned_value(field_value(component.fields_json, "Data Type ID"));
                     if (!field_type)
                         return core::Result<void>{};
-                    const auto canonical = canonical_type_identity(source_index, *field_type);
+                    const auto bitfield = decode_gzf_bitfield_type_id(*field_type);
+                    const auto base_type_id = bitfield ? bitfield->source_base_type_id() : std::nullopt;
+                    const auto canonical = canonical_type_identity(source_index, base_type_id.value_or(*field_type));
                     if (!canonical)
                         return core::Result<void>{std::unexpected(canonical.error())};
                     const auto ordinal = unsigned_value(field_value(component.fields_json, "Ordinal")).value_or(0U);
@@ -6856,10 +6859,14 @@ private:
                     if (field_name.empty())
                         field_name = "field_" + std::to_string(ordinal);
                     model["fields"].push_back(Json{
-                        {"id", "ghidra.field." + component.key}, {"name", field_name}, {"type_id", *canonical},
+                        {"id", "ghidra.field." + component.key},
+                        {"name", field_name},
+                        {"type_id", *canonical},
                         {"offset", unsigned_value(field_value(component.fields_json, "Offset")).value_or(0U)},
                         {"length", unsigned_value(field_value(component.fields_json, "Component Size")).value_or(0U)},
-                        {"bit_offset", 0U}, {"bit_size", 0U}, {"ordinal", ordinal},
+                        {"bit_offset", bitfield ? bitfield->bit_offset : 0U},
+                        {"bit_size", bitfield ? bitfield->bit_size : 0U},
+                        {"ordinal", ordinal},
                         {"comment", field_value(component.fields_json, "Comment").is_string()
                                         ? field_value(component.fields_json, "Comment").get<std::string>()
                                         : ""},

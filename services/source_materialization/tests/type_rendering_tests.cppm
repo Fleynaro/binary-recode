@@ -1900,6 +1900,99 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
 }
 
+/// Verifies imported bitfield ranges render as named fields without overlapping ordinary-byte union alternatives.
+TEST(SourceMaterializationTypeRendering, RendersGzfBitfieldsWithoutRedundantUnions) {
+    core::DataTypeDescriptor base_type;
+    base_type.id = "ghidra.type.118";
+    base_type.name = "uint";
+    base_type.kind = core::DataTypeKind::unsigned_integer;
+    base_type.size = 4U;
+    base_type.alignment = 4U;
+    base_type.source_archive = "ghidra.gzf";
+    base_type.file_id = "type-file.ghidra.builtins";
+
+    core::DataTypeDescriptor packet_control_flags;
+    packet_control_flags.id = "ghidra.type.72057594037928002";
+    packet_control_flags.name = "PacketControlFlags";
+    packet_control_flags.kind = core::DataTypeKind::structure;
+    packet_control_flags.size = 4U;
+    packet_control_flags.alignment = 4U;
+    packet_control_flags.source_archive = "ghidra.gzf";
+    packet_control_flags.file_id = "type-file.ghidra.composites";
+    packet_control_flags.fields = {
+        core::DataTypeField{.id = "ghidra.field.enabled",
+                            .name = "enabled",
+                            .type_id = base_type.id,
+                            .offset = 0U,
+                            .length = 1U,
+                            .bit_offset = 0U,
+                            .bit_size = 1U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = "ghidra.field.mode",
+                            .name = "mode",
+                            .type_id = base_type.id,
+                            .offset = 0U,
+                            .length = 1U,
+                            .bit_offset = 1U,
+                            .bit_size = 3U,
+                            .ordinal = 1U},
+        core::DataTypeField{.id = "ghidra.field.retry_count",
+                            .name = "retry_count",
+                            .type_id = base_type.id,
+                            .offset = 0U,
+                            .length = 1U,
+                            .bit_offset = 4U,
+                            .bit_size = 4U,
+                            .ordinal = 2U},
+        core::DataTypeField{.id = "ghidra.field.payload_class",
+                            .name = "payload_class",
+                            .type_id = base_type.id,
+                            .offset = 1U,
+                            .length = 1U,
+                            .bit_offset = 0U,
+                            .bit_size = 8U,
+                            .ordinal = 3U},
+    };
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {base_type.id, base_type}, {packet_control_flags.id, packet_control_flags}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files =
+            {
+                core::DataTypeFileBinding{
+                    "type-file.ghidra.builtins", "types/ghidra/builtins.h", {base_type.id}, true, 0U},
+                core::DataTypeFileBinding{"type-file.ghidra.composites",
+                                          "types/ghidra/composite_data_types.h",
+                                          {packet_control_flags.id},
+                                          true,
+                                          0U},
+            },
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
+    };
+
+    const std::array declarations{packet_control_flags};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/composite_data_types.h", context);
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t enabled : 1;"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t mode : 3;"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t retry_count : 4;"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t payload_class : 8;"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t recode_padding_0[2];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("enabled[1]"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(PacketControlFlags) == 4"), std::string::npos) << header;
+}
+
 /// Verifies selected string addresses suppress both unresolved and misleadingly typed generated extern globals.
 TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     core::DataTypeDescriptor unknown_string_type;

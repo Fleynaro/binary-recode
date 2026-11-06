@@ -716,12 +716,13 @@ public:
                         std::uint64_t storage_length{};
                         for (const auto* bit_field : bit_fields)
                             storage_length = std::max<std::uint64_t>(storage_length, bit_field->length);
+                        bool direct_layout_supported = storage_length == 1U || storage_length == 2U ||
+                                                       storage_length == 4U || storage_length == 8U;
                         if (storage_length == 0U) {
                             storage_length = 1U;
                             layout_assertions_valid = false;
                         }
-                        if (storage_length != 1U && storage_length != 2U && storage_length != 4U &&
-                            storage_length != 8U)
+                        if (!direct_layout_supported)
                             layout_assertions_valid = false;
                         const auto storage_bits = std::min<std::uint64_t>(64U, storage_length * 8U);
                         const auto storage_width = storage_bits <= 8U    ? 8U
@@ -734,9 +735,45 @@ public:
                             return left->bit_offset < right->bit_offset ||
                                    (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
                         });
+                        const auto storage_type = "std::uint" + std::to_string(storage_width) + "_t";
+                        std::uint64_t validation_cursor{};
+                        for (const auto* bit_field : ordered_bit_fields) {
+                            const auto bit_offset = static_cast<std::uint64_t>(bit_field->bit_offset);
+                            const auto bit_size = static_cast<std::uint64_t>(bit_field->bit_size);
+                            if (bit_offset < validation_cursor || bit_size == 0U || bit_size > storage_bits ||
+                                bit_offset + bit_size > storage_bits) {
+                                direct_layout_supported = false;
+                                layout_assertions_valid = false;
+                                continue;
+                            }
+                            validation_cursor = bit_offset + bit_size;
+                        }
+                        if (direct_layout_supported) {
+                            std::uint64_t bit_cursor{};
+                            for (const auto* bit_field : ordered_bit_fields) {
+                                const auto bit_offset = static_cast<std::uint64_t>(bit_field->bit_offset);
+                                const auto bit_size = static_cast<std::uint64_t>(bit_field->bit_size);
+                                if (bit_offset > bit_cursor)
+                                    result += std::string{indent} + storage_type + " : " +
+                                              std::to_string(bit_offset - bit_cursor) + "; // synthetic bit padding\n";
+                                result +=
+                                    std::string{indent} + storage_type + " " + emitted_field_name(bit_field) + " : " +
+                                    std::to_string(bit_size) + "; // offset " + std::to_string(bit_field->offset) +
+                                    " | bit offset " + std::to_string(bit_field->bit_offset) + " | " +
+                                    (bit_field->comment.empty() ? "No comment" : comment(bit_field->comment)) + "\n";
+                                bit_cursor = bit_offset + bit_size;
+                            }
+                            if (bit_cursor < storage_bits)
+                                result += std::string{indent} + storage_type + " : " +
+                                          std::to_string(storage_bits - bit_cursor) +
+                                          "; // trailing synthetic bit padding\n";
+                            return;
+                        }
+
+                        // Keep an explicit byte overlay when the recovered range cannot be expressed as one
+                        // complete compiler bitfield allocation unit.
                         result += std::string{indent} + "union {\n" + std::string{indent} + "    struct {\n";
                         std::uint64_t bit_cursor{};
-                        const auto storage_type = "std::uint" + std::to_string(storage_width) + "_t";
                         for (const auto* bit_field : ordered_bit_fields) {
                             const auto bit_offset = static_cast<std::uint64_t>(bit_field->bit_offset);
                             const auto bit_size = static_cast<std::uint64_t>(bit_field->bit_size);
@@ -790,11 +827,17 @@ public:
                             cursor = component_start;
                         }
                         const bool overlapping = component_limit - index > 1U;
-                        if (is_structure && overlapping)
+                        const bool one_bitfield_storage =
+                            ordinary_fields.empty() && !bit_fields.empty() &&
+                            std::ranges::all_of(bit_fields, [first_offset = bit_fields.front()->offset](const auto* f) {
+                                return f->offset == first_offset;
+                            });
+                        const bool needs_storage_union = is_structure && overlapping && !one_bitfield_storage;
+                        if (needs_storage_union)
                             result += "    union {\n";
                         const auto branch_indent =
-                            is_structure && overlapping ? std::string_view{"        "} : std::string_view{"    "};
-                        if (is_structure && overlapping) {
+                            needs_storage_union ? std::string_view{"        "} : std::string_view{"    "};
+                        if (needs_storage_union) {
                             std::map<std::uint32_t, std::vector<const core::DataTypeField*>> bit_groups;
                             for (const auto* bit_field : bit_fields)
                                 bit_groups[bit_field->offset].push_back(bit_field);

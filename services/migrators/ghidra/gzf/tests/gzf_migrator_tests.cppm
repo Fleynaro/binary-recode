@@ -10,6 +10,7 @@ export module recode.services.migrators.ghidra.gzf.tests;
 import recode.services.migrators.ghidra.gzf.archive_reader;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
+import recode.services.migrators.ghidra.gzf.bitfield_type_id;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
 import recode.services.migrators.ghidra.gzf.project_migrator;
@@ -22,6 +23,43 @@ namespace recode::services::migrators::ghidra::gzf::tests {
 
 namespace gzf = recode::services::migrators::ghidra::gzf;
 namespace telemetry = recode::observability::telemetry;
+
+/// Verifies Ghidra's encoded bitfield IDs retain ranges and resolve their original base-type table identity.
+TEST(GzfBitfieldTypeIdTest, DecodesBitRangesAndBaseTypeTables) {
+    struct ExpectedBitfield final {
+        std::uint64_t source_id;
+        std::uint8_t bit_offset;
+        std::uint8_t bit_size;
+    };
+    constexpr std::array packet_control_fields{
+        ExpectedBitfield{648518348327354369ULL, 0U, 1U},
+        ExpectedBitfield{648518348327354627ULL, 1U, 3U},
+        ExpectedBitfield{648518348327355396ULL, 4U, 4U},
+        ExpectedBitfield{648518348327354376ULL, 0U, 8U},
+    };
+    for (const auto& expected : packet_control_fields) {
+        const auto decoded = gzf::decode_gzf_bitfield_type_id(expected.source_id);
+        ASSERT_TRUE(decoded.has_value()) << expected.source_id;
+        EXPECT_EQ(decoded->base_type_kind, gzf::GzfBitfieldBaseTypeKind::integer);
+        EXPECT_EQ(decoded->base_type_index, 118U);
+        EXPECT_EQ(decoded->bit_offset, expected.bit_offset);
+        EXPECT_EQ(decoded->bit_size, expected.bit_size);
+        ASSERT_TRUE(decoded->source_base_type_id().has_value());
+        EXPECT_EQ(*decoded->source_base_type_id(), 118U);
+    }
+
+    constexpr std::uint64_t typedef_id = (9ULL << 56U) | (42ULL << 24U) | (32ULL << 16U) | 3ULL;
+    const auto decoded_typedef = gzf::decode_gzf_bitfield_type_id(typedef_id);
+    ASSERT_TRUE(decoded_typedef.has_value());
+    EXPECT_EQ(decoded_typedef->source_base_type_id(), (5ULL << 56U) | 42ULL);
+
+    constexpr std::uint64_t enum_id = (9ULL << 56U) | (55ULL << 24U) | (64ULL << 16U) | 3ULL;
+    const auto decoded_enum = gzf::decode_gzf_bitfield_type_id(enum_id);
+    ASSERT_TRUE(decoded_enum.has_value());
+    EXPECT_EQ(decoded_enum->source_base_type_id(), (8ULL << 56U) | 55ULL);
+
+    EXPECT_FALSE(gzf::decode_gzf_bitfield_type_id(72057594037928002ULL).has_value());
+}
 
 /// Extracts a single decoded schema field for test-side checks of Ghidra's stored-record joins.
 /// @param fields_json JSON array emitted by the native record reader for one source row.
@@ -1336,6 +1374,29 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     }
     EXPECT_TRUE(entity_type_has_category_path);
     EXPECT_EQ(data_type_ids.size(), counts["data_type"]);
+    // Confirms the checked-in Program archive promotes PacketControlFlags bitfield IDs to real base types and ranges.
+    const auto packet_control_flags = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
+        return entry.second.value("name", std::string{}) == "PacketControlFlags";
+    });
+    ASSERT_NE(packet_control_flags, data_type_models_by_id.end());
+    EXPECT_EQ(packet_control_flags->second.at("size"), 4U);
+    const auto& packet_fields = packet_control_flags->second.at("fields");
+    ASSERT_EQ(packet_fields.size(), 4U);
+    constexpr std::array<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, 4> packet_layout{
+        std::tuple{0U, 0U, 1U}, std::tuple{0U, 1U, 3U}, std::tuple{0U, 4U, 4U}, std::tuple{1U, 0U, 8U}};
+    for (std::size_t index{}; index < packet_layout.size(); ++index) {
+        const auto& field = packet_fields[index];
+        const auto [byte_offset, bit_offset, bit_size] = packet_layout[index];
+        EXPECT_EQ(field.at("offset"), byte_offset);
+        EXPECT_EQ(field.at("length"), 1U);
+        EXPECT_EQ(field.at("bit_offset"), bit_offset);
+        EXPECT_EQ(field.at("bit_size"), bit_size);
+        EXPECT_EQ(field.at("type_id"), "ghidra.type.118");
+    }
+    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.118"));
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.118").at("kind"), "unsigned_integer");
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.118").at("size"), 4U);
+
     // Built-in DB rows omit widths that Ghidra resolves through Program DataOrganization; these concrete assertions
     // protect the fields used by Entity layout and the scalar types referenced by imported function signatures.
     ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.115"));

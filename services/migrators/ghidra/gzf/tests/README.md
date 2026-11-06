@@ -2,7 +2,7 @@
 
 These tests exercise the packed-item validator and native database/entity readers independently, then use the checked-in archive for a full GZF extraction path.
 
-- [`gzf_migrator_tests.cppm`](gzf_migrator_tests.cppm) verifies header metadata, wrong-format rejection, typed DB records, callback streaming across all 11,178 instruction rows in bounded typed batches, strict instruction address order, representative direct flow targets and exact saved bytes, function-symbol joins, category-grouped type headers without type-name-derived file paths, a GTA-sized 42,427-type grouping simulation with deterministic 512-type shard bounds, common entity counts, address decoding, and progress completion.
+- [`gzf_migrator_tests.cppm`](gzf_migrator_tests.cppm) verifies encoded bitfield ID decoding, including source base-table reconstruction; the checked-in archive's `PacketControlFlags` field base type, byte offsets, bit offsets, and widths; header metadata; wrong-format rejection; typed DB records; callback streaming across all 11,178 instruction rows in bounded typed batches; strict instruction address order; representative direct flow targets and exact saved bytes; function-symbol joins; category-grouped type headers without type-name-derived file paths; a GTA-sized 42,427-type grouping simulation with deterministic 512-type shard bounds; common entity counts; address decoding; and progress completion.
 - [`../README.md`](../README.md) documents the native C++ service and its current migration coverage.
 - [`CMakeLists.txt`](CMakeLists.txt) registers the focused GoogleTest executable with CTest.
 
