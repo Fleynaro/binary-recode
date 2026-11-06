@@ -828,6 +828,9 @@ public:
     complete_after_output_publication(std::uint64_t task_id, std::uint64_t run_id,
                                       std::string_view function_identity, std::string_view input_fingerprint,
                                       std::string_view lease_owner, std::string_view result_key) {
+        telemetry::Span completion_span{"dependency_index.source_completion", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "dependency_index"};
+        completion_span.attribute("recode.task.id", static_cast<std::int64_t>(task_id));
         if (task_id == 0U || run_id == 0U ||
             task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             run_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
@@ -837,13 +840,24 @@ public:
                 core::DiagnosticCode::invalid_argument,
                 "Source-task completion requires a valid task, function, lease, and bounded result key"));
 
-        std::scoped_lock lock{mutex_};
+        auto lock_wait_started_at = std::chrono::steady_clock::now();
+        std::unique_lock lock{mutex_};
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.lock_wait_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - lock_wait_started_at)
+                .count());
+        auto stage_started_at = std::chrono::steady_clock::now();
         auto transaction = begin_transaction();
         if (!transaction)
             return std::unexpected(transaction.error());
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.begin_transaction_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
         const auto task_id_text = std::to_string(task_id);
         const std::array<std::string, 5> owner_values{task_id_text, std::to_string(run_id), std::to_string(run_id),
                                                       std::string(function_identity), std::string(lease_owner)};
+        stage_started_at = std::chrono::steady_clock::now();
         const auto running_task = connection_->query_text_rows(
             "SELECT task_id FROM runtime_tasks WHERE task_id=? AND active_run_id=? "
             "AND queue_name='decompilation' "
@@ -854,10 +868,19 @@ public:
         if (running_task->size() != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Source task no longer owns its durable queue lease"));
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.verify_lease_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
 
+        stage_started_at = std::chrono::steady_clock::now();
         const auto latest_run_id = latest_function_run_locked(function_identity);
         if (!latest_run_id)
             return std::unexpected(latest_run_id.error());
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.latest_run_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
         const auto now = std::to_string(now_milliseconds());
         if (*latest_run_id > run_id) {
             const auto fenced = terminalize_stale_run_locked(task_id, run_id, lease_owner, now);
@@ -870,6 +893,7 @@ public:
 
         // Generated-source completeness is independent from dependency extraction coverage. Record the exact
         // fingerprint only after the publisher confirms both files reached disk; stale generations cannot satisfy it.
+        stage_started_at = std::chrono::steady_clock::now();
         const auto source_published = connection_->execute_cached(
             "UPDATE dependency_backfill_functions SET source_fingerprint=input_fingerprint,updated_at_ms=? "
             "WHERE project_id=? AND function_identity=? AND input_fingerprint=? AND status<>'removed';",
@@ -877,7 +901,12 @@ public:
                                        std::string(input_fingerprint)});
         if (!source_published)
             return std::unexpected(source_published.error());
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.mark_source_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
 
+        stage_started_at = std::chrono::steady_clock::now();
         const auto completed = connection_->execute_cached(
             "UPDATE runtime_tasks SET input_fingerprint=?,status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
             "active_run_id=0,completed_at_ms=?,updated_at_ms=?,last_error='',pause_requested=0 "
@@ -890,14 +919,29 @@ public:
         if (*completed != 1)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Source-task lease changed before generated files were completed"));
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.complete_task_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
+        stage_started_at = std::chrono::steady_clock::now();
         const auto run_completed = connection_->execute_cached(
             "UPDATE runtime_task_runs SET status='completed',result_key=?,completed_at_ms=?,updated_at_ms=? "
             "WHERE run_id=? AND status='running';",
             std::array<std::string, 4>{std::string(result_key), now, now, std::to_string(run_id)});
         if (!run_completed)
             return std::unexpected(run_completed.error());
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.complete_run_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
+        stage_started_at = std::chrono::steady_clock::now();
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        completion_span.attribute(
+            "recode.dependency_index.source_completion.commit_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started_at)
+                .count());
+        completion_span.result("source_and_task_completed");
         return ArtifactPublicationStatus::published;
     }
 

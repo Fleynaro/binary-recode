@@ -4275,7 +4275,10 @@ private:
                 }
                 owns_lease = *claimed;
                 if (!owns_lease) {
-                    const auto reconciled = reconcile_dependency_coverage_if_indexed();
+                    // Coverage aggregation scans the full staged-function registry. Poll the queue from this
+                    // background worker and defer that aggregate until all decompilation work, including the
+                    // project coordinator, has drained; function workers must not block on it at page boundaries.
+                    const auto reconciled = reconcile_dependency_coverage_if_idle();
                     if (!reconciled)
                         report_error("idle_coverage_reconcile", reconciled.error());
                     static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
@@ -5150,15 +5153,6 @@ private:
             auto published = publish_source_and_complete(snapshot->artifact, std::addressof(*native_result));
             if (!published)
                 return std::unexpected(published.error());
-            const auto reconcile_started_at = std::chrono::steady_clock::now();
-            if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
-                telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
-                                          "Dependency coverage could not be reconciled after artifact publication",
-                                          reconciled.error());
-            span.attribute("recode.task.dependency_reconcile_elapsed_us",
-                           std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - reconcile_started_at)
-                               .count());
             span.attribute("recode.dependency.count",
                            static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
             span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
@@ -5174,15 +5168,6 @@ private:
                            .count());
         if (!publication)
             return std::unexpected(publication.error());
-        const auto reconcile_started_at = std::chrono::steady_clock::now();
-        if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
-            telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
-                                      "Dependency coverage could not be reconciled after artifact publication",
-                                      reconciled.error());
-        span.attribute("recode.task.dependency_reconcile_elapsed_us",
-                       std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::steady_clock::now() - reconcile_started_at)
-                           .count());
         const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published
                                  ? "published"
                                  : "superseded";

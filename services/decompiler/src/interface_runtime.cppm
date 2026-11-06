@@ -29104,8 +29104,24 @@ void PrintC::opPtrsub(const PcodeOp* op) {
             }
         }
     } else {
-        clear();
-        throw LowlevelError("PTRSUB off of non structured pointer type");
+        // PTRSUB is byte-address addition even when incomplete analysis did not recover a struct, union, array,
+        // or spacebase type. Preserve the address calculation as a typed byte-pointer expression so C rendering
+        // can still produce a behavior-preserving result for partially typed binaries.
+        const auto byte_offset = AddrSpace::addressToByteInt(static_cast<int4>(in1const), ptype->getWordSize());
+        auto* byte_pointer_type =
+            glb->types->getTypePointer(ptype->getSize(), glb->types->getBase(1, TYPE_UINT), ptype->getWordSize());
+        auto* output_pointer_type = op->getOut()->getHighTypeDefFacing();
+        if (output_pointer_type->getMetatype() != TYPE_PTR)
+            output_pointer_type = ptype;
+        if (valueon)
+            pushOp(&dereference, op);
+        pushOp(&typecast, op);
+        pushType(output_pointer_type);
+        pushOp(&binary_plus, op);
+        push_integer(static_cast<uintb>(byte_offset), sizeof(byte_offset), true, syntax, (const Varnode*)0, op, 0);
+        pushOp(&typecast, op);
+        pushType(byte_pointer_type);
+        pushVn(in0, op, m);
     }
 }
 

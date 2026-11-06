@@ -577,9 +577,24 @@ public:
         const auto path = object_path(reference);
         if (const auto cached = try_read_cached_object(reference, path, offset, length, span))
             return std::move(*cached);
-        const auto parsed = parse_file(path, reference);
-        if (!parsed)
-            return fail_read("read_index", parsed.error());
+        bool parsed_metadata_cache_hit{};
+        std::error_code write_time_error;
+        std::filesystem::file_time_type file_write_time;
+        std::shared_ptr<const detail::ParsedObjectFile> parsed;
+        if (const auto cached = try_read_cached_parsed_file(reference, path)) {
+            parsed_metadata_cache_hit = true;
+            parsed = cached->parsed;
+            file_write_time = cached->file_write_time;
+        } else {
+            const auto loaded = parse_file(path, reference);
+            if (!loaded)
+                return fail_read("read_index", loaded.error());
+            parsed = std::make_shared<const detail::ParsedObjectFile>(std::move(*loaded));
+            file_write_time = std::filesystem::last_write_time(path, write_time_error);
+            if (!write_time_error)
+                remember_parsed_file(reference, parsed, parsed->stored_byte_length, file_write_time);
+        }
+        span.attribute("recode.storage.object.metadata_cache.hit", parsed_metadata_cache_hit);
         std::string output(static_cast<std::size_t>(length), '\0');
         if (length == 0U) {
             span.result("verified_empty_range");
@@ -593,27 +608,54 @@ public:
                 return fail_read("initialize_identity", initialized.error());
             digest = std::move(*initialized);
         }
-        std::ifstream input(path, std::ios::binary);
-        if (!input)
-            return fail_read("open_object", missing_object_error());
         const auto range_end = offset + length;
+        std::uint64_t segment_cache_hit_count{};
+        std::uint64_t segment_cache_miss_count{};
+        std::ifstream input;
+        bool input_opened{};
         auto entry = std::ranges::lower_bound(parsed->segments, offset, {}, [](const detail::SegmentIndexEntry& item) {
             return item.plain_offset + item.plain_length;
         });
-        for (; entry != parsed->segments.end() && entry->plain_offset < range_end; ++entry) {
-            const auto plain_segment = read_plain_segment(input, parsed->header, *entry);
-            if (!plain_segment)
-                return fail_read("verify_segment", plain_segment.error());
+        for (std::size_t segment_index = static_cast<std::size_t>(entry - parsed->segments.begin());
+             entry != parsed->segments.end() && entry->plain_offset < range_end; ++entry, ++segment_index) {
+            std::optional<std::vector<std::byte>> owned_plain_segment;
+            std::shared_ptr<const VerifiedObjectSegmentCacheEntry> cached_segment;
+            if (!verify_complete_identity && !write_time_error)
+                cached_segment = try_read_cached_segment(reference, segment_index, parsed->stored_byte_length,
+                                                         file_write_time);
+            if (cached_segment) {
+                ++segment_cache_hit_count;
+            } else {
+                ++segment_cache_miss_count;
+                if (!input_opened) {
+                    input.open(path, std::ios::binary);
+                    if (!input)
+                        return fail_read("open_object", missing_object_error());
+                    input_opened = true;
+                }
+                auto plain_segment = read_plain_segment(input, parsed->header, *entry);
+                if (!plain_segment)
+                    return fail_read("verify_segment", plain_segment.error());
+                owned_plain_segment.emplace(std::move(*plain_segment));
+                if (!verify_complete_identity && !write_time_error)
+                    remember_verified_segment(reference, segment_index, parsed->stored_byte_length, file_write_time,
+                                              *owned_plain_segment);
+            }
+            const auto plain_segment_bytes = cached_segment
+                                                ? std::span<const std::byte>{
+                                                      reinterpret_cast<const std::byte*>(cached_segment->bytes.data()),
+                                                      cached_segment->bytes.size()}
+                                                : std::span<const std::byte>{*owned_plain_segment};
             if (verify_complete_identity) {
-                if (const auto updated = detail::update_sha256(digest.get(), *plain_segment); !updated)
+                if (const auto updated = detail::update_sha256(digest.get(), plain_segment_bytes); !updated)
                     return fail_read("update_identity", updated.error());
             }
             const auto copy_begin = std::max(offset, entry->plain_offset) - entry->plain_offset;
             const auto copy_end = std::min(range_end, entry->plain_offset + entry->plain_length) - entry->plain_offset;
             const auto destination_offset = std::max(offset, entry->plain_offset) - offset;
             const auto copy_length = copy_end - copy_begin;
-            std::ranges::copy(std::span{*plain_segment}.subspan(static_cast<std::size_t>(copy_begin),
-                                                               static_cast<std::size_t>(copy_length)),
+            std::ranges::copy(plain_segment_bytes.subspan(static_cast<std::size_t>(copy_begin),
+                                                          static_cast<std::size_t>(copy_length)),
                               reinterpret_cast<std::byte*>(output.data()) + destination_offset);
         }
         if (verify_complete_identity) {
@@ -629,6 +671,8 @@ public:
         }
         span.attribute("recode.storage.object.codec", detail::codec_name(parsed->header.codec));
         span.attribute("recode.storage.object.segment_count", bounded_metric(parsed->header.segment_count));
+        span.attribute("recode.storage.object.segment_cache.hit_count", bounded_metric(segment_cache_hit_count));
+        span.attribute("recode.storage.object.segment_cache.miss_count", bounded_metric(segment_cache_miss_count));
         span.result("range_verified");
         return output;
     }
@@ -702,6 +746,48 @@ private:
         std::list<std::string>::iterator lru_position;
     };
 
+    /// Pins one independently CRC-verified plaintext segment used by repeated partial reads of a large object.
+    struct VerifiedObjectSegmentCacheEntry final {
+        /// Immutable canonical segment bytes shared while readers copy their requested subranges.
+        std::string bytes;
+        /// Physical pack length checked before any cached segment is reused.
+        std::uintmax_t file_size{};
+        /// Pack modification time checked together with its length to invalidate stale segment bytes.
+        std::filesystem::file_time_type file_write_time;
+        /// Shared listing-cache reservation held through LRU retention and any active reader pin.
+        cache::CacheBudgetLease budget;
+    };
+
+    /// Associates a verified object segment with its position in the bounded local LRU.
+    struct VerifiedObjectSegmentCacheSlot final {
+        /// Segment pinned by the cache or an in-flight range reader after eviction.
+        std::shared_ptr<const VerifiedObjectSegmentCacheEntry> entry;
+        /// Iterator promoted on a hit and removed during least-recent eviction.
+        std::list<std::string>::iterator lru_position;
+    };
+
+    /// Holds a structurally validated immutable-pack header and segment index under a bounded LRU budget.
+    struct ParsedObjectFileCacheEntry final {
+        /// Shared validated offsets; active reads keep them alive after an LRU eviction.
+        std::shared_ptr<const detail::ParsedObjectFile> parsed;
+        /// Physical pack length used to reject stale metadata after an external replacement.
+        std::uintmax_t file_size{};
+        /// Modification time sampled with the file length before metadata admission.
+        std::filesystem::file_time_type file_write_time;
+        /// Shared cache reservation released after both the cache and any active reader drop this entry.
+        cache::CacheBudgetLease budget;
+        /// Accounted bytes retained for this entry, including an estimate for bounded map/list overhead.
+        std::uint64_t retained_bytes{};
+    };
+
+    /// Associates validated immutable-pack metadata with its LRU position.
+    struct ParsedObjectFileCacheSlot final {
+        /// Parsed metadata pinned by the cache or by an in-flight range read.
+        std::shared_ptr<const ParsedObjectFileCacheEntry> entry;
+        /// Iterator promoted on a hit and removed on eviction.
+        std::list<std::string>::iterator lru_position;
+    };
+
     /// Holds verified metadata returned by a full integrity scan so public and staging writers share one contract.
     struct VerifiedFile final {
         /// Parsed object properties backed by valid segment CRCs and the matching whole-object SHA-256 digest.
@@ -727,6 +813,14 @@ private:
                                                                      std::uint64_t offset, std::uint64_t length,
                                                                      telemetry::Span& span) const {
         const auto key = verified_object_cache_key(reference);
+        std::shared_ptr<const VerifiedObjectCacheEntry> entry;
+        {
+            std::scoped_lock lock{verified_object_cache_mutex_};
+            const auto found = verified_object_cache_.find(key);
+            if (found == verified_object_cache_.end())
+                return std::nullopt;
+            entry = found->second.entry;
+        }
         std::error_code error;
         const auto physical_size = std::filesystem::file_size(path, error);
         if (error)
@@ -734,23 +828,19 @@ private:
         const auto write_time = std::filesystem::last_write_time(path, error);
         if (error)
             return std::nullopt;
-
-        std::shared_ptr<const VerifiedObjectCacheEntry> entry;
         {
             std::scoped_lock lock{verified_object_cache_mutex_};
             const auto found = verified_object_cache_.find(key);
-            if (found == verified_object_cache_.end())
+            if (found == verified_object_cache_.end() || found->second.entry != entry)
                 return std::nullopt;
-            if (found->second.entry->file_size != physical_size ||
-                found->second.entry->file_write_time != write_time) {
-                verified_object_cache_bytes_ -= found->second.entry->bytes.size();
+            if (entry->file_size != physical_size || entry->file_write_time != write_time) {
+                verified_object_cache_bytes_ -= entry->bytes.size();
                 verified_object_cache_lru_.erase(found->second.lru_position);
                 verified_object_cache_.erase(found);
                 return std::nullopt;
             }
             verified_object_cache_lru_.splice(verified_object_cache_lru_.begin(), verified_object_cache_lru_,
                                                found->second.lru_position);
-            entry = found->second.entry;
         }
         if (offset > entry->bytes.size() || length > entry->bytes.size() - offset)
             return std::nullopt;
@@ -760,6 +850,162 @@ private:
         span.attribute("recode.storage.object.codec", "verified_cache");
         span.result("verified_cache_hit");
         return std::string{first, static_cast<std::size_t>(length)};
+    }
+
+    /// Returns a parsed header/index while the immutable pack's physical stamp still matches.
+    /// @param reference Content-addressed namespace, schema, and plaintext identity.
+    /// @param path Existing pack path used only to validate a retained entry's stamp.
+    /// @return A pinned metadata cache entry, or no value when absent, stale, or unreadable.
+    [[nodiscard]] std::shared_ptr<const ParsedObjectFileCacheEntry>
+    try_read_cached_parsed_file(const ObjectReference& reference, const std::filesystem::path& path) const {
+        const auto key = verified_object_cache_key(reference);
+        std::shared_ptr<const ParsedObjectFileCacheEntry> entry;
+        {
+            std::scoped_lock lock{parsed_object_file_cache_mutex_};
+            const auto found = parsed_object_file_cache_.find(key);
+            if (found == parsed_object_file_cache_.end())
+                return {};
+            entry = found->second.entry;
+        }
+        std::error_code error;
+        const auto physical_size = std::filesystem::file_size(path, error);
+        if (error)
+            return {};
+        const auto write_time = std::filesystem::last_write_time(path, error);
+        if (error)
+            return {};
+        {
+            std::scoped_lock lock{parsed_object_file_cache_mutex_};
+            const auto found = parsed_object_file_cache_.find(key);
+            if (found == parsed_object_file_cache_.end() || found->second.entry != entry)
+                return {};
+            if (entry->file_size != physical_size || entry->file_write_time != write_time) {
+                parsed_object_file_cache_bytes_ -= entry->retained_bytes;
+                parsed_object_file_cache_lru_.erase(found->second.lru_position);
+                parsed_object_file_cache_.erase(found);
+                return {};
+            }
+            parsed_object_file_cache_lru_.splice(parsed_object_file_cache_lru_.begin(),
+                                                 parsed_object_file_cache_lru_, found->second.lru_position);
+        }
+        return entry;
+    }
+
+    /// Admits one parsed pack index under an 8 MiB per-store LRU and the shared runtime cache budget.
+    /// @param reference Content-addressed namespace, schema, and plaintext identity.
+    /// @param parsed Structurally checked header and segment offsets to retain.
+    /// @param file_size Physical pack length checked by the parser.
+    /// @param file_write_time Physical modification time sampled after parsing.
+    void remember_parsed_file(const ObjectReference& reference,
+                              std::shared_ptr<const detail::ParsedObjectFile> parsed, std::uintmax_t file_size,
+                              std::filesystem::file_time_type file_write_time) const {
+        constexpr std::uint64_t maximum_cached_metadata_bytes{8ULL * 1024ULL * 1024ULL};
+        constexpr std::uint64_t maximum_individual_metadata_bytes{1024ULL * 1024ULL};
+        constexpr std::size_t maximum_metadata_entries{4096U};
+        const auto segments_bytes = parsed->segments.capacity() * sizeof(detail::SegmentIndexEntry);
+        const auto estimated = static_cast<std::uint64_t>(sizeof(detail::ParsedObjectFile) + segments_bytes +
+                                                          reference.object_namespace.size() +
+                                                          reference.object_id.value().size() + 192U);
+        if (estimated > maximum_individual_metadata_bytes)
+            return;
+        auto budget = cache::shared_runtime_cache_budget()->try_reserve(
+            cache::CacheCategory::listing_chunks, cache::CacheFootprint{estimated, 0U, 0U},
+            cache::CacheAccessPattern::sequential_scan);
+        if (!budget)
+            return;
+        auto entry = std::make_shared<ParsedObjectFileCacheEntry>(ParsedObjectFileCacheEntry{
+            std::move(parsed), file_size, file_write_time, std::move(*budget), estimated});
+        const auto key = verified_object_cache_key(reference);
+        std::scoped_lock lock{parsed_object_file_cache_mutex_};
+        if (parsed_object_file_cache_.contains(key))
+            return;
+        while (!parsed_object_file_cache_lru_.empty() &&
+               (parsed_object_file_cache_.size() >= maximum_metadata_entries ||
+                parsed_object_file_cache_bytes_ > maximum_cached_metadata_bytes - entry->retained_bytes)) {
+            const auto evicted_key = parsed_object_file_cache_lru_.back();
+            const auto evicted = parsed_object_file_cache_.find(evicted_key);
+            if (evicted != parsed_object_file_cache_.end()) {
+                parsed_object_file_cache_bytes_ -= evicted->second.entry->retained_bytes;
+                parsed_object_file_cache_.erase(evicted);
+            }
+            parsed_object_file_cache_lru_.pop_back();
+        }
+        parsed_object_file_cache_lru_.push_front(key);
+        parsed_object_file_cache_bytes_ += entry->retained_bytes;
+        parsed_object_file_cache_.emplace(
+            key, ParsedObjectFileCacheSlot{std::move(entry), parsed_object_file_cache_lru_.begin()});
+    }
+
+    /// Returns a previously CRC-verified segment while its object pack retains the recorded physical stamp.
+    /// @param reference Expected namespace, schema, digest, and uncompressed object length.
+    /// @param segment_index Zero-based independently encoded segment index from the validated pack table.
+    /// @param file_size Current physical pack length confirmed by `parse_file`.
+    /// @param file_write_time Current modification time sampled by this range read.
+    /// @return Shared immutable segment bytes on a stamp match, otherwise no value.
+    [[nodiscard]] std::shared_ptr<const VerifiedObjectSegmentCacheEntry>
+    try_read_cached_segment(const ObjectReference& reference, std::size_t segment_index, std::uint64_t file_size,
+                            std::filesystem::file_time_type file_write_time) const {
+        const auto key = verified_object_cache_key(reference) + ":segment:" + std::to_string(segment_index);
+        std::scoped_lock lock{verified_object_segment_cache_mutex_};
+        const auto found = verified_object_segment_cache_.find(key);
+        if (found == verified_object_segment_cache_.end())
+            return {};
+        const auto& entry = found->second.entry;
+        if (entry->file_size != file_size || entry->file_write_time != file_write_time) {
+            verified_object_segment_cache_bytes_ -= entry->bytes.size();
+            verified_object_segment_cache_lru_.erase(found->second.lru_position);
+            verified_object_segment_cache_.erase(found);
+            return {};
+        }
+        verified_object_segment_cache_lru_.splice(verified_object_segment_cache_lru_.begin(),
+                                                  verified_object_segment_cache_lru_, found->second.lru_position);
+        return entry;
+    }
+
+    /// Retains one freshly CRC-verified pack segment if both the local cap and process cache budget allow it.
+    /// @param reference Content-addressed namespace and schema identity of the verified segment.
+    /// @param segment_index Zero-based independently encoded segment index.
+    /// @param file_size Physical pack length checked by the current read.
+    /// @param file_write_time Physical modification time checked by the current read.
+    /// @param bytes Canonical segment bytes whose CRC passed in `read_plain_segment`.
+    /// @sideeffect Evicts least-recent local entries as needed; denied admissions leave the read successful.
+    void remember_verified_segment(const ObjectReference& reference, std::size_t segment_index,
+                                   std::uint64_t file_size, std::filesystem::file_time_type file_write_time,
+                                   std::span<const std::byte> bytes) const {
+        constexpr std::uint64_t maximum_cached_verified_segment_bytes{16ULL * 1024ULL * 1024ULL};
+        constexpr std::size_t maximum_individual_cached_segment_bytes{2U * 1024U * 1024U};
+        if (bytes.empty() || bytes.size() > maximum_individual_cached_segment_bytes)
+            return;
+        auto budget = cache::shared_runtime_cache_budget()->try_reserve(
+            cache::CacheCategory::listing_chunks,
+            cache::CacheFootprint{static_cast<std::uint64_t>(bytes.size()), 0U, 0U},
+            cache::CacheAccessPattern::sequential_scan);
+        if (!budget)
+            return;
+        std::string owned_bytes(bytes.size(), '\0');
+        std::ranges::transform(bytes, owned_bytes.begin(), [](std::byte value) {
+            return static_cast<char>(std::to_integer<unsigned char>(value));
+        });
+        auto entry = std::make_shared<VerifiedObjectSegmentCacheEntry>(VerifiedObjectSegmentCacheEntry{
+            std::move(owned_bytes), file_size, file_write_time, std::move(*budget)});
+        const auto key = verified_object_cache_key(reference) + ":segment:" + std::to_string(segment_index);
+        std::scoped_lock lock{verified_object_segment_cache_mutex_};
+        if (verified_object_segment_cache_.contains(key))
+            return;
+        while (!verified_object_segment_cache_lru_.empty() &&
+               verified_object_segment_cache_bytes_ > maximum_cached_verified_segment_bytes - entry->bytes.size()) {
+            const auto evicted_key = verified_object_segment_cache_lru_.back();
+            const auto evicted = verified_object_segment_cache_.find(evicted_key);
+            if (evicted != verified_object_segment_cache_.end()) {
+                verified_object_segment_cache_bytes_ -= evicted->second.entry->bytes.size();
+                verified_object_segment_cache_.erase(evicted);
+            }
+            verified_object_segment_cache_lru_.pop_back();
+        }
+        verified_object_segment_cache_lru_.push_front(key);
+        verified_object_segment_cache_bytes_ += entry->bytes.size();
+        verified_object_segment_cache_.emplace(
+            key, VerifiedObjectSegmentCacheSlot{std::move(entry), verified_object_segment_cache_lru_.begin()});
     }
 
     /// Retains one fully verified object when local and process-wide budgets both admit the immutable bytes.
@@ -1388,6 +1634,22 @@ private:
     mutable std::list<std::string> verified_object_cache_lru_;
     /// Local cap of cached verified bytes, independent of the project's function count.
     mutable std::uint64_t verified_object_cache_bytes_{};
+    /// Synchronizes partial-segment cache entries shared by concurrent instruction-memory readers.
+    mutable std::mutex verified_object_segment_cache_mutex_;
+    /// Independently verified segments retained under a 16 MiB per-store LRU.
+    mutable std::unordered_map<std::string, VerifiedObjectSegmentCacheSlot> verified_object_segment_cache_;
+    /// Least-recently used order for `verified_object_segment_cache_`.
+    mutable std::list<std::string> verified_object_segment_cache_lru_;
+    /// Resident bytes retained in the bounded partial-segment LRU.
+    mutable std::uint64_t verified_object_segment_cache_bytes_{};
+    /// Synchronizes parsed headers and indexes reused by repeated short reads of one immutable object.
+    mutable std::mutex parsed_object_file_cache_mutex_;
+    /// Parsed pack metadata retained under an 8 MiB/4,096-entry shared-budget-accounted LRU.
+    mutable std::unordered_map<std::string, ParsedObjectFileCacheSlot> parsed_object_file_cache_;
+    /// Least-recently used order for `parsed_object_file_cache_`.
+    mutable std::list<std::string> parsed_object_file_cache_lru_;
+    /// Accounted resident bytes in the parsed object metadata cache.
+    mutable std::uint64_t parsed_object_file_cache_bytes_{};
     /// Serializes only the final same-process check-and-rename window across independent store instances.
     inline static std::mutex publication_mutex_;
 };

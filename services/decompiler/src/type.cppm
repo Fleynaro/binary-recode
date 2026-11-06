@@ -4297,6 +4297,46 @@ TypeCode* TypeFactory::getProviderFunctionType(const string& nm, const Prototype
     return (TypeCode*)findAdd(tc);
 }
 
+/// Creates or reuses an incomplete named function type so recursive signatures can point to it before completion.
+TypeCode* TypeFactory::getIncompleteProviderFunctionType(const string& nm) {
+    if (nm.empty())
+        throw LowlevelError("An incomplete provider function type must have a stable name");
+    const uint8 id = Datatype::hashName(nm);
+    if (Datatype* existing = findByIdLocal(nm, id); existing != (Datatype*)0) {
+        if (existing->getMetatype() != TYPE_CODE || !existing->isIncomplete())
+            throw LowlevelError("Provider function type is already complete: " + nm);
+        return (TypeCode*)existing;
+    }
+    TypeCode tc;
+    tc.name = nm;
+    tc.displayName = nm;
+    tc.id = id;
+    return (TypeCode*)findAdd(tc);
+}
+
+/// Installs the resolved signature on a forward provider function type and restores its tree ordering.
+void TypeFactory::setProviderFunctionPrototype(TypeCode* functionType, const PrototypePieces& proto, bool noReturn) {
+    if (functionType == (TypeCode*)0 || functionType->getMetatype() != TYPE_CODE || !functionType->isIncomplete())
+        throw LowlevelError("Provider function prototype requires an incomplete function datatype");
+    tree.erase(functionType);
+    try {
+        functionType->setPrototype(this, proto, getTypeVoid());
+        if (functionType->proto != (FuncProto*)0) {
+            functionType->proto->setNoReturn(noReturn);
+            functionType->proto->setInputLock(true);
+            functionType->proto->setOutputLock(true);
+        }
+        functionType->markComplete();
+        tree.insert(functionType);
+    } catch (...) {
+        tree.erase(functionType);
+        functionType->setPrototype(this, (const FuncProto*)0);
+        functionType->flags |= Datatype::type_incomplete;
+        tree.insert(functionType);
+        throw;
+    }
+}
+
 /// Find/create a pointer data-type that points at a known offset relative to a containing data-type.
 /// The resulting data-type is unnamed and ephemeral.
 /// \param parentPtr is a model pointer data-type, pointing to the containing data-type

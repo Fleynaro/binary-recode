@@ -3957,9 +3957,8 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                                                const std::string& name, std::map<std::string, ghidra::Datatype*>& cache,
                                                std::uint32_t pointer_size, std::vector<std::string>* declarations) {
     const auto cached = cache.find(name);
-    if (cached != cache.end()) {
+    if (cached != cache.end())
         return cached->second;
-    }
     if (name == "void") {
         return types->getTypeVoid();
     }
@@ -4009,6 +4008,13 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         }
     }
     const std::string effective_name = description.name.empty() ? name : description.name;
+    if (effective_name != name) {
+        const auto canonical_cached = cache.find(effective_name);
+        if (canonical_cached != cache.end()) {
+            cache.emplace(name, canonical_cached->second);
+            return apply_type_display_format(types, canonical_cached->second, description.display_format);
+        }
+    }
     if (declarations != nullptr && !description.declaration.empty() &&
         std::find(declarations->begin(), declarations->end(), description.declaration) == declarations->end()) {
         declarations->push_back(description.declaration);
@@ -4016,17 +4022,28 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
     // Compiler specifications can predeclare provider names. Reusing those
     // native datatypes avoids redefining a composite when several functions
     // reference the same metadata name.
+    ghidra::TypeCode* incomplete_function_type{};
     if (ghidra::Datatype* existing = types->findByName(effective_name); existing != nullptr) {
         if (description.kind == TypeKind::function_definition) {
-            if (existing->getMetatype() != ghidra::TYPE_CODE ||
-                (description.function_signature &&
-                 static_cast<const ghidra::TypeCode*>(existing)->getPrototype() == nullptr)) {
+            if (existing->getMetatype() != ghidra::TYPE_CODE) {
                 throw std::invalid_argument("Provider function type conflicts with an existing native type: " +
                                             effective_name);
             }
+            const auto* existing_function = static_cast<const ghidra::TypeCode*>(existing);
+            if (description.function_signature && existing_function->getPrototype() == nullptr) {
+                if (!existing_function->isIncomplete()) {
+                    throw std::invalid_argument("Provider function type conflicts with an unprototyped native type: " +
+                                                effective_name);
+                }
+                incomplete_function_type = const_cast<ghidra::TypeCode*>(existing_function);
+            } else {
+                cache.emplace(name, existing);
+                return apply_type_display_format(types, existing, description.display_format);
+            }
+        } else {
+            cache.emplace(name, existing);
+            return apply_type_display_format(types, existing, description.display_format);
         }
-        cache.emplace(name, existing);
-        return apply_type_display_format(types, existing, description.display_format);
     }
 
     if (description.kind == TypeKind::void_type || name == "void") {
@@ -4043,25 +4060,47 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                 static_cast<std::size_t>(std::numeric_limits<ghidra::int4>::max())) {
                 throw std::invalid_argument("Provider function type has too many parameters: " + effective_name);
             }
-            ghidra::PrototypePieces pieces{};
-            pieces.model = resolve_provider_model(types->getArch(), signature.calling_convention);
-            pieces.name = effective_name;
-            pieces.outtype = resolve_provider_type(
-                context, types, signature.return_type.empty() ? std::string{"void"} : signature.return_type, cache,
-                pointer_size, declarations);
-            pieces.firstVarArgSlot = -1;
-            pieces.innames.reserve(signature.parameters.size());
-            pieces.intypes.reserve(signature.parameters.size());
-            for (const TypeFunctionParameterDescription& parameter : signature.parameters) {
-                pieces.innames.push_back(parameter.name);
-                pieces.intypes.push_back(resolve_provider_type(context, types, parameter.type_name, cache,
-                                                               pointer_size, declarations));
+            function_type = incomplete_function_type != nullptr
+                                ? incomplete_function_type
+                                : types->getIncompleteProviderFunctionType(effective_name);
+            // Publish the stable named node before resolving its dependencies. Imported virtual methods can point
+            // back through their owning class and vtable; recursive edges must retain this exact function type.
+            cache.insert_or_assign(name, function_type);
+            if (effective_name != name)
+                cache.insert_or_assign(effective_name, function_type);
+            try {
+                ghidra::PrototypePieces pieces{};
+                pieces.model = resolve_provider_model(types->getArch(), signature.calling_convention);
+                pieces.name = effective_name;
+                pieces.outtype = resolve_provider_type(
+                    context, types, signature.return_type.empty() ? std::string{"void"} : signature.return_type,
+                    cache, pointer_size, declarations);
+                pieces.firstVarArgSlot = -1;
+                pieces.innames.reserve(signature.parameters.size());
+                pieces.intypes.reserve(signature.parameters.size());
+                for (const TypeFunctionParameterDescription& parameter : signature.parameters) {
+                    pieces.innames.push_back(parameter.name);
+                    pieces.intypes.push_back(resolve_provider_type(context, types, parameter.type_name, cache,
+                                                                   pointer_size, declarations));
+                }
+                if (signature.variadic)
+                    pieces.firstVarArgSlot = static_cast<ghidra::int4>(pieces.intypes.size());
+                types->setProviderFunctionPrototype(function_type, pieces, signature.no_return);
+            } catch (...) {
+                const auto erase_placeholder = [&](const std::string& key) {
+                    const auto found = cache.find(key);
+                    if (found != cache.end() && found->second == function_type)
+                        cache.erase(found);
+                };
+                erase_placeholder(name);
+                if (effective_name != name)
+                    erase_placeholder(effective_name);
+                throw;
             }
-            if (signature.variadic)
-                pieces.firstVarArgSlot = static_cast<ghidra::int4>(pieces.intypes.size());
-            function_type = types->getProviderFunctionType(effective_name, pieces, signature.no_return);
         }
-        cache.emplace(name, function_type);
+        cache.insert_or_assign(name, function_type);
+        if (effective_name != name)
+            cache.insert_or_assign(effective_name, function_type);
         return apply_type_display_format(types, function_type, description.display_format);
     }
     if (description.kind == TypeKind::pointer) {

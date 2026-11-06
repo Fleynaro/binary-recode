@@ -934,9 +934,9 @@ public:
     /// @param error Receives filesystem errors from permission and rename operations.
     /// @throws RpcError when directory creation, writing, publication, or permission updates fail.
     static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
-        // Source-tree reconciliation, source refresh, and queued function publication can overlap. Serialize the
-        // short filesystem operation so two publishers never try to replace the same readonly destination at once.
-        const std::scoped_lock publication_lock{generated_file_publication_mutex()};
+        // Source-tree reconciliation, source refresh, and queued function publication can overlap. Serialize writes
+        // to the same destination while allowing independent generated files to publish concurrently.
+        const std::scoped_lock publication_lock{generated_file_publication_mutex(path)};
         error.clear();
         const auto temporary = path.string() + ".tmp";
         std::filesystem::create_directories(path.parent_path(), error);
@@ -1039,7 +1039,7 @@ public:
     /// @return True when a file was removed, or false when it was already absent.
     /// @throws RpcError when inspecting, changing permissions, or removing the path fails.
     [[nodiscard]] static bool remove_generated_file(const std::filesystem::path& path) {
-        const std::scoped_lock publication_lock{generated_file_publication_mutex()};
+        const std::scoped_lock publication_lock{generated_file_publication_mutex(path)};
         std::error_code error;
         if (!std::filesystem::exists(path, error)) {
             if (error)
@@ -1161,10 +1161,11 @@ public:
     }
 
 private:
-    /// One bounded process-wide lock for the short replace/remove operation on managed generated files.
-    [[nodiscard]] static std::mutex& generated_file_publication_mutex() {
-        static std::mutex mutex;
-        return mutex;
+    /// Selects a bounded per-path publication lock so unrelated generated files can be replaced concurrently.
+    /// Hash collisions only serialize unrelated destinations; lock memory does not grow with project size.
+    [[nodiscard]] static std::mutex& generated_file_publication_mutex(const std::filesystem::path& path) {
+        static std::array<std::mutex, 128> stripes;
+        return stripes[std::hash<std::filesystem::path>{}(path) % stripes.size()];
     }
 
     /// Finds and pins an artifact while the caller owns `mutex_`.

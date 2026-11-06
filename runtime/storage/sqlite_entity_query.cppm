@@ -356,13 +356,15 @@ public:
     /// @param ranges At most the shared per-statement range count in one address space per individual range.
     /// @return Verified current symbol events deduplicated by stable entity identity.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
-    symbols_of_kind_in_address_ranges(core::SymbolKind kind, std::span<const core::AddressRange> ranges) const {
+    symbols_of_kind_in_address_ranges(core::SymbolKind kind, std::span<const core::AddressRange> ranges,
+                                      bool decompiler_named_data_only = false) const {
         telemetry::Span span{"storage.sqlite_entity_query.symbols_in_address_ranges",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project_.value());
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
         span.attribute("recode.project.symbol.kind", std::string{core::events::symbol_kind_key(kind)});
         span.attribute("recode.project.symbol.range_count", static_cast<std::int64_t>(ranges.size()));
+        span.attribute("recode.project.symbol.decompiler_named_data_only", decompiler_named_data_only);
         constexpr std::size_t maximum_results{16'384U};
         if (!connection_ || !event_store_ || ranges.empty() ||
             ranges.size() > contracts::maximum_project_model_symbol_address_ranges ||
@@ -388,10 +390,13 @@ public:
             parameters.push_back(std::to_string(ranges[index].end.offset));
         }
         sql += ") SELECT current.event_id,s.entity_id FROM requested "
-               "JOIN symbols AS s INDEXED BY symbols_by_address ON s.space=requested.space "
-               "AND s.address BETWEEN requested.start_address AND requested.end_address "
-               "AND s.kind=? "
-               "JOIN current_entity_events AS current ON current.project_id=? AND "
+               "JOIN symbols AS s INDEXED BY symbols_by_kind_address ON s.space=requested.space "
+               "AND s.kind=? AND s.address BETWEEN requested.start_address AND requested.end_address ";
+        if (decompiler_named_data_only)
+            sql += "AND s.name<>'' AND NOT (s.source='default_name' AND substr(s.name,1,4)='DAT_' "
+                   "AND length(s.name)>4 AND length(ltrim(substr(s.name,5),"
+                   "'0123456789abcdefABCDEF'))=0) ";
+        sql += "JOIN current_entity_events AS current ON current.project_id=? AND "
                "current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
                "GROUP BY current.event_id,s.entity_id ORDER BY MIN(s.space),MIN(s.address),s.entity_id LIMIT ?;";
         parameters.push_back(std::string{core::events::symbol_kind_key(kind)});
