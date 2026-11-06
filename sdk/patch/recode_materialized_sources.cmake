@@ -1,4 +1,4 @@
-# Adds an executable for canonical read-only function units and excludes Edit Function build copies.
+# Builds the read-only materialized source tree according to build/materialized_sources.json.
 if(NOT RECODE_BUILD_READONLY_SOURCES_ONLY)
     message(FATAL_ERROR "Configure this target through build_materialized_sources.bat.")
 endif()
@@ -7,81 +7,247 @@ if(NOT WIN32 OR NOT MSVC)
 endif()
 
 set(RECODE_MATERIALIZED_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
+set(RECODE_MATERIALIZED_CONFIG "${CMAKE_SOURCE_DIR}/materialized_sources.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RECODE_MATERIALIZED_CONFIG}")
+set(RECODE_MATERIALIZED_MODE "all")
+set(RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS TRUE)
+set(RECODE_MATERIALIZED_RULE_COUNT 0)
+
+# A missing project config is a legacy-compatible request for a complete build; a present malformed config is an
+# actionable error so a typo cannot silently compile a different source set than the user selected.
+if(EXISTS "${RECODE_MATERIALIZED_CONFIG}")
+    file(READ "${RECODE_MATERIALIZED_CONFIG}" RECODE_MATERIALIZED_CONFIG_JSON)
+    string(JSON RECODE_MATERIALIZED_MODE ERROR_VARIABLE mode_error
+        GET "${RECODE_MATERIALIZED_CONFIG_JSON}" mode)
+    if(NOT mode_error STREQUAL "NOTFOUND")
+        message(FATAL_ERROR "${RECODE_MATERIALIZED_CONFIG} must contain a string property named 'mode'.")
+    endif()
+    if(NOT RECODE_MATERIALIZED_MODE MATCHES "^(all|types|selected)$")
+        message(FATAL_ERROR "Unsupported materialized source mode '${RECODE_MATERIALIZED_MODE}'; use all, types, or selected.")
+    endif()
+
+    string(JSON headers_type ERROR_VARIABLE headers_type_error
+        TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" includeAllHeaders)
+    if(NOT headers_type_error STREQUAL "NOTFOUND" OR NOT headers_type STREQUAL "BOOLEAN")
+        message(FATAL_ERROR "${RECODE_MATERIALIZED_CONFIG} must contain a boolean property named 'includeAllHeaders'.")
+    endif()
+    string(JSON RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS
+        GET "${RECODE_MATERIALIZED_CONFIG_JSON}" includeAllHeaders)
+
+    string(JSON rules_type ERROR_VARIABLE rules_type_error
+        TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules)
+    if(NOT rules_type_error STREQUAL "NOTFOUND" OR NOT rules_type STREQUAL "ARRAY")
+        message(FATAL_ERROR "${RECODE_MATERIALIZED_CONFIG} must contain an array property named 'pathRules'.")
+    endif()
+    string(JSON RECODE_MATERIALIZED_RULE_COUNT LENGTH "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules)
+    if(RECODE_MATERIALIZED_RULE_COUNT GREATER 0)
+        math(EXPR last_rule_index "${RECODE_MATERIALIZED_RULE_COUNT} - 1")
+        foreach(rule_index RANGE 0 ${last_rule_index})
+            string(JSON rule_path ERROR_VARIABLE rule_path_error
+                GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} path)
+            string(JSON rule_action ERROR_VARIABLE rule_action_error
+                GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} action)
+            if(NOT rule_path_error STREQUAL "NOTFOUND" OR NOT rule_action_error STREQUAL "NOTFOUND")
+                message(FATAL_ERROR "Every pathRules entry must contain string properties 'path' and 'action'.")
+            endif()
+            if(NOT rule_action MATCHES "^(include|exclude)$")
+                message(FATAL_ERROR "Unsupported materialized path action '${rule_action}'; use include or exclude.")
+            endif()
+            file(TO_CMAKE_PATH "${rule_path}" normalized_rule_path)
+            if(normalized_rule_path STREQUAL "" OR IS_ABSOLUTE "${normalized_rule_path}" OR
+                normalized_rule_path MATCHES "^[A-Za-z]:" OR
+                normalized_rule_path MATCHES "(^|/)\.\.?(/|$)" OR
+                normalized_rule_path MATCHES "(^|/)build(/|$)")
+                message(FATAL_ERROR "Materialized path rule '${rule_path}' must be a safe path relative to recode/.")
+            endif()
+        endforeach()
+    endif()
+else()
+    message(STATUS "${RECODE_MATERIALIZED_CONFIG} is absent; using fallback mode 'all'.")
+endif()
+
+if(RECODE_MATERIALIZED_MODE STREQUAL "all")
+    message(STATUS "Materialized source selection mode: all")
+elseif(RECODE_MATERIALIZED_MODE STREQUAL "types")
+    message(STATUS "Materialized source selection mode: types only (function bodies excluded)")
+else()
+    message(STATUS
+        "Materialized source selection mode: selected (includeAllHeaders=${RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS})")
+endif()
+
+function(recode_materialized_rule_action relative_path default_action output_action)
+    # The most specific matching rule wins; later rules win only when they target the same path depth.
+    set(best_depth -1)
+    set(chosen_action "${default_action}")
+    if(RECODE_MATERIALIZED_RULE_COUNT GREATER 0)
+        math(EXPR last_rule_index "${RECODE_MATERIALIZED_RULE_COUNT} - 1")
+        foreach(rule_index RANGE 0 ${last_rule_index})
+            string(JSON rule_path GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} path)
+            string(JSON rule_action GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} action)
+            file(TO_CMAKE_PATH "${rule_path}" normalized_rule_path)
+            string(LENGTH "${normalized_rule_path}" rule_length)
+            string(LENGTH "${relative_path}" candidate_length)
+            if(candidate_length LESS rule_length)
+                continue()
+            endif()
+            string(SUBSTRING "${relative_path}" 0 ${rule_length} candidate_prefix)
+            set(matches_rule FALSE)
+            if(candidate_prefix STREQUAL normalized_rule_path)
+                if(candidate_length EQUAL rule_length)
+                    set(matches_rule TRUE)
+                else()
+                    string(SUBSTRING "${relative_path}" ${rule_length} 1 boundary)
+                    if(boundary STREQUAL "/")
+                        set(matches_rule TRUE)
+                    endif()
+                endif()
+            endif()
+            if(matches_rule)
+                string(REPLACE "/" ";" rule_segments "${normalized_rule_path}")
+                list(LENGTH rule_segments rule_depth)
+                if(rule_depth GREATER_EQUAL best_depth)
+                    set(best_depth ${rule_depth})
+                    set(chosen_action "${rule_action}")
+                endif()
+            endif()
+        endforeach()
+    endif()
+    set(${output_action} "${chosen_action}" PARENT_SCOPE)
+endfunction()
+
+function(recode_materialized_is_selected relative_path is_type_header output_selected)
+    # The types mode is a hard boundary: path rules may filter types but cannot pull function or global files in.
+    set(selected FALSE)
+    if(RECODE_MATERIALIZED_MODE STREQUAL "all")
+        set(selected TRUE)
+    elseif(RECODE_MATERIALIZED_MODE STREQUAL "types")
+        if(is_type_header)
+            set(selected TRUE)
+        endif()
+    elseif(RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS AND relative_path MATCHES "\\.h$")
+        set(selected TRUE)
+    endif()
+
+    if(NOT RECODE_MATERIALIZED_MODE STREQUAL "types" OR is_type_header)
+        recode_materialized_rule_action("${relative_path}" "${selected}" chosen_action)
+        if(chosen_action STREQUAL "include")
+            set(selected TRUE)
+        elseif(chosen_action STREQUAL "exclude")
+            set(selected FALSE)
+        endif()
+    endif()
+    set(${output_selected} "${selected}" PARENT_SCOPE)
+endfunction()
+
+function(recode_materialized_make_header_translation_unit header category output_source)
+    # Each selected header is compiled in an isolated TU so dependencies cannot be accidentally supplied by PCH.
+    file(RELATIVE_PATH header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${header}")
+    file(TO_CMAKE_PATH "${header_relative_path}" header_relative_path)
+    set(header_source
+        "${CMAKE_CURRENT_BINARY_DIR}/materialized-${category}-headers/${header_relative_path}.cpp")
+    get_filename_component(header_source_directory "${header_source}" DIRECTORY)
+    file(MAKE_DIRECTORY "${header_source_directory}")
+    file(WRITE "${header_source}"
+        "// Generated standalone compile check for ${header_relative_path}.\n#include \"${header_relative_path}\"\n")
+    set(${output_source} "${header_source}" PARENT_SCOPE)
+endfunction()
+
 file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/functions/*.cpp"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/functions/*.h"
+)
+file(GLOB_RECURSE RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/types/*.h"
+)
+file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/globals/*.h"
+)
+
 set(RECODE_MATERIALIZED_FUNCTION_SOURCES)
 foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
     file(RELATIVE_PATH function_relative_path "${RECODE_MATERIALIZED_ROOT}" "${function_source}")
     file(TO_CMAKE_PATH "${function_relative_path}" function_relative_path)
     # Edit Function copies live below functions/<FUN>/build and belong only to the separate Patch DLL target.
     if(NOT function_relative_path MATCHES "(^|/)build/")
-        list(APPEND RECODE_MATERIALIZED_FUNCTION_SOURCES "${function_source}")
+        recode_materialized_is_selected("${function_relative_path}" FALSE source_selected)
+        if(source_selected)
+            list(APPEND RECODE_MATERIALIZED_FUNCTION_SOURCES "${function_source}")
+        endif()
     endif()
 endforeach()
-if(NOT RECODE_MATERIALIZED_FUNCTION_SOURCES)
-    message(FATAL_ERROR "No materialized function sources were found under recode/functions.")
-endif()
 
-# Compile every generated type header in its own translation unit so orphaned types are validated too.
-file(GLOB_RECURSE RECODE_MATERIALIZED_TYPE_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
-    "${RECODE_MATERIALIZED_ROOT}/types/*.h"
-)
-set(RECODE_MATERIALIZED_TYPE_SOURCES)
-foreach(type_header IN LISTS RECODE_MATERIALIZED_TYPE_HEADERS)
-    file(RELATIVE_PATH type_relative_path "${RECODE_MATERIALIZED_ROOT}" "${type_header}")
-    file(TO_CMAKE_PATH "${type_relative_path}" type_relative_path)
-    set(type_source "${CMAKE_CURRENT_BINARY_DIR}/materialized-type-headers/${type_relative_path}.cpp")
-    get_filename_component(type_source_directory "${type_source}" DIRECTORY)
-    file(MAKE_DIRECTORY "${type_source_directory}")
-    file(WRITE "${type_source}" "// Generated header compile check.\n#include \"${type_relative_path}\"\n")
-    list(APPEND RECODE_MATERIALIZED_TYPE_SOURCES "${type_source}")
-endforeach()
-list(LENGTH RECODE_MATERIALIZED_TYPE_HEADERS RECODE_MATERIALIZED_TYPE_HEADER_COUNT)
-message(STATUS "Compiling ${RECODE_MATERIALIZED_TYPE_HEADER_COUNT} standalone materialized type headers.")
-
-# Keep a declaration-only target available so type, global, and function headers can be checked without parsing any
-# recovered function bodies. It is excluded from ALL because the executable target already compiles type headers and
-# large materialized projects should pay for the extra function-header pass only when explicitly requested.
-file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
-    "${RECODE_MATERIALIZED_ROOT}/functions/*.h"
-)
 set(RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES)
-foreach(function_header IN LISTS RECODE_MATERIALIZED_FUNCTION_HEADERS)
+foreach(function_header IN LISTS RECODE_MATERIALIZED_FUNCTION_HEADER_CANDIDATES)
     file(RELATIVE_PATH function_header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${function_header}")
     file(TO_CMAKE_PATH "${function_header_relative_path}" function_header_relative_path)
-    # Edit Function headers are not part of the canonical read-only materialized source project.
+    # Editable-function build copies are Patch SDK inputs, not canonical read-only headers.
     if(NOT function_header_relative_path MATCHES "(^|/)build/")
-        set(function_header_source
-            "${CMAKE_CURRENT_BINARY_DIR}/materialized-function-headers/${function_header_relative_path}.cpp")
-        get_filename_component(function_header_source_directory "${function_header_source}" DIRECTORY)
-        file(MAKE_DIRECTORY "${function_header_source_directory}")
-        file(WRITE "${function_header_source}"
-            "// Generated function-header compile check.\n#include \"${function_header_relative_path}\"\n")
-        list(APPEND RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES "${function_header_source}")
+        recode_materialized_is_selected("${function_header_relative_path}" FALSE header_selected)
+        if(header_selected)
+            recode_materialized_make_header_translation_unit(
+                "${function_header}" "function" function_header_source)
+            list(APPEND RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES "${function_header_source}")
+        endif()
     endif()
 endforeach()
 
-file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
-    "${RECODE_MATERIALIZED_ROOT}/globals/*.h"
-)
-set(RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES)
-foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADERS)
-    file(RELATIVE_PATH global_header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
-    file(TO_CMAKE_PATH "${global_header_relative_path}" global_header_relative_path)
-    set(global_header_source
-        "${CMAKE_CURRENT_BINARY_DIR}/materialized-global-headers/${global_header_relative_path}.cpp")
-    get_filename_component(global_header_source_directory "${global_header_source}" DIRECTORY)
-    file(MAKE_DIRECTORY "${global_header_source_directory}")
-    file(WRITE "${global_header_source}"
-        "// Generated global-header compile check.\n#include \"${global_header_relative_path}\"\n")
-    list(APPEND RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES "${global_header_source}")
+set(RECODE_MATERIALIZED_TYPE_SOURCES)
+foreach(type_header IN LISTS RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES)
+    file(RELATIVE_PATH type_relative_path "${RECODE_MATERIALIZED_ROOT}" "${type_header}")
+    file(TO_CMAKE_PATH "${type_relative_path}" type_relative_path)
+    if(NOT type_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${type_relative_path}" TRUE header_selected)
+        if(header_selected)
+            recode_materialized_make_header_translation_unit(
+                "${type_header}" "type" type_source)
+            list(APPEND RECODE_MATERIALIZED_TYPE_SOURCES "${type_source}")
+        endif()
+    endif()
 endforeach()
 
-add_library(ReCodeMaterializedHeaders OBJECT
+set(RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES)
+set(RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS)
+foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES)
+    file(RELATIVE_PATH global_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
+    file(TO_CMAKE_PATH "${global_relative_path}" global_relative_path)
+    if(NOT global_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${global_relative_path}" FALSE header_selected)
+        if(header_selected)
+            recode_materialized_make_header_translation_unit(
+                "${global_header}" "global" global_header_source)
+            list(APPEND RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES "${global_header_source}")
+            list(APPEND RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS "${global_header}")
+        endif()
+    endif()
+endforeach()
+
+set(RECODE_MATERIALIZED_HEADER_SOURCES
     ${RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_TYPE_SOURCES}
     ${RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES}
+)
+set(RECODE_MATERIALIZED_FILE_COUNT 0)
+foreach(selected_sources
+    RECODE_MATERIALIZED_FUNCTION_SOURCES
+    RECODE_MATERIALIZED_HEADER_SOURCES
+)
+    list(LENGTH ${selected_sources} selected_source_count)
+    math(EXPR RECODE_MATERIALIZED_FILE_COUNT
+        "${RECODE_MATERIALIZED_FILE_COUNT} + ${selected_source_count}")
+endforeach()
+if(RECODE_MATERIALIZED_FILE_COUNT EQUAL 0)
+    message(FATAL_ERROR "The configured materialized-source selection contains no read-only .h or .cpp files.")
+endif()
+
+message(STATUS
+    "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only source/header files for ${RECODE_MATERIALIZED_MODE} mode.")
+
+# Keep a declaration-only target available for explicit header checks while also making selected headers part of the
+# executable build so the default .exe command validates every header requested by the JSON settings.
+add_library(ReCodeMaterializedHeaders OBJECT
+    ${RECODE_MATERIALIZED_HEADER_SOURCES}
 )
 set_target_properties(ReCodeMaterializedHeaders PROPERTIES EXCLUDE_FROM_ALL TRUE)
 target_compile_features(ReCodeMaterializedHeaders PRIVATE cxx_std_23)
@@ -90,21 +256,19 @@ target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
 target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
-# Generated global headers currently contain declarations without initial values. Materialize matching
-# zero-initialized storage as bounded per-shard translation units so the executable can link every function.
+# Selected global headers declare external variables; create private zero-initialized storage for executable linking.
 set(RECODE_MATERIALIZED_GLOBAL_SOURCES)
 set(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT 0)
-foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADERS)
+foreach(global_header IN LISTS RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS)
     file(READ "${global_header}" global_header_text)
     string(REPLACE "\r\n" "\n" global_header_text "${global_header_text}")
-    # Keep imported API slots as zero-initialized data. Recovered bodies call them through the generic x64 IAT
-    # adapter, avoiding Windows SDK declarations that conflict with materialized Ghidra types.
+    # Imported API slots stay zero-initialized; recovered bodies route Windows imports through the x64 IAT adapter.
     string(REGEX MATCHALL "(^|\n)extern[ \t]+[^;\n]+" global_declarations "${global_header_text}")
     list(LENGTH global_declarations global_file_definition_count)
     math(EXPR RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT
         "${RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT} + ${global_file_definition_count}")
     string(REGEX REPLACE "(^|\n)extern[ \t]+([^;\n]+);" "\\1extern \\2{};" global_header_text "${global_header_text}")
-    # A Ghidra zero-length array means its extent is unknown; use one storage element for a valid C++ definition.
+    # A Ghidra zero-length array has unknown extent; use one element because standard C++ forbids zero-sized arrays.
     string(REGEX REPLACE "\\[\\][ \t]*\\{\\};" "[1]{};" global_header_text "${global_header_text}")
     string(REPLACE "#pragma once" "" global_header_text "${global_header_text}")
 
@@ -121,12 +285,12 @@ endforeach()
 
 if(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT GREATER 0)
     message(STATUS
-        "Materialized ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT} global storage definitions with zero initialization; initial binary values are not present in the generated headers.")
+        "Materialized ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT} zero-initialized globals; original data values are absent from generated headers.")
 endif()
 
 add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
-    ${RECODE_MATERIALIZED_TYPE_SOURCES}
+    ${RECODE_MATERIALIZED_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_GLOBAL_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
@@ -137,8 +301,7 @@ target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALI
 target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
 set_property(TARGET ReCodeMaterializedSources PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
-# Function bodies share native aliases and the generated IAT adapter through one MSVC precompiled header.
-# Standalone type/global header translation units skip it so dependencies cannot be satisfied accidentally by PCH.
+# Recovered function TUs share native aliases and the generated IAT adapter through one MSVC precompiled header.
 set(RECODE_MATERIALIZED_FUNCTION_PCH "${CMAKE_CURRENT_BINARY_DIR}/materialized-function-pch.h")
 file(WRITE "${RECODE_MATERIALIZED_FUNCTION_PCH}" "#pragma once\n")
 foreach(common_header "types/primitives.h" "types/ghidra/_root/typedefs.h")
@@ -147,7 +310,7 @@ foreach(common_header "types/primitives.h" "types/ghidra/_root/typedefs.h")
     endif()
 endforeach()
 target_precompile_headers(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_FUNCTION_PCH}")
-set_source_files_properties(${RECODE_MATERIALIZED_TYPE_SOURCES} ${RECODE_MATERIALIZED_GLOBAL_SOURCES}
+set_source_files_properties(${RECODE_MATERIALIZED_HEADER_SOURCES} ${RECODE_MATERIALIZED_GLOBAL_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_target_properties(ReCodeMaterializedSources PROPERTIES
     OUTPUT_NAME ReCodeMaterializedSources

@@ -729,11 +729,21 @@ private:
             }
         }
 
+        std::error_code error;
+        set_failure_stage(failure_stage, "publish_readonly_source_selection_config");
+        const auto selection_template = sdk_target / "materialized_sources.json.in";
+        const auto selection_config = build_cmake.parent_path() / "materialized_sources.json";
+        reject_symlink_components(recode_root, selection_config);
+        if (!std::filesystem::is_regular_file(selection_template, error) || error)
+            throw RpcError{-32001, "The Patch SDK is missing the default materialized-source selection config."};
+        std::filesystem::copy_file(selection_template, selection_config, std::filesystem::copy_options::none, error);
+        if (error && error != std::errc::file_exists)
+            throw RpcError{-32001, "Unable to create the materialized-source selection config: " + error.message()};
+
         set_failure_stage(failure_stage, "publish_readonly_source_build_script");
         const auto script_template = sdk_target / "build_materialized_sources.bat.in";
         const auto build_script = recode_root / "build" / "build_materialized_sources.bat";
         reject_symlink_components(recode_root, build_script);
-        std::error_code error;
         if (!std::filesystem::is_regular_file(script_template, error) || error)
             throw RpcError{-32001, "The Patch SDK is missing its read-only source build script template."};
         std::filesystem::copy_file(script_template, build_script, std::filesystem::copy_options::none, error);

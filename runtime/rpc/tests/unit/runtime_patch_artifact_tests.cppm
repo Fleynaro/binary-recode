@@ -33,11 +33,13 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     const auto recode_root = root / "recode";
     const auto build_root = recode_root / "build";
     const auto cmake_path = build_root / "CMakeLists.txt";
+    const auto selection_config_path = build_root / "materialized_sources.json";
     const auto batch_path = build_root / "build_materialized_sources.bat";
     const auto materialized_target = recode_root / "sdk" / "patch" / "recode_materialized_sources.cmake";
     const auto entry_source = recode_root / "sdk" / "patch" / "recode_materialized_entry.cpp";
 
     ASSERT_TRUE(std::filesystem::is_regular_file(cmake_path));
+    ASSERT_TRUE(std::filesystem::is_regular_file(selection_config_path));
     ASSERT_TRUE(std::filesystem::is_regular_file(batch_path));
     ASSERT_TRUE(std::filesystem::is_regular_file(materialized_target));
     ASSERT_TRUE(std::filesystem::is_regular_file(entry_source));
@@ -68,13 +70,37 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
         cmake_text.find("recode_materialized_sources.cmake", cmake_text.find("recode_materialized_sources.cmake") + 1),
         std::string::npos)
         << cmake_text;
+
+    {
+        std::ifstream config_input{selection_config_path, std::ios::binary};
+        const std::string config_text{std::istreambuf_iterator<char>{config_input}, std::istreambuf_iterator<char>{}};
+        EXPECT_NE(config_text.find("\"mode\": \"selected\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"pathRules\": []"), std::string::npos) << config_text;
+        const std::string user_config{
+            "{\n  \"mode\": \"types\",\n  \"includeAllHeaders\": true,\n  \"pathRules\": []\n}\n"};
+        std::ofstream config_output{selection_config_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(config_output) << selection_config_path.string();
+        config_output.write(user_config.data(), static_cast<std::streamsize>(user_config.size()));
+    }
+
     std::ifstream target_input{materialized_target, std::ios::binary};
     const std::string target_text{std::istreambuf_iterator<char>{target_input}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(target_text.find("materialized_sources.json"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("fallback mode 'all'"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("^(all|types|selected)$"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("pathRules"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("types/*.h"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("materialized-type-headers"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("materialized-${category}-headers"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("EXCLUDE_FROM_ALL TRUE"), std::string::npos) << target_text;
+
+    std::ifstream preserved_config_input{selection_config_path, std::ios::binary};
+    const std::string preserved_config_text{std::istreambuf_iterator<char>{preserved_config_input},
+                                            std::istreambuf_iterator<char>{}};
+    EXPECT_NE(preserved_config_text.find("\"mode\": \"types\""), std::string::npos)
+        << preserved_config_text;
 
     std::ifstream batch_input{batch_path, std::ios::binary};
     const std::string batch_text{std::istreambuf_iterator<char>{batch_input}, std::istreambuf_iterator<char>{}};
