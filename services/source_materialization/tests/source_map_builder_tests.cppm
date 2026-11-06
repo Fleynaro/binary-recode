@@ -238,6 +238,18 @@ TEST(SourceMaterializationSourceMap, MapsGzfFunctionSignatureParameterNamesAndTy
     EXPECT_EQ(source_text.substr(parameter_type_start, parameter_type->end_column - parameter_type->start_column),
               "uint4");
 
+    const auto parameter_comment = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "comment";
+    });
+    ASSERT_NE(parameter_comment, mapped->end());
+    EXPECT_EQ(parameter_comment->comment_value, "Input value");
+    const auto selected_comment = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_comment->start_line, parameter_comment->start_column + 2U);
+    ASSERT_TRUE(selected_comment.has_value());
+    ASSERT_TRUE(selected_comment->has_value());
+    EXPECT_EQ((*mapped)[**selected_comment].entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_comment].edit_target, "comment");
+
     const auto selected_name = source::SourceMapBuilder::resolve_source_cursor(
         *mapped, parameter_name->start_line, parameter_name->start_column + 1U);
     ASSERT_TRUE(selected_name.has_value());
@@ -250,6 +262,125 @@ TEST(SourceMaterializationSourceMap, MapsGzfFunctionSignatureParameterNamesAndTy
     ASSERT_TRUE(selected_type->has_value());
     EXPECT_EQ((*mapped)[**selected_type].related_entity_id, "ghidra.parameter.callback.value");
     EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+}
+
+/// Verifies comments in generated type declarations map to their type, field, enum, and signature parameter.
+TEST(SourceMaterializationSourceMap, MapsEditableCommentsInGeneratedTypeHeaders) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "type.entity";
+    structure.name = "Entity";
+    structure.kind = core::DataTypeKind::structure;
+    structure.comment = "Stable entity";
+    structure.fields = {
+        core::DataTypeField{.id = "field.entity.id", .name = "id", .type_id = integer.id,
+                            .offset = 0U, .length = 4U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.entity.health", .name = "health", .type_id = integer.id,
+                            .offset = 4U, .length = 4U, .ordinal = 1U, .comment = "Current health"},
+    };
+
+    core::DataTypeDescriptor enumeration;
+    enumeration.id = "type.mode";
+    enumeration.name = "Mode";
+    enumeration.kind = core::DataTypeKind::enumeration;
+    enumeration.size = 4U;
+    enumeration.alignment = 4U;
+    enumeration.enum_values = {
+        core::DataTypeEnumValue{.id = "enum.mode.ready", .name = "Ready", .value = 0, .ordinal = 0U},
+        core::DataTypeEnumValue{.id = "enum.mode.sleeping", .name = "Sleeping", .value = 1, .ordinal = 1U,
+                                .comment = "Waiting for input"},
+    };
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = integer.id,
+        .parameters = {core::DataTypeParameter{.id = "parameter.callback.context", .name = "context",
+                                               .type_id = integer.id, .ordinal = 0U}},
+        .calling_convention = "__cdecl",
+    };
+
+    core::DataTypeDescriptor overlay;
+    overlay.id = "type.overlay";
+    overlay.name = "Overlay";
+    overlay.kind = core::DataTypeKind::structure;
+    overlay.fields = {
+        core::DataTypeField{.id = "field.overlay.wide", .name = "wide", .type_id = integer.id,
+                            .offset = 0U, .length = 8U, .ordinal = 0U, .comment = "Wide storage"},
+        core::DataTypeField{.id = "field.overlay.narrow", .name = "narrow", .type_id = integer.id,
+                            .offset = 0U, .length = 4U, .ordinal = 1U},
+    };
+
+    const std::vector<core::DataTypeDescriptor> types{structure, enumeration, callback, overlay, integer};
+    constexpr std::string_view source_text =
+        "// Stable entity\n"
+        "// <recode-type id=\"type.entity\">\n"
+        "struct Entity {\n"
+        "    int32 id; // offset 0 | No comment\n"
+        "    int32 health; // offset 4 | Current health\n"
+        "};\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.mode\">\n"
+        "enum class Mode : std::int32_t {\n"
+        "    Ready = 0, // No comment\n"
+        "    Sleeping = 1, // Waiting for input\n"
+        "};\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.callback\">\n"
+        "// Parameter context: No comment\n"
+        "using Callback = int32 (__cdecl *)(int32 context);\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.overlay\">\n"
+        "struct Overlay {\n"
+        "    union {\n"
+        "        int32 wide; // offset 0 | Wide storage\n"
+        "        int32 narrow; // offset 0 | No comment\n"
+        "    };\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.types.comments",
+        .relative_path = "types/comments.h",
+        .file_generation = 4U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find_comment = [&](std::string_view entity_id) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == entity_id && entry.edit_target == "comment";
+        });
+    };
+    const auto expect_comment_target = [&](std::string_view entity_id, std::string_view expected_comment) {
+        const auto entry = find_comment(entity_id);
+        ASSERT_NE(entry, mapped->end());
+        EXPECT_EQ(entry->comment_value, expected_comment);
+        ASSERT_LT(entry->start_line, entry->end_line + 1U);
+        const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, entry->start_line, entry->start_column + 1U);
+        ASSERT_TRUE(selected.has_value());
+        ASSERT_TRUE(selected->has_value());
+        EXPECT_EQ((*mapped)[**selected].entity_id, entity_id);
+        EXPECT_EQ((*mapped)[**selected].edit_target, "comment");
+    };
+
+    expect_comment_target("type.entity", "Stable entity");
+    expect_comment_target("field.entity.id", "");
+    expect_comment_target("field.entity.health", "Current health");
+    expect_comment_target("enum.mode.ready", "");
+    expect_comment_target("enum.mode.sleeping", "Waiting for input");
+    expect_comment_target("parameter.callback.context", "");
+    expect_comment_target("field.overlay.wide", "Wide storage");
+    expect_comment_target("field.overlay.narrow", "");
 }
 
 TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericValues) {

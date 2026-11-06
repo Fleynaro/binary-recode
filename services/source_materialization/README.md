@@ -27,6 +27,8 @@ High-Pcode SSA labels, operation categories/display text, and reverse use lists 
 
 Runtime still owns bounded project-query orchestration, construction of rich function artifacts from native decompilation results, detailed local/instruction/P-Code map DTOs, generated-file persistence, source-tree publication, mutation commands, wire-format adaptation, and durable task scheduling. The service owns mixed declaration composition, grouped implementation composition from prepared function artifacts, and typed declaration/function-body mappings; its renderer and mapping branches remain independently testable through the same core contract.
 
+Generated type-header source maps expose separate comment ranges for data types, structure fields, enum members, and function-signature parameters. The ranges cover only the displayed comment value (including the `No comment` placeholder for an empty value), so cursor resolution selects the correct canonical comment entity. Comments remain visible in byte-overlay field layouts.
+
 ## Dependencies, build, and tests
 
 Production modules depend on [ReCode::Core](../../core/CMakeLists.txt) and use C++23 modules. No environment variables or third-party dependencies are introduced. Run build.bat source_materialization for compilation and build.bat source_materialization --test for the service unit suite. RPC integration tests remain in the runtime target and are run with build.bat rpc --test.

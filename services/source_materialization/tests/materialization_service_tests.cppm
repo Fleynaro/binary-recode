@@ -666,7 +666,12 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     ASSERT_NE(type_guard_end, std::string::npos);
     ASSERT_NE(type_member_end, std::string::npos);
     EXPECT_LT(type_guard_end, type_member_end) << file.content;
-    ASSERT_EQ(file.source_map.size(), 5U);
+    ASSERT_EQ(file.source_map.size(), 6U);
+    const auto field_comment = std::ranges::find_if(file.source_map, [](const auto& entry) {
+        return entry.entity_id == "field.player.health" && entry.edit_target == "comment";
+    });
+    ASSERT_NE(field_comment, file.source_map.end());
+    EXPECT_TRUE(field_comment->comment_value.empty());
     EXPECT_TRUE(std::ranges::all_of(file.source_map, [](const auto& entry) {
         return entry.file_generation == 6U && entry.relative_path == "types/player.h";
     }));

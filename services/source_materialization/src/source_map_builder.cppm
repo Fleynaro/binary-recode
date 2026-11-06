@@ -1558,26 +1558,25 @@ public:
             by_id.try_emplace(type.id, std::addressof(type));
 
         std::vector<core::SourceMapEntry> entries;
-        std::size_t expected_entries = types.size();
+        const auto saturated_add = [](std::size_t left, std::size_t right) {
+            return right > std::numeric_limits<std::size_t>::max() - left
+                       ? std::numeric_limits<std::size_t>::max()
+                       : left + right;
+        };
+        const auto saturated_multiply = [](std::size_t value, std::size_t factor) {
+            return value > std::numeric_limits<std::size_t>::max() / factor
+                       ? std::numeric_limits<std::size_t>::max()
+                       : value * factor;
+        };
+        // Reserve for each declaration and its optional type comment, plus all known child facets and comments.
+        std::size_t expected_entries = saturated_add(types.size(), types.size());
         for (const auto& type : types) {
-            const auto saturated_add = [](std::size_t left, std::size_t right) {
-                return right > std::numeric_limits<std::size_t>::max() - left
-                           ? std::numeric_limits<std::size_t>::max()
-                           : left + right;
-            };
-            const auto saturated_multiply = [](std::size_t value, std::size_t factor) {
-                return value > std::numeric_limits<std::size_t>::max() / factor
-                           ? std::numeric_limits<std::size_t>::max()
-                           : value * factor;
-            };
-            auto additional = saturated_multiply(type.fields.size(), 3U);
-            additional = saturated_add(additional, saturated_multiply(type.enum_values.size(), 2U));
+            auto additional = saturated_multiply(type.fields.size(), 4U);
+            additional = saturated_add(additional, saturated_multiply(type.enum_values.size(), 3U));
             additional = saturated_add(
                 additional,
-                type.function_signature ? saturated_multiply(type.function_signature->parameters.size(), 2U) : 0U);
-            expected_entries = additional > std::numeric_limits<std::size_t>::max() - expected_entries
-                                   ? std::numeric_limits<std::size_t>::max()
-                                   : expected_entries + additional;
+                type.function_signature ? saturated_multiply(type.function_signature->parameters.size(), 3U) : 0U);
+            expected_entries = saturated_add(expected_entries, additional);
         }
         entries.reserve(std::min(context.maximum_entries, expected_entries));
         bool exceeded = false;
@@ -1587,6 +1586,44 @@ public:
                 return;
             }
             entries.push_back(std::move(entry));
+        };
+        const auto single_line_comment = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return result;
+        };
+        const auto find_comment_value = [&](std::size_t line_index,
+                                            std::string_view comment) -> std::optional<core::SourceMapEntry> {
+            if (line_index >= lines.size())
+                return std::nullopt;
+            const auto line = lines[line_index];
+            const auto comment_marker = line.find("//");
+            if (comment_marker == std::string_view::npos)
+                return std::nullopt;
+            const auto rendered_comment = comment.empty() ? std::string{"No comment"} : single_line_comment(comment);
+            if (rendered_comment.empty() || rendered_comment.size() > line.size())
+                return std::nullopt;
+            const auto start = line.size() - rendered_comment.size();
+            if (start < comment_marker + 2U || line.substr(start) != rendered_comment)
+                return std::nullopt;
+            return core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(line_index),
+                                        .start_column = static_cast<std::uint32_t>(start),
+                                        .end_line = static_cast<std::uint32_t>(line_index),
+                                        .end_column = static_cast<std::uint32_t>(line.size())};
+        };
+        const auto find_labeled_comment_value = [&](std::size_t start_line, std::size_t end_line,
+                                                    std::string_view prefix,
+                                                    std::string_view comment) -> std::optional<core::SourceMapEntry> {
+            end_line = std::min(end_line, lines.size());
+            for (auto line_index = start_line; line_index < end_line; ++line_index) {
+                if (!lines[line_index].starts_with(prefix))
+                    continue;
+                if (auto range = find_comment_value(line_index, comment))
+                    return range;
+            }
+            return std::nullopt;
         };
 
         std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> sections;
@@ -1609,6 +1646,17 @@ public:
                 continue;
             const auto [marker_line, section_end] = section->second;
             const auto emitted_type_name = TypeRendering::source_name(type, context.source_type_name);
+            if (!type.comment.empty() && marker_line > 0U) {
+                const auto comment_line = lines[marker_line - 1U];
+                if (comment_line.starts_with("// "))
+                    if (const auto range = find_comment_value(marker_line - 1U, type.comment)) {
+                        auto entry = make_entry(context, type.id, core::SourceMaterializationEntityKind::data_type,
+                                                core::SourceMaterializationRangeRole::declaration, *range, type.id,
+                                                type.name, "comment");
+                        entry.comment_value = type.comment;
+                        append(std::move(entry));
+                    }
+            }
             const auto emitted_fields = emitted_field_names(type);
             std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> wanted_tokens;
             wanted_tokens.reserve(1U + emitted_fields.size() + type.enum_values.size() +
@@ -1706,6 +1754,16 @@ public:
                 if (exceeded)
                     break;
 
+                if (const auto comment_range = find_comment_value(field_range->start_line, field.comment)) {
+                    auto entry = make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
+                                            core::SourceMaterializationRangeRole::field_name, *comment_range, type.id,
+                                            field.name, "comment");
+                    entry.comment_value = field.comment;
+                    append(std::move(entry));
+                }
+                if (exceeded)
+                    break;
+
                 if (field.bit_size != 0U) {
                     const auto width_range =
                         find_bit_width(lines[field_range->start_line], *field_range, field.bit_size);
@@ -1746,9 +1804,34 @@ public:
                                               type.id, value.name, "value");
                 value_entry.numeric_value = value.value;
                 append(std::move(value_entry));
+                if (exceeded)
+                    break;
+                if (const auto comment_range = find_comment_value(name_range->start_line, value.comment)) {
+                    auto comment_entry = make_entry(context, value.id,
+                                                    core::SourceMaterializationEntityKind::enum_value,
+                                                    core::SourceMaterializationRangeRole::enum_value, *comment_range,
+                                                    type.id, value.name, "comment");
+                    comment_entry.comment_value = value.comment;
+                    append(std::move(comment_entry));
+                }
             }
             if (type.function_signature) {
+                auto parameter_comment_cursor = marker_line + 1U;
                 for (const auto& parameter : type.function_signature->parameters) {
+                    if (exceeded)
+                        break;
+                    const auto parameter_comment_prefix =
+                        "// Parameter " + single_line_comment(parameter.name) + ": ";
+                    if (const auto comment_range = find_labeled_comment_value(
+                            parameter_comment_cursor, section_end, parameter_comment_prefix, parameter.comment)) {
+                        auto comment_entry = make_entry(context, parameter.id,
+                                                        core::SourceMaterializationEntityKind::type_parameter,
+                                                        core::SourceMaterializationRangeRole::declaration,
+                                                        *comment_range, type.id, parameter.name, "comment");
+                        comment_entry.comment_value = parameter.comment;
+                        append(std::move(comment_entry));
+                        parameter_comment_cursor = static_cast<std::size_t>(comment_range->start_line) + 1U;
+                    }
                     if (exceeded)
                         break;
                     if (mapped_signature_parameter_names.contains(parameter.id))

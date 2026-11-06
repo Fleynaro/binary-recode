@@ -1933,6 +1933,8 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_NE(header.find("union {"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 wide;"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 narrow;"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint4 wide; // offset 0 | No comment"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint4 narrow; // offset 0 | No comment"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t recode_padding_0[8];"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t void_storage[1];"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t unresolved_storage[1];"), std::string::npos) << header;

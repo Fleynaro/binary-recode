@@ -699,16 +699,17 @@ public:
                         // the recovered source without changing layout.
                         const bool needs_storage_overlay =
                             !invalid_type && field->length != 0U && (!natural_size || *natural_size != field->length);
+                        const auto field_comment = field->comment.empty() ? "No comment" : comment(field->comment);
+                        const auto field_annotation = "; // offset " + std::to_string(field->offset) + " | " + field_comment;
                         if (needs_storage_overlay) {
                             result += std::string{indent} + "union {\n" + std::string{indent} + "    " + declaration +
-                                      ";\n" + std::string{indent} + "    std::uint8_t " + next_padding_name() + "[" +
+                                      field_annotation + "\n" + std::string{indent} + "    std::uint8_t " +
+                                      next_padding_name() + "[" +
                                       std::to_string(field->length) + "];\n" + std::string{indent} + "};\n";
                             if (natural_size && *natural_size > field->length)
                                 layout_assertions_valid = false;
                         } else {
-                            result += std::string{indent} + declaration + "; // offset " +
-                                      std::to_string(field->offset) + " | " +
-                                      (field->comment.empty() ? "No comment" : comment(field->comment)) + "\n";
+                            result += std::string{indent} + declaration + field_annotation + "\n";
                         }
                     };
                     const auto emit_bitfield_storage = [&](std::span<const core::DataTypeField* const> bit_fields,
@@ -744,7 +745,9 @@ public:
                                 bit_offset + bit_size > storage_bits) {
                                 layout_assertions_valid = false;
                                 result += std::string{indent} + "        " + storage_type + " " +
-                                          emitted_field_name(bit_field) + "; // unsupported bit-field layout\n";
+                                          emitted_field_name(bit_field) + "; // unsupported bit-field layout | " +
+                                          (bit_field->comment.empty() ? "No comment" : comment(bit_field->comment)) +
+                                          "\n";
                                 continue;
                             }
                             if (bit_offset > bit_cursor)
