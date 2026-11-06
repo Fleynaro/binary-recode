@@ -203,7 +203,7 @@ namespace {
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {},
     std::span<const core::FunctionSnapshot> callees = {},
-    std::function<std::optional<std::string>(std::string_view)> global_file_path = {},
+    std::function<std::optional<std::string>(const core::GeneratedGlobalSymbol&)> global_file_path = {},
     std::map<std::string, std::string> local_symbol_names = {},
     source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete,
     std::function<std::string(std::string_view)> source_namespace_name = {}) {
@@ -587,8 +587,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesCurrentGlobalOwnerPath) {
     decompilation.markup_nodes.push_back(global_markup);
 
     const auto artifact = build_named_function_artifact(
-        function, decompilation, {}, nullptr, {}, {}, {}, [](std::string_view global_id) {
-            EXPECT_EQ(global_id, "global.ram.0x140001100");
+        function, decompilation, {}, nullptr, {}, {}, {}, [](const core::GeneratedGlobalSymbol& global) {
+            EXPECT_EQ(global.id, "global.ram.0x140001100");
             return std::optional<std::string>{"globals/custom/engine_state.h"};
         });
 

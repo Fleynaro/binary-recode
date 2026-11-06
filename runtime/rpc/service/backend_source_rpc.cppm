@@ -11034,6 +11034,8 @@ public:
                        static_cast<std::int64_t>(type_descriptor_batch_count));
         span.attribute("recode.rpc.source.map.type_descriptor.fallback_lookup_count",
                        static_cast<std::int64_t>(type_descriptor_fallback_lookup_count));
+        const auto source_type_metadata = cached_source_project_metadata(query);
+        const auto source_type_context = generated_source_text_context(query, source_type_metadata, false, false);
         const source::SourceMappingContext context{
             .project_root = context_.project_state.descriptor.rootPath,
             .source_version = source_version(),
@@ -11044,6 +11046,7 @@ public:
             .function_layout_count = context_.query_state.project_function_count,
             .functions_match_document = functions_match_document,
             .cursor_position = cursor_position,
+            .source_type_name = source_type_context.source_type_name,
             .find_type =
                 [query, type_lookup_cache](std::string_view type_id) {
                     const std::string key{type_id};

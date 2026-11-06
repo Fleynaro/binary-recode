@@ -32,6 +32,8 @@ struct SourceMappingContext final {
     bool functions_match_document{};
     /// Optional editor cursor; when supplied, type mapping returns only the selected typed entry.
     std::optional<std::pair<std::uint32_t, std::uint32_t>> cursor_position;
+    /// Source spelling resolver shared with generated-file rendering, including collision suffixes.
+    std::function<std::string(const core::DataTypeDescriptor&)> source_type_name;
     /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
     /// Callback that renders the selected type descriptors as a generated file.
@@ -57,13 +59,16 @@ public:
         JsonValue::Array mappings;
         JsonValue::Array coverage_mappings;
         JsonValue::Array high_pcode_source_nodes;
+        // VS Code supplies native Windows paths with backslashes; generated file keys use generic forward slashes.
+        auto normalized_path = path;
+        std::ranges::replace(normalized_path, '\\', '/');
         if (std::filesystem::path(path).extension() == ".h" && context.global_entries) {
             entries = context.global_entries(path);
         }
 
         if (context.project_open) {
             for (const auto& file : context.data_type_files) {
-                if (path.find(file.relative_path) == std::string::npos)
+                if (normalized_path.find(file.relative_path) == std::string::npos)
                     continue;
                 if (!context.find_type || !context.render_type_file)
                     throw std::logic_error("Source-map type callbacks are not configured");
@@ -118,6 +123,7 @@ public:
                                 .file_id = file.id,
                                 .relative_path = file.relative_path,
                                 .file_generation = context.source_version,
+                                .source_type_name = context.source_type_name,
                             },
                     });
                 if (!typed_entries)

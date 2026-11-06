@@ -1020,6 +1020,83 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
         return type_id.string() == "ghidra.type.72057594037927958";
     }));
+    const auto migrated_ped = std::ranges::find_if(imported_types.array(), [](const auto& type) {
+        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+    });
+    ASSERT_NE(migrated_ped, imported_types.array().end()) << imported_types.stringify();
+    const auto migrated_ped_detail =
+        migration_service.handle("type/get", object({{"typeId", migrated_ped->at("id")}}));
+    const auto migrated_health = std::ranges::find_if(
+        migrated_ped_detail.at("fields").array(), [](const auto& field) {
+            return field.at("name").string() == "health";
+        });
+    ASSERT_NE(migrated_health, migrated_ped_detail.at("fields").array().end())
+        << migrated_ped_detail.stringify();
+    const auto migrated_engine_header_path = imported_ghidra_header->at("absolutePath").string();
+    std::ifstream migrated_engine_header{migrated_engine_header_path, std::ios::binary};
+    ASSERT_TRUE(migrated_engine_header.is_open()) << migrated_engine_header_path;
+    const std::string migrated_engine_header_text{std::istreambuf_iterator<char>{migrated_engine_header},
+                                                  std::istreambuf_iterator<char>{}};
+    migrated_engine_header.close();
+    const auto migrated_ped_marker =
+        "// <recode-type id=\"" + migrated_ped->at("id").string() + "\">";
+    const auto migrated_ped_marker_position = migrated_engine_header_text.find(migrated_ped_marker);
+    ASSERT_NE(migrated_ped_marker_position, std::string::npos) << migrated_ped_marker;
+    const auto migrated_health_field_position = migrated_engine_header_text.find("int4_1 health;",
+                                                                                migrated_ped_marker_position);
+    ASSERT_NE(migrated_health_field_position, std::string::npos) << migrated_ped_marker;
+    const auto migrated_health_line_start = migrated_engine_header_text.rfind('\n', migrated_health_field_position);
+    const auto migrated_health_text_start = migrated_health_line_start == std::string::npos
+                                                ? 0U
+                                                : migrated_health_line_start + 1U;
+    const auto migrated_health_line = static_cast<std::int64_t>(std::count(
+        migrated_engine_header_text.begin(),
+        migrated_engine_header_text.begin() + static_cast<std::ptrdiff_t>(migrated_health_field_position), '\n'));
+    auto native_migrated_engine_header_path = migrated_engine_header_path;
+#ifdef _WIN32
+    std::ranges::replace(native_migrated_engine_header_path, '/', '\\');
+#endif
+    const auto migrated_engine_source_map =
+        migration_service.handle("source/map", object({{"documentPath", native_migrated_engine_header_path}}));
+    const auto migrated_health_type_entry = std::ranges::find_if(
+        migrated_engine_source_map.at("entries").array(), [&](const auto& entry) {
+            const auto* field_id = entry.find("fieldId");
+            return field_id != nullptr && field_id->string() == migrated_health->at("id").string() &&
+                   entry.at("editTarget").string() == "type";
+        });
+    ASSERT_NE(migrated_health_type_entry, migrated_engine_source_map.at("entries").array().end())
+        << migrated_engine_source_map.stringify();
+    const auto migrated_health_type_position = migrated_engine_header_text.find("int4_1",
+                                                                               migrated_health_field_position);
+    ASSERT_NE(migrated_health_type_position, std::string::npos);
+    EXPECT_EQ(migrated_health_type_entry->at("range").at("startLine").integer(), migrated_health_line)
+        << migrated_engine_source_map.stringify();
+    EXPECT_EQ(migrated_health_type_entry->at("range").at("startCharacter").integer(),
+              static_cast<std::int64_t>(migrated_health_type_position - migrated_health_text_start))
+        << migrated_engine_source_map.stringify();
+    const auto migrated_health_type_symbol = migration_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_migrated_engine_header_path},
+                {"line", migrated_health_line},
+                {"character", static_cast<std::int64_t>(migrated_health_type_position -
+                                                         migrated_health_text_start)}}));
+    ASSERT_FALSE(migrated_health_type_symbol.is_null())
+        << "No editable Ped.health type resolved for native editor path " << native_migrated_engine_header_path;
+    EXPECT_EQ(migrated_health_type_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(migrated_health_type_symbol.at("entityId").string(), migrated_health->at("id").string());
+    EXPECT_EQ(migrated_health_type_symbol.at("editTarget").string(), "type");
+    const auto migrated_health_name_position = migrated_engine_header_text.find("health", migrated_health_type_position);
+    ASSERT_NE(migrated_health_name_position, std::string::npos);
+    const auto migrated_health_name_symbol = migration_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_migrated_engine_header_path},
+                {"line", migrated_health_line},
+                {"character", static_cast<std::int64_t>(migrated_health_name_position -
+                                                         migrated_health_text_start)}}));
+    ASSERT_FALSE(migrated_health_name_symbol.is_null())
+        << "No editable Ped.health name resolved for native editor path " << native_migrated_engine_header_path;
+    EXPECT_EQ(migrated_health_name_symbol.at("entityId").string(), migrated_health->at("id").string());
+    EXPECT_EQ(migrated_health_name_symbol.at("editTarget").string(), "name");
     const auto imported_void_header = std::ranges::find_if(
         imported_type_files.array(), [](const auto& file) {
             return std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
