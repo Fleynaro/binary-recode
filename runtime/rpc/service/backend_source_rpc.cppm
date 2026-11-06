@@ -8699,6 +8699,10 @@ public:
                 mapped.emplace("fieldId", entry.related_entity_id);
             if (!entry.edit_target.empty())
                 mapped.emplace("editTarget", entry.edit_target);
+            if (entry.numeric_value && entry.edit_target == "value")
+                mapped.emplace("value", std::to_string(*entry.numeric_value));
+            if (entry.numeric_value && entry.edit_target == "bit-size")
+                mapped.emplace("bitSize", *entry.numeric_value);
             if (!entry.comment_value.empty() || entry.edit_target == "comment")
                 mapped.emplace("comment", entry.comment_value);
             entries.emplace_back(std::move(mapped));

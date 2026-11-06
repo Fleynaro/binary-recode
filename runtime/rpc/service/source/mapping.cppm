@@ -227,8 +227,10 @@ public:
                         mapped.emplace("fieldId", entry.entity_id);
                     if (!entry.edit_target.empty())
                         mapped.emplace("editTarget", entry.edit_target);
-                    if (entry.numeric_value)
-                        mapped.emplace("bitSize", static_cast<std::int64_t>(*entry.numeric_value));
+                    if (entry.numeric_value && entry.edit_target == "value")
+                        mapped.emplace("value", std::to_string(*entry.numeric_value));
+                    if (entry.numeric_value && entry.edit_target == "bit-size")
+                        mapped.emplace("bitSize", *entry.numeric_value);
                     entries.emplace_back(std::move(mapped));
                 }
                 break;

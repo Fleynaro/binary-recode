@@ -110,11 +110,72 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
         return entry.entity_id == "field.flags" && entry.edit_target == "bit-size";
     });
     ASSERT_NE(bit_width, mapped->end());
-    EXPECT_EQ(bit_width->numeric_value, 3U);
+    EXPECT_EQ(bit_width->numeric_value, 3);
     EXPECT_EQ(source_text.substr(
                   source_text.find("3; // offset 4"),
                   bit_width->end_column - bit_width->start_column),
               "3");
+}
+
+TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericValues) {
+    core::DataTypeDescriptor flags;
+    flags.id = "type.flags";
+    flags.name = "SectionFlags";
+    flags.kind = core::DataTypeKind::enumeration;
+    flags.size = 4U;
+    flags.alignment = 4U;
+    flags.signed_value = true;
+    flags.enum_values = {
+        core::DataTypeEnumValue{.id = "enum.flags.no_pad", .name = "NO_PAD", .value = 8, .ordinal = 0U},
+        core::DataTypeEnumValue{.id = "enum.flags.negative", .name = "NEGATIVE", .value = -1, .ordinal = 1U},
+    };
+    const std::vector<core::DataTypeDescriptor> types{flags};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.flags\">\n"
+        "enum class SectionFlags : std::int32_t {\n"
+        "    NO_PAD = 8, // no padding\n"
+        "    NEGATIVE = -1, // sentinel\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.flags",
+        .relative_path = "types/flags.h",
+        .file_generation = 1U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find = [&](std::string_view id, std::string_view target) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == id && entry.edit_target == target;
+        });
+    };
+    for (const auto& expected : {std::tuple{"enum.flags.no_pad", "NO_PAD", "8"},
+                                 std::tuple{"enum.flags.negative", "NEGATIVE", "-1"}}) {
+        const auto [id, name, value] = expected;
+        const auto name_entry = find(id, "name");
+        ASSERT_NE(name_entry, mapped->end());
+        const auto value_entry = find(id, "value");
+        ASSERT_NE(value_entry, mapped->end());
+        EXPECT_EQ(source_text.substr(source_text.find(name), name_entry->end_column - name_entry->start_column), name);
+        ASSERT_TRUE(value_entry->numeric_value.has_value());
+        EXPECT_EQ(std::to_string(*value_entry->numeric_value), value);
+        EXPECT_EQ(source_text.substr(source_text.find(value, source_text.find(name)),
+                                     value_entry->end_column - value_entry->start_column),
+                  value);
+
+        const auto selected_name = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, name_entry->start_line, name_entry->start_column + 1U);
+        ASSERT_TRUE(selected_name.has_value());
+        ASSERT_TRUE(selected_name->has_value());
+        EXPECT_EQ((*mapped)[**selected_name].edit_target, "name");
+        const auto selected_value = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, value_entry->start_line, value_entry->start_column);
+        ASSERT_TRUE(selected_value.has_value());
+        ASSERT_TRUE(selected_value->has_value());
+        EXPECT_EQ((*mapped)[**selected_value].edit_target, "value");
+    }
 }
 
 TEST(SourceMaterializationSourceMap, UsesUtf8ByteColumnsForNonAsciiSourceLines) {

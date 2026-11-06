@@ -1560,8 +1560,21 @@ public:
         std::vector<core::SourceMapEntry> entries;
         std::size_t expected_entries = types.size();
         for (const auto& type : types) {
-            const auto additional = type.fields.size() * 3U + type.enum_values.size() +
-                                    (type.function_signature ? type.function_signature->parameters.size() * 2U : 0U);
+            const auto saturated_add = [](std::size_t left, std::size_t right) {
+                return right > std::numeric_limits<std::size_t>::max() - left
+                           ? std::numeric_limits<std::size_t>::max()
+                           : left + right;
+            };
+            const auto saturated_multiply = [](std::size_t value, std::size_t factor) {
+                return value > std::numeric_limits<std::size_t>::max() / factor
+                           ? std::numeric_limits<std::size_t>::max()
+                           : value * factor;
+            };
+            auto additional = saturated_multiply(type.fields.size(), 3U);
+            additional = saturated_add(additional, saturated_multiply(type.enum_values.size(), 2U));
+            additional = saturated_add(
+                additional,
+                type.function_signature ? saturated_multiply(type.function_signature->parameters.size(), 2U) : 0U);
             expected_entries = additional > std::numeric_limits<std::size_t>::max() - expected_entries
                                    ? std::numeric_limits<std::size_t>::max()
                                    : expected_entries + additional;
@@ -1690,7 +1703,7 @@ public:
                         auto bit_size = make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
                                                    core::SourceMaterializationRangeRole::field_name, *width_range,
                                                    type.id, field.name, "bit-size");
-                        bit_size.numeric_value = field.bit_size;
+                        bit_size.numeric_value = static_cast<std::int64_t>(field.bit_size);
                         append(std::move(bit_size));
                     }
                 }
@@ -1707,11 +1720,22 @@ public:
             for (const auto& value : type.enum_values) {
                 if (exceeded)
                     break;
-                const auto value_range = find_indexed_token(TypeRendering::source_identifier(value.name));
-                if (value_range)
-                    append(make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
-                                      core::SourceMaterializationRangeRole::enum_value, *value_range, type.id,
-                                      value.name, "value"));
+                const auto name_range = find_indexed_token(TypeRendering::source_identifier(value.name));
+                if (!name_range)
+                    continue;
+                append(make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
+                                  core::SourceMaterializationRangeRole::enum_value, *name_range, type.id,
+                                  value.name, "name"));
+                if (exceeded)
+                    break;
+                const auto literal_range = find_enum_value_literal(lines, *name_range, value.value);
+                if (!literal_range)
+                    continue;
+                auto value_entry = make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
+                                              core::SourceMaterializationRangeRole::enum_value, *literal_range,
+                                              type.id, value.name, "value");
+                value_entry.numeric_value = value.value;
+                append(std::move(value_entry));
             }
             if (type.function_signature) {
                 for (const auto& parameter : type.function_signature->parameters) {
@@ -2410,6 +2434,36 @@ private:
         return core::SourceMapEntry{.start_line = field.start_line,
                                     .start_column = static_cast<std::uint32_t>(start),
                                     .end_line = field.start_line,
+                                    .end_column = static_cast<std::uint32_t>(end)};
+    }
+
+    /// Finds the exact decimal initializer emitted after one mapped enum member name.
+    [[nodiscard]] static std::optional<core::SourceMapEntry>
+    find_enum_value_literal(std::span<const std::string_view> lines, const core::SourceMapEntry& name,
+                            std::int64_t value) {
+        if (name.start_line >= lines.size())
+            return std::nullopt;
+        const auto line = lines[name.start_line];
+        const auto comment = line.find("//");
+        const auto code = line.substr(0U, comment);
+        const auto equals = code.find('=', name.end_column);
+        if (equals == std::string_view::npos)
+            return std::nullopt;
+        const auto start = code.find_first_not_of(" \t", equals + 1U);
+        if (start == std::string_view::npos)
+            return std::nullopt;
+        const auto literal = std::to_string(value);
+        if (code.substr(start, literal.size()) != literal)
+            return std::nullopt;
+        const auto end = start + literal.size();
+        if (end < code.size()) {
+            const auto next = static_cast<unsigned char>(code[end]);
+            if (std::isalnum(next) != 0 || next == '_')
+                return std::nullopt;
+        }
+        return core::SourceMapEntry{.start_line = name.start_line,
+                                    .start_column = static_cast<std::uint32_t>(start),
+                                    .end_line = name.start_line,
                                     .end_column = static_cast<std::uint32_t>(end)};
     }
 

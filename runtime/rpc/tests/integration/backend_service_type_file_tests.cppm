@@ -440,6 +440,36 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
                                                                      {"elementCount", std::int64_t{4}},
                                                                      {"fileId", "type-file.rpc.mutation.array"}})}})));
     }
+    const auto enum_file = service().handle("type/file/list", object({{"fileId", "type-file.rpc.mutation.enum"}}));
+    ASSERT_EQ(enum_file.array().size(), 1U);
+    const auto enum_path = enum_file.array().front().at("absolutePath").string();
+    const auto enum_map = service().handle("source/map", object({{"documentPath", enum_path}}));
+    const auto enum_name_entry = std::ranges::find_if(enum_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityId").string() == "enum.rpc.mutation.zero" &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "name";
+    });
+    ASSERT_NE(enum_name_entry, enum_map.at("entries").array().end()) << enum_map.stringify();
+    const auto enum_value_entry = std::ranges::find_if(enum_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityId").string() == "enum.rpc.mutation.zero" &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "value";
+    });
+    ASSERT_NE(enum_value_entry, enum_map.at("entries").array().end()) << enum_map.stringify();
+    EXPECT_EQ(enum_value_entry->at("value").string(), "-1");
+    const auto resolve_enum_entry = [&](const auto& entry, std::int64_t character) {
+        const auto& range = entry.at("range");
+        return service().handle("source/resolveSymbol",
+                                object({{"documentPath", enum_path},
+                                        {"line", range.at("startLine")},
+                                        {"character", range.at("startCharacter").integer() + character}}));
+    };
+    const auto enum_name_symbol = resolve_enum_entry(*enum_name_entry, 1);
+    EXPECT_EQ(enum_name_symbol.at("entityId").string(), "enum.rpc.mutation.zero");
+    EXPECT_EQ(enum_name_symbol.at("editTarget").string(), "name");
+    const auto enum_value_symbol = resolve_enum_entry(*enum_value_entry, 0);
+    EXPECT_EQ(enum_value_symbol.at("entityId").string(), "enum.rpc.mutation.zero");
+    EXPECT_EQ(enum_value_symbol.at("editTarget").string(), "value");
+    EXPECT_EQ(enum_value_symbol.at("value").string(), "-1");
+
     const auto rename = service().handle(
         "source/renameSymbol", object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "RpcMutationStruct"}}));
     EXPECT_EQ(rename.at("entityId").string(), "type.rpc.mutation.struct");

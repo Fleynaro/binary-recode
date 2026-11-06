@@ -48,8 +48,8 @@ struct SourceMapEntry final {
     std::string comment_value;
     /// User-facing name associated with the mapped entity.
     std::string name;
-    /// Optional numeric value attached to an editable numeric facet such as bit size.
-    std::optional<std::uint64_t> numeric_value;
+    /// Optional signed numeric value attached to an editable enum literal or positive bit-field size.
+    std::optional<std::int64_t> numeric_value;
     /// Zero-based first source line.
     std::uint32_t start_line{};
     /// Zero-based inclusive start column in column_encoding units.
