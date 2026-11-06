@@ -117,6 +117,69 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
               "3");
 }
 
+/// Verifies a caret on a collision-suffixed field type token resolves to the editable field-type facet.
+TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTheCaret) {
+    core::DataTypeDescriptor entity;
+    entity.id = "type.entity";
+    entity.name = "Entity";
+    entity.kind = core::DataTypeKind::structure;
+    entity.size = 12U;
+    entity.fields = {core::DataTypeField{.id = "field.entity.id", .name = "id", .type_id = "ghidra.type.115",
+                                         .offset = 8U, .length = 4U, .ordinal = 0U}};
+
+    core::DataTypeDescriptor imported_integer;
+    imported_integer.id = "ghidra.type.115";
+    imported_integer.name = "int";
+    imported_integer.kind = core::DataTypeKind::signed_integer;
+    imported_integer.size = 4U;
+    imported_integer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor builtin_integer;
+    builtin_integer.id = "type.int4";
+    builtin_integer.name = "int4";
+    builtin_integer.kind = core::DataTypeKind::signed_integer;
+    builtin_integer.size = 4U;
+
+    const std::vector types{entity, imported_integer, builtin_integer};
+    const auto source_type_names = source::TypeRendering::index_source_type_names(types);
+    ASSERT_EQ(source_type_names.at(imported_integer.id), "int4_1");
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.entity\">\n"
+        "struct Entity {\n"
+        "    int4_1 id; // offset 8\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.entity",
+        .relative_path = "types/engine.h",
+        .file_generation = 7U,
+        .source_type_name = [source_type_names](const core::DataTypeDescriptor& type) {
+            const auto collision_name = source_type_names.find(type.id);
+            return collision_name != source_type_names.end() ? collision_name->second
+                                                             : source::TypeRendering::source_name(type);
+        },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto type_use = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.related_entity_id == "field.entity.id" && entry.edit_target == "type";
+    });
+    ASSERT_NE(type_use, mapped->end());
+    EXPECT_EQ(type_use->referenced_type_id, "ghidra.type.115");
+    const auto type_token_start = source_text.find("int4_1");
+    ASSERT_NE(type_token_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(type_token_start, type_use->end_column - type_use->start_column), "int4_1");
+
+    const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, type_use->start_line, type_use->start_column + 2U);
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_TRUE(selected->has_value());
+    EXPECT_EQ((*mapped)[**selected].edit_target, "type");
+    EXPECT_EQ((*mapped)[**selected].related_entity_id, "field.entity.id");
+}
+
 TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericValues) {
     core::DataTypeDescriptor flags;
     flags.id = "type.flags";

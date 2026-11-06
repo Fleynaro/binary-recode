@@ -6010,7 +6010,22 @@ public:
         auto type_name_cache = std::make_shared<std::unordered_map<std::string, std::string>>();
         type_name_cache->reserve(32U);
         auto assigned_collision_names = std::make_shared<std::unordered_set<std::string>>();
+        const auto resolve_type_owner_by_source_name = [namespace_query](std::string_view name_space,
+                                                                         std::string_view source_name)
+            -> std::optional<std::string> {
+            if (!namespace_query)
+                return std::nullopt;
+            const auto owner = namespace_query->data_type_by_name(name_space, source_name);
+            if (!owner) {
+                if (owner.error().code != core::DiagnosticCode::unsupported)
+                    throw RpcError{-32001,
+                                   "Unable to check a recovered type-name collision: " + owner.error().message};
+                return std::nullopt;
+            }
+            return owner->has_value() ? std::optional<std::string>{(**owner).id} : std::nullopt;
+        };
         const auto render_type_name = [namespace_query, metadata, type_name_cache,
+                                       resolve_type_owner_by_source_name,
                                        assigned_collision_names](const core::DataTypeDescriptor& type) {
             const auto cached = type_name_cache->find(type.id);
             if (cached != type_name_cache->end())
@@ -6026,17 +6041,8 @@ public:
 
             const bool host_name_collision =
                 type.namespace_name.empty() && TypeRendering::is_host_global_type_name(base_name);
-            bool duplicate_name{};
-            if (namespace_query) {
-                const auto owner = namespace_query->data_type_by_name(type.namespace_name, type.name);
-                if (!owner) {
-                    if (owner.error().code != core::DiagnosticCode::unsupported)
-                        throw RpcError{-32001,
-                                       "Unable to check a recovered type-name collision: " + owner.error().message};
-                } else if (owner->has_value() && (**owner).id != type.id) {
-                    duplicate_name = true;
-                }
-            }
+            const bool duplicate_name =
+                TypeRendering::has_duplicate_source_name(type, resolve_type_owner_by_source_name);
             if (!host_name_collision && (!duplicate_name || canonical_builtin_name))
                 return type_name_cache->emplace(type.id, base_name).first->second;
 

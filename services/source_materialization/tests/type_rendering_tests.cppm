@@ -274,6 +274,33 @@ TEST(SourceMaterializationTypeRendering, KeepsCanonicalPrimitiveNamesBeforeImpor
     EXPECT_EQ(names.at(imported.id), "int4_1");
 }
 
+/// Verifies fallback collision checks query the emitted GZF scalar alias rather than its archive display name.
+TEST(SourceMaterializationTypeRendering, DetectsGzfScalarCollisionsByEmittedSourceName) {
+    core::DataTypeDescriptor builtin;
+    builtin.id = "type.int4";
+    builtin.name = "int4";
+    builtin.kind = core::DataTypeKind::signed_integer;
+    builtin.size = 4U;
+
+    core::DataTypeDescriptor imported;
+    imported.id = "ghidra.type.115";
+    imported.name = "int";
+    imported.kind = core::DataTypeKind::signed_integer;
+    imported.size = 4U;
+    imported.source_archive = "ghidra.gzf";
+
+    EXPECT_EQ(source::TypeRendering::source_name(imported), "int4");
+    const auto resolve_owner_id = [&builtin](std::string_view name_space,
+                                             std::string_view source_name) -> std::optional<std::string> {
+        EXPECT_TRUE(name_space.empty());
+        if (source_name == builtin.name)
+            return builtin.id;
+        return std::nullopt;
+    };
+    EXPECT_TRUE(source::TypeRendering::has_duplicate_source_name(imported, resolve_owner_id));
+    EXPECT_FALSE(source::TypeRendering::has_duplicate_source_name(builtin, resolve_owner_id));
+}
+
 /// Keeps missing Ghidra floating-point primitive spellings available through the shared generated prelude.
 TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliases) {
     const std::array<core::DataTypeDescriptor, 0> types{};

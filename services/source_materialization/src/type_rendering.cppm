@@ -37,6 +37,18 @@ public:
         return render_type_name ? render_type_name(type) : source_name(type);
     }
 
+    /// Reports a collision against the spelling that generated C++ actually emits for a type.
+    /// @param type Canonical descriptor whose emitted name is checked.
+    /// @param resolve_owner_id Indexed lookup by namespace and emitted source spelling.
+    /// @return True when another project type owns the emitted spelling.
+    template <typename ResolveOwnerId>
+    [[nodiscard]] static bool has_duplicate_source_name(const core::DataTypeDescriptor& type,
+                                                        const ResolveOwnerId& resolve_owner_id) {
+        const auto emitted_name = source_name(type);
+        const auto owner_id = resolve_owner_id(type.namespace_name, emitted_name);
+        return owner_id.has_value() && *owner_id != type.id;
+    }
+
     /// Assigns stable numeric suffixes to duplicate recovered names and identifiers reserved by the host toolchain.
     ///
     /// The returned map contains only renamed IDs; ordinary names remain implicit and do not add one retained string
