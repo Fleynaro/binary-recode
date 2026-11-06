@@ -203,10 +203,11 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     const auto inner_name = source::TypeRendering::source_name(inner_function);
     EXPECT_EQ(inner, "int4 __cdecl (int4)");
     EXPECT_EQ(outer, inner_name + "* __cdecl (int4 (__cdecl *)(int4))");
-    EXPECT_EQ(outer_pointer, "int4 (__cdecl *(__cdecl *)( int4 (__cdecl *)(int4)))(int4)");
+    EXPECT_EQ(outer_pointer, "int4 (__cdecl *(__cdecl *)( int4 (__cdecl *outer_parameter)(int4)))(int4)");
     EXPECT_EQ(outer_pointer.find(inner_name), std::string::npos) << outer_pointer;
     EXPECT_EQ(outer.find("inner_parameter"), std::string::npos);
     EXPECT_EQ(outer.find("outer_parameter"), std::string::npos);
+    EXPECT_EQ(outer_pointer.find("inner_parameter"), std::string::npos) << outer_pointer;
 }
 
 /// Verifies colliding recovered type names and MSVC/Windows SDK names receive stable numeric suffixes.
@@ -799,6 +800,14 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     callback_pointer.source_archive = "ghidra.gzf";
     types.emplace(callback_pointer.id, callback_pointer);
 
+    core::DataTypeDescriptor callback_pointer_alias;
+    callback_pointer_alias.id = "ghidra.type.callback-pointer-alias";
+    callback_pointer_alias.name = "CallbackPointerAlias";
+    callback_pointer_alias.kind = core::DataTypeKind::typedef_type;
+    callback_pointer_alias.element_type = callback_pointer.id;
+    callback_pointer_alias.source_archive = "ghidra.gzf";
+    types.emplace(callback_pointer_alias.id, callback_pointer_alias);
+
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
         return found == types.end() ? nullptr : std::addressof(found->second);
@@ -865,7 +874,7 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_EQ(callback_return_declaration,
               "int4 (__cdecl *__cdecl get_callback(uint8 param_1))(void_t *, void_t *)");
 
-    const std::array type_rows{int4, uint8, void_type, callback, callback_alias};
+    const std::array type_rows{int4, uint8, void_type, callback, callback_alias, callback_pointer_alias};
     const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
     const auto type_marker_end = header.find("// </recode-type>");
     const auto declaration_guard_end = header.find("#endif // RECODE_TYPE_DECL_");
@@ -876,10 +885,15 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_NE(header.find("using int4 = ::std::int32_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using uint8 = ::std::uint64_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using " + source::TypeRendering::source_name(callback) +
-                          " = int4 (__cdecl *)(void_t *, void_t *)"),
+                          " = int4 (__cdecl *)(void_t *left, void_t *right)"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("using CallbackAlias = int4 (__cdecl *)(void_t *, void_t *)"), std::string::npos) << header;
+    EXPECT_NE(header.find("using CallbackAlias = " + source::TypeRendering::source_name(callback) + ";"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("using CallbackPointerAlias = " + source::TypeRendering::source_name(callback) + ";"),
+              std::string::npos)
+        << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace _func"), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;

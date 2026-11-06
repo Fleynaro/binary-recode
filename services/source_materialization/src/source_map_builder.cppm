@@ -1644,6 +1644,7 @@ public:
             if (exceeded)
                 break;
 
+            std::unordered_set<std::string> mapped_signature_parameter_names;
             if (type.kind == core::DataTypeKind::typedef_type && declaration) {
                 const auto entry_count_before_alias_target = entries.size();
                 const auto alias_target = append_type_use(lines, by_id, context, type.element_type, type.id,
@@ -1676,6 +1677,15 @@ public:
                         entry.edit_target = "type";
                         append(std::move(entry));
                     }
+                    append(make_entry(context, parameter.id, core::SourceMaterializationEntityKind::type_parameter,
+                                      core::SourceMaterializationRangeRole::declaration,
+                                      core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(declaration_line),
+                                                           .start_column = static_cast<std::uint32_t>(*parameter_position),
+                                                           .end_line = static_cast<std::uint32_t>(declaration_line),
+                                                           .end_column = static_cast<std::uint32_t>(
+                                                               *parameter_position + parameter_name.size())},
+                                      type.id, parameter.name, "name"));
+                    mapped_signature_parameter_names.emplace(parameter.id);
                     cursor = *parameter_position + parameter_name.size();
                 }
             }
@@ -1741,6 +1751,8 @@ public:
                 for (const auto& parameter : type.function_signature->parameters) {
                     if (exceeded)
                         break;
+                    if (mapped_signature_parameter_names.contains(parameter.id))
+                        continue;
                     const auto parameter_range = find_indexed_token(TypeRendering::source_identifier(parameter.name));
                     if (parameter_range)
                         append(make_entry(context, parameter.id, core::SourceMaterializationEntityKind::type_parameter,

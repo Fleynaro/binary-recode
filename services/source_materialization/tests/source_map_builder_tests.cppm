@@ -180,6 +180,78 @@ TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTh
     EXPECT_EQ((*mapped)[**selected].related_entity_id, "field.entity.id");
 }
 
+/// Verifies GZF callable aliases expose named parameter names and type tokens as independent cursor targets.
+TEST(SourceMaterializationSourceMap, MapsGzfFunctionSignatureParameterNamesAndTypes) {
+    core::DataTypeDescriptor integer;
+    integer.id = "ghidra.type.uint4";
+    integer.name = "uint4";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback;
+    callback.id = "ghidra.type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = integer.id,
+        .parameters = {core::DataTypeParameter{
+            .id = "ghidra.parameter.callback.value", .name = "value", .type_id = integer.id,
+            .ordinal = 0U, .comment = "Input value"}},
+        .calling_convention = "__thiscall",
+    };
+
+    const std::vector<core::DataTypeDescriptor> types{callback, integer};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"ghidra.type.callback\">\n"
+        "// Parameter value: Input value\n"
+        "using Callback = uint4 (__thiscall *)(uint4 value);\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.callback",
+        .relative_path = "types/callback.h",
+        .file_generation = 3U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto parameter_name = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "name";
+    });
+    ASSERT_NE(parameter_name, mapped->end());
+    EXPECT_EQ(parameter_name->start_line, 2U);
+    const auto parameter_name_start = source_text.find("value);");
+    ASSERT_NE(parameter_name_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(parameter_name_start, parameter_name->end_column - parameter_name->start_column),
+              "value");
+
+    const auto parameter_type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.related_entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "type";
+    });
+    ASSERT_NE(parameter_type, mapped->end());
+    EXPECT_EQ(parameter_type->referenced_type_id, integer.id);
+    const auto parameter_type_start = source_text.find("uint4 value)", source_text.find("using Callback"));
+    ASSERT_NE(parameter_type_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(parameter_type_start, parameter_type->end_column - parameter_type->start_column),
+              "uint4");
+
+    const auto selected_name = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_name->start_line, parameter_name->start_column + 1U);
+    ASSERT_TRUE(selected_name.has_value());
+    ASSERT_TRUE(selected_name->has_value());
+    EXPECT_EQ((*mapped)[**selected_name].entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_name].edit_target, "name");
+    const auto selected_type = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_type->start_line, parameter_type->start_column + 1U);
+    ASSERT_TRUE(selected_type.has_value());
+    ASSERT_TRUE(selected_type->has_value());
+    EXPECT_EQ((*mapped)[**selected_type].related_entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+}
+
 TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericValues) {
     core::DataTypeDescriptor flags;
     flags.id = "type.flags";

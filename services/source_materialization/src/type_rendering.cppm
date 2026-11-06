@@ -921,6 +921,9 @@ public:
             } else if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
                        type->source_archive && *type->source_archive == "ghidra.gzf") {
                 const auto& signature = *type->function_signature;
+                // Named top-level aliases preserve editable parameter names; nested function type-ids remain
+                // abstract so declarator recursion does not inject names into a different signature.
+                const bool include_parameter_names = current_id == id && current_declarator == "*";
                 auto convention = signature.calling_convention;
                 if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
                     convention == "thiscall" || convention == "vectorcall")
@@ -962,7 +965,9 @@ public:
                     for (std::size_t index{}; index < signature.parameters.size(); ++index) {
                         if (index != 0U)
                             nested_declarator += ", ";
-                        nested_declarator += self(self, signature.parameters[index].type_id, {});
+                        const auto& parameter = signature.parameters[index];
+                        const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
+                        nested_declarator += self(self, parameter.type_id, parameter_name);
                     }
                     if (signature.variadic) {
                         if (!signature.parameters.empty())
@@ -993,9 +998,8 @@ public:
                     if (index != 0U)
                         result += ", ";
                     const auto& parameter = signature.parameters[index];
-                    // Names belong to function declarations. These are abstract type-id declarators (including
-                    // nested function pointers), where parameter names are ill-formed or target-dependent.
-                    result += self(self, parameter.type_id, {});
+                    const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
+                    result += self(self, parameter.type_id, parameter_name);
                 }
                 if (signature.variadic) {
                     if (!signature.parameters.empty())

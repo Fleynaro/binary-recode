@@ -947,14 +947,12 @@ public:
                     // canonical declaration for this typedef, but spell a simple imported alias through its target so
                     // the owning header does not depend on a later include to define that name (for example,
                     // HLOCAL = HANDLE = void_t*).
-                    const auto aliased_type =
-                        is_gzf_function_type
-                            ? context.source_type_declaration(
-                                  type.element_type,
-                                  target->kind == core::DataTypeKind::function_definition ? "*" : std::string{})
-                        : omitted_typedef_dependency
-                            ? context.source_type_declaration(target->element_type, {})
-                            : context.source_type_spelling(type.element_type);
+                    // Keep a true typedef as a name-to-name relationship. Function definitions are emitted as named
+                    // callable prototype types, so aliases to them should reference that type instead of repeating
+                    // its function-pointer declarator.
+                    const auto aliased_type = omitted_typedef_dependency
+                                                  ? context.source_type_declaration(target->element_type, {})
+                                                  : context.source_type_spelling(type.element_type);
                     result += "using " + type_name + " = " + aliased_type + ";\n";
                     break;
                 }
