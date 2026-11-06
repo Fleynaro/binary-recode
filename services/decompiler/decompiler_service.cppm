@@ -3305,7 +3305,7 @@ public:
             span.attribute("recode.decompiler.provider.symbols.lookback_bytes",
                            static_cast<std::int64_t>(lookback));
             if (!ranges.empty()) {
-                const auto selected_symbols = query_->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+                const auto selected_symbols = query_->named_data_symbols_in_address_ranges(ranges);
                 if (!selected_symbols)
                     throw_listing_query_error("Unable to query access-scoped global symbols", selected_symbols.error());
 

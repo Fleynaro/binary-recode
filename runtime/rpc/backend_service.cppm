@@ -5712,8 +5712,8 @@ private:
     mutable std::mutex mutex_;
     /// Counts lock-held RPCs awaiting decompiler workers so output publishers can break state-lock cycles safely.
     std::atomic_uint32_t queued_task_waiters_{};
-    /// Serializes task callbacks that publish generated-source cache and files concurrently.
-    std::mutex source_publication_mutex_;
+    /// Excludes source-tree mutations while allowing independent queued function files to publish concurrently.
+    std::shared_mutex source_publication_mutex_;
     /// Pure source renderer/map implementation shared by RPC adapters and background publishers.
     std::shared_ptr<const core::contracts::ISourceMaterializationService> source_materialization_service_{
         std::make_shared<recode::services::source_materialization::SourceMaterializationService>()};

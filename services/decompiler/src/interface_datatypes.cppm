@@ -1207,6 +1207,10 @@ public:
     }
     /// Creates a named provider function datatype that can be re-resolved during portable graph import.
     TypeCode* getProviderFunctionType(const string& name, const PrototypePieces& proto, bool noReturn = false);
+    /// Creates or reuses an incomplete named provider function datatype for recursive signatures.
+    TypeCode* getIncompleteProviderFunctionType(const string& name);
+    /// Completes an incomplete provider function datatype with its resolved signature.
+    void setProviderFunctionPrototype(TypeCode* functionType, const PrototypePieces& proto, bool noReturn = false);
     /// Create a provider-defined Unicode character type with the native UTF flags.
     TypeUnicode* getProviderUnicode(const string& nm, int4 sz, type_metatype m) {
         return getTypeUnicode(nm, sz, m);

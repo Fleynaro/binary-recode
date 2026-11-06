@@ -1003,6 +1003,58 @@ public:
         return result;
     }
 
+    /// Resolves named project data symbols that can affect native global-name rendering.
+    /// The SQLite path filters generated defaults before hydrating authoritative event payloads.
+    [[nodiscard]] core::Result<std::vector<core::Symbol>>
+    named_data_symbols_in_address_ranges(std::span<const core::AddressRange> ranges) const override {
+        constexpr std::size_t maximum_results{16'384U};
+        std::vector<core::Symbol> result;
+        if (ranges.empty())
+            return result;
+        const auto is_generated_default_label = [](const core::Symbol& symbol) {
+            if (symbol.name.empty())
+                return true;
+            if (symbol.source != core::SymbolSource::default_name || !symbol.name.starts_with("DAT_") ||
+                symbol.name.size() == 4U)
+                return false;
+            return std::ranges::all_of(symbol.name.substr(4U), [](char character) {
+                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                       (character >= 'A' && character <= 'F');
+            });
+        };
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return core::contracts::IProjectQuery::named_data_symbols_in_address_ranges(ranges);
+
+        std::unordered_set<std::string> seen;
+        for (std::size_t offset{}; offset < ranges.size();
+             offset += core::contracts::maximum_project_model_symbol_address_ranges) {
+            const auto count = std::min(core::contracts::maximum_project_model_symbol_address_ranges,
+                                        ranges.size() - offset);
+            auto selected = (*entity_query)->symbols_of_kind_in_address_ranges(
+                core::SymbolKind::data, ranges.subspan(offset, count), true);
+            if (!selected) {
+                log_entity_query_failure("named_data_symbols_in_address_ranges", selected.error());
+                return std::unexpected(selected.error());
+            }
+            for (const auto& event : *selected) {
+                auto decoded = decode_entity_row<core::Symbol>(
+                    event, [](const auto& model) { return model.symbols(); });
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                if (decoded->kind != core::SymbolKind::data || is_generated_default_label(*decoded) ||
+                    !seen.insert(decoded->id.value()).second)
+                    continue;
+                if (result.size() == maximum_results)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project named data-symbol query exceeds the 16,384-symbol per-request limit"));
+                result.push_back(std::move(*decoded));
+            }
+        }
+        return result;
+    }
+
     /// Returns one address-ordered page of direct instruction events, function entries, or symbols.
     /// @param request Exact row family, inclusive address range, offset, and maximum page size.
     /// @return Exact matching total and typed rows, or a validation, SQLite, or event diagnostic.

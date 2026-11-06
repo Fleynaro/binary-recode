@@ -1813,6 +1813,29 @@ public:
             "This project query provider cannot resolve symbols in bounded address ranges"));
     }
 
+    /// Resolves named data symbols usable by the native decompiler over bounded address ranges.
+    /// Providers should discard unnamed rows and generated `DAT_<hex-address>` defaults before event hydration.
+    /// @param ranges Inclusive address ranges, capped per SQL statement by the shared 128-range limit.
+    /// @return Current semantic data symbols only; default labels are synthesized by the decompiler on demand.
+    [[nodiscard]] virtual Result<std::vector<Symbol>>
+    named_data_symbols_in_address_ranges(std::span<const AddressRange> ranges) const {
+        auto symbols = symbols_of_kind_in_address_ranges(SymbolKind::data, ranges);
+        if (!symbols)
+            return std::unexpected(symbols.error());
+        std::erase_if(*symbols, [](const Symbol& symbol) {
+            if (symbol.name.empty())
+                return true;
+            if (symbol.source != SymbolSource::default_name || !symbol.name.starts_with("DAT_") ||
+                symbol.name.size() == 4U)
+                return false;
+            return std::ranges::all_of(symbol.name.substr(4U), [](char character) {
+                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                       (character >= 'A' && character <= 'F');
+            });
+        });
+        return symbols;
+    }
+
     /// Returns direct instruction events, function entries, or symbols from one bounded address interval.
     /// @param request Exact row family, inclusive address interval, offset, and page limit.
     /// @return A typed, address-ordered page with an exact total, or an unsupported/storage diagnostic.

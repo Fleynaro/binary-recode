@@ -565,6 +565,10 @@ public:
                 pre_append_fingerprint && pre_append_fingerprint->size == original_size &&
                 preserve_frame_checksum_cache_after_append(*pre_append_fingerprint, expected_file_size);
             span.attribute("recode.event_store.append.frame_checksum_cache_preserved", checksum_cache_preserved);
+            const bool function_event_cache_preserved =
+                pre_append_fingerprint && pre_append_fingerprint->size == original_size &&
+                preserve_function_event_cache_after_append(*pre_append_fingerprint, expected_file_size);
+            span.attribute("recode.event_store.append.function_cache_preserved", function_event_cache_preserved);
             // A post-flush callback models an acknowledgement lost after the complete frame crossed the stream
             // boundary. Preserve its committed identities and report pending publication; rolling it back could
             // destroy history that a retry or recovery reader is already entitled to observe.
@@ -755,17 +759,34 @@ public:
                 return std::unexpected(error);
             }
             const auto fingerprint = current_file_fingerprint();
-            const bool checksum_cache_hit = fingerprint && is_frame_checksum_cached(frame->frame_offset, *fingerprint);
-            auto event = read_event_for_sequence(*frame, project, event_id, *sequences->front(), !checksum_cache_hit);
+            auto checksum_disposition = FrameChecksumDisposition::verified_now;
+            auto event = [&]() -> core::Result<core::events::EventEnvelope> {
+                if (!fingerprint)
+                    return read_event_for_sequence(*frame, project, event_id, *sequences->front(), true);
+
+                std::ifstream input(path_, std::ios::binary);
+                if (!input)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        "Unable to open events.log for sequence-indexed event lookup"));
+                const auto verified = verify_frame_checksum_once(input, *frame, *fingerprint);
+                if (!verified)
+                    return std::unexpected(verified.error());
+                checksum_disposition = *verified;
+                return read_event_for_sequence(input, *frame, project, event_id, *sequences->front(), false);
+            }();
             if (!event) {
                 span.fail(event.error(), "decode_sqlite_indexed_event");
                 return std::unexpected(event.error());
             }
+            const bool checksum_cache_hit = checksum_disposition == FrameChecksumDisposition::cache_hit;
+            const bool checksum_coalesced = checksum_disposition == FrameChecksumDisposition::coalesced;
             span.attribute("recode.event.sequence", static_cast<std::int64_t>(event->global_sequence));
             span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event->payload_length));
             span.attribute("recode.event_store.read.frame_checksum_cache_hit", checksum_cache_hit);
+            span.attribute("recode.event_store.read.frame_checksum_coalesced", checksum_coalesced);
             span.attribute("recode.event_store.read.frame_checksum_bytes",
-                           checksum_cache_hit ? 0 : static_cast<std::int64_t>(frame->payload_size));
+                           checksum_cache_hit || checksum_coalesced ? 0 : static_cast<std::int64_t>(frame->payload_size));
             span.result("loaded_from_sqlite_index");
             return std::optional<core::events::EventEnvelope>{std::move(*event)};
         }
@@ -777,16 +798,26 @@ public:
             return std::unexpected(error);
         }
         const auto fingerprint = current_file_fingerprint();
-        const bool checksum_cache_hit = fingerprint &&
-                                        is_frame_checksum_cached(location->second.frame_offset, *fingerprint);
-        auto event = read_indexed_event(location->second, !checksum_cache_hit);
+        auto checksum_disposition = FrameChecksumDisposition::verified_now;
+        auto event = [&]() -> core::Result<core::events::EventEnvelope> {
+            if (!fingerprint)
+                return read_indexed_event(location->second, true);
+
+            std::ifstream input(path_, std::ios::binary);
+            if (!input)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to open events.log for indexed event lookup"));
+            const auto verified = verify_frame_checksum_once(input, *frame, *fingerprint);
+            if (!verified)
+                return std::unexpected(verified.error());
+            checksum_disposition = *verified;
+            return read_indexed_event(input, location->second, false);
+        }();
         if (!event) {
             span.attribute("recode.error.code", core::diagnostic_code_name(event.error().code));
-            span.fail("The selected event could not be read from authoritative history");
+            span.fail(event.error(), "read_verified_event");
             return std::unexpected(event.error());
         }
-        if (!checksum_cache_hit && fingerprint)
-            cache_verified_frame(location->second.frame_offset, *fingerprint);
         if (event->event_id != event_id) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::event_corrupt,
@@ -801,9 +832,12 @@ public:
         }
         span.attribute("recode.event.sequence", static_cast<std::int64_t>(event->global_sequence));
         span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event->payload_length));
+        const bool checksum_cache_hit = checksum_disposition == FrameChecksumDisposition::cache_hit;
+        const bool checksum_coalesced = checksum_disposition == FrameChecksumDisposition::coalesced;
         span.attribute("recode.event_store.read.frame_checksum_cache_hit", checksum_cache_hit);
+        span.attribute("recode.event_store.read.frame_checksum_coalesced", checksum_coalesced);
         span.attribute("recode.event_store.read.frame_checksum_bytes",
-                       checksum_cache_hit ? 0 : static_cast<std::int64_t>(frame->payload_size));
+                       checksum_cache_hit || checksum_coalesced ? 0 : static_cast<std::int64_t>(frame->payload_size));
         span.result("loaded_verified_event");
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
@@ -835,6 +869,28 @@ public:
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - lock_wait_started)
                            .count());
+        const auto fingerprint = current_file_fingerprint();
+        auto function_cache_lookup = lookup_function_events(project, event_ids, fingerprint);
+        const auto function_event_cache_hit_count = function_cache_lookup.hit_count;
+        const auto function_event_cache_miss_count = function_cache_lookup.missing_event_ids.size();
+        const auto& pending_event_ids = function_cache_lookup.missing_event_ids;
+        if (pending_event_ids.empty()) {
+            auto cached = merge_cached_function_events({}, std::move(function_cache_lookup));
+            if (!cached) {
+                span.fail(cached.error(), "merge_function_event_cache");
+                return std::unexpected(cached.error());
+            }
+            std::uint64_t cached_payload_bytes{};
+            for (const auto& event : *cached)
+                cached_payload_bytes += static_cast<std::uint64_t>(event.payload_length);
+            span.attribute("recode.event_store.read.function_cache_hit_count",
+                           static_cast<std::int64_t>(function_event_cache_hit_count));
+            span.attribute("recode.event_store.read.function_cache_miss_count", std::int64_t{});
+            span.attribute("recode.event_store.read.disk_event_count", std::int64_t{});
+            span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(cached_payload_bytes));
+            span.result("loaded_from_function_event_cache");
+            return std::move(*cached);
+        }
         std::ifstream input(path_, std::ios::binary);
         if (!input) {
             const auto error = core::Error::make(core::DiagnosticCode::io_failure,
@@ -846,12 +902,11 @@ public:
         // Projection pages commonly select many events from the same append frame. Verify that frame once while
         // still checking each event identity and project independently before exposing its decoded payload.
         std::unordered_set<std::uint64_t> verified_frames;
-        verified_frames.reserve(event_ids.size());
-        const auto fingerprint = current_file_fingerprint();
+        verified_frames.reserve(pending_event_ids.size());
         std::size_t checksum_cache_hit_count{};
         std::uint64_t checksum_bytes{};
         std::vector<core::events::EventEnvelope> result;
-        result.reserve(event_ids.size());
+        result.reserve(pending_event_ids.size());
         std::uint64_t hydrated_payload_bytes{};
         const auto projection_index = projection_index_.lock();
         if (projection_index && indexed_project_ && *indexed_project_ == project) {
@@ -861,15 +916,15 @@ public:
                 /// Requested result positions grouped by the sequence decoded from that frame.
                 std::map<std::uint64_t, std::vector<std::size_t>> result_indices_by_sequence;
             };
-            std::vector<std::optional<core::events::EventEnvelope>> loaded(event_ids.size());
+            std::vector<std::optional<core::events::EventEnvelope>> loaded(pending_event_ids.size());
             std::vector<core::EventId> indexed_event_ids;
             std::vector<std::size_t> indexed_result_indices;
-            indexed_event_ids.reserve(event_ids.size());
-            indexed_result_indices.reserve(event_ids.size());
-            for (std::size_t index{}; index < event_ids.size(); ++index) {
-                const auto location = event_id_index_.find(event_ids[index].value());
+            indexed_event_ids.reserve(pending_event_ids.size());
+            indexed_result_indices.reserve(pending_event_ids.size());
+            for (std::size_t index{}; index < pending_event_ids.size(); ++index) {
+                const auto location = event_id_index_.find(pending_event_ids[index].value());
                 if (location == event_id_index_.end()) {
-                    indexed_event_ids.push_back(event_ids[index]);
+                    indexed_event_ids.push_back(pending_event_ids[index]);
                     indexed_result_indices.push_back(index);
                     continue;
                 }
@@ -900,7 +955,7 @@ public:
                     span.fail(event.error(), "decode_pending_event");
                     return std::unexpected(event.error());
                 }
-                if (event->event_id != event_ids[index] || event->project != project) {
+                if (event->event_id != pending_event_ids[index] || event->project != project) {
                     const auto error = core::Error::make(
                         core::DiagnosticCode::event_corrupt,
                         "An in-process event identity resolved outside its authoritative scope");
@@ -961,7 +1016,7 @@ public:
                     requests.reserve(group.result_indices_by_sequence.size());
                     for (const auto& [sequence, targets] : group.result_indices_by_sequence)
                         requests.push_back(
-                            SequenceIndexedEventRequest{event_ids[targets.front()], core::Revision{sequence}});
+                            SequenceIndexedEventRequest{pending_event_ids[targets.front()], core::Revision{sequence}});
                     const auto decoded = read_sequence_events_for_frame(input, frame, project, requests, false);
                     if (!decoded) {
                         span.fail(decoded.error(), "decode_sqlite_indexed_frame");
@@ -996,10 +1051,24 @@ public:
                            static_cast<std::int64_t>(checksum_cache_hit_count));
             span.attribute("recode.event_store.read.frame_checksum_bytes", static_cast<std::int64_t>(checksum_bytes));
             span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(hydrated_payload_bytes));
+            span.attribute("recode.event_store.read.function_cache_hit_count",
+                           static_cast<std::int64_t>(function_event_cache_hit_count));
+            span.attribute("recode.event_store.read.function_cache_miss_count",
+                           static_cast<std::int64_t>(function_event_cache_miss_count));
+            span.attribute("recode.event_store.read.disk_event_count",
+                           static_cast<std::int64_t>(pending_event_ids.size()));
+            cache_function_events(result, fingerprint);
             span.result("loaded_from_sqlite_index");
-            return result;
+            if (function_event_cache_hit_count == 0U)
+                return result;
+            auto merged = merge_cached_function_events(std::move(result), std::move(function_cache_lookup));
+            if (!merged) {
+                span.fail(merged.error(), "merge_function_event_cache");
+                return std::unexpected(merged.error());
+            }
+            return std::move(*merged);
         }
-        for (const auto& event_id : event_ids) {
+        for (const auto& event_id : pending_event_ids) {
             const auto location = event_id_index_.find(event_id.value());
             if (location == event_id_index_.end()) {
                 const auto error = core::Error::make(
@@ -1053,8 +1122,22 @@ public:
         span.attribute("recode.event_store.read.frame_checksum_bytes",
                        static_cast<std::int64_t>(checksum_bytes));
         span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(hydrated_payload_bytes));
+        span.attribute("recode.event_store.read.function_cache_hit_count",
+                       static_cast<std::int64_t>(function_event_cache_hit_count));
+        span.attribute("recode.event_store.read.function_cache_miss_count",
+                       static_cast<std::int64_t>(function_event_cache_miss_count));
+        span.attribute("recode.event_store.read.disk_event_count",
+                       static_cast<std::int64_t>(pending_event_ids.size()));
+        cache_function_events(result, fingerprint);
         span.result("loaded_verified_batch");
-        return result;
+        if (function_event_cache_hit_count == 0U)
+            return result;
+        auto merged = merge_cached_function_events(std::move(result), std::move(function_cache_lookup));
+        if (!merged) {
+            span.fail(merged.error(), "merge_function_event_cache");
+            return std::unexpected(merged.error());
+        }
+        return std::move(*merged);
     }
 
     /// Visits an ordered history suffix using bounded, hydrated batches from the compact local frame index.
@@ -1352,6 +1435,28 @@ private:
         std::uint64_t remaining_payload_bytes{};
     };
 
+    /// Bounded decoded-event cache entry for immutable function snapshots reused by decompiler lookups.
+    struct FunctionEventCacheSlot final {
+        /// Fully verified function event envelope, keyed by its immutable event identity.
+        core::events::EventEnvelope event;
+        /// Estimated retained bytes including the envelope and cache container overhead.
+        std::size_t bytes{};
+        /// Position in the function-event LRU list.
+        std::list<std::string>::iterator lru_position;
+    };
+
+    /// Separates a bounded request into cached immutable snapshots and the event identities still requiring I/O.
+    struct FunctionEventCacheLookup final {
+        /// Result positions already satisfied by the function-event LRU.
+        std::vector<std::optional<core::events::EventEnvelope>> cached_events;
+        /// Event IDs that still need the verified authoritative read path.
+        std::vector<core::EventId> missing_event_ids;
+        /// Original result positions corresponding to missing_event_ids.
+        std::vector<std::size_t> missing_result_indices;
+        /// Number of event IDs satisfied from memory.
+        std::size_t hit_count{};
+    };
+
     /// One direct lookup result and the bounded-index work that produced it.
     struct FrameMemberOffsetLookup final {
         /// Exact physical event location selected by frame and member ordinal.
@@ -1402,6 +1507,21 @@ private:
         friend bool operator==(const EventFileFingerprint&, const EventFileFingerprint&) = default;
     };
 
+    /// Shares one cold checksum verification among concurrent readers of the same immutable frame.
+    struct FrameChecksumFlight final {
+        /// Log version this verification belongs to; stale waiters cannot reuse a newer file's result.
+        EventFileFingerprint fingerprint;
+        /// Waiters sleep here while the first reader verifies the frame outside the cache lock.
+        std::condition_variable ready;
+        /// Set after success or failure has been published to every waiter.
+        bool completed{};
+        /// Verification diagnostic shared with waiters when the frame is corrupt or unreadable.
+        std::optional<core::Error> error;
+    };
+
+    /// Distinguishes retained verification from a result shared with an in-flight reader.
+    enum class FrameChecksumDisposition : std::uint8_t { verified_now, cache_hit, coalesced };
+
     /// Maps a hash bucket to event-file locations; full project/key strings remain the equality authority.
     using IdempotencyIndex = std::unordered_multimap<std::size_t, EventLocation>;
     /// Maps stable committed identities to current local offsets, rebuilt from the log after reopen or merge.
@@ -1451,7 +1571,65 @@ private:
                                                 const EventFileFingerprint& fingerprint) const {
         std::lock_guard lock{frame_checksum_cache_mutex_};
         synchronize_frame_checksum_cache_locked(fingerprint);
+        if (all_indexed_frames_checksum_verified_ && find_frame(frame_offset) != frames_.end())
+            return true;
         return verified_frame_offsets_.contains(frame_offset);
+    }
+
+    /// Verifies one frame once when concurrent point reads miss the bounded checksum cache together.
+    /// @param input Open event-log stream owned by the requesting reader.
+    /// @param frame Immutable frame metadata selected from the recovered index.
+    /// @param fingerprint Filesystem identity captured before this read.
+    /// @return Whether verification was performed here, reused from cache, or shared with another reader.
+    [[nodiscard]] core::Result<FrameChecksumDisposition>
+    verify_frame_checksum_once(std::ifstream& input, const FrameLocation& frame,
+                               const EventFileFingerprint& fingerprint) const {
+        std::shared_ptr<FrameChecksumFlight> flight;
+        bool verification_owner{};
+        {
+            std::unique_lock lock{frame_checksum_cache_mutex_};
+            synchronize_frame_checksum_cache_locked(fingerprint);
+            if (all_indexed_frames_checksum_verified_ && find_frame(frame.frame_offset) != frames_.end())
+                return FrameChecksumDisposition::cache_hit;
+            if (verified_frame_offsets_.contains(frame.frame_offset))
+                return FrameChecksumDisposition::cache_hit;
+
+            const auto existing = frame_checksum_flights_.find(frame.frame_offset);
+            if (existing != frame_checksum_flights_.end() && existing->second->fingerprint == fingerprint) {
+                flight = existing->second;
+            } else {
+                flight = std::make_shared<FrameChecksumFlight>();
+                flight->fingerprint = fingerprint;
+                frame_checksum_flights_.insert_or_assign(frame.frame_offset, flight);
+                verification_owner = true;
+            }
+            if (!verification_owner) {
+                flight->ready.wait(lock, [&flight] { return flight->completed; });
+                if (flight->error)
+                    return std::unexpected(*flight->error);
+                return FrameChecksumDisposition::coalesced;
+            }
+        }
+
+        const auto verified = verify_frame_checksum(input, frame);
+        {
+            std::lock_guard lock{frame_checksum_cache_mutex_};
+            if (verified) {
+                // A file change during the unlocked read must not repopulate a cache for a stale fingerprint.
+                if (frame_checksum_cache_fingerprint_ && *frame_checksum_cache_fingerprint_ == fingerprint)
+                    cache_verified_frame_locked(frame.frame_offset);
+            } else {
+                flight->error = verified.error();
+            }
+            flight->completed = true;
+            const auto active = frame_checksum_flights_.find(frame.frame_offset);
+            if (active != frame_checksum_flights_.end() && active->second == flight)
+                frame_checksum_flights_.erase(active);
+        }
+        flight->ready.notify_all();
+        if (!verified)
+            return std::unexpected(verified.error());
+        return FrameChecksumDisposition::verified_now;
     }
 
     /// Retains a successful frame verification in a fixed-size FIFO cache.
@@ -1460,6 +1638,12 @@ private:
     void cache_verified_frame(std::uint64_t frame_offset, const EventFileFingerprint& fingerprint) const {
         std::lock_guard lock{frame_checksum_cache_mutex_};
         synchronize_frame_checksum_cache_locked(fingerprint);
+        cache_verified_frame_locked(frame_offset);
+    }
+
+    /// Inserts one already-verified frame while the caller holds the cache mutex.
+    /// @param frame_offset Verified frame's byte offset.
+    void cache_verified_frame_locked(std::uint64_t frame_offset) const {
         if (verified_frame_offsets_.contains(frame_offset))
             return;
         while (verified_frame_offsets_.size() >= verified_frame_cache_capacity_) {
@@ -1468,6 +1652,153 @@ private:
         }
         verified_frame_offsets_.insert(frame_offset);
         verified_frame_fifo_.push_back(frame_offset);
+    }
+
+    /// Splits a small prototype-sized event batch into cached snapshots and IDs requiring disk reads.
+    /// @param project Project that must match every cached envelope.
+    /// @param event_ids Event identities in requested result order.
+    /// @param fingerprint Current log fingerprint, or empty when filesystem metadata is unavailable.
+    /// @return Cached result slots and the compact list of event IDs that still require authoritative reads.
+    [[nodiscard]] FunctionEventCacheLookup
+    lookup_function_events(const core::ProjectId& project, std::span<const core::EventId> event_ids,
+                           const std::optional<EventFileFingerprint>& fingerprint) const {
+        FunctionEventCacheLookup lookup;
+        lookup.missing_event_ids.reserve(event_ids.size());
+        lookup.missing_result_indices.reserve(event_ids.size());
+        if (!fingerprint || event_ids.size() > maximum_cached_function_event_batch_size_) {
+            for (std::size_t index{}; index < event_ids.size(); ++index) {
+                lookup.missing_event_ids.push_back(event_ids[index]);
+                lookup.missing_result_indices.push_back(index);
+            }
+            return lookup;
+        }
+
+        lookup.cached_events.resize(event_ids.size());
+        std::lock_guard lock{function_event_cache_mutex_};
+        synchronize_function_event_cache_locked(*fingerprint);
+        for (std::size_t index{}; index < event_ids.size(); ++index) {
+            const auto found = function_event_cache_.find(event_ids[index].value());
+            if (found == function_event_cache_.end() || found->second.event.project != project) {
+                lookup.missing_event_ids.push_back(event_ids[index]);
+                lookup.missing_result_indices.push_back(index);
+                continue;
+            }
+            function_event_cache_lru_.splice(function_event_cache_lru_.begin(), function_event_cache_lru_,
+                                             found->second.lru_position);
+            found->second.lru_position = function_event_cache_lru_.begin();
+            lookup.cached_events[index] = found->second.event;
+            ++lookup.hit_count;
+        }
+        return lookup;
+    }
+
+    /// Restores original request ordering after only cache misses have been read from the event log.
+    /// @param loaded_events Verified uncached event envelopes in disk-read order.
+    /// @param lookup Cache slots and corresponding original result positions.
+    /// @return Complete ordered event batch, or an internal consistency diagnostic.
+    [[nodiscard]] static core::Result<std::vector<core::events::EventEnvelope>> merge_cached_function_events(
+        std::vector<core::events::EventEnvelope> loaded_events, FunctionEventCacheLookup lookup) {
+        if (loaded_events.size() != lookup.missing_result_indices.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Function-event cache miss positions do not match the verified event batch"));
+        for (std::size_t index{}; index < loaded_events.size(); ++index) {
+            const auto result_index = lookup.missing_result_indices[index];
+            if (result_index >= lookup.cached_events.size() || lookup.cached_events[result_index])
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Function-event cache result positions are duplicated or outside the bounded request"));
+            lookup.cached_events[result_index] = std::move(loaded_events[index]);
+        }
+        std::vector<core::events::EventEnvelope> merged;
+        merged.reserve(lookup.cached_events.size());
+        for (auto& event : lookup.cached_events) {
+            if (!event)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Function-event cache merge left an unresolved result position"));
+            merged.push_back(std::move(*event));
+        }
+        return merged;
+    }
+
+    /// Retains only verified function snapshots in the bounded event-ID LRU.
+    /// @param events Successfully loaded envelopes from the authoritative append-only event log.
+    /// @param fingerprint Fingerprint of the log while the caller holds its shared read lock.
+    void cache_function_events(std::span<const core::events::EventEnvelope> events,
+                               const std::optional<EventFileFingerprint>& fingerprint) const {
+        if (!fingerprint || events.size() > maximum_cached_function_event_batch_size_)
+            return;
+        std::lock_guard lock{function_event_cache_mutex_};
+        synchronize_function_event_cache_locked(*fingerprint);
+        for (const auto& event : events) {
+            if (event.aggregate_kind != "function" || event.event_type != "FunctionStateChanged")
+                continue;
+            const std::string& key = event.event_id.value();
+            const auto bytes = function_event_cache_weight(event);
+            if (key.empty() || bytes > maximum_function_event_cache_entry_bytes_ ||
+                bytes > maximum_function_event_cache_bytes_)
+                continue;
+            if (const auto found = function_event_cache_.find(key); found != function_event_cache_.end()) {
+                function_event_cache_lru_.splice(function_event_cache_lru_.begin(), function_event_cache_lru_,
+                                                 found->second.lru_position);
+                found->second.lru_position = function_event_cache_lru_.begin();
+                continue;
+            }
+            while (!function_event_cache_lru_.empty() &&
+                   (function_event_cache_.size() >= maximum_function_event_cache_entries_ ||
+                    function_event_cache_bytes_ > maximum_function_event_cache_bytes_ - bytes)) {
+                const auto& evicted_key = function_event_cache_lru_.back();
+                if (const auto evicted = function_event_cache_.find(evicted_key);
+                    evicted != function_event_cache_.end()) {
+                    function_event_cache_bytes_ -= evicted->second.bytes;
+                    function_event_cache_.erase(evicted);
+                }
+                function_event_cache_lru_.pop_back();
+            }
+            function_event_cache_lru_.push_front(key);
+            function_event_cache_.emplace(
+                key, FunctionEventCacheSlot{event, bytes, function_event_cache_lru_.begin()});
+            function_event_cache_bytes_ += bytes;
+        }
+    }
+
+    /// Estimates retained bytes, including dynamic event fields and per-entry cache-container overhead.
+    /// @param event Function snapshot envelope retained by the LRU.
+    /// @return Conservative bounded cache weight for this immutable envelope.
+    [[nodiscard]] static std::size_t function_event_cache_weight(const core::events::EventEnvelope& event) noexcept {
+        std::size_t bytes = sizeof(FunctionEventCacheSlot) + 256U;
+        const auto add = [&bytes](const std::string& value) {
+            if (value.capacity() <= std::numeric_limits<std::size_t>::max() - bytes)
+                bytes += value.capacity();
+            else
+                bytes = std::numeric_limits<std::size_t>::max();
+        };
+        add(event.event_id.value());
+        add(event.project.value());
+        add(event.aggregate_kind);
+        add(event.aggregate_id);
+        add(event.event_type);
+        add(event.correlation.value());
+        if (event.causation)
+            add(event.causation->value());
+        add(event.source_service);
+        add(event.idempotency_key);
+        add(event.payload);
+        if (event.payload_reference)
+            add(event.payload_reference->sha256);
+        return bytes;
+    }
+
+    /// Clears retained function events when the physical event-log fingerprint changes unexpectedly.
+    /// @param fingerprint Current event-log metadata.
+    void synchronize_function_event_cache_locked(const EventFileFingerprint& fingerprint) const {
+        if (function_event_cache_fingerprint_ && *function_event_cache_fingerprint_ == fingerprint)
+            return;
+        function_event_cache_.clear();
+        function_event_cache_lru_.clear();
+        function_event_cache_bytes_ = 0U;
+        function_event_cache_fingerprint_ = fingerprint;
     }
 
     /// Advances the cache fingerprint across an append performed by this store without discarding immutable frames.
@@ -1479,7 +1810,7 @@ private:
         {
             std::lock_guard lock{frame_checksum_cache_mutex_};
             if (!frame_checksum_cache_fingerprint_ || *frame_checksum_cache_fingerprint_ != before ||
-                verified_frame_offsets_.empty())
+                (verified_frame_offsets_.empty() && !all_indexed_frames_checksum_verified_))
                 return false;
         }
         const auto after = current_file_fingerprint();
@@ -1489,8 +1820,32 @@ private:
         if (!frame_checksum_cache_fingerprint_ || *frame_checksum_cache_fingerprint_ != before)
             return false;
         // This object's exclusive writer lock guarantees the only known content change was an append. All old
-        // frames remain byte-identical, so preserve their checksums while advancing the log fingerprint.
+        // frames remain byte-identical, and the appended frame was checksummed before its successful flush.
         frame_checksum_cache_fingerprint_ = *after;
+        return true;
+    }
+
+    /// Advances the decoded function-event cache fingerprint across an append-only write.
+    /// @param before Fingerprint observed before this instance committed its new frame.
+    /// @param expected_size Exact resulting file length calculated from the committed frame header and payload.
+    /// @return Whether at least one cached function snapshot was preserved.
+    [[nodiscard]] bool preserve_function_event_cache_after_append(const EventFileFingerprint& before,
+                                                                  std::uint64_t expected_size) const {
+        {
+            std::lock_guard lock{function_event_cache_mutex_};
+            if (!function_event_cache_fingerprint_ || *function_event_cache_fingerprint_ != before ||
+                function_event_cache_.empty())
+                return false;
+        }
+        const auto after = current_file_fingerprint();
+        if (!after || after->size != expected_size)
+            return false;
+        std::lock_guard lock{function_event_cache_mutex_};
+        if (!function_event_cache_fingerprint_ || *function_event_cache_fingerprint_ != before ||
+            function_event_cache_.empty())
+            return false;
+        // Existing function events are immutable; only the appended tail changed the file fingerprint.
+        function_event_cache_fingerprint_ = *after;
         return true;
     }
 
@@ -1501,6 +1856,7 @@ private:
             return;
         verified_frame_offsets_.clear();
         verified_frame_fifo_.clear();
+        all_indexed_frames_checksum_verified_ = false;
         {
             std::scoped_lock offset_cache_lock{frame_member_offset_cache_mutex_};
             frame_member_offset_cache_.clear();
@@ -1757,10 +2113,38 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "The selected event ordinal is outside its indexed frame"));
 
-        // Serialize first access to the same frame so concurrent workers share one bounded scan. Different frames
-        // normally use different stripes and do not wait on each other's file reads.
-        const auto lock_index = static_cast<std::size_t>(frame.frame_offset % frame_member_offset_build_locks_.size());
+        // Completed indexes are common, so try them before taking a build stripe. A cache hit must not wait behind
+        // an unrelated cold scan that happens to share the stripe. Recheck after acquiring the stripe to coalesce
+        // concurrent first access to the same frame.
+        const auto try_cached_complete = [&]() -> std::optional<FrameMemberOffsetLookup> {
+            std::scoped_lock cache_lock{frame_member_offset_cache_mutex_};
+            const auto cached = std::ranges::find(frame_member_offset_cache_, frame.frame_offset,
+                                                  &FrameMemberOffsetIndex::frame_offset);
+            if (cached == frame_member_offset_cache_.end() || member_index >= cached->members.size() ||
+                cached->payload_size != frame.payload_size || cached->checksum != frame.checksum ||
+                cached->version != frame.version || cached->event_count != frame.event_count)
+                return std::nullopt;
+            const auto offset = cached->members[member_index];
+            frame_member_offset_cache_.splice(frame_member_offset_cache_.end(), frame_member_offset_cache_, cached);
+            return FrameMemberOffsetLookup{EventLocation{frame.frame_offset, offset.payload_offset, offset.encoded_size},
+                                           true, 0U, frame_member_offset_cache_bytes_,
+                                           frame_member_offset_cache_.size()};
+        };
+        if (auto cached = try_cached_complete())
+            return std::move(*cached);
+
+        // Frame offsets are commonly aligned and therefore collide under a direct modulo. Mix higher bits before
+        // selecting a stripe so unrelated cold frames can build concurrently.
+        auto mixed_offset = frame.frame_offset;
+        mixed_offset ^= mixed_offset >> 33U;
+        mixed_offset *= 0xff51afd7ed558ccdULL;
+        mixed_offset ^= mixed_offset >> 33U;
+        mixed_offset *= 0xc4ceb9fe1a85ec53ULL;
+        mixed_offset ^= mixed_offset >> 33U;
+        const auto lock_index = static_cast<std::size_t>(mixed_offset % frame_member_offset_build_locks_.size());
         std::lock_guard build_lock{frame_member_offset_build_locks_[lock_index]};
+        if (auto cached = try_cached_complete())
+            return std::move(*cached);
         std::vector<FrameMemberOffset> members;
         auto next_member_prefix_offset = frame.payload_offset + sizeof(std::uint64_t);
         auto remaining = frame.payload_size >= sizeof(std::uint64_t)
@@ -1960,8 +2344,16 @@ private:
 
         std::vector<core::events::EventEnvelope> result;
         result.reserve(requests.size());
-        auto remaining = frame.payload_size - sizeof(std::uint64_t);
-        std::uint64_t member_index{};
+        telemetry::Span batch_index_span{"event_store.frame_member_index_batch", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "event_store", nullptr,
+                                         telemetry::detailed_span_enabled(
+                                             "event_store.frame_member_index_batch", "event_store")};
+        batch_index_span.attribute("recode.event_store.read.frame_member_index.event_count",
+                                   static_cast<std::int64_t>(requests.size()));
+        std::size_t offset_cache_hit_count{};
+        std::uint64_t indexed_member_count{};
+        std::size_t cache_bytes{};
+        std::size_t cached_frame_count{};
         std::optional<std::uint64_t> previous_revision;
         for (const auto& request : requests) {
             if (request.revision.value < frame.first_sequence || request.revision.value > frame.last_sequence ||
@@ -1969,44 +2361,44 @@ private:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt,
                     "Selected SQLite event sequences are outside or unordered within their indexed frame"));
-            const auto target_member = request.revision.value - frame.first_sequence;
-            while (member_index <= target_member) {
-                if (remaining < sizeof(std::uint64_t))
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
-                const auto encoded_size = read_u64(input);
-                if (!encoded_size)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
-                remaining -= sizeof(std::uint64_t);
-                if (*encoded_size > remaining || *encoded_size > maximum_encoded_event_bytes_ ||
-                    *encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "The indexed event frame has an invalid member size"));
-                if (member_index == target_member) {
-                    const auto event_offset = frame.payload_offset + frame.payload_size - remaining;
-                    auto event = read_indexed_event(
-                        input, EventLocation{frame.frame_offset, event_offset, *encoded_size}, false);
-                    if (!event)
-                        return std::unexpected(event.error());
-                    if (event->project != project || event->event_id != request.event_id ||
-                        event->global_sequence != request.revision.value)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The SQLite event-history index resolved outside its authoritative event-log identity",
-                            "Rebuild the disposable SQLite projection from the verified event log."));
-                    result.push_back(std::move(*event));
-                    previous_revision = request.revision.value;
-                } else {
-                    input.seekg(static_cast<std::streamoff>(*encoded_size), std::ios::cur);
-                    if (!input)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt, "The indexed event frame cannot skip a prior member"));
-                }
-                remaining -= *encoded_size;
-                ++member_index;
+            const auto target_member = static_cast<std::size_t>(request.revision.value - frame.first_sequence);
+            const auto indexed = frame_member_offset(input, frame, target_member);
+            if (!indexed) {
+                batch_index_span.fail(indexed.error(), "resolve_batch_frame_member_offset");
+                return std::unexpected(indexed.error());
             }
+            if (indexed->cache_hit)
+                ++offset_cache_hit_count;
+            indexed_member_count += static_cast<std::uint64_t>(indexed->indexed_member_count);
+            cache_bytes = indexed->cache_bytes;
+            cached_frame_count = indexed->cache_frame_count;
+            auto event = read_indexed_event(input, indexed->location, false);
+            if (!event) {
+                batch_index_span.fail(event.error(), "decode_batch_frame_member");
+                return std::unexpected(event.error());
+            }
+            if (event->project != project || event->event_id != request.event_id ||
+                event->global_sequence != request.revision.value) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The SQLite event-history index resolved outside its authoritative event-log identity",
+                    "Rebuild the disposable SQLite projection from the verified event log.");
+                batch_index_span.fail(error, "validate_batch_frame_member");
+                return std::unexpected(error);
+            }
+            result.push_back(std::move(*event));
+            previous_revision = request.revision.value;
         }
+        batch_index_span.attribute("recode.event_store.read.frame_member_index.cache_hit_count",
+                                   static_cast<std::int64_t>(offset_cache_hit_count));
+        batch_index_span.attribute("recode.event_store.read.frame_member_index.indexed_member_count",
+                                   static_cast<std::int64_t>(indexed_member_count));
+        batch_index_span.attribute("recode.event_store.read.frame_member_index.cache_bytes",
+                                   static_cast<std::int64_t>(cache_bytes));
+        batch_index_span.attribute("recode.event_store.read.frame_member_index.cached_frame_count",
+                                   static_cast<std::int64_t>(cached_frame_count));
+        batch_index_span.result(offset_cache_hit_count == requests.size() ? "all_offsets_cached"
+                                                                          : "offsets_resolved");
         return result;
     }
 
@@ -2716,6 +3108,20 @@ private:
         span.attribute("recode.event_store.recovery.idempotency_hash_collisions",
                        static_cast<std::int64_t>(idempotency_hash_collisions));
         span.attribute("recode.event_store.recovery.last_sequence", static_cast<std::int64_t>(last_sequence));
+        if (const auto fingerprint = current_file_fingerprint()) {
+            std::lock_guard lock{frame_checksum_cache_mutex_};
+            synchronize_frame_checksum_cache_locked(*fingerprint);
+            const auto retained_frame_count = std::min(frames_.size(), verified_frame_cache_capacity_);
+            const auto first_retained_frame = frames_.size() - retained_frame_count;
+            for (std::size_t index = first_retained_frame; index < frames_.size(); ++index)
+                cache_verified_frame_locked(frames_[index].frame_offset);
+            // Recovery verified every indexed frame above. Retain its fingerprint instead of another project-sized
+            // offset set; the existing bounded cache still covers the most recent frames.
+            all_indexed_frames_checksum_verified_ = true;
+            span.attribute("recode.event_store.recovery.checksum_cache_seeded_frame_count",
+                           static_cast<std::int64_t>(retained_frame_count));
+            span.attribute("recode.event_store.recovery.checksum_all_indexed_frames_verified", true);
+        }
         span.result("recovered");
         telemetry::log(telemetry::Severity::info, "event_store", "Project event history recovered",
                        std::array{telemetry::Field{"recode.event_store.recovery.frame_count",
@@ -2955,6 +3361,22 @@ private:
     mutable std::optional<EventFileFingerprint> frame_checksum_cache_fingerprint_;
     mutable std::unordered_set<std::uint64_t> verified_frame_offsets_;
     mutable std::deque<std::uint64_t> verified_frame_fifo_;
+    /// True after full recovery verification, preserved only across this store's trusted append-only writes.
+    mutable bool all_indexed_frames_checksum_verified_{};
+    /// At most one cold verifier per frame; entries live only while bounded concurrent readers are using them.
+    mutable std::unordered_map<std::uint64_t, std::shared_ptr<FrameChecksumFlight>> frame_checksum_flights_;
+    /// Separate bounded LRU for verified immutable function snapshots reused by source and decompiler paths.
+    mutable std::mutex function_event_cache_mutex_;
+    /// At most 8 MiB or 4,096 events are retained; individual event envelopes above 64 KiB are not admitted.
+    static constexpr std::size_t maximum_function_event_cache_bytes_{8U * 1024U * 1024U};
+    static constexpr std::size_t maximum_function_event_cache_entries_{4'096U};
+    static constexpr std::size_t maximum_function_event_cache_entry_bytes_{64U * 1024U};
+    /// Limits cache lookup and admission to the same bounded batch size used by prototype lookups.
+    static constexpr std::size_t maximum_cached_function_event_batch_size_{64U};
+    mutable std::optional<EventFileFingerprint> function_event_cache_fingerprint_;
+    mutable std::unordered_map<std::string, FunctionEventCacheSlot> function_event_cache_;
+    mutable std::list<std::string> function_event_cache_lru_;
+    mutable std::size_t function_event_cache_bytes_{};
     /// Separate mutex protects the bounded lazy offset cache used for point reads inside large frames.
     mutable std::mutex frame_member_offset_cache_mutex_;
     /// At most 8 MiB of event offsets across 32 frames is retained; entries are evicted in LRU order.

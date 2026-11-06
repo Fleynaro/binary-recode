@@ -542,6 +542,29 @@ template <typename Map>
 
 } // namespace function_artifact_builder_detail
 
+/// Optional per-stage timings for one function-artifact build.
+/// Values are wall-clock microseconds and are collected only when a caller supplies this structure.
+struct GeneratedFunctionArtifactBuildTimings final {
+    std::int64_t setup_elapsed_us{};
+    std::int64_t varnode_reconciliation_elapsed_us{};
+    std::int64_t recovered_variable_reconciliation_elapsed_us{};
+    std::int64_t initial_source_rewrite_elapsed_us{};
+    std::int64_t global_markup_resolution_elapsed_us{};
+    std::int64_t source_composition_elapsed_us{};
+    std::int64_t final_source_edits_elapsed_us{};
+    std::int64_t called_functions_lookup_elapsed_us{};
+    std::int64_t function_include_resolution_elapsed_us{};
+    std::int64_t function_namespace_resolution_elapsed_us{};
+    std::int64_t current_function_header_path_elapsed_us{};
+    std::int64_t function_type_header_paths_elapsed_us{};
+    std::int64_t callee_header_owner_lookup_elapsed_us{};
+    std::int64_t callee_dependency_assembly_elapsed_us{};
+    std::int64_t callee_dependency_sort_elapsed_us{};
+    std::int64_t global_include_resolution_elapsed_us{};
+    std::int64_t compose_function_source_elapsed_us{};
+    std::int64_t post_composition_adjustments_elapsed_us{};
+};
+
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
@@ -595,13 +618,16 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves namespace components against source-visible type and host-name collisions.
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Callback that resolves an address-backed global to its current generated declaration header.
-    std::function<std::optional<std::string>(std::string_view)> global_file_path;
+    std::function<std::optional<std::string>(const GeneratedGlobalSymbol&)> global_file_path;
     /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
     std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
     std::function<std::vector<core::FunctionSnapshot>(const core::FunctionSnapshot&)> called_functions;
     /// Callback that builds a project-relative path for generated function source.
     std::function<std::filesystem::path(const core::FunctionSnapshot&, std::string_view)> function_source_relative_path;
+    /// Callback that resolves callee header paths through a bounded set-oriented ownership lookup.
+    std::function<std::vector<std::filesystem::path>(std::span<const core::FunctionSnapshot>)>
+        function_source_relative_paths;
     /// Callback that resolves the signature and local-variable type headers needed when a function has no own header.
     std::function<std::vector<std::string>(const core::FunctionSnapshot&, std::string_view,
                                            const std::optional<core::FunctionSignature>&)>
@@ -614,6 +640,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<void(JsonValue::Array&, const core::FunctionSnapshot&, const std::optional<core::FunctionSignature>&,
                        std::string_view, std::size_t)>
         append_declaration_entries;
+    /// Optional timing sink for isolating expensive builder stages without retaining per-function data.
+    GeneratedFunctionArtifactBuildTimings* timings{};
 };
 
 /// Converts one completed native decompilation into the immutable generated source and mapping artifact.
@@ -679,6 +707,13 @@ public:
                                                          const GeneratedFunctionArtifactBuildContext& context,
                                                          GeneratedFunctionArtifactBuildMode mode =
                                                              GeneratedFunctionArtifactBuildMode::complete) {
+        using Clock = std::chrono::steady_clock;
+        const auto elapsed_us = [](Clock::time_point started_at) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started_at).count();
+        };
+        if (context.timings != nullptr)
+            *context.timings = {};
+        auto stage_started_at = context.timings != nullptr ? Clock::now() : Clock::time_point{};
         if (context.materialization_service == nullptr)
             throw std::runtime_error("Function artifact builder requires the source-materialization contract");
         const core::Decompilation* result = &decompilation;
@@ -851,6 +886,10 @@ public:
             high_pcode_projection.emplace(std::move(*projection));
         }
 
+        if (context.timings != nullptr)
+            context.timings->setup_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         for (std::size_t varnode_index = 0; varnode_index < result->varnode_provenance.size(); ++varnode_index) {
             const auto& varnode = result->varnode_provenance[varnode_index];
             std::optional<std::string> symbol_id;
@@ -1033,10 +1072,14 @@ public:
                 artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
             }
         }
+        if (context.timings != nullptr)
+            context.timings->varnode_reconciliation_elapsed_us = elapsed_us(stage_started_at);
         if (include_high_pcode_graph) {
             std::vector<core::SourceMaterializationHighPcodeValueProjection>{}.swap(high_pcode_projection->values);
             std::vector<std::uint64_t>{}.swap(high_pcode_projection->uses);
         }
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
                 continue;
@@ -1117,6 +1160,8 @@ public:
                      selected_type != context.local_type_overrides.end())
                 effective_local_type_overrides.insert_or_assign(symbol_id, selected_type->second);
         }
+        if (context.timings != nullptr)
+            context.timings->recovered_variable_reconciliation_elapsed_us = elapsed_us(stage_started_at);
         if (include_high_pcode_graph) {
             // The block IDs are local to this exact decompilation and are shared by operation ownership,
             // edge endpoints, and phi predecessor mappings; preserving one table prevents accidental remapping.
@@ -1206,6 +1251,8 @@ public:
             }));
             }
         }
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
         for (auto rename = function_variable_rename_range.first;
@@ -1278,16 +1325,62 @@ public:
                 apply_source_edits({{core::SourceMaterializationFunctionTextEditKind::function_declaration,
                                      {}, declaration, {}}});
         }
+        if (context.timings != nullptr)
+            context.timings->initial_source_rewrite_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
+        struct VarnodeCreateIndexEntry final {
+            /// Stable native varnode identifier referenced from markup.
+            std::uint32_t create_index{};
+            /// Position in the immutable decompilation provenance vector.
+            std::size_t vector_index{};
+        };
+        std::vector<std::uint32_t> markup_varnode_refs;
+        markup_varnode_refs.reserve(result->markup_nodes.size());
+        for (const auto& node : result->markup_nodes)
+            if (node.varnode_ref)
+                markup_varnode_refs.push_back(*node.varnode_ref);
+        std::ranges::sort(markup_varnode_refs);
+        markup_varnode_refs.erase(std::unique(markup_varnode_refs.begin(), markup_varnode_refs.end()),
+                                  markup_varnode_refs.end());
+        std::vector<VarnodeCreateIndexEntry> varnode_indices_by_create_index;
+        if (!markup_varnode_refs.empty()) {
+            varnode_indices_by_create_index.reserve(
+                std::min(markup_varnode_refs.size(), result->varnode_provenance.size()));
+            for (std::size_t index{}; index < result->varnode_provenance.size(); ++index)
+                if (std::ranges::binary_search(markup_varnode_refs,
+                                               result->varnode_provenance[index].create_index))
+                    varnode_indices_by_create_index.push_back(
+                        {result->varnode_provenance[index].create_index, index});
+            std::ranges::sort(varnode_indices_by_create_index, [](const auto& left, const auto& right) {
+                return std::tie(left.create_index, left.vector_index) <
+                       std::tie(right.create_index, right.vector_index);
+            });
+            varnode_indices_by_create_index.erase(
+                std::unique(varnode_indices_by_create_index.begin(), varnode_indices_by_create_index.end(),
+                            [](const auto& left, const auto& right) {
+                                return left.create_index == right.create_index;
+                            }),
+                varnode_indices_by_create_index.end());
+        }
+        /// Finds one referenced varnode in a sorted per-function index instead of rescanning all provenance per markup.
+        /// @param create_index Stable native varnode creation index carried by one markup token.
+        /// @return Earliest matching provenance row, preserving the previous first-match behavior.
+        const auto find_markup_varnode = [&](std::uint32_t create_index)
+            -> const core::DecompilationVarnodeProvenance* {
+            const auto found = std::ranges::lower_bound(varnode_indices_by_create_index, create_index, {},
+                                                        &VarnodeCreateIndexEntry::create_index);
+            if (found == varnode_indices_by_create_index.end() || found->create_index != create_index)
+                return nullptr;
+            return std::addressof(result->varnode_provenance[found->vector_index]);
+        };
         std::map<std::string, GeneratedGlobalSymbol> globals;
         std::map<std::uint64_t, std::string> global_names_by_markup;
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
-            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
-                return candidate.create_index == *node.varnode_ref;
-            });
-            if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
-                varnode->high_variable_name.empty())
+            const auto* varnode = find_markup_varnode(*node.varnode_ref);
+            if (varnode == nullptr || varnode->space != "ram" || varnode->high_variable_name.empty())
                 continue;
             const auto* data_symbol = typed_global_symbol_for(context, varnode->space, varnode->offset);
             const auto global_offset = data_symbol && data_symbol->address
@@ -1332,7 +1425,11 @@ public:
             static_cast<void>(unused);
             artifact.globals.push_back(std::move(global));
         }
+        if (context.timings != nullptr)
+            context.timings->global_markup_resolution_elapsed_us = elapsed_us(stage_started_at);
 
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         std::vector<core::SourceMaterializationFunctionTextEdit> final_source_edits;
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
@@ -1373,10 +1470,21 @@ public:
         final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::scoped_msvc_global_names,
                                       {}, {}, {}});
         apply_source_edits(std::move(final_source_edits));
+        if (context.timings != nullptr)
+            context.timings->final_source_edits_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         const auto callees = context.called_functions(function);
+        if (context.timings != nullptr)
+            context.timings->called_functions_lookup_elapsed_us = elapsed_us(stage_started_at);
+        const auto function_include_resolution_started_at = Clock::now();
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
         source_request.function_name = function.name;
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         if (context.source_qualified_function_name) {
             const auto source_function_name = context.source_qualified_function_name(function);
             const auto namespace_separator = source_function_name.rfind("::");
@@ -1386,6 +1494,8 @@ public:
         } else {
             source_request.function_namespace = function.namespace_name;
         }
+        if (context.timings != nullptr)
+            context.timings->function_namespace_resolution_elapsed_us = elapsed_us(stage_started_at);
         const auto marker_position = source_request.source.find("// <recode-function id=\"");
         auto source_body_start = std::size_t{};
         if (marker_position != std::string::npos) {
@@ -1433,40 +1543,73 @@ public:
         const auto declaration_function_name = context.materialization_service->source_function_declaration_name(
             function.name, function.namespace_name, source_request.member_function);
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;
-        source_request.own_header_path = context.function_source_relative_path(function, ".h").generic_string();
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
+        if (context.function_source_relative_paths) {
+            const std::span<const core::FunctionSnapshot> current_function{std::addressof(function), 1U};
+            const auto paths = context.function_source_relative_paths(current_function);
+            if (paths.size() == 1U)
+                source_request.own_header_path = paths.front().generic_string();
+        } else if (context.function_source_relative_path) {
+            source_request.own_header_path = context.function_source_relative_path(function, ".h").generic_string();
+        }
+        if (context.timings != nullptr)
+            context.timings->current_function_header_path_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         if (source_request.own_header_path.empty() && context.function_type_header_paths)
             source_request.function_type_header_paths =
                 context.function_type_header_paths(function, source_request.source, artifact.signature);
+        if (context.timings != nullptr)
+            context.timings->function_type_header_paths_elapsed_us = elapsed_us(stage_started_at);
         artifact.callee_dependencies.reserve(callees.size());
-        for (const auto& callee : callees) {
-            const auto callee_header = context.function_source_relative_path(callee, ".h");
+        std::vector<std::filesystem::path> resolved_callee_headers;
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
+        if (context.function_source_relative_paths && !callees.empty())
+            resolved_callee_headers = context.function_source_relative_paths(callees);
+        if (context.timings != nullptr)
+            context.timings->callee_header_owner_lookup_elapsed_us = elapsed_us(stage_started_at);
+        const bool has_complete_callee_header_batch = resolved_callee_headers.size() == callees.size();
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
+        for (std::size_t callee_index{}; callee_index < callees.size(); ++callee_index) {
+            const auto& callee = callees[callee_index];
+            const auto callee_header = has_complete_callee_header_batch
+                                           ? resolved_callee_headers[callee_index]
+                                           : context.function_source_relative_path(callee, ".h");
             const auto include_path = callee_header.generic_string();
             artifact.callee_dependencies.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
                                                     context.function_source_name(callee), include_path});
             if (!include_path.empty())
                 source_request.callee_header_paths.emplace_back(include_path);
         }
+        if (context.timings != nullptr)
+            context.timings->callee_dependency_assembly_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         std::ranges::sort(artifact.callee_dependencies);
         artifact.callee_dependencies.erase(
             std::unique(artifact.callee_dependencies.begin(), artifact.callee_dependencies.end()),
             artifact.callee_dependencies.end());
+        if (context.timings != nullptr)
+            context.timings->callee_dependency_sort_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            context.timings->function_include_resolution_elapsed_us =
+                elapsed_us(function_include_resolution_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         std::set<std::string> global_headers;
-        for (const auto& global : artifact.globals) {
-            const auto path = context.global_file_path ? context.global_file_path(global.id) : std::nullopt;
-            global_headers.emplace(path.value_or("globals/default.h"));
-        }
-        if (has_scoped_msvc_global)
-            global_headers.emplace("globals/default.h");
-        source_request.global_header_paths.assign(global_headers.begin(), global_headers.end());
         std::set<std::string> global_type_headers;
         std::set<std::string> global_standard_headers;
         std::set<std::string> rendered_global_declarations;
         for (const auto& global : artifact.globals) {
+            const auto published_header = context.global_file_path ? context.global_file_path(global) : std::nullopt;
+            global_headers.emplace(published_header.value_or("globals/default.h"));
             if (!global.type_id.empty())
                 continue;
             // A published project header owns the authoritative declaration, which may carry a recovered aggregate
             // type even when this call site's address-only reference has no type identity of its own.
-            const auto published_header = context.global_file_path ? context.global_file_path(global.id) : std::nullopt;
             if (published_header && !published_header->empty())
                 continue;
             auto declaration =
@@ -1474,16 +1617,27 @@ public:
             if (rendered_global_declarations.emplace(declaration).second)
                 source_request.global_reference_declarations += declaration;
         }
+        if (has_scoped_msvc_global)
+            global_headers.emplace("globals/default.h");
+        source_request.global_header_paths.assign(global_headers.begin(), global_headers.end());
         source_request.global_type_header_paths.assign(global_type_headers.begin(), global_type_headers.end());
         source_request.standard_header_names.assign(global_standard_headers.begin(), global_standard_headers.end());
         source_request.maximum_source_bytes = 64U * 1024U * 1024U;
         source_request.maximum_output_bytes = 72U * 1024U * 1024U;
         source_request.maximum_include_count = 32768U;
         source_request.maximum_include_text_bytes = 8U * 1024U * 1024U;
+        if (context.timings != nullptr)
+            context.timings->global_include_resolution_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         auto composed_source = context.materialization_service->compose_function_source(std::move(source_request));
         if (!composed_source)
             throw RpcError{-32001, "Could not compose generated function source: " + composed_source.error().message};
         artifact.source = std::move(composed_source->source);
+        if (context.timings != nullptr)
+            context.timings->compose_function_source_elapsed_us = elapsed_us(stage_started_at);
+        if (context.timings != nullptr)
+            stage_started_at = Clock::now();
         static_cast<void>(materialize_hidden_return_storage(artifact.source, function, artifact.signature, context));
         auto source_body_offset = composed_source->source_body_offset;
         auto function_declaration_search_start = composed_source->function_declaration_search_start;
@@ -1525,6 +1679,16 @@ public:
         // debugger graphs and navigation projections out of this path; graph consumers build them on demand.
         if (mode == GeneratedFunctionArtifactBuildMode::source_text) {
             artifact.high_pcode_complete = false;
+            if (context.timings != nullptr) {
+                context.timings->post_composition_adjustments_elapsed_us = elapsed_us(stage_started_at);
+                context.timings->source_composition_elapsed_us =
+                    context.timings->final_source_edits_elapsed_us +
+                    context.timings->called_functions_lookup_elapsed_us +
+                    context.timings->function_include_resolution_elapsed_us +
+                    context.timings->global_include_resolution_elapsed_us +
+                    context.timings->compose_function_source_elapsed_us +
+                    context.timings->post_composition_adjustments_elapsed_us;
+            }
             return artifact;
         }
 
@@ -1812,11 +1976,6 @@ public:
         }
         std::vector<core::SourceMaterializationFunctionVarnodeTypeCandidate> markup_varnode_types;
         if (!markup_field_candidates.empty()) {
-            std::unordered_set<std::uint32_t> markup_varnode_refs;
-            markup_varnode_refs.reserve(result->markup_nodes.size());
-            for (const auto& node : result->markup_nodes)
-                if (node.varnode_ref)
-                    markup_varnode_refs.emplace(*node.varnode_ref);
             std::unordered_map<std::string_view, const core::FunctionParameter*> parameters_by_name;
             if (function.signature) {
                 parameters_by_name.reserve(function.signature->parameters.size());
@@ -1831,7 +1990,8 @@ public:
 
             markup_varnode_types.reserve(std::min<std::size_t>(result->varnode_provenance.size(), 250000U));
             for (const auto& provenance : result->varnode_provenance) {
-                if (!markup_varnode_refs.contains(provenance.create_index) || provenance.high_variable_name.empty())
+                if (!std::ranges::binary_search(markup_varnode_refs, provenance.create_index) ||
+                    provenance.high_variable_name.empty())
                     continue;
                 std::string type_id;
                 if (const auto parameter = parameters_by_name.find(provenance.high_variable_name);
@@ -1977,10 +2137,8 @@ public:
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
-            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
-                return candidate.create_index == *node.varnode_ref;
-            });
-            if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
+            const auto* varnode = find_markup_varnode(*node.varnode_ref);
+            if (varnode == nullptr || varnode->high_variable_name.empty())
                 continue;
             const bool global = varnode->space == "ram";
             std::optional<std::size_t> parameter_ordinal;

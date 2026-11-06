@@ -266,6 +266,55 @@ TEST(RuntimeInfrastructureTest, ImmutableObjectStoreStreamsLargeObjectsAndServes
     std::filesystem::remove_all(root, cleanup_error);
 }
 
+/// Reuses independently CRC-verified pack segments across repeated small reads without retaining the full object.
+TEST(RuntimeInfrastructureTest, ImmutableObjectStoreCachesVerifiedSegmentsForPartialReads) {
+    const auto root = temporary_project_path("object-verified-segment-cache");
+    objects::ObjectStoreOptions options;
+    options.codec = objects::ObjectCodec::zstd_frame;
+    options.segment_size_bytes = 64U * 1024U;
+    auto opened = objects::ObjectStore::open(root, options);
+    ASSERT_TRUE(opened);
+    constexpr std::uint64_t object_size{2ULL * 1024ULL * 1024ULL};
+    std::string payload(static_cast<std::size_t>(object_size), '\0');
+    for (std::uint64_t offset{}; offset < object_size; ++offset)
+        payload[static_cast<std::size_t>(offset)] = object_pattern_byte(offset);
+    std::istringstream input{payload, std::ios::binary};
+    const auto written = (*opened)->write_stream("project-memory", 1U, input);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(written->segment_count, 32U);
+
+    const auto read_and_capture = [&](std::uint64_t offset, std::uint64_t length) {
+        telemetry::SpanCaptureScope captured_spans{"storage.object_store.read_range"};
+        const auto bytes = (*opened)->read_range(written->reference, offset, length);
+        EXPECT_TRUE(bytes);
+        const auto found = std::ranges::find_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.object_store.read_range";
+        });
+        EXPECT_NE(found, captured_spans.spans().end());
+        if (!bytes || found == captured_spans.spans().end())
+            return std::pair{std::string{}, std::int64_t{-1}};
+        const auto hit_count = std::ranges::find_if(found->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.storage.object.segment_cache.hit_count";
+        });
+        EXPECT_NE(hit_count, found->attributes.end());
+        if (hit_count == found->attributes.end() || !std::holds_alternative<std::int64_t>(hit_count->value))
+            return std::pair{*bytes, std::int64_t{-1}};
+        return std::pair{*bytes, std::get<std::int64_t>(hit_count->value)};
+    };
+
+    constexpr std::uint64_t range_offset{3ULL * 64ULL * 1024ULL + 29ULL};
+    const auto first = read_and_capture(range_offset, 16U);
+    EXPECT_EQ(first.first, payload.substr(static_cast<std::size_t>(range_offset), 16U));
+    EXPECT_EQ(first.second, 0);
+    const auto second = read_and_capture(range_offset + 8U, 16U);
+    EXPECT_EQ(second.first, payload.substr(static_cast<std::size_t>(range_offset + 8U), 16U));
+    EXPECT_EQ(second.second, 1);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Reuses only complete digest-verified objects while charging retained plaintext to the shared listing cache.
 TEST(RuntimeInfrastructureTest, ImmutableObjectStoreCachesVerifiedFullReadsWithinTheSharedBudget) {
     const auto root = temporary_project_path("object-verified-read-cache");

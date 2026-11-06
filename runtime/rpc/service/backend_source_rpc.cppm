@@ -68,8 +68,8 @@ struct BackendSourceRpcContext final {
     std::mutex& state_mutex;
     /// Indicates that a lock-held RPC is waiting for decompiler work whose source publisher needs the state lock.
     std::atomic_uint32_t& queued_task_waiters;
-    /// Serializes concurrent task callbacks because two decompilation workers may publish presentation state at once.
-    std::mutex& source_publication_mutex;
+    /// Excludes source-tree mutations while allowing independent queued function files to publish concurrently.
+    std::shared_mutex& source_publication_mutex;
     /// Callback that replaces one canonical function snapshot under the backend lifecycle lock.
     std::function<void(std::string_view)> refresh_function_snapshot;
     /// Callback that reads a durable revision timestamp from the active project facade.
@@ -235,10 +235,18 @@ public:
                            .count());
         if (state_lock.owns_lock())
             state_lock.unlock();
+        project_query = project_query->pinned_snapshot();
+        if (!project_query) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The active project query could not be pinned for source publication");
+            span.fail(error, "query_snapshot_unavailable");
+            return std::unexpected(error);
+        }
 
         bool has_saved_source{};
         bool has_builder_input{};
         std::optional<JsonValue> task_envelope;
+        const auto artifact_parse_started_at = std::chrono::steady_clock::now();
         try {
             task_envelope = JsonValue::parse(artifact.artifact_json);
             if (const auto* presentation = task_envelope->find("rpcArtifact");
@@ -250,6 +258,9 @@ public:
         } catch (const std::exception&) {
             // A fresh native snapshot repairs malformed legacy envelopes in this same leased source task.
         }
+        const auto artifact_parse_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                   std::chrono::steady_clock::now() - artifact_parse_started_at)
+                                                   .count();
         if (!has_saved_source && !has_builder_input) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::unsupported, "Durable function artifact lacks generated-source builder inputs",
@@ -260,6 +271,7 @@ public:
         try {
             telemetry::Span preparation_span{"source.function.artifact.prepare", telemetry::current_operation_id(),
                                              telemetry::SpanKind::internal, "source"};
+            preparation_span.attribute("recode.source.artifact.json_parse_elapsed_us", artifact_parse_elapsed_us);
             std::string generated_source;
             std::optional<core::FunctionSignature> generated_signature = function.signature;
             const JsonValue* presentation = task_envelope->find("rpcArtifact");
@@ -272,6 +284,10 @@ public:
                 schema_version->integer() == GeneratedFunctionArtifact::presentation_schema_version;
             const bool has_current_saved_source = presented_source != nullptr && presented_source->is_string() &&
                                                   !presented_source->string().empty() && has_current_presentation;
+            preparation_span.attribute("recode.source.artifact.has_saved_source", has_saved_source);
+            preparation_span.attribute("recode.source.artifact.has_builder_input", has_builder_input);
+            preparation_span.attribute("recode.source.artifact.has_current_presentation", has_current_presentation);
+            preparation_span.attribute("recode.source.artifact.has_process_local_overlays", has_process_local_overlays);
 
             if (has_current_saved_source && !has_process_local_overlays) {
                 // Native decompilation already persisted the current source presentation beside its builder input.
@@ -285,6 +301,7 @@ public:
             } else if (has_builder_input) {
                 // Session-only names/types must be layered over this lease's immutable native result. Passing the live
                 // query avoids enqueueing a successor task while this worker still owns the current lease.
+                const auto rebuild_started_at = std::chrono::steady_clock::now();
                 auto source_function = function;
                 if (!source_function.signature)
                     source_function.signature = signature_from_durable_artifact(artifact, *task_envelope);
@@ -307,6 +324,11 @@ public:
                                            : has_process_local_overlays    ? "rebuilt_for_overlays"
                                                                            : "rebuilt_stale_source");
                 preparation_span.result("source_rebuilt");
+                preparation_span.attribute(
+                    "recode.source.artifact.source_text_rebuild_elapsed_us",
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                          rebuild_started_at)
+                        .count());
             } else {
                 if (presentation == nullptr || !presentation->is_object() || presented_source == nullptr ||
                     !presented_source->is_string())
@@ -320,10 +342,20 @@ public:
             if (generated_source.empty())
                 throw std::runtime_error("The generated function source is empty");
 
-            const auto source_relative = assigned_function_source_relative_path(
-                project_query, function, core::GeneratedSourceEntityRole::definition);
-            const auto header_relative = assigned_function_source_relative_path(
-                project_query, function, core::GeneratedSourceEntityRole::declaration);
+            const auto output_layout_started_at = std::chrono::steady_clock::now();
+            auto source_relative = source::GeneratedSourceRepository::function_source_relative_path(
+                function, ".cpp", context_.query_state.project_function_count);
+            auto header_relative = source::GeneratedSourceRepository::function_source_relative_path(
+                function, ".h", context_.query_state.project_function_count);
+            auto file_layouts = existing_function_file_layouts(function, source_relative, header_relative, project_query);
+            const bool shared_layout_fast_path = file_layouts.has_value();
+            const auto output_layout_resolution_elapsed_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      output_layout_started_at)
+                    .count();
+            preparation_span.attribute(
+                "recode.source.artifact.output_layout_resolution_elapsed_us", output_layout_resolution_elapsed_us);
+            span.attribute("recode.source.task.file_layout_lookup_elapsed_us", output_layout_resolution_elapsed_us);
             const auto default_header =
                 source::GeneratedSourceRepository::legacy_function_source_relative_path(function, ".h")
                     .generic_string();
@@ -342,10 +374,16 @@ public:
                     }
                 }
             }
+            const auto header_render_started_at = std::chrono::steady_clock::now();
             const auto generated_header =
                 assigned_header.empty()
                     ? std::string{}
                     : generated_function_header(function, generated_source, generated_signature, project_query);
+            preparation_span.attribute(
+                "recode.source.artifact.header_render_elapsed_us",
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      header_render_started_at)
+                    .count());
             const auto final_lock_started_at = std::chrono::steady_clock::now();
             std::unique_lock final_state_lock{context_.state_mutex, std::defer_lock};
             bool final_state_wait_warned{};
@@ -383,6 +421,7 @@ public:
                            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                                                  final_lock_started_at)
                                .count());
+            const auto final_state_lock_acquired_at = std::chrono::steady_clock::now();
             const auto current_project_query =
                 context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
             const auto current_project_revision =
@@ -407,49 +446,103 @@ public:
                 span.fail(error, "project_changed_during_source_preparation");
                 return std::unexpected(error);
             }
-            // The state lock is held only for a quick identity/revision fence. All decompiler artifact restoration,
-            // type resolution, and source rendering run without it so task workers cannot stall ordinary RPC reads.
-            auto publication_lock_started_at = std::chrono::steady_clock::now();
-            std::unique_lock publication_lock{context_.source_publication_mutex, std::defer_lock};
+            const auto final_state_lock_hold_us =
+                final_state_lock.owns_lock()
+                    ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                            final_state_lock_acquired_at)
+                          .count()
+                    : 0;
+            span.attribute("recode.source.task.final_state_lock_hold_us", final_state_lock_hold_us);
+            if (final_state_lock.owns_lock())
+                final_state_lock.unlock();
+            // Release the backend state lock immediately after its identity/revision fence. The shared source lock
+            // excludes whole-tree mutations but allows independent prepared function files to publish concurrently.
+            const auto publication_lock_started_at = std::chrono::steady_clock::now();
+            std::shared_lock publication_read_lock{context_.source_publication_mutex, std::defer_lock};
             bool publication_lock_wait_warned{};
-            while (!publication_lock.try_lock()) {
-                const auto wait = std::chrono::steady_clock::now() - publication_lock_started_at;
-                if (!publication_lock_wait_warned && wait >= slow_mutex_wait_warning) {
-                    publication_lock_wait_warned = true;
-                    telemetry::log(
-                        telemetry::Severity::warning, "source",
-                        "Queued function publication is waiting for the source publication lock",
-                        std::array{
-                            telemetry::Field{"recode.function.id", function.key.entity.value()},
-                            telemetry::Field{"recode.source.task.wait_stage", std::string{"source_publication_mutex"}},
-                            telemetry::Field{"recode.source.task.wait_ms",
-                                             std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()}});
+            std::optional<core::Error> publication_lock_error;
+            const auto wait_for_publication_lock = [&](auto& lock) {
+                while (!lock.try_lock()) {
+                    const auto wait = std::chrono::steady_clock::now() - publication_lock_started_at;
+                    if (!publication_lock_wait_warned && wait >= slow_mutex_wait_warning) {
+                        publication_lock_wait_warned = true;
+                        telemetry::log(
+                            telemetry::Severity::warning, "source",
+                            "Queued function publication is waiting for the source publication lock",
+                            std::array{
+                                telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                telemetry::Field{"recode.source.task.wait_stage",
+                                                 std::string{"source_publication_mutex"}},
+                                telemetry::Field{"recode.source.task.wait_ms",
+                                                 std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()}});
+                    }
+                    if (wait >= maximum_state_lock_wait) {
+                        publication_lock_error = core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Timed out waiting for the source publication lock",
+                            "The durable function artifact is retained; retry generated-source publication after the "
+                            "active publisher completes.");
+                        span.attribute("recode.source.task.publication_lock_wait_ms",
+                                       std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
+                        span.fail(*publication_lock_error, "source_publication_lock_timeout");
+                        return false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
                 }
-                if (wait >= maximum_state_lock_wait) {
-                    const auto error = core::Error::make(
-                        core::DiagnosticCode::resource_unavailable, "Timed out waiting for the source publication lock",
-                        "The durable function artifact is retained; retry generated-source publication after the "
-                        "active publisher completes.");
-                    span.attribute("recode.source.task.publication_lock_wait_ms",
-                                   std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
-                    span.fail(error, "source_publication_lock_timeout");
-                    return std::unexpected(error);
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds{1});
-            }
+                return true;
+            };
+            if (!wait_for_publication_lock(publication_read_lock))
+                return std::unexpected(std::move(*publication_lock_error));
             span.attribute("recode.source.task.publication_lock_wait_ms",
                            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                                                  publication_lock_started_at)
                                .count());
-            auto file_layouts = ensure_function_file_layouts(function, source_relative, header_relative);
+            const auto publication_lock_acquired_at = std::chrono::steady_clock::now();
+            if (shared_layout_fast_path &&
+                context_.source_state.generated_function_layout_revision.load(std::memory_order_acquire) !=
+                    automatic_layout_revision_now) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Generated function file ownership changed before source publication");
+                span.fail(error, "source_layout_changed_before_publication");
+                return std::unexpected(error);
+            }
+            std::unique_lock<std::shared_mutex> publication_write_lock;
+            if (!shared_layout_fast_path) {
+                publication_read_lock.unlock();
+                publication_write_lock = std::unique_lock<std::shared_mutex>{context_.source_publication_mutex,
+                                                                             std::defer_lock};
+                if (!wait_for_publication_lock(publication_write_lock))
+                    return std::unexpected(std::move(*publication_lock_error));
+                span.attribute("recode.source.task.publication_lock_wait_ms",
+                               std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - publication_lock_started_at)
+                                   .count());
+                file_layouts = ensure_function_file_layouts(function, source_relative, header_relative);
+            }
+            span.attribute("recode.source.task.layout_fast_path", shared_layout_fast_path);
             std::error_code error;
             telemetry::Span files_span{"source.function.files_write", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "source"};
             files_span.attribute("recode.source.materialization.file_count",
-                                 static_cast<std::int64_t>(file_layouts.size()));
+                                 static_cast<std::int64_t>(file_layouts->size()));
             files_span.attribute("recode.source.materialization.source_bytes",
                                  static_cast<std::int64_t>(generated_source.size()));
-            for (const auto& file : file_layouts) {
+            std::vector<std::size_t> stripe_indices;
+            std::vector<std::unique_lock<std::mutex>> stripe_locks;
+            if (shared_layout_fast_path) {
+                auto& stripes = function_file_publication_stripes();
+                stripe_indices.reserve(file_layouts->size());
+                for (const auto& file : *file_layouts)
+                    stripe_indices.push_back(std::hash<std::string_view>{}(file.relative_path) % stripes.size());
+                std::ranges::sort(stripe_indices);
+                stripe_indices.erase(std::unique(stripe_indices.begin(), stripe_indices.end()), stripe_indices.end());
+                stripe_locks.reserve(stripe_indices.size());
+                for (const auto stripe : stripe_indices)
+                    stripe_locks.emplace_back(stripes[stripe]);
+            }
+            const auto file_write_started_at = std::chrono::steady_clock::now();
+            for (const auto& file : *file_layouts) {
                 const auto member = core::GeneratedSourceFileMember{
                     core::GeneratedSourceEntityKind::function, function.key.entity.value(),
                     file.kind == core::GeneratedSourceFileKind::header ? core::GeneratedSourceEntityRole::declaration
@@ -458,9 +551,17 @@ public:
                     file.kind == core::GeneratedSourceFileKind::header ? generated_header : generated_source;
                 publish_function_file_layout(file, member, text);
             }
+            span.attribute("recode.source.task.file_write_elapsed_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                 file_write_started_at)
+                               .count());
             files_span.result("written");
             context_.source_state.materialized_function_ids.insert(function.key.entity.value());
-            span.attribute("recode.source.materialization.file_count", static_cast<std::int64_t>(file_layouts.size()));
+            span.attribute("recode.source.materialization.file_count", static_cast<std::int64_t>(file_layouts->size()));
+            span.attribute("recode.source.task.publication_lock_hold_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                 publication_lock_acquired_at)
+                               .count());
             span.result("published_to_disk");
             telemetry::log(telemetry::Severity::info, "source",
                            "Generated function files were published before task completion",
@@ -696,6 +797,115 @@ public:
     }
 
 private:
+    /// Returns a fixed set of locks for independently published function files.
+    /// A collision only serializes unrelated files; it never weakens same-path write safety.
+    [[nodiscard]] static std::array<std::mutex, 128>& function_file_publication_stripes() {
+        static std::array<std::mutex, 128> stripes;
+        return stripes;
+    }
+
+    /// Resolves one function's current output paths and complete file layouts with bounded batched ownership and
+    /// identity reads. The caller pins the project query and fences layout revisions before publication.
+    [[nodiscard]] std::optional<std::vector<core::GeneratedSourceFile>>
+    existing_function_file_layouts(const core::FunctionSnapshot& function,
+                                   std::filesystem::path& source_relative,
+                                   std::filesystem::path& header_relative,
+                                   const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        const auto default_source = source::GeneratedSourceRepository::function_source_relative_path(
+            function, ".cpp", context_.query_state.project_function_count);
+        const auto default_header = source::GeneratedSourceRepository::function_source_relative_path(
+            function, ".h", context_.query_state.project_function_count);
+        source_relative = default_source;
+        header_relative = default_header;
+        if (!query)
+            return std::nullopt;
+        const std::array members{
+            core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::function,
+                                            function.key.entity.value(),
+                                            core::GeneratedSourceEntityRole::definition},
+            core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::function,
+                                            function.key.entity.value(),
+                                            core::GeneratedSourceEntityRole::declaration}};
+        const auto owners = query->generated_source_member_owners(members);
+        if (!owners)
+            throw RpcError{-32001, "Unable to resolve prepared function file ownership: " + owners.error().message};
+
+        const auto owner_for = [&](const core::GeneratedSourceFileMember& member)
+            -> const core::contracts::GeneratedSourceMemberOwner* {
+            const auto found = std::ranges::find(*owners, member, &core::contracts::GeneratedSourceMemberOwner::member);
+            return found == owners->end() ? nullptr : std::addressof(*found);
+        };
+        const auto* source_owner = owner_for(members[0]);
+        const auto* header_owner = owner_for(members[1]);
+        std::vector<std::string> file_ids;
+        file_ids.reserve(2U);
+        for (const auto* owner : {source_owner, header_owner}) {
+            if (owner == nullptr)
+                continue;
+            if (owner->file_id.empty() || owner->relative_path.empty())
+                throw RpcError{-32001, "Prepared function file ownership is missing its stable identity or path."};
+            if (std::ranges::find(file_ids, owner->file_id) == file_ids.end())
+                file_ids.push_back(owner->file_id);
+        }
+        const auto selected_files = query->generated_source_files_by_identity(file_ids);
+        if (!selected_files)
+            throw RpcError{-32001, "Unable to load prepared function file layouts: " + selected_files.error().message};
+        if (selected_files->size() != file_ids.size())
+            throw RpcError{-32001, "Prepared function file ownership points to a missing generated file."};
+
+        const auto selected_file_for = [&](const core::contracts::GeneratedSourceMemberOwner* owner,
+                                           const core::GeneratedSourceFileMember& member,
+                                           core::GeneratedSourceFileKind expected_kind)
+            -> const core::GeneratedSourceFile* {
+            if (owner == nullptr)
+                return nullptr;
+            const auto found = std::ranges::find(*selected_files, owner->file_id, &core::GeneratedSourceFile::id);
+            if (found == selected_files->end() || found->relative_path != owner->relative_path ||
+                found->kind != expected_kind || std::ranges::find(found->members, member) == found->members.end())
+                throw RpcError{-32602, "Prepared function file ownership is incompatible with its generated role."};
+            return std::addressof(*found);
+        };
+        const auto* source_file = selected_file_for(source_owner, members[0],
+                                                    core::GeneratedSourceFileKind::implementation);
+        const auto* header_file = selected_file_for(header_owner, members[1], core::GeneratedSourceFileKind::header);
+        const auto is_legacy_automatic_singleton = [&](const core::contracts::GeneratedSourceMemberOwner* owner,
+                                                       const core::GeneratedSourceFile* file,
+                                                       const core::GeneratedSourceFileMember& member,
+                                                       std::string_view extension) {
+            if (owner == nullptr || file == nullptr || context_.query_state.project_function_count >
+                                                           source::GeneratedSourceRepository::
+                                                               default_function_directory_member_limit)
+                return false;
+            const auto legacy_path =
+                source::GeneratedSourceRepository::legacy_function_source_relative_path(function, extension)
+                    .generic_string();
+            return owner->file_id == "generated-source:" + legacy_path && owner->relative_path == legacy_path &&
+                   file->members.size() == 1U && file->members.front() == member;
+        };
+        const bool source_legacy =
+            is_legacy_automatic_singleton(source_owner, source_file, members[0], ".cpp");
+        const bool header_legacy = is_legacy_automatic_singleton(header_owner, header_file, members[1], ".h");
+        if (source_owner != nullptr)
+            source_relative = source_legacy ? default_source : std::filesystem::path{source_owner->relative_path};
+        if (header_owner != nullptr)
+            header_relative = header_legacy ? default_header : std::filesystem::path{header_owner->relative_path};
+        else if (source_owner != nullptr)
+            header_relative.clear();
+
+        // A missing definition file or an automatic legacy singleton needs the bounded layout-registration path.
+        if (source_file == nullptr || source_legacy || (header_owner != nullptr && header_legacy))
+            return std::nullopt;
+        std::vector<core::GeneratedSourceFile> files;
+        files.reserve(2U);
+        files.push_back(*source_file);
+        if (!header_relative.empty()) {
+            if (header_file == nullptr)
+                return std::nullopt;
+            files.push_back(*header_file);
+        }
+        return files;
+    }
+
     /// Bumped whenever source type layout rendering changes in a way that requires existing headers to be rewritten.
     static constexpr std::int64_t current_type_header_renderer_version{10};
 
@@ -7989,6 +8199,85 @@ public:
         return canonical->value();
     }
 
+    /// Resolves a generated global's header from its function-local name/address provenance.
+    /// This avoids recovering the same synthetic global by reading up to 32 durable owner artifacts per identity.
+    [[nodiscard]] std::optional<std::string>
+    generated_global_file_path(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                               const GeneratedGlobalSymbol& global) const {
+        if (!query)
+            return std::nullopt;
+        const auto lookup_owner = [&](std::string_view identity) -> std::optional<std::string> {
+            const auto owner = query->generated_source_file_for_member(
+                core::GeneratedSourceEntityKind::global, identity, core::GeneratedSourceEntityRole::declaration);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve generated global file assignment: " + owner.error().message};
+            return owner->has_value() ? std::optional<std::string>{owner->value().relative_path} : std::nullopt;
+        };
+        if (const auto requested_owner = lookup_owner(global.id); requested_owner)
+            return requested_owner;
+
+        const auto known_alias = canonical_global_symbol_id(global.id);
+        if (known_alias != global.id) {
+            const auto canonical_symbol = query->symbol_by_identity(known_alias);
+            if (canonical_symbol &&
+                (canonical_symbol->kind == core::SymbolKind::data || canonical_symbol->kind == core::SymbolKind::label))
+                if (const auto canonical_owner = lookup_owner(known_alias); canonical_owner)
+                    return canonical_owner;
+        }
+        if (global.space.empty() || global.name.empty())
+            return std::nullopt;
+
+        const core::Address address{core::AddressSpaceId{global.space}, global.address};
+        const std::array<core::AddressRange, 1U> range{core::AddressRange{address, address}};
+        std::optional<core::Symbol> selected;
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto related = query->symbols_of_kind_in_address_ranges(kind, range);
+            if (!related)
+                throw RpcError{-32001, "Unable to resolve generated global address aliases: " + related.error().message};
+            for (const auto& candidate : *related) {
+                if (!candidate.address || candidate.address->space.name() != global.space ||
+                    candidate.address->offset != global.address || candidate.name != global.name ||
+                    candidate.namespace_name != global.namespace_name || candidate.id.value() == global.id)
+                    continue;
+                const auto better = [&] {
+                    if (!selected)
+                        return true;
+                    const auto candidate_rank =
+                        std::tuple{candidate.data_type.has_value(), candidate.primary, candidate.source_priority};
+                    const auto selected_rank =
+                        std::tuple{selected->data_type.has_value(), selected->primary, selected->source_priority};
+                    return candidate_rank > selected_rank ||
+                           (candidate_rank == selected_rank && candidate.id.value() < selected->id.value());
+                };
+                if (better())
+                    selected = candidate;
+            }
+        }
+        if (!selected)
+            return std::nullopt;
+        const auto canonical_owner = lookup_owner(selected->id.value());
+        if (!canonical_owner)
+            return std::nullopt;
+
+        {
+            std::unique_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+            if (const auto current = context_.source_state.global_symbol_aliases.find(global.id);
+                current != context_.source_state.global_symbol_aliases.end() && current->second != selected->id.value()) {
+                if (const auto reverse = context_.source_state.global_symbol_aliases_by_canonical.find(current->second);
+                    reverse != context_.source_state.global_symbol_aliases_by_canonical.end()) {
+                    std::erase(reverse->second, global.id);
+                    if (reverse->second.empty())
+                        context_.source_state.global_symbol_aliases_by_canonical.erase(reverse);
+                }
+            }
+            context_.source_state.global_symbol_aliases.insert_or_assign(global.id, selected->id.value());
+            auto& aliases = context_.source_state.global_symbol_aliases_by_canonical[selected->id.value()];
+            if (std::ranges::find(aliases, global.id) == aliases.end())
+                aliases.emplace_back(global.id);
+        }
+        return canonical_owner;
+    }
+
     /// Resolves one global from its direct project identity, bounded inventories, or a related durable artifact.
     /// @param query Pinned project view used for exact symbol identity lookup.
     /// @param symbol_id Selected global identity, including artifact-only address IDs.
@@ -8768,23 +9057,37 @@ public:
         };
         telemetry::Span global_context_span{"source.function.global_context", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "source"};
-        std::map<std::pair<std::string, std::uint64_t>, core::Address> global_addresses_by_key;
+        const auto global_address_index_started = std::chrono::steady_clock::now();
+        std::vector<std::uint64_t> global_address_offsets;
+        global_address_offsets.reserve(result->varnode_provenance.size());
         for (const auto& varnode : result->varnode_provenance) {
             if (varnode.space != "ram" || varnode.high_variable_name.empty())
                 continue;
-            const auto key = std::pair{varnode.space, varnode.offset};
-            global_addresses_by_key.try_emplace(key,
-                                                core::Address{core::AddressSpaceId{varnode.space}, varnode.offset});
+            global_address_offsets.push_back(varnode.offset);
         }
+        std::ranges::sort(global_address_offsets);
+        global_address_offsets.erase(std::unique(global_address_offsets.begin(), global_address_offsets.end()),
+                                     global_address_offsets.end());
         std::vector<core::Address> global_addresses;
         std::vector<core::AddressRange> global_address_ranges;
-        global_addresses.reserve(global_addresses_by_key.size());
-        global_address_ranges.reserve(global_addresses_by_key.size());
-        for (const auto& [unused, address] : global_addresses_by_key) {
-            static_cast<void>(unused);
-            global_addresses.push_back(address);
+        global_addresses.reserve(global_address_offsets.size());
+        global_address_ranges.reserve(global_address_offsets.size());
+        const core::AddressSpaceId ram_space{"ram"};
+        for (const auto offset : global_address_offsets) {
+            core::Address address{ram_space, offset};
             global_address_ranges.push_back(core::AddressRange{address, address});
+            global_addresses.push_back(std::move(address));
         }
+        const auto global_address_candidate_count =
+            static_cast<std::int64_t>(std::min<std::size_t>(result->varnode_provenance.size(),
+                                                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
+        std::vector<std::uint64_t>{}.swap(global_address_offsets);
+        global_context_span.attribute("recode.source.function.varnode_provenance_count", global_address_candidate_count);
+        global_context_span.attribute(
+            "recode.source.function.global_address_index_elapsed_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                  global_address_index_started)
+                .count());
         const auto global_lookup_started = std::chrono::steady_clock::now();
         auto selected_data_objects = query->data_objects_starting_at(global_addresses);
         if (!selected_data_objects) {
@@ -8882,6 +9185,7 @@ public:
         }
         const auto& function_materializer = *context_.materialization_service;
         const auto function_source_text_context = generated_source_text_context(query, {}, false);
+        source::GeneratedFunctionArtifactBuildTimings function_artifact_timings;
         const source::GeneratedFunctionArtifactBuildContext context{
             .materialization_service = std::addressof(function_materializer),
             .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
@@ -8987,11 +9291,8 @@ public:
                 },
             .type_file_path = find_function_type_file_path,
             .source_namespace_name = function_source_text_context.source_namespace_name,
-            .global_file_path = [this, query](std::string_view global_id) -> std::optional<std::string> {
-                const auto canonical_id = canonical_global_symbol_id(query, global_id);
-                std::string owner_member_id;
-                const auto owner = generated_global_file_owner(query, global_id, canonical_id, owner_member_id);
-                return owner ? std::optional<std::string>{owner->relative_path} : std::nullopt;
+            .global_file_path = [this, query](const GeneratedGlobalSymbol& global) {
+                return generated_global_file_path(query, global);
             },
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
@@ -9009,6 +9310,9 @@ public:
                                                         : core::GeneratedSourceEntityRole::definition;
                     return assigned_function_source_relative_path(query, target, role);
                 },
+            .function_source_relative_paths = [this, query](std::span<const core::FunctionSnapshot> targets) {
+                return assigned_function_source_relative_paths(query, targets);
+            },
             .function_type_header_paths =
                 [this, query, metadata](const auto& target, std::string_view source_text, const auto& signature) {
                     const auto header = generated_function_header(target, source_text, signature, query, metadata);
@@ -9042,11 +9346,61 @@ public:
                         query, target, core::GeneratedSourceEntityRole::definition);
                     append_function_declaration_source_map_entries(entries, target, signature, source_text,
                                                                    search_start, query, relative_path.generic_string());
-                }};
+                },
+            .timings = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
+                           ? std::addressof(function_artifact_timings)
+                           : nullptr};
         auto build_function = function;
         if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
             build_function.signature = durable_inferred_signature;
         auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context, build_mode);
+        const auto artifact_builder_elapsed_us =
+            function_artifact_timings.setup_elapsed_us + function_artifact_timings.varnode_reconciliation_elapsed_us +
+            function_artifact_timings.recovered_variable_reconciliation_elapsed_us +
+            function_artifact_timings.initial_source_rewrite_elapsed_us +
+            function_artifact_timings.global_markup_resolution_elapsed_us +
+            function_artifact_timings.source_composition_elapsed_us;
+        if (artifact_builder_elapsed_us >= 10'000) {
+            global_context_span.attribute("recode.source.function.builder.total_elapsed_us",
+                                          artifact_builder_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.setup_elapsed_us",
+                                          function_artifact_timings.setup_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.varnode_reconciliation_elapsed_us",
+                                          function_artifact_timings.varnode_reconciliation_elapsed_us);
+            global_context_span.attribute(
+                "recode.source.function.builder.recovered_variable_reconciliation_elapsed_us",
+                function_artifact_timings.recovered_variable_reconciliation_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.initial_source_rewrite_elapsed_us",
+                                          function_artifact_timings.initial_source_rewrite_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.global_markup_resolution_elapsed_us",
+                                          function_artifact_timings.global_markup_resolution_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.source_composition_elapsed_us",
+                                          function_artifact_timings.source_composition_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.final_source_edits_elapsed_us",
+                                          function_artifact_timings.final_source_edits_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.called_functions_lookup_elapsed_us",
+                                          function_artifact_timings.called_functions_lookup_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.function_include_resolution_elapsed_us",
+                                          function_artifact_timings.function_include_resolution_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.function_namespace_resolution_elapsed_us",
+                                          function_artifact_timings.function_namespace_resolution_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.current_function_header_path_elapsed_us",
+                                          function_artifact_timings.current_function_header_path_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.function_type_header_paths_elapsed_us",
+                                          function_artifact_timings.function_type_header_paths_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.callee_header_owner_lookup_elapsed_us",
+                                          function_artifact_timings.callee_header_owner_lookup_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.callee_dependency_assembly_elapsed_us",
+                                          function_artifact_timings.callee_dependency_assembly_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.callee_dependency_sort_elapsed_us",
+                                          function_artifact_timings.callee_dependency_sort_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.global_include_resolution_elapsed_us",
+                                          function_artifact_timings.global_include_resolution_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.compose_function_source_elapsed_us",
+                                          function_artifact_timings.compose_function_source_elapsed_us);
+            global_context_span.attribute("recode.source.function.builder.post_composition_adjustments_elapsed_us",
+                                          function_artifact_timings.post_composition_adjustments_elapsed_us);
+        }
         {
             std::scoped_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
             for (const auto& [symbol_id, symbol_name] : generated_global_symbol_names)
@@ -9129,6 +9483,84 @@ public:
         }
         return signature;
     }
+    /// Resolves callee header paths through bounded set-oriented ownership queries.
+    /// Declaration and definition roles are resolved together so the builder never issues one owner RPC per callee.
+    [[nodiscard]] std::vector<std::filesystem::path>
+    assigned_function_source_relative_paths(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                            std::span<const core::FunctionSnapshot> functions) const {
+        std::vector<std::filesystem::path> paths(functions.size());
+        const auto default_path = [&](const core::FunctionSnapshot& function) {
+            return source::GeneratedSourceRepository::function_source_relative_path(
+                function, ".h", context_.query_state.project_function_count);
+        };
+        if (!query) {
+            std::ranges::transform(functions, paths.begin(), default_path);
+            return paths;
+        }
+
+        constexpr std::size_t maximum_functions_per_batch =
+            core::contracts::maximum_generated_source_member_owner_batch_size / 2U;
+        static_assert(maximum_functions_per_batch > 0U);
+        for (std::size_t offset{}; offset < functions.size(); offset += maximum_functions_per_batch) {
+            const auto count = std::min(maximum_functions_per_batch, functions.size() - offset);
+            const auto batch = functions.subspan(offset, count);
+            std::vector<core::GeneratedSourceFileMember> members;
+            members.reserve(count * 2U);
+            for (const auto& function : batch) {
+                members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                                   core::GeneratedSourceEntityRole::declaration});
+                members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                                   core::GeneratedSourceEntityRole::definition});
+            }
+            std::ranges::sort(members);
+            members.erase(std::unique(members.begin(), members.end()), members.end());
+            const auto resolved = query->generated_source_member_owners(members);
+            if (!resolved)
+                throw RpcError{-32001, "Unable to resolve callee source owners: " + resolved.error().message};
+            std::map<core::GeneratedSourceFileMember, const core::contracts::GeneratedSourceMemberOwner*>
+                owners_by_member;
+            for (const auto& owner : *resolved)
+                owners_by_member.emplace(owner.member, std::addressof(owner));
+
+            for (std::size_t index{}; index < batch.size(); ++index) {
+                const auto& function = batch[index];
+                const core::GeneratedSourceFileMember declaration{
+                    core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                    core::GeneratedSourceEntityRole::declaration};
+                const core::GeneratedSourceFileMember definition{
+                    core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                    core::GeneratedSourceEntityRole::definition};
+                const auto declaration_owner = owners_by_member.find(declaration);
+                if (declaration_owner != owners_by_member.end()) {
+                    const auto& owner = *declaration_owner->second;
+                    auto selected_path = std::filesystem::path{owner.relative_path};
+                    if (context_.query_state.project_function_count <=
+                            source::GeneratedSourceRepository::default_function_directory_member_limit) {
+                        const auto legacy_path = source::GeneratedSourceRepository::legacy_function_source_relative_path(
+                                                     function, ".h")
+                                                     .generic_string();
+                        if (owner.file_id == "generated-source:" + legacy_path && owner.relative_path == legacy_path) {
+                            const auto file = query->generated_source_file(owner.file_id);
+                            if (!file)
+                                throw RpcError{-32001, "Unable to resolve legacy callee header: " + file.error().message};
+                            if (!file->has_value())
+                                throw RpcError{-32001, "Legacy callee header ownership disappeared during lookup."};
+                            if (file->value().members.size() == 1U && file->value().members.front() == declaration)
+                                selected_path = default_path(function);
+                        }
+                    }
+                    paths[offset + index] = std::move(selected_path);
+                    continue;
+                }
+                if (owners_by_member.contains(definition))
+                    paths[offset + index].clear();
+                else
+                    paths[offset + index] = default_path(function);
+            }
+        }
+        return paths;
+    }
+
     /// Resolves an assigned function file path, falling back to the stable default address tree.
     [[nodiscard]] std::filesystem::path
     assigned_function_source_relative_path(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
@@ -9513,7 +9945,11 @@ public:
             static_cast<void>(publish_mixed_header_file_layout(file, replacement_member, replacement_text));
             return;
         }
-        if (file.kind == core::GeneratedSourceFileKind::implementation) {
+        const bool single_function_replacement =
+            file.kind == core::GeneratedSourceFileKind::implementation && !file.group_by_namespace &&
+            file.members.size() == 1U && replacement_member && *replacement_member == file.members.front() &&
+            !replacement_text.empty() && replacement_sources == nullptr;
+        if (file.kind == core::GeneratedSourceFileKind::implementation && !single_function_replacement) {
             publish_grouped_function_implementation_file(file, replacement_member, replacement_text,
                                                          replacement_sources);
             return;
@@ -9594,7 +10030,10 @@ public:
             }
 
         std::vector<core::GeneratedSourceFileMember> ordered = file.members;
-        if (file.order_mode == core::GeneratedSourceOrderMode::automatic) {
+        // A one-member file has no ordering decision to make. Avoid two redundant metadata-query/snapshot round trips
+        // per function (.h and .cpp) during queued materialization; automatic sorting is only needed for co-located
+        // members.
+        if (file.order_mode == core::GeneratedSourceOrderMode::automatic && ordered.size() > 1U) {
             std::vector<std::string> ids;
             ids.reserve(ordered.size());
             for (const auto& member : ordered)

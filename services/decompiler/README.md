@@ -16,6 +16,8 @@ The lazy type-descriptor and scalar-size cache is keyed by SQLite's indexed type
 
 Recovered source type spellings are normalized through the same canonical type-name rule used by project events before exact-name lookup. The provider can still resolve a legacy/native spelling through its bounded alias cache, while the descriptor returned to the decompiler carries the C++-safe project name. The original spelling is not added to ordinary decompiler or type-query responses.
 
+Named provider function types are inserted as incomplete `TypeCode` nodes before resolving their return and parameter types. Recursive signatures can therefore point back to the same named node through an owning class or vtable, then complete that node once its dependencies are available. The resolver follows Ghidra's forward-definition path and keeps signature identity intact; implementation details and limits are recorded in [`GHIDRA_PORT.md`](GHIDRA_PORT.md#recursive-provider-function-types).
+
 Before installing a bounded page of function prototypes, the provider now collects their return and parameter type identities and prefetches the transitive element, field, and function-signature dependencies through indexed descriptor batches of at most 64 IDs. One request examines at most 512 distinct dependencies; descriptors still enter the shared cache only under the existing 8 MiB/4,096-entry limits, and excess or failed prefetches retain the lazy lookup fallback. The `decompiler.prototype.prefetch` span reports requested roots, loaded descriptors, batch count, and whether the traversal reached its bound. [`PrefetchesNestedSignatureTypeGraphInBoundedEventBatches`](tests/decompiler_service_provider_tests.cppm) covers nested dependencies and verifies the path uses batched event reads without single-event lookups.
 
 Within a decompilation request, the memory, symbol, function, and flow providers share listing snapshots for the root and accepted direct callees. Function body ranges use the listing query's bounded interactive scope LRU, allowing discontiguous ranges in the same scope to reuse the verified instruction-chunk object rather than decompressing and deserializing it repeatedly. The request-local instruction cache retains at most 1 MiB of estimated DTO capacity; it admits entries until that limit, bypasses retention for later or oversized bodies, and releases all entries when the synchronous request returns. At the current eight-worker limit this adds at most 8 MiB of retained instruction DTOs across active decompilations, independent of the project's function count. Request spans report cache hits, queries, retained bytes, and bypasses so the bound and read reuse can be checked in Grafana.
@@ -67,6 +69,12 @@ When project instruction rows do not contain P-Code, the fallback x86 decoder re
 window to the end of the containing mapped region. This preserves exact-size memory-provider reads while allowing a
 valid final instruction to decode when a full 16-byte lookahead would cross into an unmapped gap. The region lookup
 and bounded read occur only on the fallback path; normal cached/project instruction preparation is unchanged.
+
+Native C rendering preserves `PTRSUB` as a byte-offset expression when analysis has only recovered a pointer to a
+non-aggregate type. [`src/interface_runtime.cppm`](src/interface_runtime.cppm) casts through a one-byte unsigned
+pointer and then back to the operation's pointer type, retaining the recovered offset and load/store behavior. This
+extends Ghidra's default printer, which throws for this incomplete type shape; the compatibility deviation and GTA5
+retry status are tracked in [`GHIDRA_PORT.md`](GHIDRA_PORT.md).
 
 ## X86-64 SIMD Lane Metadata
 
