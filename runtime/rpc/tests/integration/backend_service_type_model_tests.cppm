@@ -32,6 +32,66 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Verifies an existing field can be edited when its referenced type omits size but its layout remains known.
+TEST_F(BackendServiceIntegrationTest, ExistingFieldKeepsStorageSizeWhenReferencedTypeSizeIsUnknown) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const std::string pointer_id{"type.rpc.unknown_storage.pointer"};
+    const std::string structure_id{"type.rpc.unknown_storage.structure"};
+    const std::string field_id{"field.rpc.unknown_storage.member"};
+    const auto pointer_created = service().handle(
+        "type/create", object({{"type", object({{"id", pointer_id},
+                                                 {"name", "UnknownStoragePointer"},
+                                                 {"kind", "pointer"},
+                                                 {"size", std::int64_t{8}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"targetTypeId", "type.uint32"}})}}));
+    ASSERT_NE(pointer_created.find("type"), nullptr);
+
+    const auto field = object({{"id", field_id},
+                               {"name", "member"},
+                               {"typeId", pointer_id},
+                               {"offset", std::int64_t{0}},
+                               {"length", std::int64_t{8}},
+                               {"ordinal", std::int64_t{0}}});
+    const auto structure = object({{"id", structure_id},
+                                   {"name", "UnknownStorage"},
+                                   {"kind", "struct"},
+                                   {"size", std::int64_t{8}},
+                                   {"alignment", std::int64_t{8}},
+                                   {"fields", JsonValue{JsonValue::Array{field}}}});
+    const auto structure_created = service().handle(
+        "type/create", object({{"type", structure}, {"relativePath", "types/rpc-unknown-storage.h"}}));
+    ASSERT_NE(structure_created.find("type"), nullptr);
+
+    const auto unknown_size = service().handle(
+        "type/update", object({{"typeId", pointer_id},
+                                {"expectedRevision", pointer_created.at("type").at("revision")},
+                                {"size", std::int64_t{0}}}));
+    ASSERT_NE(unknown_size.find("type"), nullptr);
+    EXPECT_EQ(unknown_size.at("type").at("size").integer(), 0);
+
+    const auto current_structure = service().handle("type/get", object({{"typeId", structure_id}}));
+    const auto renamed_field = object({{"id", field_id},
+                                       {"name", "renamed_member"},
+                                       {"typeId", pointer_id},
+                                       {"offset", std::int64_t{0}},
+                                       {"length", std::int64_t{8}},
+                                       {"ordinal", std::int64_t{0}}});
+    const auto updated = service().handle(
+        "type/update", object({{"typeId", structure_id},
+                                {"expectedRevision", current_structure.at("revision")},
+                                {"name", "UnknownStorage"},
+                                {"kind", "struct"},
+                                {"size", std::int64_t{8}},
+                                {"alignment", std::int64_t{8}},
+                                {"fields", JsonValue{JsonValue::Array{renamed_field}}}}));
+    ASSERT_NE(updated.find("type"), nullptr);
+    ASSERT_EQ(updated.at("type").at("fields").array().size(), 1U);
+    EXPECT_EQ(updated.at("type").at("fields").array().front().at("name").string(), "renamed_member");
+    EXPECT_EQ(updated.at("type").at("fields").array().front().at("length").integer(), 8);
+}
+
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
 TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

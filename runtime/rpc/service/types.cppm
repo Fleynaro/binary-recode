@@ -634,7 +634,7 @@ public:
                 if (field_type == type.id)
                     throw RpcError{-32602, "A data type cannot contain itself by value; use a pointer type"};
                 const auto referenced_type = context_.facade->query()->data_type(field_type);
-                if (!referenced_type || referenced_type->size == 0)
+                if (!referenced_type)
                     throw RpcError{-32602, "Field type has no known positive storage size"};
                 const auto* offset = value.find("offset");
                 if (offset == nullptr || !offset->is_number() || offset->integer() < 0)
@@ -666,7 +666,20 @@ public:
                         throw RpcError{-32602, "Bit-field size exceeds the selected integer type"};
                 }
                 const auto field_id = descriptor_string(value, "id", type.id + ".field." + std::to_string(index));
-                const auto derived_length = referenced_type->size;
+                auto derived_length = referenced_type->size;
+                if (derived_length == 0U && base) {
+                    // Imported types can retain a valid field storage length even when the referenced descriptor
+                    // omits its size (for example, a Ghidra pointer type). Reuse that layout fact only for the same
+                    // stable field identity and unchanged type identity; new or retargeted fields still require a
+                    // known size from their referenced type.
+                    const auto previous_field = std::ranges::find_if(base->fields, [&](const auto& candidate) {
+                        return candidate.id == field_id && candidate.type_id == field_type;
+                    });
+                    if (previous_field != base->fields.end())
+                        derived_length = previous_field->length;
+                }
+                if (derived_length == 0U)
+                    throw RpcError{-32602, "Field type has no known positive storage size"};
                 type.fields.push_back(core::DataTypeField{
                     field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()), derived_length,
                     static_cast<std::uint32_t>(bit_offset), static_cast<std::uint32_t>(bit_size),
