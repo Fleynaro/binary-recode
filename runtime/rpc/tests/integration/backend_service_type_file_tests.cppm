@@ -97,6 +97,123 @@ TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
                      "Unknown type file");
 }
 
+/// Rebinding several types updates both generated headers without leaving stale declarations in the old file.
+TEST_F(BackendServiceIntegrationTest, TypeFileCreateMovesDeclarationsAndReconcilesBothHeaders) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    constexpr std::string_view old_file_id{"type-file.rpc.rebind.old"};
+    constexpr std::string_view old_path{"types/rpc-rebind-old.h"};
+    constexpr std::string_view target_file_id{"type-file.rpc.rebind.target"};
+    constexpr std::string_view target_path{"types/rpc-rebind-target.h"};
+    constexpr std::string_view renamed_target_path{"types/rpc-rebind-target-renamed.h"};
+    constexpr std::array<std::string_view, 4> type_ids{"type.rpc.rebind.first", "type.rpc.rebind.second",
+                                                       "type.rpc.rebind.retained", "type.rpc.rebind.added"};
+
+    for (std::size_t index = 0; index < type_ids.size(); ++index) {
+        const auto descriptor = structure_descriptor(std::string{type_ids[index]},
+                                                     "RpcRebindType" + std::to_string(index), std::string{old_file_id});
+        static_cast<void>(
+            service().handle("type/create", object({{"type", descriptor}, {"relativePath", std::string{old_path}}})));
+    }
+
+    const auto moved = service().handle(
+        "type/file/create",
+        object({{"file",
+                 object({{"fileId", std::string{target_file_id}},
+                         {"relativePath", std::string{target_path}},
+                         {"typeIds", JsonValue{strings({std::string{type_ids[0]}, std::string{type_ids[1]}})}}})}}));
+    const auto contains_path = [](const JsonValue& values, std::string_view path) {
+        return std::ranges::any_of(values.array(),
+                                   [&](const auto& value) { return value.is_string() && value.string() == path; });
+    };
+    EXPECT_TRUE(contains_path(moved.at("changedFiles"), old_path));
+    EXPECT_TRUE(contains_path(moved.at("changedFiles"), target_path));
+    EXPECT_TRUE(contains_path(moved.at("invalidatedFiles"), old_path));
+    EXPECT_TRUE(contains_path(moved.at("invalidatedFiles"), target_path));
+
+    const auto old_binding = service().handle("type/file/list", object({{"fileId", std::string{old_file_id}}}));
+    ASSERT_EQ(old_binding.array().size(), 1U);
+    ASSERT_EQ(old_binding.array().front().at("typeIds").array().size(), 2U);
+    EXPECT_EQ(old_binding.array().front().at("typeIds").array().front().string(), type_ids[2]);
+    EXPECT_EQ(old_binding.array().front().at("typeIds").array().back().string(), type_ids[3]);
+    const auto target_binding = service().handle("type/file/list", object({{"fileId", std::string{target_file_id}}}));
+    ASSERT_EQ(target_binding.array().size(), 1U);
+    ASSERT_EQ(target_binding.array().front().at("typeIds").array().size(), 2U);
+
+    const auto read_header = [&](std::string_view path) {
+        std::ifstream input{project_root_ / "recode" / std::filesystem::path{path}, std::ios::binary};
+        EXPECT_TRUE(input.is_open()) << path;
+        return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    };
+    const auto old_header = read_header(old_path);
+    const auto target_header = read_header(target_path);
+    const std::span<const std::string_view> moved_type_ids{type_ids.data(), 2U};
+    const auto marker_for = [](std::string_view id) {
+        return std::string{"<recode-type id=\""} + std::string{id} + "\">";
+    };
+    for (const auto id : moved_type_ids) {
+        EXPECT_EQ(old_header.find(marker_for(id)), std::string::npos) << old_header;
+        EXPECT_NE(target_header.find(marker_for(id)), std::string::npos) << target_header;
+    }
+    EXPECT_NE(old_header.find(marker_for(type_ids[2])), std::string::npos) << old_header;
+    EXPECT_NE(old_header.find(marker_for(type_ids[3])), std::string::npos) << old_header;
+    const auto old_layout = service().handle("source/file/get", object({{"relativePath", std::string{old_path}}}));
+    EXPECT_EQ(std::ranges::count_if(old_layout.at("members").array(),
+                                    [&](const auto& member) {
+                                        return member.at("entityKind").string() == "type" &&
+                                               std::ranges::find(moved_type_ids, member.at("entityId").string()) !=
+                                                   moved_type_ids.end();
+                                    }),
+              0);
+
+    const auto expanded = service().handle(
+        "type/file/update",
+        object({{"fileId", std::string{target_file_id}},
+                {"typeIds",
+                 JsonValue{strings({std::string{type_ids[0]}, std::string{type_ids[1]}, std::string{type_ids[3]}})}}}));
+    EXPECT_TRUE(contains_path(expanded.at("changedFiles"), old_path));
+    EXPECT_TRUE(contains_path(expanded.at("changedFiles"), target_path));
+    const auto expanded_old_header = read_header(old_path);
+    const auto expanded_target_header = read_header(target_path);
+    EXPECT_NE(expanded_old_header.find(marker_for(type_ids[2])), std::string::npos) << expanded_old_header;
+    EXPECT_EQ(expanded_old_header.find(marker_for(type_ids[3])), std::string::npos) << expanded_old_header;
+    EXPECT_NE(expanded_target_header.find(marker_for(type_ids[3])), std::string::npos) << expanded_target_header;
+    const auto expanded_target_layout =
+        service().handle("source/file/get", object({{"relativePath", std::string{target_path}}}));
+    ASSERT_EQ(expanded_target_layout.at("members").array().size(), 3U);
+
+    const auto reduced = service().handle(
+        "type/file/update",
+        object({{"fileId", std::string{target_file_id}},
+                {"typeIds", JsonValue{strings({std::string{type_ids[0]}, std::string{type_ids[3]}})}}}));
+    EXPECT_TRUE(contains_path(reduced.at("changedFiles"), target_path));
+    const auto reduced_binding = service().handle("type/file/list", object({{"fileId", std::string{target_file_id}}}));
+    ASSERT_EQ(reduced_binding.array().size(), 1U);
+    ASSERT_EQ(reduced_binding.array().front().at("typeIds").array().size(), 2U);
+    EXPECT_EQ(reduced_binding.array().front().at("typeIds").array().front().string(), type_ids[0]);
+    EXPECT_EQ(reduced_binding.array().front().at("typeIds").array().back().string(), type_ids[3]);
+    const auto reduced_layout =
+        service().handle("source/file/get", object({{"relativePath", std::string{target_path}}}));
+    ASSERT_EQ(reduced_layout.at("members").array().size(), 2U);
+    EXPECT_EQ(reduced_layout.at("members").array().front().at("entityId").string(), type_ids[0]);
+    const auto unbound_type = service().handle("type/get", object({{"typeId", std::string{type_ids[1]}}}));
+    EXPECT_TRUE(unbound_type.at("fileBinding").is_null());
+    const auto reduced_header = read_header(target_path);
+    EXPECT_NE(reduced_header.find(marker_for(type_ids[0])), std::string::npos) << reduced_header;
+    EXPECT_NE(reduced_header.find(marker_for(type_ids[3])), std::string::npos) << reduced_header;
+    EXPECT_EQ(reduced_header.find(marker_for(type_ids[1])), std::string::npos) << reduced_header;
+
+    const auto renamed = service().handle(
+        "type/file/update",
+        object({{"fileId", std::string{target_file_id}}, {"relativePath", std::string{renamed_target_path}}}));
+    EXPECT_TRUE(contains_path(renamed.at("changedFiles"), renamed_target_path));
+    EXPECT_TRUE(contains_path(renamed.at("removedFiles"), target_path));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / std::filesystem::path{target_path}));
+    const auto renamed_header = read_header(renamed_target_path);
+    EXPECT_NE(renamed_header.find(marker_for(type_ids[0])), std::string::npos) << renamed_header;
+    EXPECT_NE(renamed_header.find(marker_for(type_ids[3])), std::string::npos) << renamed_header;
+    EXPECT_EQ(renamed_header.find(marker_for(type_ids[1])), std::string::npos) << renamed_header;
+}
+
 /// Verifies the generated-file API falls back to legacy type-file bindings for both lookup forms.
 TEST_F(BackendServiceIntegrationTest, GeneratedFileLayoutLookupResolvesLegacyTypeFileByIdOrPath) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
