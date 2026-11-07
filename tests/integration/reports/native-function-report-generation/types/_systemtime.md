@@ -36,7 +36,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _SYSTEMTIME;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.dbce67d15d8a183c503697e78173b4417a9bd35c8c9b865a1ecb083493d91bde">
 #ifndef RECODE_TYPE_DECL_9a96b431f04080b4

@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _GROUP_AFFINITY;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.6b890ffd6677adb54cd7f6963b11263ec28721e4ab442a051af287e20e21701f">
 #ifndef RECODE_TYPE_DECL_56ba329c9a847d62

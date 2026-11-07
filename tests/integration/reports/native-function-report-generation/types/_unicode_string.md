@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _UNICODE_STRING;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.1a49370db8bea57c8fc2bcee2f820e70212ad253322a413a8aa327ff1b681cca">
 #ifndef RECODE_TYPE_DECL_37455f84bc54fe1c

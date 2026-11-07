@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 union _UNWIND_CODE;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.eb1d50b2875356c6f518b1c02dd90b136a96dacf50418c8b272c71c132e9ba9e">
 #ifndef RECODE_TYPE_DECL_c610ffe8eb8d7158

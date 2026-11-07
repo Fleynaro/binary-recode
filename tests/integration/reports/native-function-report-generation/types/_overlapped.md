@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _OVERLAPPED;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.9028a010187a09e0ebf19d5e0fa4f7c8f7bdec8960ae2e46fbb94176ebe16ef1">
 #ifndef RECODE_TYPE_DECL_1428427d1a94efad

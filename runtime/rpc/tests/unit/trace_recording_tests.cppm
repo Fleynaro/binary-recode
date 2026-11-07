@@ -15,16 +15,11 @@ namespace contracts = recode::core::contracts;
 namespace model = recode::core::trace_recording;
 namespace rpc = recode::runtime::rpc;
 
-/// Owns an isolated existing output directory and removes only that directory at test teardown.
+/// Owns a process-unique output directory and removes only that directory at test teardown.
 class TraceTestDirectory final {
 public:
-    /// Creates a deterministic temporary output location for coordinator naming and validation.
-    TraceTestDirectory()
-        : path_(std::filesystem::temp_directory_path() /
-                ("recode-trace-recorder-tests-" +
-                 std::to_string(next_directory_id_.fetch_add(1, std::memory_order_relaxed)))) {
-        std::filesystem::create_directories(path_);
-    }
+    /// Creates an isolated temporary output location for coordinator naming and validation.
+    TraceTestDirectory() : path_{create_unique_directory()} {}
 
     /// Removes the test-owned output directory without throwing during stack unwinding.
     ~TraceTestDirectory() {
@@ -38,6 +33,23 @@ public:
     }
 
 private:
+    /// Reserves a unique path atomically so parallel CTest shards cannot share trace artifacts.
+    [[nodiscard]] static std::filesystem::path create_unique_directory() {
+        for (std::size_t attempt = 0U; attempt < 32U; ++attempt) {
+            const auto sequence = next_directory_id_.fetch_add(1U, std::memory_order_relaxed);
+            const auto clock_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto path = std::filesystem::temp_directory_path() /
+                              ("recode-trace-recorder-tests-" + std::to_string(clock_ticks) + "-" +
+                               std::to_string(sequence));
+            std::error_code error;
+            if (std::filesystem::create_directory(path, error))
+                return path;
+            if (error && error != std::errc::file_exists)
+                throw std::filesystem::filesystem_error("Unable to create trace test directory", path, error);
+        }
+        throw std::runtime_error("Unable to reserve a unique trace test directory");
+    }
+
     inline static std::atomic_uint64_t next_directory_id_{1};
     std::filesystem::path path_;
 };

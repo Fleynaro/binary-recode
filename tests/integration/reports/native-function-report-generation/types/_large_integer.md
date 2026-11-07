@@ -33,8 +33,8 @@
 struct PdbNestedType_7004;
 union _LARGE_INTEGER;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbNestedType_7004_955a04ea52db.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.627cf47e8ca78631309f23e143a934da3a69645be0b8b0d424d710296dffc7dd">
 #ifndef RECODE_TYPE_DECL_35978f01577e3fb3

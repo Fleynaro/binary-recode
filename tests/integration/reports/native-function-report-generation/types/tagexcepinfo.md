@@ -37,8 +37,8 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagEXCEPINFO;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_8198_bf1487bc2012.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.533039f676f18c5fb3993aaa9e9f0a6588f0575f46844c4a514b3250f9ea7485">
 #ifndef RECODE_TYPE_DECL_1e7149fd34a0858f

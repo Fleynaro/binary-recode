@@ -32,7 +32,7 @@ namespace _HeapManager {
 struct Block;
 } // namespace _HeapManager
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace _HeapManager {
 // <recode-type id="type.pdb.named.8f1a588e3543f737f59d0c5c780eb0917aff0e7d46c9eb4b06c45085c39a5e3e">

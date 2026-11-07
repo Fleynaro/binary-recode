@@ -34,7 +34,7 @@ namespace std_1 {
 enum class endian : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.de906214446b1e01673ef89ec6c9ceb5924b7e0a99155139196e9c20123a90d0">

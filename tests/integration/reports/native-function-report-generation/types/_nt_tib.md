@@ -37,7 +37,7 @@
 struct _EXCEPTION_REGISTRATION_RECORD;
 struct _NT_TIB;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.cda2b307673bf07758503b48d31d9cd784e1f4dde2dfa898188c298d9d4dfb9a">
 #ifndef RECODE_TYPE_DECL_378d35142eff10e3

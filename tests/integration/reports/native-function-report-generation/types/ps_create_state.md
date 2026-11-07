@@ -37,7 +37,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class PS_CREATE_STATE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.12288d852ca600c2e07dc093e134ec6f5ef876354bec5dfa84c0f3acead361d5">
 #ifndef RECODE_TYPE_DECL_ce72a52eea72e599

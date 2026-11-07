@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct ScriptAsset;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::ScriptAsset with engine::Asset fields at their inherited offsets.
 // <recode-type id="type.integration.script_asset">
@@ -97,7 +97,7 @@ namespace engine {
 struct ScriptAsset;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.5daa0bcae89383248bedb7b66ca63ad373e0d7b71eb95594a0a265e7ee044231">

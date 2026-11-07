@@ -32,7 +32,7 @@ namespace __crt_stdio_output {
 struct formatting_buffer;
 } // namespace __crt_stdio_output
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.f950c38c55a46439f481638c4051b6fbb178af0babb163270a9ba7738c76d502">

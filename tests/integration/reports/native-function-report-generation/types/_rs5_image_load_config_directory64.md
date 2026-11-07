@@ -78,8 +78,8 @@
 struct _IMAGE_LOAD_CONFIG_CODE_INTEGRITY;
 struct _RS5_IMAGE_LOAD_CONFIG_DIRECTORY64;
 
+#include "types/builtins.h"
 #include "types/pdb/_IMAGE_LOAD_CONFIG_CODE_INTEGRITY_55eae0560e34.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f99a5208754c53b2dc63b44063ff9659c11e06b2cb325bdcb4997fcd3c312d8e">
 #ifndef RECODE_TYPE_DECL_335c9d26ef4c3674

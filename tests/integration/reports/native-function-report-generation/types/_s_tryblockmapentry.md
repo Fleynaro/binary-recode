@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _s_TryBlockMapEntry;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b0ffd97ff7c569ca5bcaedd0679bec73e490aba5db1bd623c35a19407c55bdb7">
 #ifndef RECODE_TYPE_DECL_bf989df3d17924dc

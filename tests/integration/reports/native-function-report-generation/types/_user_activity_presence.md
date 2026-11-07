@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _USER_ACTIVITY_PRESENCE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.9296362b8707bb889607b732286d34c835b36295a9798bd3634c1ae722c44f7e">
 #ifndef RECODE_TYPE_DECL_e96e416879604248

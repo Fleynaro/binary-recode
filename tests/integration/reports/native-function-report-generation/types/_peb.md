@@ -154,12 +154,12 @@ union _SLIST_HEADER;
 union _ULARGE_INTEGER;
 struct _UNICODE_STRING;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
 #include "types/pdb/_LARGE_INTEGER_81481823ada3.h"
 #include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
 #include "types/pdb/_ULARGE_INTEGER_1a29f6e2d990.h"
 #include "types/pdb/_UNICODE_STRING_00d4a26aff45.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.87e9de7ce8fc49cec3ab9e6b2620dc3c627263a62ccd083a168be936dc5a6777">
 #ifndef RECODE_TYPE_DECL_0fa38e58de97621c

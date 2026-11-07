@@ -36,7 +36,7 @@ namespace std_1 {
 enum class float_round_style : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.a7dee240f19e5007c702004b5b96253aeb5baed46985ba8e9fbb54f88ed17303">

@@ -47,7 +47,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _IMAGE_DOS_HEADER;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.2776cde6aa945a65895f6018bc7a2dd14533a3dc6600a5298f723eeb69614ec9">
 #ifndef RECODE_TYPE_DECL_88165f30f8e7fe53

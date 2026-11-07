@@ -34,7 +34,7 @@ namespace std_1 {
 enum class float_denorm_style : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.3f22023f845053d95eb26e3b116631ddc37369dd5f23312b64c0db01bb79293f">

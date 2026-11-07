@@ -59,8 +59,8 @@
 struct _IMAGE_DATA_DIRECTORY;
 struct _IMAGE_OPTIONAL_HEADER64;
 
+#include "types/builtins.h"
 #include "types/pdb/_IMAGE_DATA_DIRECTORY_2e173efc40c6.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.6099eb79ea2877eb3a74fe01ff226a2c90650fd47d97e8a9cedb513362458034">
 #ifndef RECODE_TYPE_DECL_d7a2e3f2adedbae5

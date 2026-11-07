@@ -33,7 +33,7 @@ namespace std_1 {
 enum class _Compare_eq : ::std::int8_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.2efa4334b5305b43109437b39d9a019dac577fccaa00f0e93b5f676d23ec5c28">

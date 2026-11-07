@@ -36,7 +36,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class __acrt_fenv_machine_sse_status : ::std::uint32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d85a6b5f479a1358e44eaecdb6466c7fd19a510d856ab7f11b60e24fd1e48bac">
 #ifndef RECODE_TYPE_DECL_42ba1152fed5fa1b

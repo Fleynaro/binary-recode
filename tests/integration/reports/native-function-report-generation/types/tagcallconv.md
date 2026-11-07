@@ -40,7 +40,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagCALLCONV : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.97f2990cb58902d1faa4f384091a374b345ea3cd0cccffd744221ff8f0296a99">
 #ifndef RECODE_TYPE_DECL_c4f09e480ee92cb7

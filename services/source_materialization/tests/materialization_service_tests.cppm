@@ -50,7 +50,7 @@ namespace {
         core::GeneratedSourceEntityKind::data_type, player.id, core::GeneratedSourceEntityRole::declaration}};
     input.types = {integer, player};
     input.type_files = {
-        core::DataTypeFileBinding{"types.primitives", "types/primitives.h", {integer.id}, true, 2U},
+        core::DataTypeFileBinding{"types.primitives", "types/builtins.h", {integer.id}, true, 2U},
     };
     return input;
 }
@@ -110,7 +110,7 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_EQ(file.generation, 6U);
     EXPECT_EQ(file.project_revision, 17U);
     EXPECT_NE(file.content.find("namespace game"), std::string::npos);
-    EXPECT_NE(file.content.find("#include \"types/primitives.h\""), std::string::npos);
+    EXPECT_NE(file.content.find("#include \"types/builtins.h\""), std::string::npos);
     EXPECT_TRUE(file.content_digest.starts_with("sha256:"));
     EXPECT_EQ(file.content_digest, second->files.front().content_digest);
     ASSERT_EQ(file.included_file_ids.size(), 1U);
@@ -660,7 +660,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     EXPECT_LT(global_marker, function_marker);
     EXPECT_EQ(file.content.find("namespace game {\nnamespace game {"), std::string::npos);
     EXPECT_NE(file.content.find("\nnamespace game {\n// <recode-type"), std::string::npos);
-    EXPECT_NE(file.content.find("#include \"types/primitives.h\""), std::string::npos);
+    EXPECT_NE(file.content.find("#include \"types/builtins.h\""), std::string::npos);
     const auto type_guard_end = file.content.find("#endif // RECODE_TYPE_DECL_");
     const auto type_member_end = file.content.find("// </recode-type>");
     ASSERT_NE(type_guard_end, std::string::npos);
@@ -713,7 +713,7 @@ TEST(SourceMaterializationService, PreservesTypesWithMultipleGeneratedHeaderMemb
 
     ASSERT_TRUE(result.has_value()) << result.error().message;
     ASSERT_EQ(result->files.size(), 1U);
-    EXPECT_NE(result->files.front().content.find("#include \"types/primitives.h\""), std::string::npos);
+    EXPECT_NE(result->files.front().content.find("#include \"types/builtins.h\""), std::string::npos);
 }
 
 TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStableFileIdentity) {
@@ -728,7 +728,7 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
                                         core::GeneratedSourceEntityRole::declaration}};
     input.globals = {core::GeneratedGlobalSymbol{
         "global.counter", "counter", "type.i32", "ram", 0x5000U, 4U, "game"}};
-    input.type_files = {core::DataTypeFileBinding{"types.primitives", "types/primitives.h", {"type.i32"}, true, 2U}};
+    input.type_files = {core::DataTypeFileBinding{"types.primitives", "types/builtins.h", {"type.i32"}, true, 2U}};
     core::GeneratedSourceFile shard;
     shard.id = "globals.shard.1";
     shard.relative_path = "globals/default_0001.h";

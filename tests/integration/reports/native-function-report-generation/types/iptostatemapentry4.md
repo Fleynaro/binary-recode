@@ -32,7 +32,7 @@ namespace FH4 {
 struct IPtoStateMapEntry4;
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.d03a3c8befcac78a92ed66a10beec88cf6d815d1be9524c205b7fd5d3b024930">

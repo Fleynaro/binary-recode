@@ -32,8 +32,8 @@
 struct _s__CatchableTypeArray_1;
 struct _s__ThrowInfo_1;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f4b9775eb4f9fbaa0675a8f5151d389b6ae1217bf0b656ac5f2e9b216cda819f">
 #ifndef RECODE_TYPE_DECL_c2ec7ed0602b5ea9

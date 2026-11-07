@@ -44,11 +44,11 @@ struct tagFUNCDESC;
 enum class tagFUNCKIND : ::std::int32_t;
 enum class tagINVOKEKIND : ::std::int32_t;
 
+#include "types/builtins.h"
 #include "types/pdb/tagCALLCONV_2f85a83d8af2.h"
 #include "types/pdb/tagELEMDESC_be00501d9c05.h"
 #include "types/pdb/tagFUNCKIND_0b8d560c8daf.h"
 #include "types/pdb/tagINVOKEKIND_7f4bde909fc1.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.1ce23ef62373cb4ba7ed8f0421f044d646d6a2a34e60a2a6dbdaefe554974f8a">
 #ifndef RECODE_TYPE_DECL_a4b196f21bed612d

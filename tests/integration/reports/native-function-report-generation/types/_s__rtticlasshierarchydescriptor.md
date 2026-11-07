@@ -33,7 +33,7 @@
 struct _s__RTTIBaseClassArray_1;
 struct _s__RTTIClassHierarchyDescriptor_1;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.7e18d64b2a053ce9d31687f8e1ec0cc3ebd06da0927ba6c8c721668a79436f40">
 #ifndef RECODE_TYPE_DECL_ee6280ce58c7f0ec

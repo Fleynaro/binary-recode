@@ -36,7 +36,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagDEC;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.3fee05a2e604c0aba159146873114cc6988dcc2410feaa16d963602b19e6cdaa">
 #ifndef RECODE_TYPE_DECL_75fe07ab84820225

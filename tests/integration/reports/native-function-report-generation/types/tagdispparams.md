@@ -33,7 +33,7 @@
 struct tagDISPPARAMS;
 struct tagVARIANT;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a37f1a111872402365f401ffbacc46ef9c10b51dc740b6a07249cc561f6b9cbf">
 #ifndef RECODE_TYPE_DECL_93cd065519fdbec2

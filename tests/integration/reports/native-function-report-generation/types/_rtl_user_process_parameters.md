@@ -70,10 +70,10 @@ struct _RTL_DRIVE_LETTER_CURDIR;
 struct _RTL_USER_PROCESS_PARAMETERS;
 struct _UNICODE_STRING;
 
+#include "types/builtins.h"
 #include "types/pdb/_CURDIR_fd9628102284.h"
 #include "types/pdb/_RTL_DRIVE_LETTER_CURDIR_40c3bffa9bd9.h"
 #include "types/pdb/_UNICODE_STRING_00d4a26aff45.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.e0a105bf31c163550e721ffa8c517d05500bb7404b4777232ae23e78313083d7">
 #ifndef RECODE_TYPE_DECL_33fd267aaa4060b6

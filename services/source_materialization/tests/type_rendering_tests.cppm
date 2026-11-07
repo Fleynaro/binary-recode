@@ -99,6 +99,16 @@ TEST(SourceMaterializationTypeRendering, ResolvesNativePrimitiveAliasesForRecove
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint2"), core::DataTypeId{"type.uint2"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint4"), core::DataTypeId{"type.uint4"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint8"), core::DataTypeId{"type.uint8"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint32_t"),
+              core::DataTypeId{"type.uint32"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint64_t"),
+              core::DataTypeId{"type.uint64"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("float4"),
+              core::DataTypeId{"type.float4"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("float8"),
+              core::DataTypeId{"type.float8"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("undefined"),
+              core::DataTypeId{"type.undefined"});
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("undefined8"),
               core::DataTypeId{"type.undefined8"});
     EXPECT_FALSE(source::TypeRendering::builtin_type_identity_from_source("void_t*"));
@@ -306,10 +316,31 @@ TEST(SourceMaterializationTypeRendering, DetectsGzfScalarCollisionsByEmittedSour
 TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliases) {
     const std::array<core::DataTypeDescriptor, 0> types{};
     const source::GeneratedSourceTextContext context{};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/primitives.h", context);
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/builtins.h", context);
 
     EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
     EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
+}
+
+/// Verifies canonical floating built-ins own their aliases without a second fallback declaration.
+TEST(SourceMaterializationTypeRendering, UsesCanonicalFloatingBuiltinDeclarations) {
+    core::DataTypeDescriptor float4;
+    float4.id = "type.float4";
+    float4.name = "float4";
+    float4.kind = core::DataTypeKind::floating_point;
+    float4.size = 4U;
+    core::DataTypeDescriptor float8 = float4;
+    float8.id = "type.float8";
+    float8.name = "float8";
+    float8.size = 8U;
+
+    const std::array types{float4, float8};
+    const source::GeneratedSourceTextContext context{};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/builtins.h", context);
+    ASSERT_NE(header.find("using float4 = float;"), std::string::npos) << header;
+    ASSERT_NE(header.find("using float8 = double;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("using float4 = float;"), header.rfind("using float4 = float;")) << header;
+    EXPECT_EQ(header.find("using float8 = double;"), header.rfind("using float8 = double;")) << header;
 }
 
 /// Verifies readable imported identifiers stay intact while invalid names map to readable compilable spellings.
@@ -982,7 +1013,7 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     };
     const std::vector<core::DataTypeFileBinding> bindings{
         core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true, 0U},
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {integer.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -1333,7 +1364,7 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> primitive_files{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {integer.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = primitive_files,
@@ -1365,7 +1396,7 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand
     const auto header =
         source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature, context);
     EXPECT_NE(header.find("#include \"types/ghidra/Entity.h\""), std::string::npos) << header;
-    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
     EXPECT_NE(header.find(entity_source_name + "* entity"), std::string::npos) << header;
 }
 
@@ -1419,7 +1450,7 @@ TEST(SourceMaterializationTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {integer.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -1437,7 +1468,7 @@ TEST(SourceMaterializationTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
                                                                          integer.id, "ram", 0x1000U, 4U});
 
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
-    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
     const auto emitted_name = source::TypeRendering::source_global_identifier("global_value", "symbol.global-value");
     EXPECT_NE(header.find("extern int4 " + emitted_name + ";"), std::string::npos) << header;
 }
@@ -1550,7 +1581,7 @@ TEST(SourceMaterializationTypeRendering, ExpandsPrimitiveAliasAcrossOmittedTypeH
 
     const std::vector<core::DataTypeDescriptor> types{void_type, void_pointer, handle, hlocal, holder};
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {void_type.id}, false, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {void_type.id}, false, 0U},
         core::DataTypeFileBinding{"type-file.windef", "types/windef.h", {hlocal.id}, false, 0U},
         core::DataTypeFileBinding{"type-file.winnt", "types/winnt.h", {handle.id, holder.id}, false, 0U},
     };
@@ -1583,7 +1614,7 @@ TEST(SourceMaterializationTypeRendering, ExpandsPrimitiveAliasAcrossOmittedTypeH
         source::GeneratedSourceTextBuilder::render_type_file(winnt_types, "types/winnt.h", context);
     EXPECT_EQ(windef_header.find("#include \"types/winnt.h\""), std::string::npos) << windef_header;
     EXPECT_NE(windef_header.find("using HLOCAL = void_t *;"), std::string::npos) << windef_header;
-    EXPECT_NE(windef_header.find("#include \"types/primitives.h\""), std::string::npos) << windef_header;
+    EXPECT_NE(windef_header.find("#include \"types/builtins.h\""), std::string::npos) << windef_header;
     EXPECT_NE(winnt_header.find("#include \"types/windef.h\""), std::string::npos) << winnt_header;
 }
 
@@ -1706,13 +1737,13 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     const auto find_path = [&int4, &function_type,
                             &function_pointer](std::string_view id) -> std::optional<std::string> {
         if (id == int4.id)
-            return "types/primitives.h";
+            return "types/builtins.h";
         if (id == function_type.id || id == function_pointer.id)
             return "types/ghidra/functions.h";
         return std::nullopt;
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int4.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {int4.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -1776,7 +1807,7 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {integer.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -1848,7 +1879,7 @@ TEST(SourceMaterializationTypeRendering, InfersPointerAndPointerArrayFieldSizesF
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int1.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {int1.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -1938,7 +1969,7 @@ TEST(SourceMaterializationTypeRendering, InfersImportedWcharArraySizesFromTarget
     };
     source::GeneratedSourceTextContext context{
         .data_type_files = {core::DataTypeFileBinding{
-            "type-file.primitives", "types/primitives.h", {wchar_type.id}, true, 0U}},
+            "type-file.primitives", "types/builtins.h", {wchar_type.id}, true, 0U}},
         .target_pointer_size = 8U,
         .target_wchar_size = 2U,
         .find_type = resolve,
@@ -2029,7 +2060,7 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     };
     const std::vector<core::DataTypeFileBinding> bindings{
         core::DataTypeFileBinding{
-            "type-file.primitives", "types/primitives.h", {byte_type.id, integer_type.id, void_type.id}, true, 0U},
+            "type-file.primitives", "types/builtins.h", {byte_type.id, integer_type.id, void_type.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -2329,7 +2360,7 @@ TEST(SourceMaterializationTypeRendering, EmitsUnderscoredPdbAggregateAndIncludes
         core::DataTypeFileBinding{
             "type-file.pdb.cached-uint", "types/pdb/PdbNestedType_4581.h", {doserrno_cache.id}, true, 0U},
         core::DataTypeFileBinding{
-            "type-file.primitives", "types/primitives.h", {int4.id, uint4.id, boolean.id}, true, 0U},
+            "type-file.primitives", "types/builtins.h", {int4.id, uint4.id, boolean.id}, true, 0U},
     };
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
@@ -2385,7 +2416,7 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
-        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U}};
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {integer.id}, true, 0U}};
     const source::GeneratedSourceTextContext context{
         .data_type_files = bindings,
         .find_type = find_type,

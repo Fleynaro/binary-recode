@@ -31,8 +31,8 @@
 struct _CURDIR;
 struct _UNICODE_STRING;
 
+#include "types/builtins.h"
 #include "types/pdb/_UNICODE_STRING_00d4a26aff45.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.0330debea355fdaec1a4b384a903543bd263e0c50d56e18bbfeda8c604ce711f">
 #ifndef RECODE_TYPE_DECL_5976b7280e89bb0e

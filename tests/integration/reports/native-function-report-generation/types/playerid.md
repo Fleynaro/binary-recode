@@ -22,7 +22,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.player_id">
 #ifndef RECODE_TYPE_DECL_4c630a5130f95cf4

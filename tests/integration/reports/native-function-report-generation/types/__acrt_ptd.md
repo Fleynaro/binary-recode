@@ -63,10 +63,10 @@ struct __crt_qualified_locale_data_downlevel;
 struct __crt_signal_action_t;
 struct tm;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
 #include "types/pdb/PdbFunctionType_4257_ead58f7d21f0.h"
 #include "types/pdb/__crt_qualified_locale_data_91e0d6c839db.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.1c8d8a3322ceb96d4692ce1c33da7e12ae74bcf8d326ef45e1587ecb185ae098">
 #ifndef RECODE_TYPE_DECL_a426faeeb96f1805

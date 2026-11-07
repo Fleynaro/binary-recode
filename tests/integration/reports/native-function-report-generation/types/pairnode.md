@@ -32,7 +32,7 @@
 struct DNameNode;
 struct pairNode;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.aa7424bd4895983e6e9361e00435a6704f7e0f0bd06407dc3a41dad3996fe879">
 #ifndef RECODE_TYPE_DECL_b9356c68eaf58269

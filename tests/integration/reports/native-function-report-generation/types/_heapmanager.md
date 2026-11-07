@@ -36,9 +36,9 @@ namespace recode_scope__HeapManager_1 {
 struct Block;
 } // namespace recode_scope__HeapManager_1
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 #include "types/pdb/PdbFunctionType_5473_066db2da9ab1.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.500255897432f55cf8e440d234833975388146ca4c62eb909ac263e6363a018a">
 #ifndef RECODE_TYPE_DECL_dc912782fec46e71

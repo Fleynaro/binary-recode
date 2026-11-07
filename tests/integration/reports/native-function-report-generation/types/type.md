@@ -37,7 +37,7 @@ enum class Type : ::std::int32_t;
 } // namespace UnwindMapEntry4
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 namespace UnwindMapEntry4 {

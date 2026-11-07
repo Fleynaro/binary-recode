@@ -154,10 +154,14 @@ Each datatype binding renders to its own category-preserving header; a shared
 identity-to-header index keeps cross-type include resolution bounded as the type
 catalog grows. Pointer and array wrapper headers document their canonical type
 identity so every imported type-file navigation path resolves to a real file.
-Migration seeds the fixed native primitive descriptors through exact ID lookups
-and publishes their `types/primitives.h` binding before shared headers, so
+Migration seeds the fixed native built-in descriptors through exact ID lookups
+and publishes their `types/builtins.h` binding before shared headers, so
 primitive aliases and their source-map targets are available to migrated
-projects without enumerating the imported type catalog.
+projects without enumerating the imported type catalog. GZF built-in integer,
+floating-point, void, and undefined aliases that match those descriptors share their canonical
+IDs during migration, so imported fields and globals include and navigate to
+the single declaration in `types/builtins.h`. Distinct Ghidra built-ins remain
+in their category-grouped headers.
 Imported aggregate and alias type names keep their source spelling without an
 identity-derived suffix. Their stable identities stay in marker comments,
 generated-file bindings, and editor mappings. Type headers forward-declare

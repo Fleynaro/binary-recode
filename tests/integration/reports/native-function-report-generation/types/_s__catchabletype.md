@@ -35,9 +35,9 @@ struct _PMD_1;
 struct _TypeDescriptor_1;
 struct _s__CatchableType_1;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 #include "types/pdb/_PMD_a82b5c2ebdd4.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f581a32368e60e49a605d8061694fc2277f9754db2955c567a43dd88664602c0">
 #ifndef RECODE_TYPE_DECL_6f44b4e3615bc8ff

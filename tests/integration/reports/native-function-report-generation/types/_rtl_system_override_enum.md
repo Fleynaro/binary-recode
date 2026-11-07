@@ -53,7 +53,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _RTL_SYSTEM_OVERRIDE_ENUM : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.7afdc945f031307df7a67aa6044cab66e14ea85c4ad4bb34098139e41efc701c">
 #ifndef RECODE_TYPE_DECL_00e329a34c413b1d

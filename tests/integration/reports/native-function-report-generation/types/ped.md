@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Ped;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::Ped with engine::Entity fields at their inherited offsets.
 // <recode-type id="type.integration.ped">
@@ -101,7 +101,7 @@ namespace engine {
 struct Ped;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.7e43585b3bcf6a62b6ea8243c1eada9b1fff09b13a6b1e7b6257d6849dd83c6b">

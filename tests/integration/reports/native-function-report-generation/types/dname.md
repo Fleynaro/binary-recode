@@ -41,8 +41,8 @@ struct DName;
 struct DNameNode;
 enum class DNameStatus : ::std::int32_t;
 
+#include "types/builtins.h"
 #include "types/pdb/DNameStatus_80e8b9fcb4a3.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.02cf77eaf53a945d46713d91e1226a780dd5dd71f2ac09e679d8391fdb98ac46">
 #ifndef RECODE_TYPE_DECL_9db1621bd9e598e8

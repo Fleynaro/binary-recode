@@ -38,8 +38,8 @@
 struct WinRTExceptionInfo;
 struct _s_ThrowInfo;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.1bf666f168835f91e0de8fb6b745a1c1e3ee1a134f6e81fbf6bb50869cbf87ea">
 #ifndef RECODE_TYPE_DECL_07ec4718027220a2

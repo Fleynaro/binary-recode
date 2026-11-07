@@ -37,7 +37,7 @@ enum class Type : ::std::int32_t;
 } // namespace UnwindMapEntry4_1
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.d33de3d48cfea79bb6fae6815f16f0403f8f313fa1394925156aac69fc0a12aa">

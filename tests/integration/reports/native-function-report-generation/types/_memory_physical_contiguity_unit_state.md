@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _MEMORY_PHYSICAL_CONTIGUITY_UNIT_STATE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.24bc2c08b082e80661e64b82024109f46b3ef9f7ce338ea8f5f7b270762668c2">
 #ifndef RECODE_TYPE_DECL_2d1c51391ef0d10a

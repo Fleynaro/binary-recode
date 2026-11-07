@@ -34,8 +34,8 @@
 struct _GUID;
 struct _nlsversioninfo;
 
+#include "types/builtins.h"
 #include "types/pdb/_GUID_a1a02711df3e.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.5f85e6e1b89ec6d290f0e5cbc465d1a4ceaff8cf682b261f26993db4ef6f3c3a">
 #ifndef RECODE_TYPE_DECL_49a980cd00e0f77d

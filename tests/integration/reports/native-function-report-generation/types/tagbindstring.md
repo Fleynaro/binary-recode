@@ -55,7 +55,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagBINDSTRING : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.19c88c57c2039e80ea8e352037f298b39671ed475f81f1c6543fd89176c34c04">
 #ifndef RECODE_TYPE_DECL_543202706a45a6e2

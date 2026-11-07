@@ -36,8 +36,8 @@
 union _UNWIND_CODE;
 struct _UNWIND_INFO;
 
+#include "types/builtins.h"
 #include "types/pdb/_UNWIND_CODE_f923deb2bc17.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.8598e92f9c52fdd14b1518994613d6074a065c610e6740055b43d188666ee1fb">
 #ifndef RECODE_TYPE_DECL_5587b035498c620d

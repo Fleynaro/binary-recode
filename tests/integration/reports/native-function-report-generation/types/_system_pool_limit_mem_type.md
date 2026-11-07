@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _SYSTEM_POOL_LIMIT_MEM_TYPE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e3619e4c09d4865f79afcab3875640eeb7b3e42377344ef8a946b1394e6ffda8">
 #ifndef RECODE_TYPE_DECL_040d1550a9a056db

@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagGLOBALOPT_EH_VALUES : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.553b7079176c7e312fb118784dc86eaff911f0af911635e123faddbb6d26d7fa">
 #ifndef RECODE_TYPE_DECL_902b9564a91fca84

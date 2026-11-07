@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct SnapshotFileTime;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.34a0b816d6bf6c68426fc8480d6de6fd826aacaddbbc7236e10a5be9c719ee9d">
 #ifndef RECODE_TYPE_DECL_c8766585ada3b27a

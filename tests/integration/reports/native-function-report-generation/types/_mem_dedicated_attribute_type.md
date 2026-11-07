@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _MEM_DEDICATED_ATTRIBUTE_TYPE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d4f484a95c2b2b053205cbcb68577a8ab4eb26bfd21e7dbb236c2acf6a2d11dc">
 #ifndef RECODE_TYPE_DECL_c349105335b2e79e

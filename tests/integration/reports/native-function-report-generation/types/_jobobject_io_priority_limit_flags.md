@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _JOBOBJECT_IO_PRIORITY_LIMIT_FLAGS : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.67352dfda9e745f597b1cefcd4c2055de9870eaa165e2186853a20e674e0f8ab">
 #ifndef RECODE_TYPE_DECL_df6c6d69fe3b0113

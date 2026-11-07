@@ -2543,24 +2543,24 @@ private:
         }
     }
 
-    /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
+    /// Seeds canonical native built-in aliases used by ordinary projects and generated source.
     /// Fixture-owned Player and analyzer-integration types are applied only through the explicit fixture profile.
-    /// @throws RpcError when a primitive descriptor or its generated-header binding cannot be persisted.
-    /// @post Existing primitive edits and header order are preserved; no fixture-only type is introduced here.
+    /// @throws RpcError when a built-in descriptor or its generated-header binding cannot be persisted.
+    /// @post Existing built-in edits and header order are preserved; no fixture-only type is introduced here.
     void ensure_builtin_type_projection() {
         // Workspace initialization can reach this helper before a native project has opened.
         if (!project_state_.facade)
             return;
         const auto query = project_state_.facade->query();
-        std::vector<core::DataTypeDescriptor> primitives;
-        /// Constructs one primitive descriptor under the canonical primitives header.
+        std::vector<core::DataTypeDescriptor> builtins;
+        /// Constructs one built-in descriptor under the canonical built-ins header.
         /// @param id Stable identity used by project events and type mutations.
         /// @param name C++ spelling rendered in generated declarations.
-        /// @param kind Primitive classification, including unknown-width and void aliases.
+        /// @param kind Built-in classification, including integer, floating-point, unknown-width, and void aliases.
         /// @param size Storage width in bytes; zero is reserved for the void alias.
         /// @return A detached descriptor with canonical alignment and file ownership.
-        const auto make_primitive = [](std::string id, std::string name, core::DataTypeKind kind,
-                                       std::uint32_t size) {
+        const auto make_builtin = [](std::string id, std::string name, core::DataTypeKind kind,
+                                     std::uint32_t size) {
             core::DataTypeDescriptor type;
             type.id = std::move(id);
             type.name = std::move(name);
@@ -2577,9 +2577,9 @@ private:
         /// @param size Storage width in bytes.
         /// @return Nothing; adds the completed alias to the local primitive batch.
         const auto add_integer = [&](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size) {
-            auto type = make_primitive(std::move(id), std::move(name), kind, size);
+            auto type = make_builtin(std::move(id), std::move(name), kind, size);
             type.signed_value = kind == core::DataTypeKind::signed_integer;
-            primitives.push_back(std::move(type));
+            builtins.push_back(std::move(type));
         };
         add_integer("type.int1", "int1", core::DataTypeKind::signed_integer, 1);
         add_integer("type.uint1", "uint1", core::DataTypeKind::unsigned_integer, 1);
@@ -2589,56 +2589,63 @@ private:
         add_integer("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4);
         add_integer("type.int8", "int8", core::DataTypeKind::signed_integer, 8);
         add_integer("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8);
-        primitives.push_back(make_primitive("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4));
-        primitives.push_back(make_primitive("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8));
+        builtins.push_back(make_builtin("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4));
+        builtins.push_back(make_builtin("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8));
+        builtins.push_back(make_builtin("type.float4", "float4", core::DataTypeKind::floating_point, 4));
+        builtins.push_back(make_builtin("type.float8", "float8", core::DataTypeKind::floating_point, 8));
         /// Adds a width-preserving placeholder for native values whose signedness is unknown.
         /// @param name Canonical decompiler alias spelling, such as `undefined4`.
         /// @param size Storage width in bytes retained by generated declarations.
-        /// @return Nothing; adds an unknown-kind alias to the local primitive batch.
+        /// @return Nothing; adds an unknown-kind alias to the local built-in batch.
         const auto add_unknown_width = [&](std::string_view name, std::uint32_t size) {
-            primitives.push_back(make_primitive("type." + std::string{name}, std::string{name},
-                                                 core::DataTypeKind::unknown, size));
+            builtins.push_back(make_builtin("type." + std::string{name}, std::string{name},
+                                            core::DataTypeKind::unknown, size));
         };
         add_unknown_width("undefined", 1);
         add_unknown_width("undefined1", 1);
         add_unknown_width("undefined2", 2);
         add_unknown_width("undefined4", 4);
         add_unknown_width("undefined8", 8);
-        primitives.push_back(make_primitive("type.void", "void_t", core::DataTypeKind::void_type, 0));
+        builtins.push_back(make_builtin("type.void", "void_t", core::DataTypeKind::void_type, 0));
 
-        std::vector<std::string> primitive_type_ids;
-        primitive_type_ids.reserve(primitives.size());
-        for (const auto& type : primitives) {
-            // Exact indexed reads keep startup proportional to the fixed native primitive set, not imported type count.
+        std::vector<std::string> builtin_type_ids;
+        builtin_type_ids.reserve(builtins.size());
+        for (const auto& type : builtins) {
+            // Exact indexed reads keep startup proportional to this fixed native set, not imported type count.
             if (const auto existing = query->data_type(type.id); existing) {
                 if (existing->file_id == "type-file.primitives")
-                    primitive_type_ids.push_back(existing->id);
+                    builtin_type_ids.push_back(existing->id);
                 continue;
             }
             const auto result = project_state_.facade->upsert_data_type(type);
             // A partial migration would leave generated declarations inconsistent with project metadata.
             if (!result)
-                throw RpcError{-32001, "Unable to seed native primitive type: " + result.error().message};
-            primitive_type_ids.push_back(type.id);
+                throw RpcError{-32001, "Unable to seed native built-in type '" + type.id + "': " +
+                                               result.error().message};
+            builtin_type_ids.push_back(type.id);
         }
 
-        const auto primitive_file_result = query->data_type_file("type-file.primitives");
-        if (!primitive_file_result)
-            throw RpcError{-32001, "Unable to read native primitive type file: " + primitive_file_result.error().message};
-        const bool create_binding = !primitive_file_result->has_value();
+        const auto builtin_file_result = query->data_type_file("type-file.primitives");
+        if (!builtin_file_result)
+            throw RpcError{-32001, "Unable to read native built-in type file: " + builtin_file_result.error().message};
+        const bool create_binding = !builtin_file_result->has_value();
         core::DataTypeFileBinding binding = create_binding
                                                 ? core::DataTypeFileBinding{"type-file.primitives",
-                                                                            "types/primitives.h", {}, true}
-                                                : **primitive_file_result;
+                                                                            "types/builtins.h", {}, true}
+                                                : **builtin_file_result;
         const auto original_type_ids = binding.type_ids;
-        // Preserve current file order and append only the fixed native aliases owned by this generated header.
-        for (const auto& type_id : primitive_type_ids)
+        const auto original_relative_path = binding.relative_path;
+        // Older projects retain the original primitives header path in their durable type-file binding.
+        // Keep the stable file identity and membership, but migrate the canonical output path on open.
+        binding.relative_path = "types/builtins.h";
+        // Preserve current file order and append only the fixed native types owned by this generated header.
+        for (const auto& type_id : builtin_type_ids)
             if (std::ranges::find(binding.type_ids, type_id) == binding.type_ids.end())
                 binding.type_ids.push_back(type_id);
-        if (create_binding || binding.type_ids != original_type_ids) {
+        if (create_binding || binding.type_ids != original_type_ids || binding.relative_path != original_relative_path) {
             const auto result = project_state_.facade->upsert_data_type_file(std::move(binding));
             if (!result)
-                throw RpcError{-32001, "Unable to initialize native primitive type file: " + result.error().message};
+                throw RpcError{-32001, "Unable to initialize native built-in type file: " + result.error().message};
         }
     }
 

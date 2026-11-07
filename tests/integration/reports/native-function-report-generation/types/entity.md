@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Entity;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // MSVC x64 layout of engine::Entity, including its virtual method table pointer.
 // <recode-type id="type.integration.entity">
@@ -96,7 +96,7 @@ namespace engine {
 struct Entity;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.62cf01caba4381c1f350605df123ab8442ec84000ecf8ad56dd8d138f283d317">

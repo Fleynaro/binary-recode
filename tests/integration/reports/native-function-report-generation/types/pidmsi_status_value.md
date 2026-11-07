@@ -39,7 +39,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class PIDMSI_STATUS_VALUE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.45eb4cbddf19513bb6dc0be3309d9e98a08eb0050080022c4fc1a97df9464063">
 #ifndef RECODE_TYPE_DECL_7183aa172329dd3b

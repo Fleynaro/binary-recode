@@ -58,7 +58,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _tagINTERNETFEATURELIST : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.085dffaeceefa8a2ccbca5d1086daec44440db9bab83b9257b13fcbe3a02ba53">
 #ifndef RECODE_TYPE_DECL_9e3ed9918e0d87fa

@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_ctype_compatibility_data;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b9197d78ad047a950d430444fb8f055da31ed79e59274179812781b08d419c09">
 #ifndef RECODE_TYPE_DECL_73f7cdc2eb543b5b

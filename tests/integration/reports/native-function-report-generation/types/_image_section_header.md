@@ -37,7 +37,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _IMAGE_SECTION_HEADER;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.11ddf0bbb7d4c77b7b972d41461d63651b2b931a319ecd84bbd2bbbfc4081535">
 #ifndef RECODE_TYPE_DECL_e01b77f4027b0b8e

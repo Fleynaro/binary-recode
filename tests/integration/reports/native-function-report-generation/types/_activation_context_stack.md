@@ -35,8 +35,8 @@ struct _ACTIVATION_CONTEXT_STACK;
 struct _LIST_ENTRY;
 struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 
+#include "types/builtins.h"
 #include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.a4b74cd0e9b9b58cfb09ac907a78c6507f595376bde052eeaa6d045ab1aa89f9">
 #ifndef RECODE_TYPE_DECL_eb32c923a7eace02
