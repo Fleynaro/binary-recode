@@ -2018,6 +2018,10 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     // asserting that the complete generated translation unit compiles.
     const std::array<std::string_view, 2> pdb_targets{"update_entity_pointer", "update_entity"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    // Grouped implementations must retain headers for direct callees outside the grouped structure.
+    const auto callee_function_id = function_id_for_export("update_entity");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", callee_function_id}})));
+    static_cast<void>(wait_for_function_source_files(callee_function_id));
     const auto function_id = function_id_for_export("update_entity_pointer");
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     static_cast<void>(wait_for_function_source_files(function_id));
@@ -2035,12 +2039,115 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     static_cast<void>(wait_for_function_source_files(function_id));
-    // Materialize all eligible snapshots so their prototype-derived type-use edges are available before grouping.
-    static_cast<void>(wait_for_generated_source_tree());
+    // Wait for this edited function to appear in the bounded type-use index page. A project-wide generated-source
+    // materialization is unnecessary here and can advance layout revisions while the asynchronous index catches up.
+    const auto index_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    JsonValue dependency_page;
+    JsonValue index_status;
+    const auto target_is_indexed = [&] {
+        return std::ranges::any_of(dependency_page.at("functions").array(), [&](const auto& id) {
+            return id.string() == function_id;
+        });
+    };
+    do {
+        dependency_page = service().handle("function/dependents", object({{"entityKind", "dataType"},
+                                                                           {"entityId", "type.integration.entity"},
+                                                                           {"limit", std::int64_t{500}}}));
+        index_status = service().handle("taskQueue/status", object({}));
+        const auto& work = index_status.at("decompilationWork");
+        if (work.at("ready").boolean() && dependency_page.at("indexedRevision").integer() ==
+                                               work.at("projectRevision").integer() && target_is_indexed())
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    } while (std::chrono::steady_clock::now() < index_deadline);
+    const auto& decompilation_work = index_status.at("decompilationWork");
+    ASSERT_TRUE(decompilation_work.at("ready").boolean() &&
+                dependency_page.at("indexedRevision").integer() == decompilation_work.at("projectRevision").integer() &&
+                target_is_indexed())
+        << "The edited function did not reach the current type-use index revision: "
+        << "indexed=" << dependency_page.at("indexedRevision").integer()
+        << " project=" << decompilation_work.at("projectRevision").integer()
+        << " target_indexed=" << target_is_indexed()
+        << " work=" << decompilation_work.stringify()
+        << " backfill=" << index_status.at("backfill").stringify();
 
-    const auto grouped =
-        service().handle("source/collectStructureMethods", object({{"typeId", "type.integration.entity"}}));
+    const auto collect_with_index_retry = [&](JsonValue params) {
+        std::string last_grouping_error;
+        const auto grouping_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+        while (std::chrono::steady_clock::now() < grouping_deadline) {
+            try {
+                return service().handle("source/collectStructureMethods", params);
+            } catch (const RpcError& error) {
+                last_grouping_error = error.what();
+                // Stale-index rejection happens before the ownership transaction, so retrying is safe after the
+                // background dependency update advances to the current project revision.
+                if (last_grouping_error.find("Retry after the current dependency-index update completes.") ==
+                    std::string::npos)
+                    throw;
+                std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
+        }
+        throw std::runtime_error("Grouping stayed blocked by index synchronization: " + last_grouping_error + " / " +
+                                 service().handle("taskQueue/status", object({})).at("decompilationWork").stringify());
+    };
+    const auto type_file_bindings = service().handle("type/file/list", object({}));
+    const auto current_type_binding = std::ranges::find_if(type_file_bindings.array(), [](const auto& file) {
+        return std::ranges::any_of(file.at("typeIds").array(), [](const auto& id) {
+            return id.string() == "type.integration.entity";
+        });
+    });
+    ASSERT_NE(current_type_binding, type_file_bindings.array().end()) << type_file_bindings.stringify();
+    telemetry::SpanCaptureScope grouped_telemetry{"source.structure_methods.collect"};
+    const auto grouped = collect_with_index_retry(
+        object({{"typeId", "type.integration.entity"}, {"relativePath", current_type_binding->at("relativePath")}}));
+    const auto grouped_span = std::ranges::find_if(grouped_telemetry.spans(), [](const auto& span) {
+        return span.outcome == "ok";
+    });
+    ASSERT_NE(grouped_span, grouped_telemetry.spans().end());
+    const auto span_integer_attribute = [](const auto& span, std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (found == span.attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&found->value))
+            return *value;
+        return std::nullopt;
+    };
+    EXPECT_EQ(span_integer_attribute(*grouped_span, "recode.source.structure_methods.function_count"),
+              grouped.at("functionCount").integer());
+    EXPECT_EQ(span_integer_attribute(*grouped_span, "recode.source.structure_methods.candidate_function_count"),
+              grouped.at("candidateFunctionCount").integer());
     ASSERT_GE(grouped.at("functionCount").integer(), 1);
+    EXPECT_EQ(grouped.at("candidateFunctionCount").integer(),
+              grouped.at("functionCount").integer() + grouped.at("skippedFunctionCount").integer());
+    // Parent-relative destinations must be rejected before they can escape the generated source root.
+    telemetry::SpanCaptureScope rejected_telemetry{"source.structure_methods.collect"};
+    telemetry::DiagnosticCaptureScope rejected_logs;
+    EXPECT_THROW(static_cast<void>(service().handle(
+                     "source/collectStructureMethods",
+                     object({{"typeId", "type.integration.entity"}, {"relativePath", "../outside.h"}}))),
+                 RpcError);
+    const auto rejected_span = std::ranges::find_if(rejected_telemetry.spans(), [](const auto& span) {
+        return span.outcome == "error";
+    });
+    ASSERT_NE(rejected_span, rejected_telemetry.spans().end());
+    const auto span_string_attribute = [](const auto& span, std::string_view key) -> std::string_view {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (found == span.attributes.end())
+            return {};
+        if (const auto* value = std::get_if<std::string>(&found->value))
+            return *value;
+        return {};
+    };
+    EXPECT_EQ(span_string_attribute(*rejected_span, "recode.source.structure_methods.failure_stage"),
+              "validate_destination");
+    ASSERT_EQ(rejected_logs.logs().size(), 1U);
+    EXPECT_EQ(rejected_logs.logs().front().component, "source");
+    EXPECT_EQ(rejected_logs.logs().front().severity, telemetry::Severity::warning);
+    EXPECT_EQ(rejected_logs.logs().front().message, "Structure method grouping failed");
+    // Moving the already grouped structure to a user-selected header exercises path overrides after the default move.
+    const auto regrouped = collect_with_index_retry(
+        object({{"typeId", "type.integration.entity"}, {"relativePath", "types/grouped/EntityMethods.h"}}));
+    EXPECT_EQ(regrouped.at("functionCount").integer(), grouped.at("functionCount").integer());
     const auto dependency_coverage =
         service().handle("function/dependents", object({{"entityKind", "dataType"},
                                                         {"entityId", "type.integration.entity"},
@@ -2053,12 +2160,11 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_TRUE(is_known_index_coverage(grouped.at("indexCoverage").string())) << grouped.stringify();
     EXPECT_TRUE(is_known_index_coverage(dependency_coverage.at("coverage").string()))
         << dependency_coverage.stringify();
-    const auto& changed_files = grouped.at("changedFiles").array();
+    const auto& changed_files = regrouped.at("changedFiles").array();
     const auto header_path = std::ranges::find_if(changed_files, [](const auto& path) {
-        return path.is_string() && path.string().starts_with("functions/structures/") &&
-               std::filesystem::path(path.string()).extension() == ".h";
+        return path.is_string() && path.string() == "types/grouped/EntityMethods.h";
     });
-    ASSERT_NE(header_path, changed_files.end()) << grouped.stringify();
+    ASSERT_NE(header_path, changed_files.end()) << regrouped.stringify();
     auto implementation_path = header_path->string();
     implementation_path.replace(implementation_path.size() - 2U, 2U, ".cpp");
 
@@ -2152,6 +2258,38 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
                                                  << implementation_text;
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "function");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), function_id);
+
+    // A structure with no indexed methods still groups successfully as a header-only file. It must not leave an
+    // empty implementation layout that the source materializer cannot publish.
+    constexpr std::string_view empty_structure_id{"type.rpc.empty_group_structure"};
+    constexpr std::string_view empty_structure_header{"types/rpc-empty-group-structure.h"};
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type", object({{"id", std::string{empty_structure_id}},
+                                 {"name", "RpcEmptyGroupStructure"},
+                                 {"kind", "structure"},
+                                 {"size", std::int64_t{1}},
+                                 {"alignment", std::int64_t{1}},
+                                 {"fileId", "type-file.rpc.empty_group_structure"},
+                                 {"fields", JsonValue{JsonValue::Array{}}}})},
+                {"relativePath", std::string{empty_structure_header}}})));
+    const auto empty_group_path = "classes/RpcEmptyGroupStructure/RpcEmptyGroupStructure.h";
+    const auto empty_group = collect_with_index_retry(
+        object({{"typeId", std::string{empty_structure_id}}, {"relativePath", empty_group_path}}));
+    EXPECT_EQ(empty_group.at("functionCount").integer(), 0);
+    const auto empty_group_changed = std::ranges::find_if(empty_group.at("changedFiles").array(), [&](const auto& path) {
+        return path.is_string() && path.string() == empty_group_path;
+    });
+    ASSERT_NE(empty_group_changed, empty_group.at("changedFiles").array().end()) << empty_group.stringify();
+    const auto empty_group_header_layout =
+        service().handle("source/file/get", object({{"relativePath", empty_group_path}}));
+    EXPECT_TRUE(has_member(empty_group_header_layout, "type", empty_structure_id, "declaration"));
+    const auto empty_implementation_path = "classes/RpcEmptyGroupStructure/RpcEmptyGroupStructure.cpp";
+    const auto empty_implementation_layout =
+        service().handle("source/file/get", object({{"relativePath", empty_implementation_path}}));
+    EXPECT_EQ(empty_implementation_layout.at("revision").integer(), 0) << empty_implementation_layout.stringify();
+    EXPECT_TRUE(empty_implementation_layout.at("members").array().empty()) << empty_implementation_layout.stringify();
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_layout.at("absolutePath").string()));
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests
