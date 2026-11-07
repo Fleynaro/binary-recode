@@ -4147,6 +4147,24 @@ private:
         }
     }
 
+    /// Keeps dependency watermarks current across file-layout events that do not alter function inputs or edges.
+    /// @param previous_revision Indexed project revision before the layout-only event batch.
+    /// @param current_revision Project revision committed by the layout-only event batch.
+    void advance_dependency_index_across_layout_only_revision(std::uint64_t previous_revision,
+                                                               std::uint64_t current_revision) {
+        if (!dependency_index_)
+            return;
+        const auto advanced = dependency_index_->advance_source_layout_revision(previous_revision, current_revision);
+        if (!advanced)
+            telemetry::log(telemetry::Severity::warning, "decompilation_index",
+                           "Unable to advance dependency coverage across generated-source layout metadata",
+                           std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                      telemetry::Field{"recode.project.previous_revision",
+                                                       static_cast<std::int64_t>(previous_revision)},
+                                      telemetry::Field{"recode.project.current_revision",
+                                                       static_cast<std::int64_t>(current_revision)}});
+    }
+
     /// Reconciles coverage once the current revision's full function registry has been enumerated.
     /// The O(function-count) aggregate runs on this background worker once per registry generation, not on RPCs.
     /// @return Success when coverage is current or still waiting for a complete current-revision registry.
@@ -5364,6 +5382,8 @@ public:
         const auto committed = commit(std::span{&event, 1}, expected);
         if (!committed)
             return std::unexpected(committed.error());
+        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
+                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
@@ -5565,19 +5585,8 @@ public:
         const auto committed = commit(events, expected);
         if (!committed)
             return std::unexpected(committed.error());
-        if (dependency_index_) {
-            const auto advanced = dependency_index_->advance_source_layout_revision(
-                committed->previous_revision.value, committed->committed_revision.value);
-            if (!advanced) {
-                telemetry::log(telemetry::Severity::warning, "decompilation_index",
-                               "Unable to advance dependency coverage across generated-source layout metadata",
-                               std::array{telemetry::Field{"recode.project.id", config_.id.value()},
-                                          telemetry::Field{"recode.project.previous_revision",
-                                                           static_cast<std::int64_t>(committed->previous_revision.value)},
-                                          telemetry::Field{"recode.project.current_revision",
-                                                           static_cast<std::int64_t>(committed->committed_revision.value)}});
-            }
-        }
+        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
+                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
@@ -5629,6 +5638,8 @@ public:
         const auto committed = commit(std::span{&event, 1}, expected);
         if (!committed)
             return std::unexpected(committed.error());
+        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
+                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
