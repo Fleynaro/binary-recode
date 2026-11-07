@@ -770,7 +770,12 @@ public:
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
         if (method == "function/dependents")
-            return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
+            return DecompilationIndexRpcService{
+                project_state_.facade,
+                [this](std::string_view path,
+                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
+                    return source_rpc_.current_namespace_path_for(path, std::move(query));
+                }}.dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
         if (method == "taskQueue/startDecompileAll")
@@ -1530,6 +1535,7 @@ private:
             {"id", function.key.entity.value()},
             {"name", function.name.empty() ? core::make_function_identifier(function.key.entry.offset)
                                             : function.name},
+            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_name)},
             {"entry", address_string(function.key.entry)},
             {"end", address_string(function_end(function))},
             {"imageId", query_state_.image_id},
@@ -1589,7 +1595,8 @@ private:
         result.emplace("returnType",
                        signature ? source_rpc_.type_name_for_id(signature->return_type.value(), type_query)
                                  : std::string{"unknown"});
-        result.emplace("namespace", function.namespace_name);
+        result.insert_or_assign("namespace",
+                                source_rpc_.current_namespace_path_for(function.namespace_name, type_query));
         if (signature) {
             result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
             result.emplace("module", std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string());
@@ -2007,6 +2014,7 @@ private:
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
+            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_name, project_query)},
             {"signature",
              function.signature ? function_signature_text(function.name, *function.signature, project_query,
                                                           &type_spelling_cache)
@@ -3802,6 +3810,14 @@ private:
                                                          {"typeFileRelativePath", std::string{type_file_path}}}),
                                                   std::move(pinned_query), search_request_id);
                 },
+            .current_namespace_path = [this](std::string_view path,
+                                             std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                return source_rpc_.current_namespace_path_for(path, std::move(pinned_query));
+            },
+            .original_namespace_path = [this](std::string_view path,
+                                              std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                return source_rpc_.original_namespace_path_for(path, std::move(pinned_query));
+            },
             .function_source_materialized = [this](std::string_view function_id) {
                 return source_state_.materialized_function_ids.contains(std::string{function_id});
             },

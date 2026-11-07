@@ -587,6 +587,84 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(mapped_global_name->at("name").string(), "engine_static_cache")
         << global_source_map.stringify();
 
+    // Namespace renames intentionally leave imported function/type snapshots immutable. RPC presentation must resolve
+    // their original namespace through the one sparse path override instead of requiring one FunctionStateChanged
+    // event per function.
+    const auto ped_namespace_map = pdb_service.handle(
+        "source/map", object({{"documentPath", ped_file->at("absolutePath")}}));
+    const auto engine_namespace = std::ranges::find_if(ped_namespace_map.at("entries").array(), [](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr && path->string() == "engine";
+    });
+    ASSERT_NE(engine_namespace, ped_namespace_map.at("entries").array().end()) << ped_namespace_map.stringify();
+    const auto renamed_engine =
+        "rpc_renamed_engine_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    static_cast<void>(pdb_service.handle(
+        "source/renameNamespace", object({{"namespacePath", "engine"},
+                                           {"newName", renamed_engine},
+                                           {"documentPath", ped_file->at("absolutePath")}})));
+
+    const auto renamed_function = pdb_service.handle(
+        "function/get", object({{"functionId", pdb_only_function->at("id")}}));
+    EXPECT_EQ(renamed_function.at("namespace").string(), renamed_engine + "::Entity")
+        << renamed_function.stringify();
+    const auto function_summary = pdb_service.handle(
+        "function/resolveAddress", object({{"imageId", global_image.at("imageId")},
+                                           {"address", pdb_only_function_address}}));
+    EXPECT_EQ(function_summary.at("namespace").string(), renamed_engine + "::Entity")
+        << function_summary.stringify();
+
+    const auto renamed_function_search = pdb_service.handle(
+        "search/global", object({{"query", renamed_engine + "::Entity::update"},
+                                 {"filter", "functions"},
+                                 {"requestId", "pdb-renamed-function-namespace"}}));
+    const auto renamed_function_result = std::ranges::find_if(
+        renamed_function_search.at("results").array(), [&](const auto& result) {
+            return result.at("navigation").at("address").string() == pdb_only_function_address;
+        });
+    ASSERT_NE(renamed_function_result, renamed_function_search.at("results").array().end())
+        << renamed_function_search.stringify();
+    EXPECT_EQ(renamed_function_result->at("name").string(), renamed_engine + "::Entity::update")
+        << renamed_function_result->stringify();
+    const auto original_function_search = pdb_service.handle(
+        "search/global", object({{"query", "engine::Entity::update"},
+                                 {"filter", "functions"},
+                                 {"requestId", "pdb-original-function-namespace"}}));
+    const auto original_function_result = std::ranges::find_if(
+        original_function_search.at("results").array(), [&](const auto& result) {
+            return result.at("navigation").at("address").string() == pdb_only_function_address;
+        });
+    ASSERT_NE(original_function_result, original_function_search.at("results").array().end())
+        << original_function_search.stringify();
+    EXPECT_EQ(original_function_result->at("name").string(), renamed_engine + "::Entity::update")
+        << original_function_result->stringify();
+
+    const auto renamed_type_map =
+        pdb_service.handle("source/map", object({{"documentPath", ped_file->at("absolutePath")}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_type_map.at("entries").array(), [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == renamed_engine;
+    })) << renamed_type_map.stringify();
+
+    const auto function_position = pdb_service.handle(
+        "listing/resolvePosition", object({{"imageId", global_image.at("imageId")},
+                                           {"address", pdb_only_function_address}}));
+    const auto position = function_position.at("position").integer();
+    const auto function_listing = pdb_service.handle(
+        "listing/range", object({{"imageId", global_image.at("imageId")},
+                                 {"startPosition", std::max<std::int64_t>(0, position - 2)},
+                                 {"count", std::int64_t{5}}}));
+    const auto function_header = std::ranges::find_if(function_listing.at("entries").array(), [&](const auto& entry) {
+        const auto* function = entry.find("function");
+        return entry.at("kind").string() == "function-header" && function != nullptr &&
+               function->at("functionId").string() == pdb_only_function->at("id").string();
+    });
+    ASSERT_NE(function_header, function_listing.at("entries").array().end()) << function_listing.stringify();
+    EXPECT_EQ(function_header->at("function").at("namespace").string(), renamed_engine + "::Entity")
+        << function_header->stringify();
+
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 

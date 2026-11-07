@@ -86,6 +86,25 @@ original_namespace_path(std::span<const NamespacePathMapping> mappings, std::str
     return result;
 }
 
+/// Resolves a current namespace path through the bounded indexed form of the rename map.
+/// This variant is intended for read paths that already share the revision-keyed namespace index.
+[[nodiscard]] inline std::string original_namespace_path(const NamespacePathMappingIndex& mappings,
+                                                         std::string_view path) {
+    std::string_view selected_original;
+    std::string_view selected_current;
+    for (const auto& [original, current] : mappings.current_by_original) {
+        if (namespace_path_is_within(path, current) && current.size() > selected_current.size()) {
+            selected_original = original;
+            selected_current = current;
+        }
+    }
+    if (selected_current.empty())
+        return std::string{path};
+    std::string result{selected_original};
+    result.append(path.substr(selected_current.size()));
+    return result;
+}
+
 /// Identifies the kind of canonical project entity represented by a materialized-source mapping.
 enum class SourceMaterializationEntityKind : std::uint8_t {
     function,

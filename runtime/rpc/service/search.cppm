@@ -49,6 +49,12 @@ struct SearchRpcContext final {
     /// Callback that maps source using an already pinned project revision.
     std::function<JsonValue(std::string_view, std::string_view, std::string_view,
                             std::shared_ptr<const core::contracts::IProjectQuery>)> source_map_with_query;
+    /// Callback that resolves an imported namespace path to its current user-visible path.
+    std::function<std::string(std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>
+        current_namespace_path;
+    /// Callback that maps a current user-visible namespace query back to the indexed imported spelling.
+    std::function<std::string(std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>
+        original_namespace_path;
     /// Callback that reports whether a function's generated source pair is already materialized.
     std::function<bool(std::string_view)> function_source_materialized;
     /// Callback that retrieves an existing generated artifact without queueing missing decompilation work.
@@ -259,6 +265,10 @@ public:
         // Pin one revision for the complete search so ranking, entity pages, and derived-global timestamps share one
         // stable projection view.
         const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
+        const auto indexed_query = context_.original_namespace_path
+                                       ? context_.original_namespace_path(query, query_view)
+                                       : query;
+        const auto lowered_indexed_query = lower(indexed_query);
         std::size_t generated_global_cache_scan_count{};
         std::size_t generated_global_cache_match_count{};
         std::size_t generated_global_timestamp_batch_count{};
@@ -286,11 +296,20 @@ public:
             if (page.size() > static_cast<std::size_t>(page_size))
                 page.pop_back();
         };
-        const auto query_matches = [&lowered_query](std::string_view value) {
-            return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
+        const auto query_matches = [&lowered_query, &lowered_indexed_query](std::string_view value) {
+            if (lowered_query.empty())
+                return true;
+            const auto lowered_value = lower(std::string{value});
+            return lowered_value.find(lowered_query) != std::string::npos ||
+                   lowered_value.find(lowered_indexed_query) != std::string::npos;
         };
-        const auto display_qualified_name = [](std::string_view namespace_name, std::string_view name) {
-            return namespace_name.empty() ? std::string{name} : std::string{namespace_name} + "::" + std::string{name};
+        const auto display_qualified_name = [this, &query_view](std::string_view namespace_name,
+                                                                std::string_view name) {
+            const auto current_namespace = context_.current_namespace_path
+                                               ? context_.current_namespace_path(namespace_name, query_view)
+                                               : std::string{namespace_name};
+            return current_namespace.empty() ? std::string{name}
+                                             : current_namespace + "::" + std::string{name};
         };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
@@ -341,7 +360,7 @@ public:
         };
         if (query_view && (filter == "all" || filter == "functions")) {
             core::contracts::ProjectModelFunctionTextSearchRequest request;
-            request.query = query;
+            request.query = indexed_query;
             request.limit = static_cast<std::size_t>(page_size);
             const auto function_bucket = filter == "functions" ? std::string_view{"internal"}
                                                                  : std::string_view{"functions"};
@@ -363,8 +382,7 @@ public:
                     const auto simple_name = function.name.empty()
                                                  ? core::make_function_identifier(function.key.entry.offset)
                                                  : function.name;
-                    const auto name =
-                        function.namespace_name.empty() ? simple_name : function.namespace_name + "::" + simple_name;
+                    const auto name = display_qualified_name(function.namespace_name, simple_name);
                     // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
                     const auto address_text = context_.address_string(function.key.entry);
                     auto result = object(
@@ -389,7 +407,7 @@ public:
         }
         if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
             core::contracts::ProjectModelSymbolTextSearchRequest request;
-            request.query = query;
+            request.query = indexed_query;
             request.filter = std::string{filter};
             request.category_filter = category_filter;
             request.page_category = page_category;
@@ -674,7 +692,7 @@ public:
             if (!query_view)
                 throw RpcError{-32001, "Global type search requires a pinned SQLite project query"};
             core::contracts::ProjectModelTypeTextSearchRequest request;
-            request.query = query;
+            request.query = indexed_query;
             request.filter = std::string{filter};
             request.category_filter = category_filter;
             request.type_candidates_only = type_picker;
@@ -707,8 +725,8 @@ public:
                     const auto* type = find_type(id);
                     if (type == nullptr)
                         return {std::string{id}, core::DataTypeKind::unknown};
-                    const auto qualified_name = [type] {
-                        return type->namespace_name.empty() ? type->name : type->namespace_name + "::" + type->name;
+                    const auto qualified_name = [&display_qualified_name, type] {
+                        return display_qualified_name(type->namespace_name, type->name);
                     };
                     if (!active.emplace(type->id).second)
                         return {qualified_name(), type->kind};

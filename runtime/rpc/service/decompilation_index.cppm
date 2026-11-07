@@ -23,9 +23,14 @@ using recode::runtime::rpc::RpcError;
 /// Owns reverse-dependency RPC reads over one project's durable decompilation index.
 class DecompilationIndexRpcService final {
 public:
+    using NamespacePathResolver = std::function<std::string(
+        std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>;
+
     /// Binds one active project facade for the duration of the current serialized RPC request.
     /// @param facade Project facade that owns the decompilation index, or null when no project is open.
-    explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade) : facade_(std::move(facade)) {}
+    explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade,
+                                          NamespacePathResolver namespace_path_resolver = {})
+        : facade_(std::move(facade)), namespace_path_resolver_(std::move(namespace_path_resolver)) {}
 
     /// Returns one bounded page of functions using an entity and its index coverage state.
     /// @param params JSON-RPC object with entityKind, entityId, and optional facet, cursor, and limit fields.
@@ -65,7 +70,10 @@ public:
                                           : function.name;
                     JsonValue::Object detail{{"name", name}};
                     if (!function.namespace_name.empty())
-                        detail.emplace("namespaceName", function.namespace_name);
+                        detail.emplace("namespaceName", namespace_path_resolver_
+                                                             ? namespace_path_resolver_(function.namespace_name,
+                                                                                        function_query)
+                                                             : function.namespace_name);
                     function_details.emplace(function.identity.value(), JsonValue{std::move(detail)});
                 }
                 function_details_status = "loaded";
@@ -96,6 +104,8 @@ private:
             throw RpcError{-32001, "No project is open"};
         return facade_;
     }
+
+    NamespacePathResolver namespace_path_resolver_;
 
     /// Parses a required entity kind, stable identity, and optional result facet.
     /// @param params JSON object supplied by the dependency-query caller.

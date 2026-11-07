@@ -2323,7 +2323,11 @@ private:
             if (function_name_offset != std::string::npos)
                 signature.insert(function_name_offset, calling_convention + " ");
         }
-        const auto namespace_name = function.namespace_name.empty() ? std::string{"Global"} : function.namespace_name;
+        const auto* namespace_value = metadata.find("namespace");
+        const auto namespace_path = namespace_value != nullptr && namespace_value->is_string()
+                                        ? namespace_value->string()
+                                        : function.namespace_name;
+        const auto namespace_name = namespace_path.empty() ? std::string{"Global"} : namespace_path;
 
         std::uint64_t body_address_count{};
         std::vector<std::string> body_ranges;

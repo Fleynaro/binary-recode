@@ -12235,13 +12235,42 @@ public:
     /// @param id Stable identity of the item to look up or change.
     /// @param project_query Optional caller query reused with the surrounding RPC operation.
     /// @return C++ source spelling for the type, or its stable ID when no descriptor can be resolved.
+    [[nodiscard]] std::string current_namespace_path_for(
+        std::string_view imported_path,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        const auto mappings = namespace_path_mapping_index(query);
+        if (!mappings)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
+        return core::current_namespace_path(**mappings, imported_path);
+    }
+
+    /// Resolves a current user-visible path back to its imported spelling for indexed canonical-name searches.
+    [[nodiscard]] std::string original_namespace_path_for(
+        std::string_view current_path,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        const auto mappings = namespace_path_mapping_index(query);
+        if (!mappings)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
+        return core::original_namespace_path(**mappings, current_path);
+    }
+
     [[nodiscard]] std::string
     source_type_spelling_for_id(std::string_view id,
                                 std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return query ? query->data_type(type_id) : std::nullopt;
+        const auto mappings = namespace_path_mapping_index(query);
+        if (!mappings)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
+        const auto resolver = [query, mappings](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            auto type = query ? query->data_type(type_id) : std::nullopt;
+            if (type)
+                type->namespace_name = core::current_namespace_path(**mappings, type->namespace_name);
+            return type;
         };
         return TypeRendering::source_spelling(id, resolver);
     }
@@ -12262,11 +12291,19 @@ public:
             const auto live_query = type_lookup_query();
             return live_query ? live_query->pinned_snapshot() : nullptr;
         }();
-        const auto resolver = [query, id, root_type = std::move(root_type)](
+        const auto mappings = namespace_path_mapping_index(query);
+        if (!mappings)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
+        const auto resolver = [query, mappings, id, root_type = std::move(root_type)](
                                   std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            std::optional<core::DataTypeDescriptor> type;
             if (root_type && type_id == id)
-                return root_type;
-            return query ? query->data_type(type_id) : std::nullopt;
+                type = root_type;
+            else
+                type = query ? query->data_type(type_id) : std::nullopt;
+            if (type)
+                type->namespace_name = core::current_namespace_path(**mappings, type->namespace_name);
+            return type;
         };
         return TypeRendering::source_declaration(id, std::move(declarator), resolver);
     }
@@ -12280,8 +12317,14 @@ public:
                      std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return query ? query->data_type(type_id) : std::nullopt;
+        const auto mappings = namespace_path_mapping_index(query);
+        if (!mappings)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
+        const auto resolver = [query, mappings](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            auto type = query ? query->data_type(type_id) : std::nullopt;
+            if (type)
+                type->namespace_name = core::current_namespace_path(**mappings, type->namespace_name);
+            return type;
         };
         return TypeRendering::display_name(id, resolver);
     }
