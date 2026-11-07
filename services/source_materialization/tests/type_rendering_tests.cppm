@@ -1118,13 +1118,15 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
             },
     };
 
-    const std::array<core::DataTypeDescriptor, 1> declarations{ped};
+    const std::array declarations{ped, ped_pointer};
     const auto type_header = source::GeneratedSourceTextBuilder::render_type_file(
         declarations, "types/pdb/engine/Ped_engine-ped.h", context);
     EXPECT_NE(type_header.find("namespace engine {"), std::string::npos) << type_header;
     const auto ped_source_name = source::TypeRendering::source_name(ped);
     EXPECT_NE(type_header.find("struct alignas(1) " + ped_source_name + " {"), std::string::npos) << type_header;
     EXPECT_NE(type_header.find("int4 health;"), std::string::npos) << type_header;
+    EXPECT_EQ(type_header.find("// <recode-type id=\"" + ped_pointer.id + "\">"), std::string::npos)
+        << type_header;
     EXPECT_EQ(type_header.find("union {"), std::string::npos) << type_header;
 
     core::FunctionSnapshot function;

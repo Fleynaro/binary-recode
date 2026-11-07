@@ -815,6 +815,13 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
           "type.integration.texture_asset", "type.integration.script_asset", "type.packet_control_flags"})
         EXPECT_NE(integration_header.find("// <recode-type id=\"" + std::string{type_id} + "\">"), std::string::npos)
             << integration_header;
+    for (const auto type_id :
+         {"type.integration.char_pointer", "type.integration.int_pointer", "type.integration.vtable_pointer",
+          "type.integration.entity_pointer", "type.integration.vehicle_pointer", "type.integration.ped_pointer",
+          "type.integration.player_pointer", "type.integration.asset_pointer", "type.integration.texture_asset_pointer",
+          "type.integration.script_asset_pointer"})
+        EXPECT_EQ(integration_header.find("<recode-type id=\"" + std::string{type_id} + "\">"), std::string::npos)
+            << integration_header;
     const auto player_header = read_generated_header(source_root / "types" / "player.h");
     EXPECT_NE(player_header.find("// <recode-type id=\"type.player\">"), std::string::npos) << player_header;
     EXPECT_EQ(player_header.find("PacketControlFlags"), std::string::npos) << player_header;
