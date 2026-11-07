@@ -565,6 +565,98 @@ TEST(SourceMaterializationTypeRendering, GroupsAdjacentTypeNamespacesAndPreserve
     EXPECT_EQ(count_openings(manual, "namespace engine {"), 3U) << manual;
 }
 
+/// A legacy binding is a manual same-file order even before a generic generated-source layout has been persisted.
+TEST(SourceMaterializationTypeRendering, LegacyTypeFileBindingKeepsHeaderOrderAcrossParameterRename) {
+    core::DataTypeDescriptor zulu;
+    zulu.id = "type.order.zulu";
+    zulu.name = "Zulu";
+    zulu.kind = core::DataTypeKind::structure;
+    zulu.size = 1U;
+    zulu.alignment = 1U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.order.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.size = 8U;
+    callback.alignment = 8U;
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "type.void",
+        .parameters = {core::DataTypeParameter{.id = "parameter.order.callback",
+                                               .name = "param_0",
+                                               .type_id = "type.uint32",
+                                               .ordinal = 0U}},
+    };
+
+    core::DataTypeDescriptor alpha = zulu;
+    alpha.id = "type.order.alpha";
+    alpha.name = "Alpha";
+
+    const core::DataTypeFileBinding binding{
+        "type-file.order.legacy", "types/order-legacy.h",
+        {zulu.id, callback.id, alpha.id}, true, 12U};
+    const auto layout = source::GeneratedSourceTextBuilder::manual_layout_from_type_file_binding(binding);
+    ASSERT_EQ(layout.order_mode, core::GeneratedSourceOrderMode::manual);
+    ASSERT_EQ(layout.members.size(), 3U);
+    EXPECT_EQ(layout.members[0].entity_id, zulu.id);
+    EXPECT_EQ(layout.members[1].entity_id, callback.id);
+    EXPECT_EQ(layout.members[2].entity_id, alpha.id);
+
+    auto void_type = core::DataTypeDescriptor{};
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    auto uint32_type = core::DataTypeDescriptor{};
+    uint32_type.id = "type.uint32";
+    uint32_type.name = "uint32_t";
+    uint32_type.kind = core::DataTypeKind::unsigned_integer;
+    uint32_type.size = 4U;
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> type_lookup{
+        {zulu.id, zulu}, {callback.id, callback}, {alpha.id, alpha}, {void_type.id, void_type},
+        {uint32_type.id, uint32_type}};
+    const auto find_type = [&type_lookup](std::string_view type_id) -> const core::DataTypeDescriptor* {
+        const auto found = type_lookup.find(type_id);
+        return found == type_lookup.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view type_id) {
+            return source::TypeRendering::source_spelling(type_id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view type_id, std::string declarator) {
+            return source::TypeRendering::source_declaration(type_id, std::move(declarator), find_type);
+        },
+    };
+    const auto render = [&](const core::DataTypeDescriptor& signature) {
+        // Deliberately pass descriptors in a different order from the legacy binding.
+        const std::array input_types{alpha, signature, zulu};
+        return source::GeneratedSourceTextBuilder::render_type_file(
+            input_types, binding.relative_path, context, &layout);
+    };
+    const auto before = render(callback);
+    auto renamed_callback = callback;
+    renamed_callback.function_signature->parameters.front().name = "lol";
+    const auto after = render(renamed_callback);
+    const auto marker_for = [](std::string_view type_id) {
+        return std::string{"// <recode-type id=\""} + std::string{type_id} + "\">";
+    };
+    const auto assert_order = [&](std::string_view header) {
+        const auto zulu_marker = header.find(marker_for(zulu.id));
+        const auto callback_marker = header.find(marker_for(callback.id));
+        const auto alpha_marker = header.find(marker_for(alpha.id));
+        ASSERT_NE(zulu_marker, std::string_view::npos) << header;
+        ASSERT_NE(callback_marker, std::string_view::npos) << header;
+        ASSERT_NE(alpha_marker, std::string_view::npos) << header;
+        EXPECT_LT(zulu_marker, callback_marker) << header;
+        EXPECT_LT(callback_marker, alpha_marker) << header;
+    };
+    assert_order(before);
+    assert_order(after);
+    EXPECT_NE(before.find("param_0"), std::string::npos) << before;
+    EXPECT_EQ(after.find("param_0"), std::string::npos) << after;
+    EXPECT_NE(after.find("lol"), std::string::npos) << after;
+}
+
 /// Nested namespaces retain a shared outer scope across adjacent declarations in both emitted phases.
 TEST(SourceMaterializationTypeRendering, SharesCommonPrefixesForAdjacentNestedNamespaces) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

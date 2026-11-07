@@ -268,6 +268,23 @@ public:
         return std::nullopt;
     }
 
+    /// Converts a legacy type-file binding into the explicit manual layout it has always represented.
+    /// The ordered `type_ids` sequence is the only persisted member order available before generic layouts exist.
+    [[nodiscard]] static core::GeneratedSourceFile
+    manual_layout_from_type_file_binding(const core::DataTypeFileBinding& binding) {
+        core::GeneratedSourceFile layout;
+        layout.id = binding.id;
+        layout.relative_path = binding.relative_path;
+        layout.kind = core::GeneratedSourceFileKind::header;
+        layout.order_mode = core::GeneratedSourceOrderMode::manual;
+        layout.revision = binding.revision;
+        layout.members.reserve(binding.type_ids.size());
+        for (const auto& type_id : binding.type_ids)
+            layout.members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                                      core::GeneratedSourceEntityRole::declaration});
+        return layout;
+    }
+
     /// Renders canonical descriptors into the generated type header for one bound file.
     /// @param types Data type descriptors to validate or render.
     /// @param relative_path Project-relative path to use for the generated file.

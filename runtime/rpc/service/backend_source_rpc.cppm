@@ -6494,7 +6494,16 @@ public:
         input.target_pointer_size = target_pointer_size();
         input.target_wchar_size = target_wchar_size();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
-        input.file = file_layout != nullptr ? *file_layout : core::GeneratedSourceFile{};
+        std::optional<core::GeneratedSourceFile> legacy_layout;
+        if (file_layout != nullptr) {
+            input.file = *file_layout;
+        } else {
+            // A missing generic layout means this imported file still uses its legacy ordered binding. Preserve that
+            // order explicitly; the default GeneratedSourceFile mode is automatic and would otherwise sort every
+            // declaration by name after any local type mutation.
+            legacy_layout = source::GeneratedSourceTextBuilder::manual_layout_from_type_file_binding(*known_binding);
+            input.file = *legacy_layout;
+        }
         if (input.file.id.empty())
             input.file.id = known_binding->id;
         input.file.relative_path = std::string{relative_path};
@@ -6507,7 +6516,7 @@ public:
             return member.entity_kind != core::GeneratedSourceEntityKind::data_type ||
                    !selected_type_ids.contains(member.entity_id);
         });
-        if (input.file.members.empty())
+        if (input.file.members.empty() && !legacy_layout)
             for (const auto& type : types)
                 input.file.members.push_back(core::GeneratedSourceFileMember{
                     core::GeneratedSourceEntityKind::data_type, type.id, core::GeneratedSourceEntityRole::declaration});
