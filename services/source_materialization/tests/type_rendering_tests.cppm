@@ -1548,6 +1548,82 @@ TEST(SourceMaterializationTypeRendering, ExpandsPrimitiveAliasAcrossOmittedTypeH
     EXPECT_NE(winnt_header.find("#include \"types/windef.h\""), std::string::npos) << winnt_header;
 }
 
+/// Verifies a GZF function alias stays self-contained when its cross-header include is omitted to break a cycle.
+TEST(SourceMaterializationTypeRendering, ExpandsFunctionAliasAcrossOmittedTypeHeaderCycle) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.cycle.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor context_type;
+    context_type.id = "type.cycle.callback-context";
+    context_type.name = "CallbackContext";
+    context_type.kind = core::DataTypeKind::typedef_type;
+    context_type.element_type = int4.id;
+    context_type.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback_function;
+    callback_function.id = "type.cycle.callback-function";
+    callback_function.name = "_func___cdecl_int4_CallbackContext";
+    callback_function.kind = core::DataTypeKind::function_definition;
+    callback_function.source_archive = "ghidra.gzf";
+    callback_function.function_signature = core::DataTypeFunctionSignature{
+        int4.id, {{"parameter.callback.context", "context", context_type.id, 0U, {}, {}}},
+        "cdecl", false,
+        false,   false,
+        false,   {}};
+
+    core::DataTypeDescriptor callback_alias;
+    callback_alias.id = "type.cycle.callback-alias";
+    callback_alias.name = "EngineCallback";
+    callback_alias.kind = core::DataTypeKind::typedef_type;
+    callback_alias.element_type = callback_function.id;
+    callback_alias.source_archive = "ghidra.gzf";
+
+    const std::vector<core::DataTypeDescriptor> types{int4, context_type, callback_function, callback_alias};
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int4.id}, false, 0U},
+        core::DataTypeFileBinding{
+            "type-file.aliases", "types/aliases.h", {context_type.id, callback_alias.id}, false, 0U},
+        core::DataTypeFileBinding{"type-file.callbacks", "types/callbacks.h", {callback_function.id}, false, 0U},
+    };
+    const auto dependency_plan =
+        source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(bindings, types);
+    ASSERT_TRUE(dependency_plan.omitted_dependencies.contains("types/aliases.h"));
+    EXPECT_TRUE(dependency_plan.omitted_dependencies.at("types/aliases.h").contains("types/callbacks.h"));
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .omitted_type_file_dependencies = dependency_plan.omitted_dependencies,
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
+    };
+    const std::array alias_types{context_type, callback_alias};
+    const std::array callback_types{callback_function};
+    const auto aliases_header =
+        source::GeneratedSourceTextBuilder::render_type_file(alias_types, "types/aliases.h", context);
+    const auto callbacks_header =
+        source::GeneratedSourceTextBuilder::render_type_file(callback_types, "types/callbacks.h", context);
+    EXPECT_NE(aliases_header.find("#include \"types/primitives.h\""), std::string::npos) << aliases_header;
+    EXPECT_EQ(aliases_header.find("#include \"types/callbacks.h\""), std::string::npos) << aliases_header;
+    EXPECT_NE(aliases_header.find("using EngineCallback = int4 (__cdecl *)(CallbackContext context);"),
+              std::string::npos)
+        << aliases_header;
+    EXPECT_NE(callbacks_header.find("#include \"types/aliases.h\""), std::string::npos) << callbacks_header;
+}
+
 /// Verifies namespaced globals, punctuation-heavy identifiers, incomplete arrays, and function pointers stay valid.
 TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFunctionPointers) {
     core::DataTypeDescriptor int4;

@@ -965,8 +965,15 @@ public:
                         (pointer_target != nullptr && pointer_target->kind == core::DataTypeKind::function_definition &&
                          pointer_target->source_archive && *pointer_target->source_archive == "ghidra.gzf");
                     const auto target_path = target == nullptr ? std::nullopt : type_file_path(context, target->id);
+                    const auto function_type_path =
+                        target != nullptr && target->kind == core::DataTypeKind::function_definition
+                            ? target_path
+                            : pointer_target != nullptr ? type_file_path(context, pointer_target->id) : std::nullopt;
+                    const bool omitted_gzf_function_dependency =
+                        is_gzf_function_type && context.source_type_declaration && function_type_path &&
+                        dependency_is_omitted(*function_type_path);
                     const auto has_self_contained_alias_target = [&](const auto& self, std::string_view id,
-                                                                      std::set<std::string>& visited) -> bool {
+                                                                     std::set<std::string>& visited) -> bool {
                         const auto* candidate = context.find_type ? context.find_type(id) : nullptr;
                         if (candidate == nullptr || !visited.emplace(candidate->id).second)
                             return false;
@@ -984,9 +991,9 @@ public:
                     std::set<std::string> alias_target_path;
                     alias_target_path.emplace(type.id);
                     const bool omitted_typedef_dependency =
-                        !is_gzf_function_type && target != nullptr && target->kind == core::DataTypeKind::typedef_type &&
-                        !target->element_type.empty() && context.source_type_declaration && target_path &&
-                        dependency_is_omitted(*target_path) &&
+                        !is_gzf_function_type && target != nullptr &&
+                        target->kind == core::DataTypeKind::typedef_type && !target->element_type.empty() &&
+                        context.source_type_declaration && target_path && dependency_is_omitted(*target_path) &&
                         has_self_contained_alias_target(has_self_contained_alias_target, target->element_type,
                                                         alias_target_path);
                     // An omitted edge in a cyclic header graph cannot provide the referenced typedef's name. Keep the
@@ -996,9 +1003,12 @@ public:
                     // Keep a true typedef as a name-to-name relationship. Function definitions are emitted as named
                     // callable prototype types, so aliases to them should reference that type instead of repeating
                     // its function-pointer declarator.
-                    const auto aliased_type = omitted_typedef_dependency
-                                                  ? context.source_type_declaration(target->element_type, {})
-                                                  : context.source_type_spelling(type.element_type);
+                    const auto aliased_type =
+                        omitted_typedef_dependency ? context.source_type_declaration(target->element_type, {})
+                        : omitted_gzf_function_dependency
+                            ? context.source_type_declaration(
+                                  type.element_type, target->kind == core::DataTypeKind::function_definition ? "*" : "")
+                            : context.source_type_spelling(type.element_type);
                     result += "using " + type_name + " = " + aliased_type + ";\n";
                     break;
                 }

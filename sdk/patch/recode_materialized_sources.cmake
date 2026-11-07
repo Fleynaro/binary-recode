@@ -259,10 +259,26 @@ set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
 # Selected global headers declare external variables; create private zero-initialized storage for executable linking.
 set(RECODE_MATERIALIZED_GLOBAL_SOURCES)
 set(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT 0)
+# These globals belong to the MSVC runtime in the generated executable. Defining them again from recovered
+# declarations causes duplicate symbols when the CRT libraries are linked.
+set(RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS
+    __security_cookie
+    __WinRTOutOfMemoryExceptionCallback
+    __acrt_use_tls2_apis
+)
 foreach(global_header IN LISTS RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS)
     file(READ "${global_header}" global_header_text)
     string(REPLACE "\r\n" "\n" global_header_text "${global_header_text}")
     # Imported API slots stay zero-initialized; recovered bodies route Windows imports through the x64 IAT adapter.
+    string(REGEX MATCHALL "(^|\n)extern[ \t]+[^;\n]+" global_declarations "${global_header_text}")
+    foreach(global_declaration IN LISTS global_declarations)
+        foreach(toolchain_global IN LISTS RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS)
+            if(global_declaration MATCHES "(^|[^A-Za-z0-9_])${toolchain_global}([^A-Za-z0-9_]|$)")
+                string(REPLACE "${global_declaration};" "" global_header_text "${global_header_text}")
+                break()
+            endif()
+        endforeach()
+    endforeach()
     string(REGEX MATCHALL "(^|\n)extern[ \t]+[^;\n]+" global_declarations "${global_header_text}")
     list(LENGTH global_declarations global_file_definition_count)
     math(EXPR RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT
