@@ -47,7 +47,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_lc_time_data;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.97fbaea8c92304ae856f792a50d0501851a3756a1b150522d5e5933c241d2471">
 #ifndef RECODE_TYPE_DECL_e4f3372107d5a912

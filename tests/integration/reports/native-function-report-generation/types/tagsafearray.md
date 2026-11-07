@@ -35,8 +35,8 @@
 struct tagSAFEARRAY;
 struct tagSAFEARRAYBOUND;
 
+#include "types/builtins.h"
 #include "types/pdb/tagSAFEARRAYBOUND_d39590e66040.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.03973b6d71b0d2ba5186bb20e4d17244a4731538733876d2890eb1f7bb3e72ba">
 #ifndef RECODE_TYPE_DECL_5402bbb0130c06ec

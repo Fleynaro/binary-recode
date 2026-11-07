@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 union tagCY;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.8e95e79b5de10941ed09a88611e31fc65f61dd77c06d3e2cb04aa8f2b2b205b0">
 #ifndef RECODE_TYPE_DECL_501675dd029e5f1b

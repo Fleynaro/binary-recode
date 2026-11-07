@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Vehicle;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::Vehicle with engine::Entity fields at their inherited offsets.
 // <recode-type id="type.integration.vehicle">
@@ -101,7 +101,7 @@ namespace engine {
 struct Vehicle;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.682b9fe7ef699af3494e5797072600c6ac355870d7e2da65c0f48b6aebc8665a">

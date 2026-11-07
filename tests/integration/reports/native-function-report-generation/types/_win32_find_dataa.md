@@ -39,8 +39,8 @@
 struct _FILETIME;
 struct _WIN32_FIND_DATAA;
 
+#include "types/builtins.h"
 #include "types/pdb/_FILETIME_e7da6f86ad81.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.833ecc035382a816fcfcca0069ec71eb22af53c5d16d955dec47beb0d6aeaac5">
 #ifndef RECODE_TYPE_DECL_2fc20985c933c149

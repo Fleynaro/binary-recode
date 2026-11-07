@@ -31,7 +31,7 @@
 struct _GUID;
 struct tagCACLSID;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d8e1b6801eac746ef639ed7f05792a2c82956a06a7bac1bd003ff0ba213066c0">
 #ifndef RECODE_TYPE_DECL_6d74024540360274

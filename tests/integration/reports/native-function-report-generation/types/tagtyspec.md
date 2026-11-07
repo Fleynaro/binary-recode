@@ -36,7 +36,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagTYSPEC : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e858f1ba1e4126cba424741cac73b759b6fae539695540da2a1b1fc14ddd4534">
 #ifndef RECODE_TYPE_DECL_8fb2886fb50c7799

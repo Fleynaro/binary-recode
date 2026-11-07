@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d43c342525fe4edac1a51fde6a1a7a191ac11654ccb712d14c221a35d8b70988">
 #ifndef RECODE_TYPE_DECL_b289026b34a607c1

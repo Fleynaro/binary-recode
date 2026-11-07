@@ -31,7 +31,7 @@ namespace std_1 {
 struct weak_ordering;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.b1d4d57cbc3b9bfffcb4a86a6e407d725dfd3ed8da2bb733a24429a5222d738f">

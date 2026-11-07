@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class AppPolicyThreadInitializationType : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.6357c279b2d1b541af703382a6ef1bcf65b44387bbb9b8dd41196885b2205d23">
 #ifndef RECODE_TYPE_DECL_bc91b5eb9484d891

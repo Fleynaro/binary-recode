@@ -1056,7 +1056,7 @@ public:
         // already owns the spelling, so a user-provided declaration is never duplicated.
         const bool already_declares_code =
             std::ranges::any_of(types, [](const auto& type) { return type.name == "code"; });
-        if (relative_path == "types/primitives.h" && !already_declares_code) {
+        if (relative_path == "types/builtins.h" && !already_declares_code) {
             result += "// Unprototyped decompiler function type used by indirect calls.\n"
                       "using code = ::std::uint64_t(...);\n"
                       "\n// Reconstructs the 64-bit value formed from two 32-bit decompiler operands.\n"
@@ -1066,7 +1066,7 @@ public:
                       "static_cast<::std::uint64_t>(low);\n"
                       "}\n";
         }
-        if (relative_path == "types/primitives.h") {
+        if (relative_path == "types/builtins.h") {
             // Ghidra's Windows compiler spec uses these short spellings in decompiler C. Keep their LLP64 widths
             // explicit so the generated source does not depend on non-standard aliases from the host SDK.
             static constexpr std::array aliases{
@@ -1946,8 +1946,8 @@ public:
         const bool uses_imported_functions = source.find("__imp_") != std::string_view::npos;
         // Every recovered function may use a compiler-spec primitive that is absent from its typed signature, so
         // make the stable project prelude a direct dependency of each read-only function declaration.
-        if (std::ranges::find(type_includes, "types/primitives.h") == type_includes.end()) {
-            type_includes.emplace_back("types/primitives.h");
+        if (std::ranges::find(type_includes, "types/builtins.h") == type_includes.end()) {
+            type_includes.emplace_back("types/builtins.h");
             std::ranges::sort(type_includes);
         }
         std::string header = "#pragma once\n\n";

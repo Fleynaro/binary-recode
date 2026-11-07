@@ -42,7 +42,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _FPIEEE_FORMAT : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.46effecf816ae63022e6dce0b43bc352dc9044fd19d59dc165e99aabb5496cfb">
 #ifndef RECODE_TYPE_DECL_67c7e1a63cba9b63

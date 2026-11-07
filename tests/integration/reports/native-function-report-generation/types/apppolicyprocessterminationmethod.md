@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class AppPolicyProcessTerminationMethod : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.084f3c30a9c7f7c3bcf6e735838dbbb4407ba39739da8801a1fa326c6bb20f32">
 #ifndef RECODE_TYPE_DECL_28c6d8a01022a611

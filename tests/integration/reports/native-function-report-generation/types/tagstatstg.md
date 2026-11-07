@@ -42,10 +42,10 @@ struct _GUID;
 union _ULARGE_INTEGER;
 struct tagSTATSTG;
 
+#include "types/builtins.h"
 #include "types/pdb/_FILETIME_e7da6f86ad81.h"
 #include "types/pdb/_GUID_a1a02711df3e.h"
 #include "types/pdb/_ULARGE_INTEGER_1a29f6e2d990.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.730c5ce0c542f8682498ae06235009e39412c45d4b20c639e55e5fb65d747306">
 #ifndef RECODE_TYPE_DECL_b83210197ca407aa

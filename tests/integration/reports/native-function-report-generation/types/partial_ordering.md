@@ -31,7 +31,7 @@ namespace std_1 {
 struct partial_ordering;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.208355c231204a29c7149e283758b0406a46ff9dc2f36566e97fbb4ae084559f">

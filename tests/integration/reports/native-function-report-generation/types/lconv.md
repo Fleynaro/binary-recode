@@ -54,7 +54,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct lconv;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.3cc76c58b8d65fcac56eed75f1b98fd60f2699f69f61b75ee3982d6f2cc2b3f4">
 #ifndef RECODE_TYPE_DECL_2caac505d9e762ea

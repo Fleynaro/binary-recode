@@ -32,7 +32,7 @@ namespace std_1 {
 struct exception_ptr;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.57beb24ed10e6c79000aa31def41d00114d912ae5a0fb4aabc2164f972402d1b">

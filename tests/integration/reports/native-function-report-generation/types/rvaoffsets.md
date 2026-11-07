@@ -34,7 +34,7 @@ struct RVAoffsets;
 } // namespace Compress
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 namespace Compress {

@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_BITMAP;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.636f1481791be08978f71ece0cc8a2033f38a3bcfc0d902975acd727ba56f18a">
 #ifndef RECODE_TYPE_DECL_2ad731ceccc6552a

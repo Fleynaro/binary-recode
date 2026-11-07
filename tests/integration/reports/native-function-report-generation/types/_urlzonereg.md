@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _URLZONEREG : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.797ae8663caff6e42aee1d3a741c3eaca30f3b0eb8f28fd14c54d3dc62568709">
 #ifndef RECODE_TYPE_DECL_4e01e008f693888e

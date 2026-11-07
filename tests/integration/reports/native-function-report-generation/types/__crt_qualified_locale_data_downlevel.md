@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_qualified_locale_data_downlevel;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a6fdb19107b07d69b43e12d0ed7f186418c9499e67b1945a394b963ab02c57c8">
 #ifndef RECODE_TYPE_DECL_a4df4be8f3811e2b

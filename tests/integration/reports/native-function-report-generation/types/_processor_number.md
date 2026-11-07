@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _PROCESSOR_NUMBER;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a0f11a21d548a18249e2cb38d33b9437765359d364d3b424c094e1a5f3ba1f30">
 #ifndef RECODE_TYPE_DECL_648241f9c3e3261c

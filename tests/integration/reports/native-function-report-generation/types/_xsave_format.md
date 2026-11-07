@@ -45,8 +45,8 @@
 struct _M128A;
 struct _XSAVE_FORMAT;
 
+#include "types/builtins.h"
 #include "types/pdb/_M128A_b7b5e71b54bd.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.5cf4a2ad55dd310742b68f1edddb3f823b37c47558a9c2fc33224ee58eb6601b">
 #ifndef RECODE_TYPE_DECL_1b8b9ed5cbd7787c

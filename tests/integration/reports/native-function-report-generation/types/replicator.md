@@ -31,7 +31,7 @@
 struct DName;
 struct Replicator;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.2984db4db83bcbef739c8d6d11fb1d4b870ae57a855ced53e3da8d5f3961db14">
 #ifndef RECODE_TYPE_DECL_ff4a9e806c009313

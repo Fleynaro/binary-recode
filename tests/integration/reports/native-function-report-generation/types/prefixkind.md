@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class PrefixKind : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.28dbca5ff3014772da72c78d14fe7c6d59ab13e0ade09422a296cb7f15cfb61f">
 #ifndef RECODE_TYPE_DECL_94e6df407862f95a

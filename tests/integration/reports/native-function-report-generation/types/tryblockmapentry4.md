@@ -34,7 +34,7 @@ namespace FH4 {
 struct TryBlockMapEntry4;
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.7c76b41bc763284cc3b5030ed3e32821bfed4a9ba7ff1bda207dbaf622779635">

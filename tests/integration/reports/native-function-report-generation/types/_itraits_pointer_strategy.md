@@ -34,7 +34,7 @@ namespace std_1 {
 enum class _Itraits_pointer_strategy : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.161c7b6241a582238e0685e8e302f8265ec44017a46bcd811b504a618ab18181">

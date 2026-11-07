@@ -31,7 +31,7 @@
 struct tagBSTRBLOB;
 struct tagCABSTRBLOB;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e66ef3714b852fb8e50768ee9a38184be1ca81e1db094ae0e2114da842495f5b">
 #ifndef RECODE_TYPE_DECL_0423f0b897ec3662

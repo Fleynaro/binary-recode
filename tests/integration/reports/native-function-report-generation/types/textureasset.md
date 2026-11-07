@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct TextureAsset;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::TextureAsset with engine::Asset fields at their inherited offsets.
 // <recode-type id="type.integration.texture_asset">
@@ -100,7 +100,7 @@ namespace engine {
 struct TextureAsset;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.280c552b1055f07104010ca4c8a0665dd45654471c4fede799eeb71df9524540">

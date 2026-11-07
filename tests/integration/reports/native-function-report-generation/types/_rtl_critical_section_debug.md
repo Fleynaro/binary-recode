@@ -39,8 +39,8 @@ struct _LIST_ENTRY;
 struct _RTL_CRITICAL_SECTION;
 struct _RTL_CRITICAL_SECTION_DEBUG;
 
+#include "types/builtins.h"
 #include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f7c0161504907b4d3d655462a536558e59026f912c4abdf7e52863746ffcad54">
 #ifndef RECODE_TYPE_DECL_bd2e7292f5891270

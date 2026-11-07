@@ -36,7 +36,7 @@ struct _TypeDescriptor_1;
 struct _s__RTTIClassHierarchyDescriptor_1;
 struct _s__RTTICompleteObjectLocator2_1;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a297ed52f2dc89b4724bfc402658acce70b8c37ae5ccfbb3bfede3c0b7e6fa46">
 #ifndef RECODE_TYPE_DECL_da7db3fe03f84c09

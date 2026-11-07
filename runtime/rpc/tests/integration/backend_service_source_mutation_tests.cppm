@@ -1505,7 +1505,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(initial_global_header);
     const std::string initial_global_contents((std::istreambuf_iterator<char>(initial_global_header)),
                                               std::istreambuf_iterator<char>());
-    EXPECT_NE(initial_global_contents.find("#include \"types/primitives.h\""), std::string::npos)
+    EXPECT_NE(initial_global_contents.find("#include \"types/builtins.h\""), std::string::npos)
         << initial_global_contents;
     EXPECT_NE(initial_global_contents.find(original_name), std::string::npos) << initial_global_contents;
     initial_global_header.close();

@@ -33,7 +33,7 @@
 struct __crt_qualified_locale_data;
 struct _expandlocale_locale_name_cache;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d2e9a95cd47b15534d46f2a397c82fcae6ba67d2f0632d8b31a2ba3f6646f2b7">
 #ifndef RECODE_TYPE_DECL_341d48914b649630

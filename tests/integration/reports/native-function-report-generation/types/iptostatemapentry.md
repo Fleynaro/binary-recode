@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct IptoStateMapEntry;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.46411c9519ba1b8c9a894c0c43d87adf2104a6757f44788ae3abf4cc744358c6">
 #ifndef RECODE_TYPE_DECL_88ccb5cc3a8daf1a

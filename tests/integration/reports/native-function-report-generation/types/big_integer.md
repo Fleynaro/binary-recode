@@ -32,7 +32,7 @@ namespace __crt_strtox {
 struct big_integer;
 } // namespace __crt_strtox
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_strtox {
 // <recode-type id="type.pdb.named.a9ac0168c9233c444565ea56314c75a1f516602b728cd7071783d36e5bd0c91c">

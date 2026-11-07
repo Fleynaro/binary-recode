@@ -37,8 +37,8 @@ struct FuncInfo4;
 struct FuncInfoHeader;
 } // namespace FH4
 
+#include "types/builtins.h"
 #include "types/pdb/FH4/FuncInfoHeader_a746c031d19d.h"
-#include "types/primitives.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.e53df3bebe19d9b016090f6dfb104607c019ba6d655d64d400d411fce88a8901">

@@ -35,7 +35,7 @@ namespace std_1 {
 enum class _Comparison_category : ::std::uint8_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.2b1a33c9f0d9bdb6c832d53f065533e65b57169b5246576a6ceca4c8c47c6e26">

@@ -47,7 +47,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _RTL_FEATURE_CONFIGURATION_PRIORITY : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.91ec1beaad45a53a73045fcfd58177d97cc42c618f60c2a3dbeaadd2e535ee33">
 #ifndef RECODE_TYPE_DECL_efc4f962d039825d

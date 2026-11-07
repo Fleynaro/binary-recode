@@ -32,7 +32,7 @@
 struct _TEB_ACTIVE_FRAME;
 struct _TEB_ACTIVE_FRAME_CONTEXT;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.c206e251bf9b6500a7e042b1153c25f623906e5a8487182a6019daf9fdc0fce1">
 #ifndef RECODE_TYPE_DECL_16c46169ff557dd9

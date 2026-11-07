@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Asset;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // MSVC x64 layout of engine::Asset, including its virtual method table pointer.
 // <recode-type id="type.integration.asset">
@@ -92,7 +92,7 @@ namespace engine {
 struct Asset;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.cc510d3d476688a9a1c1ac6a7cda31d72bb93c91015be034b8e2ed53299d3114">

@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class AppPolicyWindowingModel : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.c1925dadd217aef06b93962dba5846b089fba46b027a58e1fa1aadd62174c946">
 #ifndef RECODE_TYPE_DECL_883c3ef5d7b560bb

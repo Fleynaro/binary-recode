@@ -32,7 +32,7 @@ namespace std_1 {
 enum class _Compare_ncmp : ::std::int8_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.f68c58e5bee68a0abe5e20efd4292188a0777e87d81f3d5b9813fea6646e999f">

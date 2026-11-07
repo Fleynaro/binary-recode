@@ -338,7 +338,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
     ASSERT_TRUE(type_input) << "Unable to read generated custom type header";
     const std::string type_source((std::istreambuf_iterator<char>(type_input)), std::istreambuf_iterator<char>());
     type_input.close();
-    EXPECT_NE(type_source.find("#include \"types/primitives.h\""), std::string::npos) << type_source;
+    EXPECT_NE(type_source.find("#include \"types/builtins.h\""), std::string::npos) << type_source;
 
     std::ifstream function_input(function_header->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(function_input) << "Unable to read generated function header";
@@ -403,14 +403,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     auto function_header_path = std::filesystem::path(function_source_relative->string());
     function_header_path.replace_extension(".h");
     const auto function_header_path_absolute = project_root_ / "recode" / function_header_path;
-    const auto primitive_header_path = project_root_ / "recode" / "types" / "primitives.h";
+    const auto primitive_header_path = project_root_ / "recode" / "types" / "builtins.h";
     ASSERT_TRUE(std::filesystem::exists(primitive_header_path)) << primitive_header_path;
 
     std::ifstream file(function_header_path_absolute, std::ios::binary);
     ASSERT_TRUE(file) << "Unable to read generated function header";
     std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
-    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("int4 param_1"), std::string::npos) << header;
 
     const auto parameter_name = header.find("param_1");
@@ -484,7 +484,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerC
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto source_tree = service().handle("source/tree", object({}));
     const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
-        return candidate.at("relativePath").string() == "types/primitives.h";
+        return candidate.at("relativePath").string() == "types/builtins.h";
     });
     ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "Generated primitive header is missing";
 

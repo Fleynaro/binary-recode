@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _FILETIME;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.dbd699519b884eb6dda93c093bac775fd2cfe1cc895a5c7559d109ba73663b9b">
 #ifndef RECODE_TYPE_DECL_d4891fb4e4cbfde2

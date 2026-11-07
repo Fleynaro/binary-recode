@@ -38,7 +38,7 @@ namespace std_1 {
 enum class _Invoker_strategy : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.20f49b731a88b7b2076a2b58b630e07cab53636591c413dfca820a5d52b47575">

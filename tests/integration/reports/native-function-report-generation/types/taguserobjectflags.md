@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagUSEROBJECTFLAGS;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.808256f8a405368b403443599b00bc8076a49ef7b4e123f66876935a1972668b">
 #ifndef RECODE_TYPE_DECL_dcc266fe938f7b44

@@ -44,8 +44,8 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __vcrt_ptd;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.fc32dc8c206e86711c9053b424b8bd89669e91e8e9e10e485de9241fb77ee470">
 #ifndef RECODE_TYPE_DECL_a1937ba843e2aa40

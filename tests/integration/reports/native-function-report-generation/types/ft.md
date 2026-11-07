@@ -31,8 +31,8 @@
 union FT;
 struct _FILETIME;
 
+#include "types/builtins.h"
 #include "types/pdb/_FILETIME_e7da6f86ad81.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.de152fc3bc10a8878677fd17c44ae633d9ebf7370ef73db7c018c14da142bba4">
 #ifndef RECODE_TYPE_DECL_ca111df5e5b68614

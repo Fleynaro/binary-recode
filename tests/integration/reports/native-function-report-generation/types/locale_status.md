@@ -34,7 +34,7 @@ namespace recode_scope___crt_cached_ptd_host_1 {
 enum class locale_status : ::std::uint8_t;
 } // namespace recode_scope___crt_cached_ptd_host_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace recode_scope___crt_cached_ptd_host_1 {
 // <recode-type id="type.pdb.named.14a49bef068d4875c1ef65227c272e9bccc795af491a6f0d815f466bebd3c871">

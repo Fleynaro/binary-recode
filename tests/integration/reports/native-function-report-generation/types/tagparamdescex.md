@@ -31,8 +31,8 @@
 struct tagPARAMDESCEX;
 struct tagVARIANT;
 
+#include "types/builtins.h"
 #include "types/pdb/tagVARIANT_668237dd6e5c.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.9218150b62adc393f573bfe229fa9bbb852320bb5271326f2a6294192fb37e4a">
 #ifndef RECODE_TYPE_DECL_28d86e0ae18fd11c

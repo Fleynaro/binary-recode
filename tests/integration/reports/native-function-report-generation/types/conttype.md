@@ -37,7 +37,7 @@ enum class contType : ::std::int32_t;
 } // namespace HandlerTypeHeader
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 namespace HandlerTypeHeader {

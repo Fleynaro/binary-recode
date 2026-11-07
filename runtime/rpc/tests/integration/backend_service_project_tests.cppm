@@ -60,7 +60,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
 
     const auto type_files = ordinary_service.handle("type/file/list", object({}));
     ASSERT_EQ(type_files.array().size(), 1U) << type_files.stringify();
-    EXPECT_EQ(type_files.array().front().at("relativePath").string(), "types/primitives.h");
+    EXPECT_EQ(type_files.array().front().at("relativePath").string(), "types/builtins.h");
 
     const auto generated = ordinary_service.handle("source/tree", object({}));
     for (const auto& file : generated.at("files").array()) {
@@ -678,6 +678,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(std::filesystem::is_directory(generated_root));
     for (const auto directory : {"types", "functions", "globals", "sdk"})
         EXPECT_TRUE(std::filesystem::is_directory(generated_root / directory)) << directory;
+    const auto canonical_builtins_path = generated_root / "types" / "builtins.h";
+    ASSERT_TRUE(std::filesystem::is_regular_file(canonical_builtins_path));
+    std::ifstream canonical_builtins_header{canonical_builtins_path, std::ios::binary};
+    ASSERT_TRUE(canonical_builtins_header.is_open());
+    std::string canonical_builtins_text{std::istreambuf_iterator<char>{canonical_builtins_header},
+                                        std::istreambuf_iterator<char>{}};
+    canonical_builtins_header.close();
+    EXPECT_NE(canonical_builtins_text.find("using int4 ="), std::string::npos)
+        << "The generated built-ins header must own the canonical ReCode integer aliases";
+    EXPECT_NE(canonical_builtins_text.find("using float4 = float;"), std::string::npos)
+        << "The generated built-ins header must own the canonical Ghidra floating-point alias";
+    const auto imported_builtins_path =
+        generated_root / "types" / "ghidra" / "_root" / "built-in_datatypes.h";
+    ASSERT_TRUE(std::filesystem::is_regular_file(imported_builtins_path));
+    std::ifstream imported_builtins_header{imported_builtins_path, std::ios::binary};
+    ASSERT_TRUE(imported_builtins_header.is_open());
+    const std::string imported_builtins_text{std::istreambuf_iterator<char>{imported_builtins_header},
+                                             std::istreambuf_iterator<char>{}};
+    imported_builtins_header.close();
+    for (const auto name : {"int1", "int2", "int4", "int8", "uint1", "uint2", "uint4", "uint8",
+                            "float4", "float8"})
+        EXPECT_EQ(imported_builtins_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
+            << "A Ghidra built-in scalar alias must reuse the ReCode built-in: " << name;
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
@@ -747,8 +770,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_EQ(engine_state_declaration_count, 1U)
         << "One imported Ghidra global identity must produce one generated declaration";
-    EXPECT_NE(engine_state_declaration.find("uint4_1 engine_state"), std::string::npos)
-        << "The generated declaration must use the imported Ghidra data type: " << engine_state_declaration;
+    EXPECT_NE(engine_state_declaration.find("uint4 engine_state"), std::string::npos)
+        << "The generated declaration must use ReCode's canonical built-in type: " << engine_state_declaration;
     std::size_t disable_flags_declaration_count{};
     std::string disable_flags_declaration;
     std::istringstream disable_flags_header_lines{generated_global_text};
@@ -851,7 +874,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         (*database)->scalar_u64("SELECT COUNT(*) FROM data_types WHERE entity_id LIKE 'type.%';");
     ASSERT_TRUE(committed_builtin_types.has_value())
         << (committed_builtin_types ? "" : committed_builtin_types.error().message);
-    EXPECT_EQ(*committed_imported_types, static_cast<std::uint64_t>(counts.at("data_type").integer()));
+    const auto source_data_type_count = static_cast<std::uint64_t>(counts.at("data_type").integer());
+    ASSERT_LE(*committed_imported_types, source_data_type_count);
+    const auto canonicalized_builtin_alias_count = source_data_type_count - *committed_imported_types;
+    EXPECT_GT(canonicalized_builtin_alias_count, 0U)
+        << "Ghidra scalar aliases must reuse the canonical ReCode built-in identities";
+    EXPECT_LT(canonicalized_builtin_alias_count, 32U)
+        << "Only the bounded built-in scalar aliases should collapse; user-defined types retain their identities";
     ASSERT_GT(*committed_builtin_types, 0U);
     const auto canonical_type_count = *committed_imported_types + *committed_builtin_types - 1U;
     EXPECT_EQ(*committed_types, canonical_type_count)
@@ -1123,7 +1152,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         "// <recode-type id=\"" + migrated_ped->at("id").string() + "\">";
     const auto migrated_ped_marker_position = migrated_engine_header_text.find(migrated_ped_marker);
     ASSERT_NE(migrated_ped_marker_position, std::string::npos) << migrated_ped_marker;
-    const auto migrated_health_field_position = migrated_engine_header_text.find("int4_1 health;",
+    const auto migrated_health_field_position = migrated_engine_header_text.find("int4 health;",
                                                                                 migrated_ped_marker_position);
     ASSERT_NE(migrated_health_field_position, std::string::npos) << migrated_ped_marker;
     const auto migrated_health_line_start = migrated_engine_header_text.rfind('\n', migrated_health_field_position);
@@ -1147,7 +1176,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         });
     ASSERT_NE(migrated_health_type_entry, migrated_engine_source_map.at("entries").array().end())
         << migrated_engine_source_map.stringify();
-    const auto migrated_health_type_position = migrated_engine_header_text.find("int4_1",
+    const auto migrated_health_type_position = migrated_engine_header_text.find("int4",
                                                                                migrated_health_field_position);
     ASSERT_NE(migrated_health_type_position, std::string::npos);
     EXPECT_EQ(migrated_health_type_entry->at("range").at("startLine").integer(), migrated_health_line)
@@ -1187,7 +1216,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(imported_void_header, imported_type_files.array().end()) << imported_type_files.stringify();
     EXPECT_NE(imported_void_header->at("relativePath").string(),
               imported_ghidra_header->at("relativePath").string());
-    EXPECT_TRUE(imported_void_header->at("relativePath").string().starts_with("types/ghidra/_root/"));
+    EXPECT_EQ(imported_void_header->at("relativePath").string(), "types/builtins.h");
 
     // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
     // instruction sources and normalized target address intact after the compact snapshot has been projected.

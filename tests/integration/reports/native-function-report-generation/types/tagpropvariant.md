@@ -143,6 +143,7 @@ struct tagPROPVARIANT;
 struct tagSAFEARRAY;
 struct tagVersionedStream;
 
+#include "types/builtins.h"
 #include "types/pdb/_FILETIME_e7da6f86ad81.h"
 #include "types/pdb/_LARGE_INTEGER_81481823ada3.h"
 #include "types/pdb/_ULARGE_INTEGER_1a29f6e2d990.h"
@@ -172,7 +173,6 @@ struct tagVersionedStream;
 #include "types/pdb/tagCAUL_6f10ccda39e2.h"
 #include "types/pdb/tagCY_f4e9b2190d04.h"
 #include "types/pdb/tagDEC_de8a64ef33ed.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.bf9c49bcca3aff0318f072c3f146a3834e4530baf4560ba4b79a7ab52146c2a5">
 #ifndef RECODE_TYPE_DECL_4c57d511b210fbbf

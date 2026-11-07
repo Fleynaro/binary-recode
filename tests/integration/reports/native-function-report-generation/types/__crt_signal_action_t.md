@@ -31,8 +31,8 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_signal_action_t;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4414_569ca5d23305.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.0d04815a735c72179956cfdaf2fe3f18f57ff358a3c3d70c79a383974ef888b9">
 #ifndef RECODE_TYPE_DECL_2bc1dc8d8f279319

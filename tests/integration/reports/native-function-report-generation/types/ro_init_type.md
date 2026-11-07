@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class RO_INIT_TYPE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.3d4f4047dbd5e1335bfe64382b0d3f310d03a5dfec7aa2f8123ac182cf2a6e39">
 #ifndef RECODE_TYPE_DECL_bb225306f7024d17

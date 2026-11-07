@@ -37,7 +37,7 @@ namespace FH4 {
 struct HandlerTypeHeader;
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.423613f7a51d857f412d0d08720bbc6ead22b8ed91234487cecdc1ce738dec61">

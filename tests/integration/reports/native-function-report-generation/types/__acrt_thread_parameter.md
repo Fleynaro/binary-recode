@@ -34,7 +34,7 @@
 struct HINSTANCE__;
 struct __acrt_thread_parameter;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.0a11323d37560e667830fc5f69e45997416f415a3c29bbfc3712b878dcd47836">
 #ifndef RECODE_TYPE_DECL_02cf2e82c1a0c63a

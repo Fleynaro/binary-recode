@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _MACHINE_ATTRIBUTES : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e0efdbe3b98506b0cb96c84cb2b0a6c9912d1e39cdb8313e19f987edaeab45ee">
 #ifndef RECODE_TYPE_DECL_6a6d6a21d0a82283

@@ -34,8 +34,8 @@ struct UWMap4;
 struct UnwindMapEntry4;
 } // namespace FH4
 
+#include "types/builtins.h"
 #include "types/pdb/FH4/UnwindMapEntry4_a830a3525afc.h"
-#include "types/primitives.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.183460c4c3ed40c5eaa1d978f39bb075aa30fca4d50bac1fb6e663bda7ec7ddd">

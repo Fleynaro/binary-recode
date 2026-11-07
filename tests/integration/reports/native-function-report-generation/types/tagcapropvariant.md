@@ -31,7 +31,7 @@
 struct tagCAPROPVARIANT;
 struct tagPROPVARIANT;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.15d7b8300bf2161e11126caddca071dd9f45436954200c3bfdd02376f541eade">
 #ifndef RECODE_TYPE_DECL_891dc85dac1ecb7e

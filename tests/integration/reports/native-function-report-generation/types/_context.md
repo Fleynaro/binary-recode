@@ -94,9 +94,9 @@ struct _CONTEXT;
 struct _M128A;
 struct _XSAVE_FORMAT;
 
+#include "types/builtins.h"
 #include "types/pdb/_M128A_b7b5e71b54bd.h"
 #include "types/pdb/_XSAVE_FORMAT_63e25e09357b.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.ea23a493229956a911b482135824c0e609b5806c9154584383e235b441acf136">
 #ifndef RECODE_TYPE_DECL_39382ac05b64a62b

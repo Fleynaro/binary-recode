@@ -39,7 +39,7 @@ namespace FH4 {
 struct FuncInfoHeader;
 } // namespace FH4
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.14e3b47778655241808280e8eb763d097ee74bc3f6bbd8553635091695aed9d7">

@@ -43,7 +43,7 @@ namespace std_1 {
 enum class memory_order : ::std::int32_t;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.3a9952b01b24d6de64b884097c4b203d5c07ec83d7528f9ab1ceb69848ef0210">

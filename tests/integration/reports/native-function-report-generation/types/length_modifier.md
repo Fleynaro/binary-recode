@@ -46,7 +46,7 @@ namespace __crt_stdio_output {
 enum class length_modifier : ::std::int32_t;
 } // namespace __crt_stdio_output
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.0fb462e8a3147692742820d612f31273eb6dc0ac1b6a0d2be00de61346f29b23">

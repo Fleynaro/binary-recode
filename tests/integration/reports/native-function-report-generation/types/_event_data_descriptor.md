@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _EVENT_DATA_DESCRIPTOR;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.4c0a4a2c797ebf198cfb040b36f7be6b272f29953d3564144b9526e3dbc75ed0">
 #ifndef RECODE_TYPE_DECL_489efd3094f1180e

@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _GUID;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.9bbc0df2157e7274411b52221041d0b7b80e39b277075d049a7539da535e9963">
 #ifndef RECODE_TYPE_DECL_daad3a33e6aad0ab

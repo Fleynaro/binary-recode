@@ -34,9 +34,9 @@
 struct _TP_CALLBACK_ENVIRON_V3;
 enum class _TP_CALLBACK_PRIORITY : ::std::int32_t;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_7588_c3bb4a227aef.h"
 #include "types/pdb/_TP_CALLBACK_PRIORITY_00ad7b9e6100.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.15f3b5475a02b78fe55301fa16a42a61bad65ddfd74f34f797c30d3ef10babe0">
 #ifndef RECODE_TYPE_DECL_0578774d489bf6fa

@@ -544,7 +544,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
     EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
     const std::string type_include = "#include \"types/rpc-damage-ped.h\"";
-    const std::string primitives_include = "#include \"types/primitives.h\"";
+    const std::string primitives_include = "#include \"types/builtins.h\"";
     EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
     EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
     auto function_header_path = source_relative_path;

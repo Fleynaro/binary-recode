@@ -304,7 +304,7 @@ set_property(TARGET ReCodeMaterializedSources PROPERTY CXX_SCAN_FOR_MODULES OFF)
 # Recovered function TUs share native aliases and the generated IAT adapter through one MSVC precompiled header.
 set(RECODE_MATERIALIZED_FUNCTION_PCH "${CMAKE_CURRENT_BINARY_DIR}/materialized-function-pch.h")
 file(WRITE "${RECODE_MATERIALIZED_FUNCTION_PCH}" "#pragma once\n")
-foreach(common_header "types/primitives.h" "types/ghidra/_root/typedefs.h")
+foreach(common_header "types/builtins.h" "types/ghidra/_root/typedefs.h")
     if(EXISTS "${RECODE_MATERIALIZED_ROOT}/${common_header}")
         file(APPEND "${RECODE_MATERIALIZED_FUNCTION_PCH}" "#include \"${common_header}\"\n")
     endif()

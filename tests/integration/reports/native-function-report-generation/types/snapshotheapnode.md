@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct SnapshotHeapNode;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.77e12e204b5d9f2e01bd46aa611eedf833736ddd518f8dc2f021586e8444c158">
 #ifndef RECODE_TYPE_DECL_3b047963e74d1ede

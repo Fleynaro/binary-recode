@@ -31,7 +31,7 @@
 struct _FILETIME;
 struct tagCAFILETIME;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.918c9ffe731f0d30eb7f44ccfab5ed30102ab438c1f6fd85fbab1421577ee02a">
 #ifndef RECODE_TYPE_DECL_62a9356560aa318a

@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class __vcrt_lock_id : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a31bffb938fde5a89a7955d0096dfeffdec0c9336a66edcf2bbd51a765a4fd5e">
 #ifndef RECODE_TYPE_DECL_61c143217e7d854f

@@ -39,9 +39,9 @@ struct _FPIEEE_EXCEPTION_FLAGS;
 struct _FPIEEE_RECORD;
 struct _FPIEEE_VALUE;
 
+#include "types/builtins.h"
 #include "types/pdb/_FPIEEE_EXCEPTION_FLAGS_a10f9d48f5fe.h"
 #include "types/pdb/_FPIEEE_VALUE_18588d94a6f5.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.f0b52fe351ebc9321d0b82a84c99ddba5fcfc8d086f136630e6dbb82c1f0047e">
 #ifndef RECODE_TYPE_DECL_fc2dec1c16789a34

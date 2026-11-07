@@ -33,7 +33,7 @@ namespace __crt_state_management {
 enum class global_state_index : ::std::uint32_t;
 } // namespace __crt_state_management
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_state_management {
 // <recode-type id="type.pdb.named.d2596195a36df59f32b0dd8a7fd8ee1e14573ea94085f5c372a2dfc1bea4886b">

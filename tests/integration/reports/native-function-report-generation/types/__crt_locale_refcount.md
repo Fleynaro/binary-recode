@@ -32,7 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_locale_refcount;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.ff4c7f66e2d4b557a0cd77c79b3a605655b23e72f13e7858e9e94c5b51cd89cc">
 #ifndef RECODE_TYPE_DECL_37f79cd7864bde20

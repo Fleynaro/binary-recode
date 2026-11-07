@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _GDI_TEB_BATCH;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.85a23a4555207830a5192dc367124620bf7a6d98c6026f1d019efaf15c0aa29d">
 #ifndef RECODE_TYPE_DECL_bdab66fd6a823a96

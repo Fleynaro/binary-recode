@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class __acrt_fp_class : ::std::uint32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b537fe90429e4b49041933d2b94263edbdb1d5400a64ec5d5704388315319684">
 #ifndef RECODE_TYPE_DECL_74241c9ac6d021ba

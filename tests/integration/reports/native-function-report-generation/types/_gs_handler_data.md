@@ -32,8 +32,8 @@
 union PdbNestedType_10143;
 struct _GS_HANDLER_DATA;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbNestedType_10143_7e3235eb05ba.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.a8686070490925293a47604d6796cd11d4460e914ae7b961df0070103a8b3c57">
 #ifndef RECODE_TYPE_DECL_9942b2db23dc6398

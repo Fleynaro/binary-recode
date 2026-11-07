@@ -30,7 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct fenv_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.914d33d1a13fbbbc78f03d5be12f92452805eca8ac24452fe38d333f219e68bc">
 #ifndef RECODE_TYPE_DECL_620557ba7b76dd08

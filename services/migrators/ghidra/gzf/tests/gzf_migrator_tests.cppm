@@ -1126,7 +1126,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
-            EXPECT_TRUE(model.value("file_id", std::string{}).starts_with("type-file.ghidra.")) << entity.source_id;
+            const auto file_id = model.value("file_id", std::string{});
+            EXPECT_TRUE(file_id.starts_with("type-file.ghidra.") || file_id == "type-file.primitives")
+                << entity.source_id << ": " << model.dump();
             normalized_void_type_found |= model.at("id") == "type.void" && model.at("name") == "void_t" &&
                                           model.at("kind") == "void";
             if (model.at("kind") == "pointer") {
@@ -1306,7 +1308,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_FALSE(named_global_payload.empty());
     const auto named_global = parse_json_with_context(named_global_payload, "named global symbol payload");
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
-    EXPECT_EQ(named_global.at("data_type_id"), "ghidra.type.118") << named_global_payload;
+    EXPECT_EQ(named_global.at("data_type_id"), "type.uint4") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
@@ -1315,15 +1317,20 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(default_return_sentinel_count, 0U)
         << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(imported_type_file_found);
-    EXPECT_EQ(imported_type_file_members, data_type_ids.size());
-    EXPECT_LT(imported_type_file_ids.size(), data_type_ids.size());
-    EXPECT_EQ(data_type_file_ids_by_type_id.size(), data_type_ids.size());
+    EXPECT_LT(imported_type_file_members, data_type_ids.size());
+    EXPECT_LT(imported_type_file_ids.size(), imported_type_file_members);
+    EXPECT_EQ(data_type_file_ids_by_type_id.size(), imported_type_file_members);
+    EXPECT_EQ(data_type_file_paths_by_type_id.size(), imported_type_file_members);
     EXPECT_EQ(imported_type_file_paths.size(), imported_type_file_ids.size());
     EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
         const auto model = data_type_models_by_id.find(type_id);
         const auto binding = data_type_file_ids_by_type_id.find(type_id);
-        return model != data_type_models_by_id.end() && binding != data_type_file_ids_by_type_id.end() &&
-               binding->second == model->second.value("file_id", std::string{});
+        if (model == data_type_models_by_id.end())
+            return false;
+        const auto model_file_id = model->second.value("file_id", std::string{});
+        if (model_file_id == "type-file.primitives")
+            return type_id.starts_with("type.") && binding == data_type_file_ids_by_type_id.end();
+        return binding != data_type_file_ids_by_type_id.end() && binding->second == model_file_id;
     }));
     std::map<std::string, std::uint64_t> grouped_type_counts;
     std::map<std::string, std::set<std::string>> grouped_header_paths;
@@ -1373,7 +1380,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         break;
     }
     EXPECT_TRUE(entity_type_has_category_path);
-    EXPECT_EQ(data_type_ids.size(), counts["data_type"]);
+    EXPECT_LT(data_type_ids.size(), counts["data_type"])
+        << "Canonical built-ins and duplicate Ghidra aliases must share one type identity";
     // Confirms the checked-in Program archive promotes PacketControlFlags bitfield IDs to real base types and ranges.
     const auto packet_control_flags = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
         return entry.second.value("name", std::string{}) == "PacketControlFlags";
@@ -1391,22 +1399,22 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         EXPECT_EQ(field.at("length"), 1U);
         EXPECT_EQ(field.at("bit_offset"), bit_offset);
         EXPECT_EQ(field.at("bit_size"), bit_size);
-        EXPECT_EQ(field.at("type_id"), "ghidra.type.118");
+        EXPECT_EQ(field.at("type_id"), "type.uint4");
     }
-    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.118"));
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.118").at("kind"), "unsigned_integer");
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.118").at("size"), 4U);
+    ASSERT_TRUE(data_type_models_by_id.contains("type.uint4"));
+    EXPECT_EQ(data_type_models_by_id.at("type.uint4").at("kind"), "unsigned_integer");
+    EXPECT_EQ(data_type_models_by_id.at("type.uint4").at("size"), 4U);
 
     // Built-in DB rows omit widths that Ghidra resolves through Program DataOrganization; these concrete assertions
     // protect the fields used by Entity layout and the scalar types referenced by imported function signatures.
-    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.115"));
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("name"), "int");
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("kind"), "signed_integer");
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("size"), 4U);
-    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.120"));
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("name"), "longlong");
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("kind"), "signed_integer");
-    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("size"), 8U);
+    ASSERT_TRUE(data_type_models_by_id.contains("type.int4"));
+    EXPECT_EQ(data_type_models_by_id.at("type.int4").at("name"), "int4");
+    EXPECT_EQ(data_type_models_by_id.at("type.int4").at("kind"), "signed_integer");
+    EXPECT_EQ(data_type_models_by_id.at("type.int4").at("size"), 4U);
+    ASSERT_TRUE(data_type_models_by_id.contains("type.int8"));
+    EXPECT_EQ(data_type_models_by_id.at("type.int8").at("name"), "int8");
+    EXPECT_EQ(data_type_models_by_id.at("type.int8").at("kind"), "signed_integer");
+    EXPECT_EQ(data_type_models_by_id.at("type.int8").at("size"), 8U);
     ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.72057594037927958"));
     const auto& entity_type = data_type_models_by_id.at("ghidra.type.72057594037927958");
     EXPECT_EQ(entity_type.at("name"), "Entity");
@@ -1414,16 +1422,16 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(entity_type.at("size"), 24U);
     ASSERT_EQ(entity_type.at("fields").size(), 3U);
     EXPECT_EQ(entity_type.at("fields")[0].at("offset"), 0U);
-    EXPECT_EQ(entity_type.at("fields")[0].at("type_id"), "ghidra.type.120");
+    EXPECT_EQ(entity_type.at("fields")[0].at("type_id"), "type.int8");
     EXPECT_EQ(entity_type.at("fields")[1].at("offset"), 8U);
-    EXPECT_EQ(entity_type.at("fields")[1].at("type_id"), "ghidra.type.115");
+    EXPECT_EQ(entity_type.at("fields")[1].at("type_id"), "type.int4");
     EXPECT_EQ(entity_type.at("fields")[2].at("offset"), 16U);
     const auto entity_name_type_id = entity_type.at("fields")[2].at("type_id").get<std::string>();
     ASSERT_TRUE(data_type_models_by_id.contains(entity_name_type_id));
     EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("kind"), "pointer");
     EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("size"), 0U);
     ASSERT_TRUE(update_entity_pointer_model.is_object());
-    EXPECT_EQ(update_entity_pointer_model.value("return_type_id", std::string{}), "ghidra.type.115");
+    EXPECT_EQ(update_entity_pointer_model.value("return_type_id", std::string{}), "type.int4");
     EXPECT_EQ(update_entity_pointer_model.value("calling_convention", std::string{}), "__cdecl");
     const auto& update_parameters = update_entity_pointer_model.at("parameters");
     ASSERT_EQ(update_parameters.size(), 2U);
@@ -1432,7 +1440,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto& update_entity_pointer_type = data_type_models_by_id.at(update_entity_pointer_type_id);
     EXPECT_EQ(update_entity_pointer_type.at("kind"), "pointer");
     EXPECT_EQ(update_entity_pointer_type.at("element_type"), entity_type.at("id"));
-    EXPECT_EQ(update_parameters[1].at("type_id"), "ghidra.type.115");
+    EXPECT_EQ(update_parameters[1].at("type_id"), "type.int4");
 
     ASSERT_TRUE(qsort_model.is_object());
     const auto& qsort_parameters = qsort_model.at("parameters");
@@ -1459,7 +1467,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(callback_signature.at("kind"), "function_definition");
     EXPECT_EQ(callback_signature.at("namespace_name"), "");
     ASSERT_TRUE(callback_signature.at("function_signature").is_object());
-    EXPECT_EQ(callback_signature.at("function_signature").at("return_type"), "ghidra.type.115");
+    EXPECT_EQ(callback_signature.at("function_signature").at("return_type"), "type.int4");
     EXPECT_EQ(callback_signature.at("function_signature").at("calling_convention"), "__cdecl");
     ASSERT_EQ(callback_signature.at("function_signature").at("parameters").size(), 2U);
     EXPECT_EQ(callback_signature.at("source_archive"), "ghidra.gzf");

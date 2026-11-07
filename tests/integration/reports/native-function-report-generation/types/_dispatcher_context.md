@@ -42,8 +42,8 @@ struct _DISPATCHER_CONTEXT;
 struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 struct _UNWIND_HISTORY_TABLE;
 
+#include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4459_937330365cde.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.c30416af6a59b8d878eb50fc8ab1021afd29cb8c89678edc68b23a53959b9410">
 #ifndef RECODE_TYPE_DECL_07350441215057c9

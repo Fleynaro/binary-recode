@@ -42,10 +42,10 @@ namespace recode_scope___crt_cached_ptd_host_1 {
 enum class locale_status : ::std::uint8_t;
 } // namespace recode_scope___crt_cached_ptd_host_1
 
+#include "types/builtins.h"
 #include "types/pdb/PdbNestedType_4565_a972ea539229.h"
 #include "types/pdb/PdbNestedType_4607_a2a6eaeb5d1f.h"
 #include "types/pdb/__crt_locale_pointers_bffd217d7736.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354">
 #ifndef RECODE_TYPE_DECL_3743bb1ae55e803f

@@ -32,7 +32,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.node.4196">
 #ifndef RECODE_TYPE_DECL_84d28d36cbaea119

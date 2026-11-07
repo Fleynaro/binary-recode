@@ -31,7 +31,7 @@ namespace std_1 {
 struct _Lockit;
 } // namespace std_1
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace std_1 {
 // <recode-type id="type.pdb.named.40a8e8ed52499c6082ca7f08732019e5b3abcaf666dc7eed51a56e581efe4b84">

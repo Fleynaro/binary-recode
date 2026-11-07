@@ -33,9 +33,9 @@ struct tagARRAYDESC;
 struct tagSAFEARRAYBOUND;
 struct tagTYPEDESC;
 
+#include "types/builtins.h"
 #include "types/pdb/tagSAFEARRAYBOUND_d39590e66040.h"
 #include "types/pdb/tagTYPEDESC_dbce8d08d5d1.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.7d8d1537aae8c931ecc7ca45ccb4b96cfb74c5cbf99ce9c1837e9eb234f6753a">
 #ifndef RECODE_TYPE_DECL_f95e8d2a2faaccb2

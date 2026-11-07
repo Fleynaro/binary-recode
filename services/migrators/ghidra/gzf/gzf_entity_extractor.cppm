@@ -1111,6 +1111,7 @@ public:
         if (!program_result)
             return std::unexpected(program_result.error());
         const auto program_payload = Json::parse(program_entity.payload_json);
+        const auto builtin_type_widths = source_builtin_type_widths(program_payload);
         GzfDataTypeLookup data_type_lookup;
         {
             // Keep this span around only the precomputed lookup build; a wider lifetime would mislabel every later
@@ -1118,7 +1119,7 @@ public:
             telemetry::Span data_type_lookup_span{"migration.ghidra.gzf.data_type_lookup",
                                                   telemetry::current_operation_id(),
                                                   telemetry::SpanKind::internal, "project"};
-            auto data_type_lookup_result = build_data_type_lookup(source_index);
+            auto data_type_lookup_result = build_data_type_lookup(source_index, builtin_type_widths);
             if (!data_type_lookup_result) {
                 data_type_lookup_span.fail(data_type_lookup_result.error(), "resolve_data_type_metadata");
                 extraction_span.fail(data_type_lookup_result.error(), "resolve_data_type_metadata");
@@ -1165,7 +1166,6 @@ public:
                                         static_cast<std::int64_t>(calling_convention_lookup.entries.size())},
                        telemetry::Field{"recode.migration.calling_convention_lookup_complete",
                                         calling_convention_lookup.complete}});
-        const auto builtin_type_widths = source_builtin_type_widths(program_payload);
         const auto instruction_language_id = program_payload.value("language_id", std::string{});
         const auto instruction_table = std::ranges::find(*catalog, "Instructions", &GzfTableDescriptor::name);
         const auto instruction_workers = instruction_table == catalog->end()
@@ -1249,7 +1249,6 @@ public:
             std::vector<std::string> type_ids;
         };
         std::vector<ImportedTypeFile> imported_type_files;
-        std::unordered_map<std::string, std::size_t> imported_type_file_index;
         std::unordered_map<std::string, std::size_t> imported_type_file_group_index;
         std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
         std::set<std::string> occupied_type_file_paths;
@@ -2140,6 +2139,8 @@ public:
                     auto record_payload = std::move(*payload);
                     if (kind == "data_type") {
                         // Share one generated header across a source category instead of creating one file per type.
+                        // Canonical scalar aliases still consume their planned source group, but remain owned by the
+                        // ReCode built-ins header and are omitted from imported-file membership.
                         const auto model = record_payload.find("model");
                         if (model == record_payload.end() || !model->is_object() ||
                             !model->contains("id") || !model->at("id").is_string())
@@ -2147,34 +2148,31 @@ public:
                                 "A normalized GZF datatype has no stable model identity", table.name, row.key));
                         auto& model_value = *model;
                         const auto type_id = model_value["id"].get<std::string>();
-                        auto file_index = imported_type_file_index.find(type_id);
-                        if (file_index == imported_type_file_index.end()) {
-                            const auto namespace_name = model_value.value("namespace_name", std::string{});
-                            const auto root_key = GzfTypeFileGrouping::root_key(namespace_name, table.name);
-                            const auto shard_count = type_file_grouping_plan.shard_count_by_root.find(root_key);
-                            const auto planned_shard_count =
-                                shard_count == type_file_grouping_plan.shard_count_by_root.end() ? 1U
-                                                                                                : shard_count->second;
-                            std::span<std::uint16_t> shard_type_counts;
-                            if (planned_shard_count > 1U) {
-                                auto [occupancy, inserted] = type_shard_occupancy.try_emplace(
-                                    root_key, planned_shard_count, std::uint16_t{});
-                                (void)inserted;
-                                shard_type_counts = std::span<std::uint16_t>{occupancy->second};
-                            }
-                            const auto type_file_group = GzfTypeFileGrouping::assign(
-                                namespace_name, table.name, row.key, planned_shard_count, shard_type_counts);
-                            auto group = imported_type_file_group_index.find(type_file_group.key);
-                            if (group == imported_type_file_group_index.end()) {
-                                const auto index = imported_type_files.size();
-                                imported_type_files.push_back(make_type_file(type_file_group, table.name));
-                                group = imported_type_file_group_index.emplace(type_file_group.key, index).first;
-                            }
-                            const auto index = group->second;
-                            imported_type_files[index].type_ids.push_back(type_id);
-                            file_index = imported_type_file_index.emplace(type_id, index).first;
+                        const auto namespace_name = model_value.value("namespace_name", std::string{});
+                        const auto root_key = GzfTypeFileGrouping::root_key(namespace_name, table.name);
+                        const auto shard_count = type_file_grouping_plan.shard_count_by_root.find(root_key);
+                        const auto planned_shard_count =
+                            shard_count == type_file_grouping_plan.shard_count_by_root.end() ? 1U
+                                                                                            : shard_count->second;
+                        std::span<std::uint16_t> shard_type_counts;
+                        if (planned_shard_count > 1U) {
+                            auto [occupancy, inserted] = type_shard_occupancy.try_emplace(
+                                root_key, planned_shard_count, std::uint16_t{});
+                            (void)inserted;
+                            shard_type_counts = std::span<std::uint16_t>{occupancy->second};
                         }
-                        model_value["file_id"] = imported_type_files[file_index->second].id;
+                        const auto type_file_group = GzfTypeFileGrouping::assign(
+                            namespace_name, table.name, row.key, planned_shard_count, shard_type_counts);
+                        auto group = imported_type_file_group_index.find(type_file_group.key);
+                        if (group == imported_type_file_group_index.end()) {
+                            const auto index = imported_type_files.size();
+                            imported_type_files.push_back(make_type_file(type_file_group, table.name));
+                            group = imported_type_file_group_index.emplace(type_file_group.key, index).first;
+                        }
+                        if (!type_id.starts_with("type.")) {
+                            imported_type_files[group->second].type_ids.push_back(type_id);
+                            model_value["file_id"] = imported_type_files[group->second].id;
+                        }
                     }
                     if (table.name == "Data" && record_payload.contains("data_type_id") &&
                         record_payload.at("data_type_id").is_string()) {
@@ -6400,8 +6398,10 @@ private:
 
     /// Builds one bounded immutable lookup for the type identity/name fields repeated by Ghidra Data rows.
     /// @param source_index Committed disk-backed datatype tables from the inspected Program database.
+    /// @param builtin_type_widths Source ABI widths used to recognize aliases with omitted serialized lengths.
     /// @return Canonical IDs and retained names for at most 131,072 source datatypes, or an index diagnostic.
-    [[nodiscard]] static core::Result<GzfDataTypeLookup> build_data_type_lookup(SourceRecordIndex& source_index) {
+    [[nodiscard]] static core::Result<GzfDataTypeLookup> build_data_type_lookup(
+        SourceRecordIndex& source_index, const GzfBuiltinTypeWidths& builtin_type_widths) {
         static constexpr std::array<std::string_view, 7U> type_tables{
             "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
             "Function Definitions", "Enumeration Data Types"};
@@ -6429,15 +6429,12 @@ private:
                     return core::Result<void>{};
                 }
                 const auto name_value = field_value(row.fields_json, "Name");
-                const auto class_value = table_name == "Built-in datatypes"
-                                             ? field_value(row.fields_json, "Class Name")
-                                             : Json{};
-                const bool is_void = table_name == "Built-in datatypes" &&
-                                     ((name_value.is_string() && name_value.get<std::string>() == "void") ||
-                                      (class_value.is_string() &&
-                                       class_value.get<std::string>().find("VoidDataType") != std::string::npos));
                 GzfResolvedDataType resolved;
-                resolved.canonical_identity = is_void ? "type.void" : "ghidra.type." + std::to_string(type_id);
+                const auto canonical_builtin = table_name == "Built-in datatypes"
+                                                   ? canonical_builtin_type_identity(
+                                                         row, builtin_type_widths)
+                                                   : std::nullopt;
+                resolved.canonical_identity = canonical_builtin.value_or("ghidra.type." + std::to_string(type_id));
                 if (name_value.is_string() && !name_value.get<std::string>().empty()) {
                     const auto& name = name_value.get_ref<const std::string&>();
                     if (name.size() <= maximum_data_type_name_bytes - retained_name_bytes) {
@@ -6518,6 +6515,25 @@ private:
             return "ghidra.type." + std::to_string(type_id);
         }
         fallback_lookups.fetch_add(1U, std::memory_order_relaxed);
+        return canonical_type_identity(source_index, type_id);
+    }
+
+    /// Resolves one datatype relationship through the shared bounded catalog, with an indexed fallback if needed.
+    /// @param source_index Disk-backed Ghidra datatype tables used when the bounded catalog is incomplete.
+    /// @param data_type_lookup Immutable identities built for the current archive.
+    /// @param type_id Saved datatype identity referenced by a datatype component or signature.
+    /// @return Canonical ReCode identity for built-in aliases, or the stable imported Ghidra identity.
+    [[nodiscard]] static core::Result<std::string> resolved_data_type_identity(
+        SourceRecordIndex& source_index, const GzfDataTypeLookup* data_type_lookup, std::uint64_t type_id) {
+        if (std::bit_cast<std::int64_t>(type_id) == -1)
+            return std::string{"type.void"};
+        if (data_type_lookup != nullptr) {
+            if (const auto found = data_type_lookup->entries.find(type_id);
+                found != data_type_lookup->entries.end())
+                return found->second.canonical_identity;
+            if (data_type_lookup->complete)
+                return "ghidra.type." + std::to_string(type_id);
+        }
         return canonical_type_identity(source_index, type_id);
     }
 
@@ -6672,7 +6688,9 @@ private:
         std::string_view class_name, std::string_view name, const GzfBuiltinTypeWidths& widths) {
         if (class_name.find("VoidDataType") != std::string_view::npos || name == "void")
             return 0U;
-        if (class_name.find("Undefined1DataType") != std::string_view::npos || name == "undefined1" ||
+        if (class_name.find("UndefinedDataType") != std::string_view::npos ||
+            class_name.find("Undefined1DataType") != std::string_view::npos || name == "undefined" ||
+            name == "undefined1" ||
             class_name.find("BooleanDataType") != std::string_view::npos || name == "bool" || name == "byte" ||
             name == "char" || name == "schar" || name == "uchar")
             return 1U;
@@ -6707,15 +6725,136 @@ private:
             class_name.find("SignedCharDataType") != std::string_view::npos ||
             class_name.find("UnsignedCharDataType") != std::string_view::npos)
             return 1U;
-        if (class_name.find("FloatDataType") != std::string_view::npos || name == "float")
+        if (class_name.find("FloatDataType") != std::string_view::npos || name == "float" || name == "float4")
             return 4U;
-        if (class_name.find("DoubleDataType") != std::string_view::npos || name == "double")
+        if (class_name.find("DoubleDataType") != std::string_view::npos || name == "double" || name == "float8")
             return 8U;
         if (class_name.find("WideCharDataType") != std::string_view::npos || name == "wchar_t")
             return widths.wide_character_size;
         if (class_name.find("GuidDataType") != std::string_view::npos || name == "GUID")
             return 16U;
         return std::nullopt;
+    }
+
+    /// Resolves Ghidra's scalar built-ins to the canonical ReCode identities when the ABI and signedness match.
+    /// @param row One persisted Ghidra Built-in datatypes row.
+    /// @param widths Source ABI widths used when the row omits its serialized length.
+    /// @return Canonical built-in ID for a shared scalar, or no value when the type must remain imported.
+    [[nodiscard]] static std::optional<std::string> canonical_builtin_type_identity(
+        const GzfDatabaseRecord& row, const GzfBuiltinTypeWidths& widths) {
+        const auto name_value = field_value(row.fields_json, "Name");
+        const auto class_value = field_value(row.fields_json, "Class Name");
+        const auto name = name_value.is_string() ? name_value.get_ref<const std::string&>() : std::string{};
+        const auto class_name = class_value.is_string() ? class_value.get_ref<const std::string&>() : std::string{};
+        if (name == "void" || class_name.find("VoidDataType") != std::string::npos)
+            return "type.void";
+
+        auto size = nonnegative_value(field_value(row.fields_json, "Length"))
+                        .value_or(nonnegative_value(field_value(row.fields_json, "Size")).value_or(0U));
+        if (size == 0U)
+            size = builtin_type_size(class_name, name, widths).value_or(0U);
+
+        if (name == "undefined" && size == 1U)
+            return "type.undefined";
+        if ((name == "undefined1" && size == 1U) ||
+            (name == "undefined2" && size == 2U) ||
+            (name == "undefined4" && size == 4U) ||
+            (name == "undefined8" && size == 8U))
+            return "type." + name;
+
+        const bool is_float = class_name.find("FloatDataType") != std::string::npos || name == "float" ||
+                              name == "float4";
+        const bool is_double = class_name.find("DoubleDataType") != std::string::npos || name == "double" ||
+                               name == "float8";
+        if (is_float && size == 4U)
+            return "type.float4";
+        if (is_double && size == 8U)
+            return "type.float8";
+
+        const bool is_unsigned =
+            class_name.find("Unsigned") != std::string::npos ||
+            class_name.find("DWordDataType") != std::string::npos ||
+            class_name.find("QWordDataType") != std::string::npos ||
+            class_name.find("WordDataType") != std::string::npos || name == "byte" || name == "word" ||
+            name == "dword" || name == "qword" || name == "uchar" || name == "ushort" || name == "uint" ||
+            name == "ulong" || name == "ulonglong" || name == "uint32_t" || name == "uint64_t";
+        const bool is_signed = !is_unsigned &&
+            (class_name.find("IntegerDataType") != std::string::npos ||
+             class_name.find("LongLongDataType") != std::string::npos ||
+             class_name.find("LongDataType") != std::string::npos ||
+             class_name.find("ShortDataType") != std::string::npos ||
+             class_name.find("ByteDataType") != std::string::npos ||
+             class_name.find("CharDataType") != std::string::npos || name == "int" || name == "long" ||
+             name == "longlong" || name == "short" || name == "char" || name == "schar");
+        if ((!is_signed && !is_unsigned) ||
+            (size != 1U && size != 2U && size != 4U && size != 8U))
+            return std::nullopt;
+
+        if (is_unsigned && name == "uint32_t" && size == 4U)
+            return "type.uint32";
+        if (is_unsigned && name == "uint64_t" && size == 8U)
+            return "type.uint64";
+        return std::string{"type."} + (is_signed ? "int" : "uint") + std::to_string(size);
+    }
+
+    /// Encodes a normalized descriptor identical to the seeded ReCode built-in record.
+    /// @param type_id Canonical built-in ID selected for a Ghidra scalar alias.
+    /// @return Stable ReCode descriptor JSON, with no GZF file ownership or source metadata.
+    [[nodiscard]] static std::optional<Json> canonical_builtin_type_model(std::string_view type_id) {
+        std::string name;
+        std::string kind;
+        std::uint32_t size{};
+        bool signed_value{};
+        if (type_id == "type.void") {
+            name = "void_t";
+            kind = "void";
+        } else if (type_id == "type.undefined") {
+            name = "undefined";
+            kind = "unknown";
+            size = 1U;
+        } else if (type_id == "type.float4" || type_id == "type.float8") {
+            name = std::string{type_id.substr(5U)};
+            kind = "floating_point";
+            size = type_id == "type.float4" ? 4U : 8U;
+        } else if (type_id.starts_with("type.undefined")) {
+            name = std::string{type_id.substr(5U)};
+            kind = "unknown";
+            const auto width = std::string_view{name}.substr(std::string_view{"undefined"}.size());
+            const auto [end, error] = std::from_chars(width.data(), width.data() + width.size(), size);
+            if (error != std::errc{} || end != width.data() + width.size() ||
+                (size != 1U && size != 2U && size != 4U && size != 8U))
+                return std::nullopt;
+        } else if (type_id.starts_with("type.int") || type_id.starts_with("type.uint")) {
+            const bool is_unsigned = type_id.starts_with("type.uint");
+            kind = is_unsigned ? "unsigned_integer" : "signed_integer";
+            signed_value = !is_unsigned;
+            if (type_id == "type.uint32") {
+                name = "uint32_t";
+                size = 4U;
+            } else if (type_id == "type.uint64") {
+                name = "uint64_t";
+                size = 8U;
+            } else {
+                name = std::string{type_id.substr(5U)};
+                const auto prefix_size = is_unsigned ? std::string_view{"uint"}.size()
+                                                     : std::string_view{"int"}.size();
+                const auto width = std::string_view{name}.substr(prefix_size);
+                const auto [end, error] = std::from_chars(width.data(), width.data() + width.size(), size);
+                if (error != std::errc{} || end != width.data() + width.size() ||
+                    (size != 1U && size != 2U && size != 4U && size != 8U))
+                    return std::nullopt;
+            }
+        } else {
+            return std::nullopt;
+        }
+
+        const auto alignment = size == 0U ? 1U : std::min<std::uint32_t>(size, 8U);
+        return Json{{"id", std::string{type_id}}, {"path", ""}, {"name", std::move(name)}, {"namespace_name", ""},
+                    {"kind", std::move(kind)}, {"size", size}, {"alignment", alignment},
+                    {"signed_value", signed_value}, {"element_type", ""}, {"element_count", 0U},
+                    {"fields", Json::array()}, {"enum_values", Json::array()}, {"function_signature", nullptr},
+                    {"source_archive", ""}, {"declaration", ""}, {"comment", ""},
+                    {"file_id", "type-file.primitives"}};
     }
 
     /// Builds one common descriptor nested in a raw datatype migration record, including disk-indexed children.
@@ -6726,7 +6865,7 @@ private:
     /// @return JSON representation of `core::DataTypeDescriptor`, or the first malformed-relationship diagnostic.
     [[nodiscard]] static core::Result<Json> build_data_type_model(
         std::string_view table_name, const GzfDatabaseRecord& row, SourceRecordIndex& source_index,
-        const GzfBuiltinTypeWidths& builtin_type_widths) {
+        const GzfBuiltinTypeWidths& builtin_type_widths, const GzfDataTypeLookup* data_type_lookup) {
         std::uint64_t source_type_id{};
         const auto [key_end, key_error] = std::from_chars(
             row.key.data(), row.key.data() + row.key.size(), source_type_id);
@@ -6736,6 +6875,13 @@ private:
                 return std::unexpected(record_error("A GZF datatype has a nonnumeric primary key", table_name, row.key));
             source_type_id = static_cast<std::uint64_t>(*signed_key);
         }
+        if (table_name == "Built-in datatypes" && data_type_lookup != nullptr) {
+            if (const auto resolved = data_type_lookup->entries.find(source_type_id);
+                resolved != data_type_lookup->entries.end() && resolved->second.canonical_identity.starts_with("type.")) {
+                if (const auto model = canonical_builtin_type_model(resolved->second.canonical_identity))
+                    return *model;
+            }
+        }
         const auto name_value = field_value(row.fields_json, "Name");
         const auto comment_value = field_value(row.fields_json, "Comment");
         auto name = name_value.is_string() ? name_value.get<std::string>() : std::string{};
@@ -6744,7 +6890,7 @@ private:
         const auto namespace_path = resolve_category_path(source_index, category);
         if (!namespace_path)
             return std::unexpected(namespace_path.error());
-        auto type_id = canonical_type_identity(source_index, source_type_id);
+        auto type_id = resolved_data_type_identity(source_index, data_type_lookup, source_type_id);
         if (!type_id)
             return std::unexpected(type_id.error());
 
@@ -6817,7 +6963,7 @@ private:
             const auto referenced_id = unsigned_value(field_value(row.fields_json, field_name));
             if (!referenced_id)
                 return std::string{};
-            return canonical_type_identity(source_index, *referenced_id);
+            return resolved_data_type_identity(source_index, data_type_lookup, *referenced_id);
         };
         Json model{
             {"id", *type_id}, {"path", ""}, {"name", name}, {"namespace_name", *namespace_path},
@@ -6850,7 +6996,8 @@ private:
                         return core::Result<void>{};
                     const auto bitfield = decode_gzf_bitfield_type_id(*field_type);
                     const auto base_type_id = bitfield ? bitfield->source_base_type_id() : std::nullopt;
-                    const auto canonical = canonical_type_identity(source_index, base_type_id.value_or(*field_type));
+                    const auto canonical = resolved_data_type_identity(
+                        source_index, data_type_lookup, base_type_id.value_or(*field_type));
                     if (!canonical)
                         return core::Result<void>{std::unexpected(canonical.error())};
                     const auto ordinal = unsigned_value(field_value(component.fields_json, "Ordinal")).value_or(0U);
@@ -6924,7 +7071,7 @@ private:
                     const auto parameter_type = unsigned_value(field_value(parameter.fields_json, "Data Type ID"));
                     if (!parameter_type)
                         return core::Result<void>{};
-                    const auto canonical = canonical_type_identity(source_index, *parameter_type);
+                    const auto canonical = resolved_data_type_identity(source_index, data_type_lookup, *parameter_type);
                     if (!canonical)
                         return core::Result<void>{std::unexpected(canonical.error())};
                     const auto raw_name = field_value(parameter.fields_json, "Name");
@@ -8455,7 +8602,7 @@ private:
                             payload["data_type_name"] = **type_name;
                     }
                 } else {
-                    const auto canonical = canonical_type_identity(source_index, *type_id);
+                    const auto canonical = resolved_data_type_identity(source_index, data_type_lookup, *type_id);
                     if (!canonical)
                         return std::unexpected(canonical.error());
                     payload["data_type_id"] = *canonical;
@@ -8505,7 +8652,8 @@ private:
             }
         }
         if (entity_kind(table.name) == "data_type") {
-            const auto model = build_data_type_model(table.name, row, source_index, builtin_type_widths);
+            const auto model = build_data_type_model(
+                table.name, row, source_index, builtin_type_widths, data_type_lookup);
             if (!model)
                 return std::unexpected(model.error());
             payload["model"] = *model;

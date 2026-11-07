@@ -39,7 +39,7 @@ namespace __crt_stdio_output {
 enum class FLAG : ::std::uint32_t;
 } // namespace __crt_stdio_output
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.ad31642a1c995134904d22741a7f6cd2f70fd6a44c7cb3822d921de7e35d1980">

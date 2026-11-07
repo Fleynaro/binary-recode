@@ -35,7 +35,7 @@ struct EHParameters;
 } // namespace EHExceptionRecord
 struct _s_ThrowInfo;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace EHExceptionRecord {
 // <recode-type id="type.pdb.named.26ce04e5e883c4109857e70246783decc73b33ff2fc3b4da2868f4274af00994">

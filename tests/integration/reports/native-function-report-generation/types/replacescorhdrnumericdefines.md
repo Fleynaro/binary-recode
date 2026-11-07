@@ -54,7 +54,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class ReplacesCorHdrNumericDefines : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.145c36ad03a8249b76023d8b5918d8b0eef01b6dbf57d05fe26ff7b522e845c8">
 #ifndef RECODE_TYPE_DECL_6b2ef64f21736779

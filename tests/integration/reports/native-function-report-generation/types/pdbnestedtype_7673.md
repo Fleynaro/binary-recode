@@ -33,7 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_7673;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // PDB nested declaration: _SCOPE_TABLE_AMD64::<unnamed-type-ScopeRecord>
 // <recode-type id="type.pdb.named.04bc8e7d84cd71438c0b11a03cd402f5ca6a77462e268491aad51eaf207e0175">

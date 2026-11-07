@@ -40,7 +40,7 @@ namespace __crt_stdio_output {
 enum class character_type : ::std::uint8_t;
 } // namespace __crt_stdio_output
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace __crt_stdio_output {
 // <recode-type id="type.pdb.named.4f5853fd4386b5520e06574b54de0f39a7ef10b325423092f699463936824106">

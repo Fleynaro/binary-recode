@@ -46,7 +46,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class Tokens : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a039dfb9628b53ddaebcfe8ef0793e3fdf19867601295f00d192acef59050869">
 #ifndef RECODE_TYPE_DECL_77475d2ebd60de79

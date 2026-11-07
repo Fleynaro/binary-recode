@@ -32,8 +32,8 @@
 struct _bcp47_section;
 enum class _bcp47_section_delimiter : ::std::int32_t;
 
+#include "types/builtins.h"
 #include "types/pdb/_bcp47_section_delimiter_e3912416cce8.h"
-#include "types/primitives.h"
 
 // <recode-type id="type.pdb.named.d8044f7a96478ca3d130b20dc91e6cc00ed69faa946dadf764d2e6adb98882f8">
 #ifndef RECODE_TYPE_DECL_28df6f598ff17db1

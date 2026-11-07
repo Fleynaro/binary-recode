@@ -35,7 +35,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class LSA_FOREST_TRUST_RECORD_TYPE : ::std::int32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.6f8bac7d038a1d65c6e51c714e984f3af718b8334fe18e32df3f30dc850dfd68">
 #ifndef RECODE_TYPE_DECL_f7e2a39b52fc5f22

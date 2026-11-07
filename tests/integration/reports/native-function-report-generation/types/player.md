@@ -34,7 +34,7 @@ namespace engine {
 struct Player;
 } // namespace engine
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 namespace engine {
 // <recode-type id="type.pdb.named.425aecc36ca27da5241fe98162d8f1351dbbc16cfc9f3fe9e8ca5e66ea45688d">
@@ -104,7 +104,7 @@ static_assert(offsetof(Player, selected_weapon) == 32, "ReCode field offset mism
 struct Player;
 enum class PlayerKind : ::std::uint32_t;
 
-#include "types/primitives.h"
+#include "types/builtins.h"
 
 // <recode-type id="type.player">
 #ifndef RECODE_TYPE_DECL_96a3f0447b323f84
