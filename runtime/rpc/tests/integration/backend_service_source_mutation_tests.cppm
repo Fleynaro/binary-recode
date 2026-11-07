@@ -2237,6 +2237,46 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
                entry.at("editTarget").string() == "prototype";
     })) << grouped_header_map.stringify();
+    const auto grouped_parameter_name = std::ranges::find_if(
+        grouped_header_map.at("entries").array(), [](const auto& entry) {
+            return entry.at("entityType").string() == "parameter" &&
+                   entry.at("name").string() == "entity";
+        });
+    ASSERT_NE(grouped_parameter_name, grouped_header_map.at("entries").array().end())
+        << grouped_header_map.stringify();
+    const auto resolved_grouped_parameter_name = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", header_layout.at("absolutePath").string()},
+                {"functionId", function_id},
+                {"line", grouped_parameter_name->at("range").at("startLine")},
+                {"character", grouped_parameter_name->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_grouped_parameter_name.is_null()) << grouped_parameter_name->stringify();
+    EXPECT_EQ(resolved_grouped_parameter_name.at("entityId").string(),
+              grouped_parameter_name->at("entityId").string())
+        << resolved_grouped_parameter_name.stringify();
+    EXPECT_EQ(resolved_grouped_parameter_name.at("entityType").string(), "parameter")
+        << resolved_grouped_parameter_name.stringify();
+    const auto grouped_parameter_type = std::ranges::find_if(
+        grouped_header_map.at("entries").array(), [](const auto& entry) {
+            const auto* edit_target = entry.find("editTarget");
+            return entry.at("entityType").string() == "type" &&
+                   entry.find("fieldId") != nullptr && edit_target != nullptr &&
+                   edit_target->string() == "type";
+        });
+    ASSERT_NE(grouped_parameter_type, grouped_header_map.at("entries").array().end())
+        << grouped_header_map.stringify();
+    const auto resolved_grouped_parameter_type = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", header_layout.at("absolutePath").string()},
+                {"functionId", function_id},
+                {"line", grouped_parameter_type->at("range").at("startLine")},
+                {"character", grouped_parameter_type->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_grouped_parameter_type.is_null()) << grouped_parameter_type->stringify();
+    EXPECT_EQ(resolved_grouped_parameter_type.at("editTarget").string(), "type")
+        << resolved_grouped_parameter_type.stringify();
+    EXPECT_EQ(resolved_grouped_parameter_type.at("fieldId").string(),
+              grouped_parameter_type->at("fieldId").string())
+        << resolved_grouped_parameter_type.stringify();
     const auto grouped_implementation_map = source_map_when_ready(
         service(), object({{"documentPath", implementation_layout.at("absolutePath").string()},
                            {"functionIds", JsonValue::Array{JsonValue{function_id}}}}),

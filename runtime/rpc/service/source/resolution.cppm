@@ -314,8 +314,10 @@ public:
                     return JsonValue{std::move(result)};
                 }
 
-                // A known generated header with no mapped token has no editable source entity at this cursor.
-                return JsonValue{};
+                // Grouped headers can contain both type layouts and method declarations; after a type-map miss,
+                // continue to the explicitly selected function instead of treating the entire file as type-only.
+                if (selected_function_id.empty())
+                    return JsonValue{};
             }
 
             // Empty maps are uncommon, but distinguish a valid declaration-free header from an unknown source path.
@@ -325,7 +327,9 @@ public:
                 throw RpcError{-32000, file_lookup.error().message};
             if (file_lookup->has_value()) {
                 known_document = true;
-                return JsonValue{};
+                // Keep function prototypes in mixed generated headers reachable when the type map is empty here.
+                if (selected_function_id.empty())
+                    return JsonValue{};
             }
         }
         std::optional<core::FunctionSnapshot> selected_function;
