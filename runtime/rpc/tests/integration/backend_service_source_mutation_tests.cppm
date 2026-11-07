@@ -2035,12 +2035,17 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     static_cast<void>(wait_for_function_source_files(function_id));
-    // This small core fixture needs a complete dependency index for an all-users operation. Materialize its remaining
-    // functions through the existing bounded task coordinator instead of weakening the RPC's completeness contract.
+    // Materialize all eligible snapshots so their prototype-derived type-use edges are available before grouping.
     static_cast<void>(wait_for_generated_source_tree());
 
-    const auto grouped = service().handle("source/collectStructureMethods", object({{"typeId", "type.integration.entity"}}));
+    const auto grouped =
+        service().handle("source/collectStructureMethods", object({{"typeId", "type.integration.entity"}}));
     ASSERT_GE(grouped.at("functionCount").integer(), 1);
+    const auto dependency_coverage =
+        service().handle("function/dependents", object({{"entityKind", "dataType"},
+                                                        {"entityId", "type.integration.entity"},
+                                                        {"limit", static_cast<std::int64_t>(1)}}));
+    EXPECT_EQ(grouped.at("indexCoverage").string(), dependency_coverage.at("coverage").string());
     const auto& changed_files = grouped.at("changedFiles").array();
     const auto header_path = std::ranges::find_if(changed_files, [](const auto& path) {
         return path.is_string() && path.string().starts_with("functions/structures/") &&
