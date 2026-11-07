@@ -6,6 +6,86 @@ import std;
 
 export namespace recode::core {
 
+/// One persisted namespace-path override. Project entity snapshots keep their imported namespace spelling, while this
+/// sparse map supplies the current user-edited path without rewriting every type, function, and symbol snapshot.
+struct NamespacePathMapping final {
+    /// Namespace path as it appeared in durable entity snapshots before user edits.
+    std::string original_path;
+    /// Current namespace path rendered into materialized source.
+    std::string current_path;
+    friend bool operator==(const NamespacePathMapping&, const NamespacePathMapping&) = default;
+};
+
+/// In-memory lookup form for the small persisted namespace map. It uses memory proportional only to edited namespace
+/// paths, and each descriptor lookup checks the path's own ancestor prefixes instead of scanning every mapping.
+struct NamespacePathMappingIndex final {
+    std::unordered_map<std::string, std::string> current_by_original;
+};
+
+/// Builds a bounded lookup index from the persistent namespace-path rows.
+[[nodiscard]] inline NamespacePathMappingIndex
+index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
+    NamespacePathMappingIndex result;
+    result.current_by_original.reserve(mappings.size());
+    for (const auto& mapping : mappings)
+        result.current_by_original.insert_or_assign(mapping.original_path, mapping.current_path);
+    return result;
+}
+
+/// Returns whether a namespace path is one namespace or a descendant of the supplied namespace prefix.
+[[nodiscard]] inline bool namespace_path_is_within(std::string_view path, std::string_view prefix) noexcept {
+    return path == prefix || (path.size() > prefix.size() && path.starts_with(prefix) &&
+                              path.substr(prefix.size(), 2U) == "::");
+}
+
+/// Applies the most specific persisted namespace mapping to one snapshot path.
+/// @param mappings Sparse mappings returned by the project's namespace-path index.
+/// @param path Namespace path stored on a type, function, or symbol snapshot.
+[[nodiscard]] inline std::string current_namespace_path(const NamespacePathMappingIndex& mappings,
+                                                        std::string_view path) {
+    std::size_t selected_original_length{};
+    std::string selected_current_path;
+    std::size_t template_depth{};
+    for (std::size_t cursor{}; cursor + 1U < path.size(); ++cursor) {
+        if (path[cursor] == '<')
+            ++template_depth;
+        else if (path[cursor] == '>' && template_depth != 0U)
+            --template_depth;
+        else if (template_depth == 0U && path[cursor] == ':' && path[cursor + 1U] == ':') {
+            if (const auto selected = mappings.current_by_original.find(std::string{path.substr(0U, cursor)});
+                selected != mappings.current_by_original.end()) {
+                selected_original_length = cursor;
+                selected_current_path = selected->second;
+            }
+            cursor += 1U;
+        }
+    }
+    if (const auto selected = mappings.current_by_original.find(std::string{path});
+        selected != mappings.current_by_original.end())
+        return selected->second;
+    if (selected_original_length != 0U) {
+        selected_current_path.append(path.substr(selected_original_length));
+        return selected_current_path;
+    }
+    return std::string{path};
+}
+
+/// Resolves a current namespace path to its imported spelling using the most specific current-path prefix.
+/// This is used to map a cursor back to the canonical namespace path before a subsequent edit.
+[[nodiscard]] inline std::optional<std::string>
+original_namespace_path(std::span<const NamespacePathMapping> mappings, std::string_view path) {
+    const NamespacePathMapping* selected{};
+    for (const auto& mapping : mappings)
+        if (namespace_path_is_within(path, mapping.current_path) &&
+            (selected == nullptr || mapping.current_path.size() > selected->current_path.size()))
+            selected = std::addressof(mapping);
+    if (selected == nullptr)
+        return std::string{path};
+    std::string result{selected->original_path};
+    result.append(path.substr(selected->current_path.size()));
+    return result;
+}
+
 /// Identifies the kind of canonical project entity represented by a materialized-source mapping.
 enum class SourceMaterializationEntityKind : std::uint8_t {
     function,
@@ -15,7 +95,8 @@ enum class SourceMaterializationEntityKind : std::uint8_t {
     field,
     enum_value,
     type_parameter,
-    local
+    local,
+    name_space
 };
 
 /// Identifies the semantic role of a half-open range in generated source.

@@ -1636,6 +1636,95 @@ public:
             sections.try_emplace(*id, std::pair{line_index, next});
         }
 
+        // Pair each emitted namespace prefix with its current canonical path. Only types with a section in this file
+        // contribute, so referenced types from another header cannot create false namespace declaration mappings.
+        std::unordered_map<std::string, std::string, TransparentStringHash, TransparentStringEqual>
+            current_paths_by_emitted_prefix;
+        current_paths_by_emitted_prefix.reserve(types.size() * 2U);
+        for (const auto& type : types) {
+            if (type.namespace_name.empty() || !sections.contains(type.id))
+                continue;
+            const auto current_path = context.current_namespace_path
+                                          ? context.current_namespace_path(type.namespace_name)
+                                          : type.namespace_name;
+            const auto emitted_path = context.source_namespace_name
+                                          ? context.source_namespace_name(type.namespace_name)
+                                          : TypeRendering::source_namespace_name(current_path);
+            const auto current_parts = split_namespace_components(current_path);
+            const auto emitted_parts = split_namespace_components(emitted_path);
+            if (current_parts.size() != emitted_parts.size())
+                continue;
+            std::string current_prefix;
+            std::string emitted_prefix;
+            for (std::size_t index{}; index < current_parts.size(); ++index) {
+                if (!current_prefix.empty()) {
+                    current_prefix += "::";
+                    emitted_prefix += "::";
+                }
+                current_prefix += current_parts[index];
+                emitted_prefix += emitted_parts[index];
+                current_paths_by_emitted_prefix.insert_or_assign(emitted_prefix, current_prefix);
+            }
+        }
+
+        std::vector<std::string> open_namespaces;
+        for (std::size_t line_index{}; line_index < lines.size(); ++line_index) {
+            const auto line = lines[line_index];
+            const auto comment = line.find("//");
+            const auto code = line.substr(0U, comment);
+            const auto declaration = code.find("namespace ");
+            if (declaration != std::string_view::npos) {
+                const auto name_start = declaration + std::string_view{"namespace "}.size();
+                const auto brace = code.find('{', name_start);
+                if (brace != std::string_view::npos) {
+                    auto name_end = brace;
+                    while (name_end > name_start && (code[name_end - 1U] == ' ' || code[name_end - 1U] == '\t'))
+                        --name_end;
+                    auto name_begin = name_start;
+                    while (name_begin < name_end && (code[name_begin] == ' ' || code[name_begin] == '\t'))
+                        ++name_begin;
+                    const auto component = code.substr(name_begin, name_end - name_begin);
+                    if (!component.empty() && component.find("::") == std::string_view::npos) {
+                        open_namespaces.emplace_back(component);
+                        std::string emitted_prefix;
+                        for (const auto& opened : open_namespaces) {
+                            if (!emitted_prefix.empty())
+                                emitted_prefix += "::";
+                            emitted_prefix += opened;
+                        }
+                        if (const auto mapped = current_paths_by_emitted_prefix.find(emitted_prefix);
+                            mapped != current_paths_by_emitted_prefix.end()) {
+                            const auto current_path = mapped->second;
+                            auto range = core::SourceMapEntry{
+                                .start_line = static_cast<std::uint32_t>(line_index),
+                                .start_column = static_cast<std::uint32_t>(name_begin),
+                                .end_line = static_cast<std::uint32_t>(line_index),
+                                .end_column = static_cast<std::uint32_t>(name_end)};
+                            auto entry = make_entry(context, current_path,
+                                                    core::SourceMaterializationEntityKind::name_space,
+                                                    core::SourceMaterializationRangeRole::declaration, range, {},
+                                                    std::string{component}, "name");
+                            entry.namespace_path = current_path;
+                            append(std::move(entry));
+                        }
+                    }
+                }
+            }
+
+            const auto namespace_close = line.find("// namespace ");
+            if (namespace_close != std::string_view::npos) {
+                auto close_begin = namespace_close + std::string_view{"// namespace "}.size();
+                while (close_begin < line.size() && (line[close_begin] == ' ' || line[close_begin] == '\t'))
+                    ++close_begin;
+                auto close_end = line.find_first_of(" \t\r", close_begin);
+                if (close_end == std::string_view::npos)
+                    close_end = line.size();
+                if (!open_namespaces.empty() &&
+                    std::string_view{open_namespaces.back()} == line.substr(close_begin, close_end - close_begin))
+                    open_namespaces.pop_back();
+            }
+        }
+
         for (const auto& type : types) {
             if (exceeded)
                 break;
@@ -2409,6 +2498,23 @@ private:
             cursor = end + 1U;
         }
         return lines;
+    }
+
+    /// Splits a rendered namespace path into its identifier components.
+    [[nodiscard]] static std::vector<std::string_view> split_namespace_components(std::string_view path) {
+        std::vector<std::string_view> components;
+        std::size_t begin{};
+        while (begin < path.size()) {
+            const auto separator = path.find("::", begin);
+            const auto end = separator == std::string_view::npos ? path.size() : separator;
+            if (end == begin)
+                return {};
+            components.push_back(path.substr(begin, end - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return components;
     }
 
     [[nodiscard]] static std::optional<std::string> marker_identity(std::string_view line, std::string_view prefix,

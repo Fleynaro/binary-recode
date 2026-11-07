@@ -344,6 +344,7 @@ public:
             std::string_view{"data_types"}, std::string_view{"data_type_files"},
             std::string_view{"data_type_search_documents"}, std::string_view{"data_type_search_fts"},
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
+            std::string_view{"project_namespace_paths"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
             std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
             std::string_view{"instruction_current_by_address"}, std::string_view{"reference_address_spaces"},
@@ -700,6 +701,10 @@ public:
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_types_by_size ON data_types(size DESC);"
+            "CREATE TABLE IF NOT EXISTS project_namespace_paths(project_id TEXT NOT NULL,original_path TEXT NOT NULL,"
+            "current_path TEXT NOT NULL,PRIMARY KEY(project_id,original_path));"
+            "CREATE INDEX IF NOT EXISTS project_namespace_paths_by_current ON "
+            "project_namespace_paths(project_id,current_path,original_path);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
@@ -7970,6 +7975,66 @@ private:
                 return std::unexpected(changed.error());
             return {};
         };
+        if (event.event_type == "NamespacePathRenamed") {
+            if (event.schema_version != core::events::namespace_path_event_schema_version ||
+                event.aggregate_kind != "namespace_path" ||
+                !core::events::has_supported_namespace_path_event_fields_v1(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Namespace-path rename schema or payload is unsupported"));
+
+            constexpr std::size_t maximum_namespace_path_mappings{4096U};
+            const auto rows = connection_->query_text_rows_without_span(
+                "SELECT original_path,current_path FROM project_namespace_paths WHERE project_id=?;",
+                std::array<std::string, 1U>{project_->value()});
+            if (!rows)
+                return std::unexpected(rows.error());
+            if (rows->size() > maximum_namespace_path_mappings)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Namespace rename map exceeds its 4096-path bound"));
+
+            const auto& original_path = fields.at("original_path");
+            const auto& current_path = fields.at("current_path");
+            const auto& new_path = fields.at("new_path");
+            if (event.aggregate_id != original_path ||
+                core::namespace_path_is_within(new_path, current_path))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Namespace-path rename aggregate or replacement path is invalid"));
+            std::map<std::string, std::string, std::less<>> updated_paths;
+            std::set<std::string, std::less<>> existing_paths;
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty() || row[1].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Namespace-path projection contains a malformed row"));
+                const auto& original = row[0];
+                const auto& current = row[1];
+                existing_paths.emplace(original);
+                if (core::namespace_path_is_within(original, original_path) &&
+                    core::namespace_path_is_within(current, current_path)) {
+                    auto renamed_current = new_path;
+                    renamed_current.append(current.substr(current_path.size()));
+                    updated_paths.insert_or_assign(original, std::move(renamed_current));
+                }
+            }
+            updated_paths.insert_or_assign(original_path, new_path);
+            const auto added_rows = static_cast<std::size_t>(std::ranges::count_if(
+                updated_paths, [&existing_paths](const auto& entry) { return !existing_paths.contains(entry.first); }));
+            if (rows->size() + added_rows > maximum_namespace_path_mappings)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Namespace rename would exceed the 4096-path mapping bound"));
+
+            for (const auto& [original, current] : updated_paths) {
+                if (const auto written = execute(
+                        "INSERT INTO project_namespace_paths(project_id,original_path,current_path) VALUES(?,?,?) "
+                        "ON CONFLICT(project_id,original_path) DO UPDATE SET current_path=excluded.current_path;",
+                        {project_->value(), original, current});
+                    !written)
+                    return written;
+            }
+            return {};
+        }
         if (event.event_type == "TypeRemoved" || event.event_type == "TypeFileRemoved" ||
             event.event_type == "GeneratedSourceFileRemoved") {
             const auto removed = execute(

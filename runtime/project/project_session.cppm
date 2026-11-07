@@ -5252,6 +5252,29 @@ public:
         return decoder_->register_storage(name);
     }
 
+    /// Commits one sparse rename that updates the effective namespace path for matching project entities.
+    /// Entity snapshots remain immutable; the SQLite namespace-path projection applies this event to types,
+    /// functions, and symbols without appending one replacement snapshot per affected entity.
+    [[nodiscard]] core::Result<core::Revision>
+    rename_namespace_path(std::string original_path, std::string current_path, std::string new_path,
+                          std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        if (original_path.empty() || current_path.empty() || new_path.empty() || original_path.size() > 4096U ||
+            current_path.size() > 4096U || new_path.size() > 4096U || current_path == new_path ||
+            core::namespace_path_is_within(new_path, current_path))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace paths are malformed or create a recursive rename"));
+        const auto correlation = core::CorrelationId{core::make_identifier("namespace-rename", next_operation_++)};
+        const auto event = core::events::namespace_path_renamed(config_.id, std::move(original_path),
+                                                                std::move(current_path), std::move(new_path), correlation);
+        const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision));
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
     /// Commits a complete canonical data-type snapshot through the event log.
     /// @param type Data type descriptor to validate, persist, or render.
     /// @param expected Expected current project revision for optimistic concurrency.

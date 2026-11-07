@@ -385,6 +385,14 @@ public:
         return session_->register_storage(name);
     }
 
+    /// Renames one namespace path and all descendant namespace paths in the canonical project view.
+    [[nodiscard]] core::Result<core::Revision> rename_namespace_path(std::string original_path,
+                                                                     std::string current_path, std::string new_path,
+                                                                     std::optional<core::Revision> expected = std::nullopt) {
+        return session_->rename_namespace_path(std::move(original_path), std::move(current_path),
+                                               std::move(new_path), expected);
+    }
+
     /// Commits one complete data-type descriptor and returns its revision.
     /// @param type Data type descriptor to validate, persist, or render.
     /// @param expected Expected current project revision for optimistic concurrency.

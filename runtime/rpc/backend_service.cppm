@@ -729,6 +729,8 @@ public:
             return source_rpc_.source_resolution_service().source_resolve_symbol(params);
         if (method == "source/renameSymbol")
             return source_rpc_.source_mutation(params, "rename");
+        if (method == "source/renameNamespace")
+            return source_rpc_.rename_namespace(params);
         if (method == "source/setSymbolType")
             return source_rpc_.source_mutation(params, "type");
         if (method == "source/setEnumValue")

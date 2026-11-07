@@ -116,6 +116,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"source/map"},
         std::string_view{"source/refreshEntity"},
         std::string_view{"source/renameSymbol"},
+        std::string_view{"source/renameNamespace"},
         std::string_view{"source/resolveAddress"},
         std::string_view{"source/resolveSymbol"},
         std::string_view{"source/file/get"},

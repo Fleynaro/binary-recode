@@ -22,6 +22,10 @@ struct SourceMaterializationSourceMapContext final {
     std::size_t maximum_entries{250000U};
     /// Optional source-safe recovered type-name resolver shared with the exact rendered type/function source.
     std::function<std::string(const DataTypeDescriptor&)> source_type_name;
+    /// Optional renderer that returns the exact namespace spelling emitted for one current project path.
+    std::function<std::string(std::string_view)> source_namespace_name;
+    /// Optional resolver from a persisted entity namespace to the current user-edited namespace path.
+    std::function<std::string(std::string_view)> current_namespace_path;
 };
 
 /// Maps a half-open generated-source range to one entity and optional owning entity.
@@ -48,6 +52,8 @@ struct SourceMapEntry final {
     std::string comment_value;
     /// User-facing name associated with the mapped entity.
     std::string name;
+    /// Current canonical namespace path for namespace declaration mappings.
+    std::string namespace_path;
     /// Optional signed numeric value attached to an editable enum literal or positive bit-field size.
     std::optional<std::int64_t> numeric_value;
     /// Zero-based first source line.

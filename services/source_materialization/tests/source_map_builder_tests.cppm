@@ -117,6 +117,47 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
               "3");
 }
 
+/// Verifies a generated namespace token has its own editable mapping and keeps the canonical path separate from the
+/// emitted C++ identifier used by F2.
+TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath) {
+    auto type = make_player_type();
+    const std::vector<core::DataTypeDescriptor> types{type};
+    constexpr std::string_view source_text =
+        "namespace recode_scope_game {\n"
+        "// <recode-type id=\"type.player\">\n"
+        "struct Player {};\n"
+        "// </recode-type>\n"
+        "} // namespace recode_scope_game\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 43U,
+        .source_namespace_name = [](std::string_view) { return std::string{"recode_scope_game"}; },
+        .current_namespace_path = [](std::string_view) { return std::string{"renamed_game"}; },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto namespace_entry = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::name_space;
+    });
+    ASSERT_NE(namespace_entry, mapped->end());
+    EXPECT_EQ(namespace_entry->entity_id, "renamed_game");
+    EXPECT_EQ(namespace_entry->namespace_path, "renamed_game");
+    EXPECT_EQ(namespace_entry->name, "recode_scope_game");
+    EXPECT_EQ(namespace_entry->edit_target, "name");
+    EXPECT_EQ(namespace_entry->start_line, 0U);
+    EXPECT_EQ(source_text.substr(namespace_entry->start_column,
+                                 namespace_entry->end_column - namespace_entry->start_column),
+              "recode_scope_game");
+    const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, namespace_entry->start_line, namespace_entry->start_column + 4U);
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_TRUE(selected->has_value());
+    EXPECT_EQ((*mapped)[**selected].entity_kind, core::SourceMaterializationEntityKind::name_space);
+}
+
 /// Verifies a caret on a collision-suffixed field type token resolves to the editable field-type facet.
 TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTheCaret) {
     core::DataTypeDescriptor entity;

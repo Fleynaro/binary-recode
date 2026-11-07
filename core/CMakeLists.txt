@@ -92,6 +92,7 @@ set(RECODE_CORE_MODULES
     events/function_events.cppm
     events/symbol_events.cppm
     events/type_events.cppm
+    events/namespace_events.cppm
     events/generated_source_events.cppm
     events/analysis_events.cppm
     events/migration_events.cppm

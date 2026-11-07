@@ -217,6 +217,106 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
            "event per referenced type";
 }
 
+/// Verifies F2 namespace renames persist as sparse project state, republish the selected header, and compose through
+/// nested and ancestor renames without rewriting the canonical type snapshot.
+TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAncestorSourceRefreshes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto namespace_name = "rpc_namespace_before_" + suffix;
+    const auto initial_path = namespace_name + "::Nested";
+    const auto type_id = "type.rpc.namespace.rename." + suffix;
+    const auto relative_path = "types/rpc-namespace-rename-" + suffix + ".h";
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type", object({{"id", type_id},
+                                  {"name", "RpcNamespaceRenameFixture"},
+                                  {"namespaceName", initial_path},
+                                  {"kind", "struct"},
+                                  {"size", std::int64_t{1}},
+                                  {"alignment", std::int64_t{1}},
+                                  {"fields", JsonValue::Array{}}})},
+                {"relativePath", relative_path}})));
+    const auto document_path = (project_root_ / "recode" / relative_path).string();
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", document_path}}));
+    const auto& entries = source_map.at("entries").array();
+    const auto initial_namespace = std::ranges::find_if(entries, [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == initial_path;
+    });
+    ASSERT_NE(initial_namespace, entries.end()) << source_map.stringify();
+    EXPECT_EQ(initial_namespace->at("editTarget").string(), "name");
+    const auto initial_parent_namespace = std::ranges::find_if(entries, [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_name;
+    });
+    ASSERT_NE(initial_parent_namespace, entries.end()) << source_map.stringify();
+    const auto resolved_namespace = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", document_path},
+                {"line", initial_namespace->at("range").at("startLine")},
+                {"character", initial_namespace->at("range").at("startCharacter")}}));
+    EXPECT_EQ(resolved_namespace.at("entityType").string(), "namespace");
+    EXPECT_EQ(resolved_namespace.at("namespacePath").string(), initial_path);
+
+    const auto rename_namespace = [&](std::string current_path, std::string new_name, std::string_view step) {
+        try {
+            return service().handle("source/renameNamespace",
+                                    object({{"namespacePath", std::move(current_path)},
+                                            {"newName", std::move(new_name)},
+                                            {"documentPath", document_path}}));
+        } catch (const std::exception& error) {
+            throw std::runtime_error{std::string{step} + " failed: " + error.what()};
+        }
+    };
+    const auto outer_rename = rename_namespace(namespace_name, "rpc_namespace_after_" + suffix, "parent rename");
+    EXPECT_EQ(outer_rename.at("entityId").string(), namespace_name);
+    EXPECT_TRUE(std::ranges::find(outer_rename.at("changedFiles").array(), relative_path,
+                                  [](const auto& value) { return value.string(); }) !=
+                outer_rename.at("changedFiles").array().end());
+
+    static_cast<void>(rename_namespace("rpc_namespace_after_" + suffix + "::Nested", "NestedRenamed",
+                                       "nested rename after parent refresh"));
+    const auto nested_map = service().handle(
+        "source/map", object({{"documentPath", document_path}}));
+    EXPECT_TRUE(std::ranges::any_of(nested_map.at("entries").array(), [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == "rpc_namespace_after_" + suffix + "::NestedRenamed";
+    })) << nested_map.stringify();
+    const auto ancestor_rename = rename_namespace("rpc_namespace_after_" + suffix,
+                                                   "rpc_namespace_final_" + suffix,
+                                                   "ancestor rename after nested refresh");
+    EXPECT_EQ(ancestor_rename.at("entityId").string(), namespace_name);
+
+    const auto final_map = service().handle(
+        "source/map", object({{"documentPath", document_path}}));
+    const auto& final_entries = final_map.at("entries").array();
+    const auto final_namespace = std::ranges::find_if(final_entries, [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == "rpc_namespace_final_" + suffix + "::NestedRenamed";
+    });
+    ASSERT_NE(final_namespace, final_entries.end()) << final_map.stringify();
+    EXPECT_EQ(final_namespace->at("name").string(), "NestedRenamed");
+    std::string generated_text;
+    {
+        std::ifstream generated_header{document_path, std::ios::binary};
+        ASSERT_TRUE(generated_header);
+        generated_text.assign(std::istreambuf_iterator<char>(generated_header), std::istreambuf_iterator<char>());
+    }
+    EXPECT_NE(generated_text.find("namespace rpc_namespace_final_" + suffix), std::string::npos)
+        << generated_text;
+    EXPECT_NE(generated_text.find("namespace NestedRenamed"), std::string::npos) << generated_text;
+
+    // The imported descriptor remains the immutable pre-rename snapshot; the current namespace is supplied by the
+    // persisted sparse namespace-path projection used by source mapping and source generation.
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", type_id}})).at("namespaceName").string(), initial_path);
+    static_cast<void>(service().handle("type/delete", object({{"typeId", type_id}})));
+}
+
 /// Verifies selecting an already published function in a deferred listing does not invalidate or requeue it.
 TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeueMaterializedArtifact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

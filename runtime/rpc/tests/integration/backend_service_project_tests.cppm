@@ -463,6 +463,66 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_EQ(lifecycle_search.at("results").array().front().at("id").string(), created_bookmark.at("id").string());
 }
 
+/// Verifies namespace F2 rename accepts a migrated type header that has no generic generated-source file layout row.
+TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeadersWithoutGenericFileLayout) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-namespace-rename-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service{DebuggerSessionHosting::managed_workers,
+                                     runtime_rpc_test_sqlite_configuration()};
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF namespace rename integration"}}));
+
+    constexpr std::string_view relative_path =
+        "types/ghidra/__acrt_enumsystemlocalesex/__acrt_enumsystemlocalesex.h";
+    constexpr std::string_view namespace_path = "__acrt_EnumSystemLocalesEx::__l2";
+    constexpr std::string_view renamed_namespace_path = "__acrt_EnumSystemLocalesEx::NamespaceRenamed";
+    const auto document_path = (project_root / "recode" / relative_path).string();
+    const auto source_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
+    const auto namespace_entry = std::ranges::find_if(source_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_path;
+    });
+    ASSERT_NE(namespace_entry, source_map.at("entries").array().end()) << source_map.stringify();
+
+    // This GZF header is owned by the legacy type-file binding. It is deliberately not represented in the newer
+    // generated-source layout index, which was the mismatch behind the failing migration-profile RPCs.
+    {
+        const auto projection = storage::SqliteConnection::open_readonly(
+            project_root / ".recode" / "runtime" / "projection.sqlite");
+        ASSERT_TRUE(projection.has_value()) << (projection ? "" : projection.error().message);
+        const std::array<std::string, 2U> parameters{imported.at("project").at("id").string(),
+                                                   std::string{relative_path}};
+        const auto generic_file_count = (*projection)->scalar_u64(
+            "SELECT COUNT(*) FROM generated_source_files WHERE project_id=? AND relative_path=?;", parameters);
+        ASSERT_TRUE(generic_file_count.has_value()) << (generic_file_count ? "" : generic_file_count.error().message);
+        EXPECT_EQ(*generic_file_count, 0U);
+    }
+
+    const auto renamed = migration_service.handle(
+        "source/renameNamespace", object({{"namespacePath", std::string{namespace_path}},
+                                           {"newName", "NamespaceRenamed"},
+                                           {"documentPath", document_path}}));
+    EXPECT_EQ(renamed.at("entityId").string(), std::string{namespace_path});
+
+    const auto refreshed_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
+    EXPECT_TRUE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == renamed_namespace_path;
+    })) << refreshed_map.stringify();
+    EXPECT_FALSE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_path;
+    })) << refreshed_map.stringify();
+}
+
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
 /// Exact counts and native type-file queries guard type visibility; the imported string verifies that its selected
 /// address-backed DataObject retains a decoded listing row without bulk-decompiling the full function catalog.

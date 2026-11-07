@@ -1363,6 +1363,32 @@ private:
         return context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
     }
 
+    /// Returns one immutable, revision-keyed namespace path index shared by source generation and mapping requests.
+    /// The index is capped at 4096 sparse overrides / 16 MiB; it never scans entity catalogs.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::NamespacePathMappingIndex>>
+    namespace_path_mapping_index(std::shared_ptr<const core::contracts::IProjectQuery> query) const {
+        if (!query) {
+            static const auto empty = std::make_shared<const core::NamespacePathMappingIndex>();
+            return empty;
+        }
+        const auto& project = context_.project_state.descriptor;
+        const auto revision = query->current_revision().value;
+        std::scoped_lock lock{namespace_path_mapping_mutex_};
+        if (namespace_path_mapping_cache_ && namespace_path_mapping_project_id_ == project.id &&
+            namespace_path_mapping_project_root_ == project.rootPath && namespace_path_mapping_revision_ == revision)
+            return namespace_path_mapping_cache_;
+        const auto mappings = query->namespace_path_mappings_checked();
+        if (!mappings)
+            return std::unexpected(mappings.error());
+        auto index = std::make_shared<const core::NamespacePathMappingIndex>(
+            core::index_namespace_path_mappings(*mappings));
+        namespace_path_mapping_project_id_ = project.id;
+        namespace_path_mapping_project_root_ = project.rootPath;
+        namespace_path_mapping_revision_ = revision;
+        namespace_path_mapping_cache_ = index;
+        return index;
+    }
+
     /// Reads one durable entity timestamp while keeping project query ownership in BackendService.
     /// @param id Stable canonical entity identity whose last-modified timestamp is requested.
     /// @return Durable timestamp, or zero for legacy/non-projected entities as defined by the backend callback.
@@ -1376,6 +1402,12 @@ private:
     mutable std::mutex source_project_metadata_mutex_;
     /// Reuses immutable source metadata while its approximate heap estimate stays within the cache budget.
     mutable std::shared_ptr<const SourceProjectMetadata> source_project_metadata_cache_;
+    /// Reuses the bounded sparse namespace index until a new project revision is observed.
+    mutable std::mutex namespace_path_mapping_mutex_;
+    mutable std::string namespace_path_mapping_project_id_;
+    mutable std::string namespace_path_mapping_project_root_;
+    mutable std::uint64_t namespace_path_mapping_revision_{};
+    mutable std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mapping_cache_;
     /// Allows bounded report workers to recover different function signatures without racing this shared memo table.
     mutable std::mutex recovered_function_signatures_mutex_;
 
@@ -4955,6 +4987,10 @@ public:
         span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
         span.attribute("recode.source.tree.function_inventory_omitted", omit_function_inventory);
         auto query = context_.project_state.facade->query()->pinned_snapshot();
+        const auto namespace_index_result = namespace_path_mapping_index(query);
+        if (!namespace_index_result)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_index_result.error().message};
+        const auto namespace_index = *namespace_index_result;
         constexpr std::size_t synchronous_catalog_limit{4'096U};
         constexpr std::size_t bounded_complete_inventory_limit{512U};
         if (!generation_finalizer && query && context_.query_state.project_function_count > synchronous_catalog_limit) {
@@ -5315,7 +5351,7 @@ public:
         std::unordered_set<std::string> exact_source_type_names;
         exact_source_type_names.reserve(types.size());
         for (const auto& type : types) {
-            auto key = type.namespace_name;
+            auto key = core::current_namespace_path(*namespace_index, type.namespace_name);
             key.push_back('\0');
             key += TypeRendering::source_name(type);
             exact_source_type_names.emplace(std::move(key));
@@ -5323,10 +5359,11 @@ public:
         auto source_tree_function_namespace_collisions =
             std::make_shared<std::unordered_map<std::string, bool>>();
         source_tree_function_namespace_collisions->reserve(64U);
-        const auto render_source_tree_namespace = [&exact_source_type_names, query,
+        const auto render_source_tree_namespace = [&exact_source_type_names, namespace_index, query,
                                                    source_tree_function_namespace_collisions](std::string_view name_space) {
+            const auto current_path = core::current_namespace_path(*namespace_index, name_space);
             return TypeRendering::source_namespace_name(
-                name_space, [&exact_source_type_names, query,
+                current_path, [&exact_source_type_names, query,
                              source_tree_function_namespace_collisions](std::string_view parent,
                                                                         std::string_view name,
                                                                         std::string_view emitted_identifier) {
@@ -5916,6 +5953,10 @@ public:
                                                                 : nullptr;
         const auto query = metadata ? nullptr : (live_query ? live_query->pinned_snapshot() : nullptr);
         const auto namespace_query = query ? query : (live_query ? live_query->pinned_snapshot() : nullptr);
+        const auto namespace_index_result = namespace_path_mapping_index(live_query);
+        if (!namespace_index_result)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_index_result.error().message};
+        const auto namespace_index = *namespace_index_result;
         std::shared_ptr<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>> type_cache;
         if (!metadata) {
             type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
@@ -5940,13 +5981,14 @@ public:
         auto namespace_declaration_collision_cache =
             std::make_shared<std::unordered_map<std::string, bool>>();
         namespace_declaration_collision_cache->reserve(64U);
-        const auto render_namespace = [namespace_query, namespace_cache,
+        const auto render_namespace = [namespace_query, namespace_cache, namespace_index,
                                        namespace_declaration_collision_cache](std::string_view name_space) {
             const auto key = std::string{name_space};
             if (const auto cached = namespace_cache->find(key); cached != namespace_cache->end())
                 return cached->second;
+            const auto current_path = core::current_namespace_path(*namespace_index, name_space);
             const auto rendered = TypeRendering::source_namespace_name(
-                name_space, [namespace_query, namespace_declaration_collision_cache](std::string_view parent,
+                current_path, [namespace_query, namespace_declaration_collision_cache](std::string_view parent,
                                                                                        std::string_view name,
                                                                                        std::string_view emitted_identifier) {
                     if (!namespace_query)
@@ -6449,10 +6491,17 @@ public:
         input.file.revision = known_binding->revision;
         input.type_files = std::move(bounded_bindings);
         input.types.reserve(type_cache->size());
+        const auto namespace_mapping_index = namespace_path_mapping_index(query);
+        if (!namespace_mapping_index)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_mapping_index.error().message};
         for (const auto& [type_id, type] : *type_cache) {
             static_cast<void>(type_id);
-            if (type)
-                input.types.push_back(*type);
+            if (type) {
+                auto rendered_type = *type;
+                rendered_type.namespace_name =
+                    core::current_namespace_path(**namespace_mapping_index, rendered_type.namespace_name);
+                input.types.push_back(std::move(rendered_type));
+            }
         }
         input.include_source_map = false;
 
@@ -8690,6 +8739,9 @@ public:
                     break;
                 case core::SourceMaterializationEntityKind::global:
                     entity_type = "global";
+                    break;
+                case core::SourceMaterializationEntityKind::name_space:
+                    entity_type = "namespace";
                     break;
             }
             JsonValue::Object mapped{
@@ -11046,6 +11098,11 @@ public:
                        static_cast<std::int64_t>(type_descriptor_fallback_lookup_count));
         const auto source_type_metadata = cached_source_project_metadata(query);
         const auto source_type_context = generated_source_text_context(query, source_type_metadata, false, false);
+        auto namespace_mapping_index =
+            namespace_path_mapping_index(query);
+        if (!namespace_mapping_index)
+            throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_mapping_index.error().message};
+        const auto namespace_index = *namespace_mapping_index;
         const source::SourceMappingContext context{
             .project_root = context_.project_state.descriptor.rootPath,
             .source_version = source_version(),
@@ -11057,6 +11114,10 @@ public:
             .functions_match_document = functions_match_document,
             .cursor_position = cursor_position,
             .source_type_name = source_type_context.source_type_name,
+            .current_namespace_path = [namespace_index](std::string_view namespace_path) {
+                return core::current_namespace_path(*namespace_index, namespace_path);
+            },
+            .source_namespace_name = source_type_context.source_namespace_name,
             .find_type =
                 [query, type_lookup_cache](std::string_view type_id) {
                     const std::string key{type_id};
@@ -11905,6 +11966,93 @@ public:
                             ? JsonValue::Array{source_relative.generic_string()}
                             : JsonValue::Array{source_relative.generic_string(), header_relative.generic_string()}},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())}});
+    }
+
+    /// Persists one namespace rename as a sparse path override and republishes only the selected type header.
+    /// @param params JSON-RPC parameters: `namespacePath`, `newName`, and the selected generated `documentPath`.
+    /// @return Mutation metadata for the namespace and the one header regenerated synchronously.
+    [[nodiscard]] JsonValue rename_namespace(const JsonValue& params) {
+        telemetry::Span span{"rpc.source.rename_namespace", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        span.attribute("rpc.method", "source/renameNamespace");
+        const auto namespace_path = required_string(params, "namespacePath");
+        const auto new_name = required_string(params, "newName");
+        const auto document_path = required_string(params, "documentPath");
+        if (namespace_path.size() > 4096U || new_name.size() > 4096U)
+            throw RpcError{-32602, "Namespace path and newName must contain at most 4096 bytes"};
+        const auto is_identifier_start = [](unsigned char character) {
+            return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
+                   character == '_';
+        };
+        const auto is_identifier_continue = [&](unsigned char character) {
+            return is_identifier_start(character) || (character >= '0' && character <= '9');
+        };
+        if (new_name.empty() || !is_identifier_start(static_cast<unsigned char>(new_name.front())) ||
+            !std::ranges::all_of(std::string_view{new_name}.substr(1U), [&](char character) {
+                return is_identifier_continue(static_cast<unsigned char>(character));
+            }))
+            throw RpcError{-32602, "newName must be a valid C++ namespace identifier"};
+        if (!context_.project_state.facade)
+            throw RpcError{-32001, "A project must be open before renaming a namespace"};
+        const auto query_owner = context_.project_state.facade->query();
+        const auto query = query_owner ? query_owner->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "The project query is unavailable while renaming a namespace"};
+
+        const auto relative_path = GeneratedSourceRepository::type_header_relative_path(
+            document_path, context_.project_state.descriptor.rootPath);
+        if (!relative_path)
+            throw RpcError{-32602, "Namespace rename requires a generated type header"};
+        // Migrated and imported type headers are indexed as DataTypeFileBinding rows and may not have the newer
+        // generated_source_files layout yet. source/map uses this same type-file index, so validate ownership here
+        // through that index instead of rejecting a header that F2 has already resolved successfully.
+        const auto file_result = query->data_type_file_by_path(*relative_path);
+        if (!file_result)
+            throw RpcError{-32001, "Unable to resolve the generated type header: " + file_result.error().message};
+        if (!file_result->has_value() || file_result->value().relative_path != *relative_path)
+            throw RpcError{-32602, "The selected path is not an indexed generated type header"};
+
+        const auto selected_map = source_map(object({{"documentPath", document_path}}), query);
+        const auto mapped_namespace = std::ranges::find_if(selected_map.at("entries").array(),
+                                                           [&](const auto& entry) {
+            const auto* type = entry.find("entityType");
+            const auto* path = entry.find("namespacePath");
+            return type != nullptr && type->is_string() && type->string() == "namespace" && path != nullptr &&
+                   path->is_string() && path->string() == namespace_path;
+        });
+        if (mapped_namespace == selected_map.at("entries").array().end())
+            throw RpcError{-32602, "The namespace is not mapped in the selected generated header"};
+
+        const auto mappings = query->namespace_path_mappings_checked();
+        if (!mappings)
+            throw RpcError{-32001, "Unable to read namespace rename state: " + mappings.error().message};
+        const auto original_path = core::original_namespace_path(*mappings, namespace_path);
+        if (!original_path || original_path->empty())
+            throw RpcError{-32001, "The selected namespace has no canonical project path"};
+        const auto separator = namespace_path.rfind("::");
+        auto new_path = namespace_path.substr(0U, separator == std::string::npos ? 0U : separator + 2U);
+        new_path += new_name;
+        if (new_path == namespace_path)
+            return object({{"entityId", *original_path},
+                           {"changedFiles", JsonValue::Array{}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_version())}});
+
+        const auto committed = context_.project_state.facade->rename_namespace_path(
+            *original_path, namespace_path, new_path, query->current_revision());
+        if (!committed)
+            throw RpcError{-32001, "Namespace rename was not committed: " + committed.error().message};
+
+        const auto published = publish_type_header(file_result->value().id, {});
+        auto result = published.to_json().object();
+        result.insert_or_assign("entityId", *original_path);
+        result.insert_or_assign("sourceVersion", static_cast<std::int64_t>(source_version()));
+        span.attribute("recode.source.namespace.original_path", *original_path);
+        span.attribute("recode.source.namespace.new_path", new_path);
+        span.attribute("recode.source.namespace.selected_file", *relative_path);
+        span.result("renamed");
+        return JsonValue{std::move(result)};
     }
 
     /// Builds a lock-scoped context and delegates generated-source edits to the mutation coordinator.
