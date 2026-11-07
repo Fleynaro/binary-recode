@@ -39,7 +39,7 @@
 // Parameter param_1: No comment
 #ifndef RECODE_TYPE_DECL_84e08836cbbad5f6
 #define RECODE_TYPE_DECL_84e08836cbbad5f6
-using PdbFunctionType_4153 = uint4(*) (uint4);
+using PdbFunctionType_4153 = uint4(*) (uint4 param_1);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_84e08836cbbad5f6

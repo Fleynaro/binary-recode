@@ -2826,6 +2826,85 @@ public:
         return result;
     }
 
+    /// Resolves selected exact type-name owners from the current indexed type-name documents.
+    /// @param names Source name and namespace pairs selected by one generated header's bounded descriptor closure.
+    /// @return Existing current owners in first-input order, without reading their authoritative event payloads.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelDataTypeNameOwner>>
+    data_type_name_owners(std::span<const contracts::ProjectModelDataTypeNameOwnerCandidate> names) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_type_name_owners", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.type_name_owner.input_count", static_cast<std::int64_t>(names.size()));
+        if (!connection_ || names.size() > contracts::maximum_project_model_type_name_owner_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Type name-owner lookup exceeds its supported bounds");
+            span.fail(error, "validate_type_name_owner_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<contracts::ProjectModelDataTypeNameOwnerCandidate> unique_names;
+        unique_names.reserve(names.size());
+        std::set<std::pair<std::string, std::string>> seen_names;
+        for (const auto& name : names) {
+            if (name.name.empty() || name.name.size() > 4096U || name.namespace_name.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Type name-owner lookup contains an invalid name");
+                span.fail(error, "validate_type_name_owner");
+                return std::unexpected(error);
+            }
+            if (seen_names.emplace(name.namespace_name, name.name).second)
+                unique_names.push_back(name);
+        }
+
+        const auto variable_limit = connection_->variable_limit();
+        const auto parameter_chunk_size = std::max<std::size_t>(
+            1U, std::min<std::size_t>(8'192U, variable_limit > 1U ? (variable_limit - 1U) / 3U : 1U));
+        std::vector<contracts::ProjectModelDataTypeNameOwner> result;
+        result.reserve(unique_names.size());
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_names.size(); offset += parameter_chunk_size) {
+            const auto count = std::min(parameter_chunk_size, unique_names.size() - offset);
+            std::string sql{"WITH requested(ordinal,namespace_name,name) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 3U + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?,?)";
+                parameters.push_back(unique_names[offset + index].namespace_name);
+                parameters.push_back(unique_names[offset + index].name);
+            }
+            sql += ") SELECT requested.ordinal,requested.name,requested.namespace_name,("
+                   "SELECT d.type_id FROM data_type_search_documents d INDEXED BY data_type_search_by_name "
+                   "JOIN current_entity_events current ON current.project_id=d.project_id "
+                   "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+                   "WHERE d.project_id=? AND d.namespace=requested.namespace_name AND d.name=requested.name "
+                   "AND d.category<>'field' ORDER BY d.type_id LIMIT 1) FROM requested ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "read_type_name_owners");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 4U || row[1].empty()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Type name-owner index returned a malformed row");
+                    span.fail(error, "validate_type_name_owner_row");
+                    return std::unexpected(error);
+                }
+                if (!row[3].empty())
+                    result.push_back({row[1], row[2], row[3]});
+            }
+        }
+        span.attribute("recode.storage.sqlite.type_name_owner.query_count", static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.type_name_owner.result_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_type_name_owners_loaded");
+        return result;
+    }
+
     /// Reads only stable IDs and names for a bounded set of current symbols from indexed SQLite rows.
     /// @param symbol_ids IDs selected from one generated file's ordered global membership.
     /// @return Existing IDs and names in request order, or an argument/storage diagnostic.

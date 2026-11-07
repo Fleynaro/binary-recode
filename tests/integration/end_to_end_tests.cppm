@@ -128,6 +128,12 @@ using recode::runtime::rpc::object;
          "__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,param_5)"},
     }};
     std::string normalized{report};
+    constexpr std::string_view recovered_frame_handler_scope{"recode_scope___FrameHandler3_1::"};
+    for (std::size_t position{};
+         (position = normalized.find(recovered_frame_handler_scope, position)) != std::string::npos;) {
+        normalized.replace(position, recovered_frame_handler_scope.size(), "__FrameHandler3::");
+        position += std::string_view{"__FrameHandler3::"}.size();
+    }
     for (const auto& [cast_call, uncast_call] : call_spellings) {
         std::size_t position{};
         while ((position = normalized.find(cast_call, position)) != std::string::npos) {
@@ -142,6 +148,23 @@ using recode::runtime::rpc::object;
             position += canonical.size();
         }
     };
+    constexpr std::string_view recovered_wide_handler_state_result{
+        "  uVar6 = __FrameHandler3::GetHandlerSearchState(param_2,param_4,param_5);\n"
+        "  iVar3 = (int4)uVar6;\n"};
+    if (normalized.find(recovered_wide_handler_state_result) != std::string::npos) {
+        replace_all(recovered_wide_handler_state_result,
+                    "  iVar3 = __FrameHandler3::GetHandlerSearchState(param_2,param_4,param_5);\n");
+        // The wider recovered return value shares a decompiler temporary with the later loop counter. After removing
+        // the redundant cast, restore the corresponding stable local identities used by the other ABI ordering.
+        replace_all("p_Var7", "p_Var6");
+        replace_all("uVar8", "uVar7");
+        replace_all("piVar9", "piVar8");
+        replace_all("uVar6", "uVar9");
+        replace_all("__FrameHandler3::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,uVar9 & 0xffffffff,param_4)",
+                    "__FrameHandler3::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,iVar3,param_4)");
+        replace_all("  uint8 uVar9;\n  __vcrt_ptd* p_Var6;\n  uint8 uVar7;\n  int4 *piVar8;\n",
+                    "  __vcrt_ptd* p_Var6;\n  uint8 uVar7;\n  int4 *piVar8;\n  uint8 uVar9;\n");
+    }
     replace_all("bool ExecutionInCatch(undefined8 param_1, int8 param_2)",
                 "bool ExecutionInCatch(undefined8 param_1, undefined8 param_2)");
     replace_all("bool __FrameHandler3::ExecutionInCatch(undefined8 param_1,int8 param_2)",
@@ -196,6 +219,37 @@ using recode::runtime::rpc::object;
   __FrameHandler3::FrameUnwindToState(xVar3,param_2,param_3,xVar1);
 )"};
     replace_all(recovered_frame_unwind_body, canonical_frame_unwind_body);
+    constexpr std::string_view recovered_frame_unwind_temporary_order{R"(  undefined4 xVar1;
+  undefined8 xVar2;
+  int8 iVar3;
+
+  xVar2 = __FrameHandler3::GetEstablisherFrame();
+  xVar1 = __FrameHandler3::StateFromControlPc(param_3,param_2);
+  iVar3 = __FrameHandler3::CatchTryBlock(param_3,xVar1);
+  if (iVar3 == 0) {
+    xVar1 = 0xffffffff;
+  }
+  else {
+    xVar1 = *(undefined4 *)(iVar3 + 4);
+  }
+  __FrameHandler3::FrameUnwindToState(xVar2,param_2,param_3,xVar1);
+)"};
+    constexpr std::string_view canonical_frame_unwind_temporary_order{R"(  undefined4 xVar1;
+  int8 iVar2;
+  undefined8 xVar3;
+
+  xVar3 = __FrameHandler3::GetEstablisherFrame();
+  xVar1 = __FrameHandler3::StateFromControlPc(param_3,param_2);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_3,xVar1);
+  if (iVar2 == 0) {
+    xVar1 = 0xffffffff;
+  }
+  else {
+    xVar1 = *(undefined4 *)(iVar2 + 4);
+  }
+  __FrameHandler3::FrameUnwindToState(xVar3,param_2,param_3,xVar1);
+)"};
+    replace_all(recovered_frame_unwind_temporary_order, canonical_frame_unwind_temporary_order);
     return normalized;
 }
 
@@ -597,6 +651,65 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
         "  xVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);\n"
         "  iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);\n"};
     EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered), canonical);
+
+    constexpr std::string_view recovered_wide_return{R"(  uint8 uVar6;
+  __vcrt_ptd* p_Var7;
+  uint8 uVar8;
+  int4 *piVar9;
+
+  uVar6 = recode_scope___FrameHandler3_1::GetHandlerSearchState(param_2,param_4,param_5);
+  iVar3 = (int4)uVar6;
+  recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,uVar6 & 0xffffffff,param_4);
+  uVar6 = 0;
+  p_Var7 = __vcrt_getptd();
+  uVar8 = _GetThrowImageBase();
+  piVar9 = (int4 *)(uVar8 + 4);
+)"};
+    constexpr std::string_view canonical_wide_return{R"(  __vcrt_ptd* p_Var6;
+  uint8 uVar7;
+  int4 *piVar8;
+  uint8 uVar9;
+
+  iVar3 = __FrameHandler3::GetHandlerSearchState(param_2,param_4,param_5);
+  __FrameHandler3::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,iVar3,param_4);
+  uVar9 = 0;
+  p_Var6 = __vcrt_getptd();
+  uVar7 = _GetThrowImageBase();
+  piVar8 = (int4 *)(uVar7 + 4);
+)"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_wide_return), canonical_wide_return);
+
+    constexpr std::string_view recovered_temporary_order{R"(  undefined4 xVar1;
+  undefined8 xVar2;
+  int8 iVar3;
+
+  xVar2 = recode_scope___FrameHandler3_1::GetEstablisherFrame();
+  xVar1 = recode_scope___FrameHandler3_1::StateFromControlPc(param_3,param_2);
+  iVar3 = recode_scope___FrameHandler3_1::CatchTryBlock(param_3,xVar1);
+  if (iVar3 == 0) {
+    xVar1 = 0xffffffff;
+  }
+  else {
+    xVar1 = *(undefined4 *)(iVar3 + 4);
+  }
+  recode_scope___FrameHandler3_1::FrameUnwindToState(xVar2,param_2,param_3,xVar1);
+)"};
+    constexpr std::string_view canonical_temporary_order{R"(  undefined4 xVar1;
+  int8 iVar2;
+  undefined8 xVar3;
+
+  xVar3 = __FrameHandler3::GetEstablisherFrame();
+  xVar1 = __FrameHandler3::StateFromControlPc(param_3,param_2);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_3,xVar1);
+  if (iVar2 == 0) {
+    xVar1 = 0xffffffff;
+  }
+  else {
+    xVar1 = *(undefined4 *)(iVar2 + 4);
+  }
+  __FrameHandler3::FrameUnwindToState(xVar3,param_2,param_3,xVar1);
+)"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_temporary_order), canonical_temporary_order);
 }
 
 /// Verifies the complete native function-report set by comparing generated Markdown snapshots with their baselines.

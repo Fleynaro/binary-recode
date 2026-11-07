@@ -1723,6 +1723,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                        (std::isalnum(static_cast<unsigned char>(text[cursor])) || text[cursor] == '_'))
                     ++cursor;
                 std::string token{text.substr(begin, cursor - begin)};
+                // Imported GZF primitives that share a canonical built-in spelling receive a numeric suffix in
+                // generated C++. Compare their underlying primitive spelling with the Ghidra report while keeping
+                // the collision-safe emitted name available to source maps and declarations.
+                const auto suffix_separator = token.rfind('_');
+                if (suffix_separator != std::string::npos && suffix_separator + 1U < token.size()) {
+                    const auto suffix = std::string_view{token}.substr(suffix_separator + 1U);
+                    if (std::ranges::all_of(suffix, [](unsigned char value) { return std::isdigit(value) != 0; })) {
+                        const auto primitive_name = std::string_view{token}.substr(0U, suffix_separator);
+                        if (source::TypeRendering::builtin_type_identity_from_source(primitive_name))
+                            token.resize(suffix_separator);
+                    }
+                }
                 // The source writer suffixes imported C++ keywords when they are used as identifiers.
                 if (token == "this_")
                     token = "this";
@@ -2248,36 +2260,34 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << update_entity_pointer_text;
     EXPECT_NE(update_entity_pointer_text.find("param_1"), std::string::npos) << update_entity_pointer_text;
     EXPECT_NE(update_entity_pointer_text.find("param_2"), std::string::npos) << update_entity_pointer_text;
-    EXPECT_NE(update_signature.find("int4 __cdecl update_entity_pointer("), std::string::npos) << update_signature;
-    EXPECT_NE(update_signature.find("engine::Entity* param_1"), std::string::npos) << update_signature;
-    EXPECT_NE(update_signature.find("int4 param_2"), std::string::npos) << update_signature;
+    EXPECT_EQ(canonical_source_tokens(update_signature),
+              canonical_source_tokens("int4 __cdecl update_entity_pointer(engine::Entity* param_1, int4 param_2)"))
+        << update_signature;
     EXPECT_NE(update_entity_pointer_text.find("update_entity("), std::string::npos)
-        << update_entity_pointer_text << "\nDecompiler spans:\n" << decompiler_span_summary;
+        << update_entity_pointer_text << "\nDecompiler spans:\n"
+        << decompiler_span_summary;
     EXPECT_EQ(update_entity_pointer_text.find("halt_missing"), std::string::npos) << update_entity_pointer_text;
     EXPECT_EQ(update_entity_pointer_text.find("Function flows out of bounds"), std::string::npos)
         << update_entity_pointer_text;
 
     // qsort is the richer report reference: its saved signature must retain the four typed, named arguments.
     const auto qsort_id = find_migrated_function("qsort", "migration-qsort-search");
-    const auto qsort_source = checked_migration_rpc(
-        "qsort report comparison", "decompiler/get", object({{"functionId", qsort_id}}));
+    const auto qsort_source =
+        checked_migration_rpc("qsort report comparison", "decompiler/get", object({{"functionId", qsort_id}}));
     const auto& qsort_text = qsort_source.at("source").string();
     const auto qsort_signature_position = qsort_text.find("qsort(");
     const auto qsort_signature_start = qsort_signature_position == std::string::npos
-                                          ? std::string::npos
-                                          : qsort_text.rfind('\n', qsort_signature_position);
+                                           ? std::string::npos
+                                           : qsort_text.rfind('\n', qsort_signature_position);
     const auto qsort_signature_end = qsort_signature_position == std::string::npos
-                                        ? std::string::npos
-                                        : qsort_text.find('\n', qsort_signature_position);
-    const auto qsort_signature = qsort_signature_position == std::string::npos
-                                     ? std::string{}
-                                     : qsort_text.substr(
-                                           qsort_signature_start == std::string::npos ? 0U : qsort_signature_start + 1U,
-                                           (qsort_signature_end == std::string::npos ? qsort_text.size()
-                                                                                     : qsort_signature_end) -
-                                               (qsort_signature_start == std::string::npos
-                                                    ? 0U
-                                                    : qsort_signature_start + 1U));
+                                         ? std::string::npos
+                                         : qsort_text.find('\n', qsort_signature_position);
+    const auto qsort_signature =
+        qsort_signature_position == std::string::npos
+            ? std::string{}
+            : qsort_text.substr(qsort_signature_start == std::string::npos ? 0U : qsort_signature_start + 1U,
+                                (qsort_signature_end == std::string::npos ? qsort_text.size() : qsort_signature_end) -
+                                    (qsort_signature_start == std::string::npos ? 0U : qsort_signature_start + 1U));
     EXPECT_NE(qsort_text.find("qsort("), std::string::npos) << qsort_text;
     EXPECT_NE(qsort_text.find("param_1"), std::string::npos) << qsort_text;
     EXPECT_NE(qsort_text.find("param_2"), std::string::npos) << qsort_text;
@@ -2285,12 +2295,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(qsort_text.find("param_4"), std::string::npos) << qsort_text;
     EXPECT_EQ(qsort_text.find("qsort(void)"), std::string::npos) << qsort_text;
     // Match qsort's four typed parameters from FUN_140002200.md. GZF stores the callback as an anonymous
-    // FunctionDefinition rather than the PDB-only PdbFunctionType_4219 alias emitted by the native report path.
-    EXPECT_NE(qsort_signature.find("void_t __cdecl qsort("), std::string::npos) << qsort_signature;
-    EXPECT_NE(qsort_signature.find("void_t* param_1"), std::string::npos) << qsort_signature;
-    EXPECT_NE(qsort_signature.find("uint8 param_2"), std::string::npos) << qsort_signature;
-    EXPECT_NE(qsort_signature.find("uint8 param_3"), std::string::npos) << qsort_signature;
-    EXPECT_NE(qsort_signature.find("int4 (__cdecl *param_4)(void_t *, void_t *)"), std::string::npos)
+    // FunctionDefinition rather than the PDB-only alias, and collision-safe imported scalar names may carry suffixes.
+    EXPECT_EQ(canonical_source_tokens(qsort_signature),
+              canonical_source_tokens("void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
+                                      "int4 (__cdecl *param_4)(void_t *, void_t *))"))
         << qsort_signature;
 
     const auto canonical_events = (*database)->query_text_rows(

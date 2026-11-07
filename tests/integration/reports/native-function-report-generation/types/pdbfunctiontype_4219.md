@@ -41,7 +41,7 @@
 // Parameter param_2: No comment
 #ifndef RECODE_TYPE_DECL_7bd0f136c67bf485
 #define RECODE_TYPE_DECL_7bd0f136c67bf485
-using PdbFunctionType_4219 = int4(*) (void_t*, void_t*);
+using PdbFunctionType_4219 = int4(*) (void_t *param_1, void_t *param_2);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_7bd0f136c67bf485

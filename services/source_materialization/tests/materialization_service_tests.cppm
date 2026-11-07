@@ -666,7 +666,15 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     ASSERT_NE(type_guard_end, std::string::npos);
     ASSERT_NE(type_member_end, std::string::npos);
     EXPECT_LT(type_guard_end, type_member_end) << file.content;
-    ASSERT_EQ(file.source_map.size(), 6U);
+    ASSERT_EQ(file.source_map.size(), 8U);
+    EXPECT_EQ(std::ranges::count_if(file.source_map, [](const auto& entry) {
+                  return entry.entity_id == "game" && entry.edit_target == "name";
+              }),
+              2U)
+        << "Both namespace declarations must have source-map entries";
+    EXPECT_TRUE(std::ranges::any_of(file.source_map, [](const auto& entry) {
+        return entry.entity_id == "type.i32" && entry.edit_target == "type";
+    })) << "A mapped field type use must resolve to its materialized type declaration";
     const auto field_comment = std::ranges::find_if(file.source_map, [](const auto& entry) {
         return entry.entity_id == "field.player.health" && entry.edit_target == "comment";
     });

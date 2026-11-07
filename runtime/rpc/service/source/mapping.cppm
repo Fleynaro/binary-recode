@@ -113,6 +113,8 @@ public:
                     }
                     if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
                         enqueue_type(type->element_type);
+                    else if (type->kind == core::DataTypeKind::typedef_type)
+                        enqueue_type(type->element_type);
                     bound_types.push_back(*type);
                 }
                 const auto source = context.render_type_file(bound_types, file.relative_path);

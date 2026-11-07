@@ -3899,6 +3899,30 @@ public:
         return result;
     }
 
+    /// Resolves exact selected type names through one bounded SQLite name-index request.
+    /// @param names Namespace/name pairs used by one selected source-header rendering context.
+    /// @return Existing owners in first-input order, or an argument/storage/unsupported diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelDataTypeNameOwner>>
+    data_type_name_owners_checked(
+        std::span<const core::contracts::ProjectModelDataTypeNameOwnerCandidate> names) const override {
+        if (names.size() > core::contracts::maximum_project_model_type_name_owner_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Type name-owner lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto owners = (*entity_query)->data_type_name_owners(names);
+            if (owners)
+                return std::move(*owners);
+            log_entity_query_failure("data_type_name_owners", owners.error());
+            if (pinned_entity_query_ || uses_durable_read_head())
+                return std::unexpected(owners.error());
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
+            return std::unexpected(entity_query.error());
+        }
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Exact type name-owner lookup requires the indexed SQLite entity query"));
+    }
+
     /// Decodes only selected symbol events through the pinned SQLite identity index.
     /// @param symbol_ids Stable identities selected from one generated-file membership.
     /// @return Current symbol snapshots in request order, omitting deleted identities.

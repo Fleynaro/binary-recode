@@ -40,7 +40,7 @@ struct tagEXCEPINFO;
 // Parameter param_1: No comment
 #ifndef RECODE_TYPE_DECL_c559d7139bd85ae3
 #define RECODE_TYPE_DECL_c559d7139bd85ae3
-using PdbFunctionType_8198 = int4(*) (tagEXCEPINFO*);
+using PdbFunctionType_8198 = int4(*) (tagEXCEPINFO *param_1);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_c559d7139bd85ae3

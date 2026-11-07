@@ -899,6 +899,45 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
 }
 
+/// Verifies non-GZF callable aliases retain editable, named parameter declarations.
+TEST(SourceMaterializationTypeRendering, RendersNamedParametersInNonGzfFunctionAliases) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int32";
+    integer.name = "int32_t";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = integer.id,
+        .parameters = {core::DataTypeParameter{
+            .id = "parameter.callback.value", .name = "value", .type_id = integer.id, .ordinal = 0U}},
+        .calling_convention = "__cdecl",
+    };
+
+    const std::array types{integer, callback};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling =
+            [&find_type](std::string_view id) { return source::TypeRendering::source_spelling(id, find_type); },
+        .source_type_declaration =
+            [&find_type](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/callback.h", context);
+    EXPECT_NE(header.find("using Callback = int32_t(*) (int32_t value);"), std::string::npos) << header;
+}
+
 /// Verifies PDB namespaces render as valid C++ scopes and the generated function header includes the owning type file.
 TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

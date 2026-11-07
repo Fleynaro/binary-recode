@@ -163,10 +163,20 @@ TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndT
     const auto snapshot_count = std::ranges::count_if(captured.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
+    std::string snapshot_diagnostic;
+    for (const auto& span : captured.spans())
+        if (span.name == "storage.sqlite_projection.query_snapshot") {
+            snapshot_diagnostic += span.name;
+            for (const auto& attribute : span.attributes)
+                if (const auto* value = std::get_if<std::string>(&attribute.value))
+                    snapshot_diagnostic += " " + attribute.key + "=" + *value;
+            snapshot_diagnostic += "\n";
+        }
     // One indexed layout lookup, one batched symbol lookup, and a pinned metadata revision require a fixed small
     // number of SQLite snapshots. Type resolution for the header's many declarations must use the shared metadata
     // index instead of opening one snapshot per type.
-    EXPECT_LE(snapshot_count, 4U) << "Global-header query snapshots must stay bounded independently of its symbols";
+    EXPECT_LE(snapshot_count, 4U) << "Global-header query snapshots must stay bounded independently of its symbols\n"
+                                  << snapshot_diagnostic;
     const auto find_integer_attribute = [](const telemetry::CapturedSpanRecord& span, std::string_view key)
         -> const std::int64_t* {
         const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
@@ -196,9 +206,12 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
     ASSERT_FALSE(remove_error) << remove_error.message();
 
     telemetry::SpanCaptureScope captured_type_map;
+    const auto type_map_started = std::chrono::steady_clock::now();
     const auto mapped = service().handle(
         "source/map", object({{"documentPath", type_file->at("absolutePath")},
                               {"typeFileRelativePath", "types/player.h"}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - type_map_started, std::chrono::seconds{1})
+        << "One selected header should map within the average RPC latency target";
 
     ASSERT_TRUE(std::filesystem::is_regular_file(type_file->at("absolutePath").string()));
     EXPECT_TRUE(std::ranges::any_of(mapped.at("entries").array(), [](const auto& entry) {
@@ -209,12 +222,33 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
               }),
               0U)
         << "Selected type headers should hydrate their descriptors through bounded indexed batches";
+    const auto type_name_owner_spans = std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.data_type_name_owners";
+    });
+    EXPECT_EQ(type_name_owner_spans, 1U)
+        << "Type-name collision resolution should use one selected-header batch instead of per-type event reads";
+    const auto type_name_owner_span = std::ranges::find(captured_type_map.spans(),
+                                                        "storage.sqlite_entity_query.data_type_name_owners",
+                                                        &telemetry::CapturedSpanRecord::name);
+    if (type_name_owner_span != captured_type_map.spans().end()) {
+        const auto query_count = std::ranges::find_if(type_name_owner_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.storage.sqlite.type_name_owner.query_count";
+        });
+        ASSERT_NE(query_count, type_name_owner_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(query_count->value));
+        EXPECT_EQ(std::get<std::int64_t>(query_count->value), 1);
+    }
+    std::string type_map_lookup_diagnostic;
+    for (const auto& span : captured_type_map.spans())
+        if (span.name == "event_store.read_event" ||
+            span.name == "storage.sqlite_entity_query.data_type_by_name")
+            type_map_lookup_diagnostic += span.name + "\n";
     EXPECT_LE(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
                   return span.name == "event_store.read_event";
               }),
               2U)
         << "Mapping/materializing one selected header may read its indexed binding twice, but must not read one "
-           "event per referenced type";
+           "event per referenced type\n" << type_map_lookup_diagnostic;
 }
 
 /// Verifies F2 namespace renames persist as sparse project state, republish the selected header, and compose through
@@ -670,8 +704,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                 << "Resolving one type header must not page through the project's complete type-file catalog";
             const auto individual_event_read_count = std::ranges::count_if(
                 captured_type_resolution.spans(), [](const auto& span) { return span.name == "event_store.read_event"; });
+            std::string type_resolution_lookup_diagnostic;
+            for (const auto& span : captured_type_resolution.spans())
+                if (span.name == "event_store.read_event" ||
+                    span.name == "storage.sqlite_entity_query.data_type_by_name")
+                    type_resolution_lookup_diagnostic += span.name + "\n";
             EXPECT_LE(individual_event_read_count, 1U)
-                << "Type cursor resolution must not hydrate each member type from the event store individually";
+                << "Type cursor resolution must not hydrate each member type from the event store individually\n"
+                << type_resolution_lookup_diagnostic;
             break;
         }
     }

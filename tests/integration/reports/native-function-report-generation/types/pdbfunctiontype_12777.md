@@ -43,7 +43,7 @@
 // Parameter param_3: No comment
 #ifndef RECODE_TYPE_DECL_9454bf9dfe3aa8cd
 #define RECODE_TYPE_DECL_9454bf9dfe3aa8cd
-using PdbFunctionType_12777 = void_t*(*) (void_t*, void_t*, uint8);
+using PdbFunctionType_12777 = void_t*(*) (void_t *param_1, void_t *param_2, uint8 param_3);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_9454bf9dfe3aa8cd

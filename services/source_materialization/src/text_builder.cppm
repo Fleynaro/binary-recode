@@ -1033,7 +1033,11 @@ public:
                         if (index != 0)
                             result += ", ";
                         const auto& parameter = type.function_signature->parameters[index];
-                        result += context.source_type_spelling(parameter.type_id);
+                        if (context.source_type_declaration && !parameter.name.empty())
+                            result += context.source_type_declaration(parameter.type_id,
+                                                                      TypeRendering::source_identifier(parameter.name));
+                        else
+                            result += context.source_type_spelling(parameter.type_id);
                     }
                     if (type.function_signature->variadic) {
                         if (!type.function_signature->parameters.empty())

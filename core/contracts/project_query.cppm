@@ -30,6 +30,9 @@ inline constexpr std::size_t maximum_project_model_type_size_lookup_count{4096U}
 /// Maximum number of type IDs accepted when resolving display names for one generated file's members.
 inline constexpr std::size_t maximum_project_model_type_name_lookup_count{50'000U};
 
+/// Maximum exact type-name/namespace pairs accepted by one indexed source-rendering lookup.
+inline constexpr std::size_t maximum_project_model_type_name_owner_lookup_count{50'000U};
+
 /// Maximum number of symbol IDs accepted when resolving display names for one generated file's members.
 inline constexpr std::size_t maximum_project_model_symbol_name_lookup_count{4'096U};
 
@@ -125,6 +128,31 @@ struct ProjectModelDataTypeName final {
 
     /// Supports deterministic value comparisons in provider tests and query adapters.
     friend bool operator==(const ProjectModelDataTypeName&, const ProjectModelDataTypeName&) = default;
+};
+
+/// Identifies the first current type that owns one exact source name in a namespace.
+struct ProjectModelDataTypeNameOwner final {
+    /// Exact current source spelling selected from the SQLite type-name index.
+    std::string name;
+    /// Namespace that scopes the exact type name.
+    std::string namespace_name;
+    /// Stable current type identity owning that name.
+    std::string type_id;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelDataTypeNameOwner&, const ProjectModelDataTypeNameOwner&) = default;
+};
+
+/// Selects one exact namespace/name pair for a bounded type-name owner lookup.
+struct ProjectModelDataTypeNameOwnerCandidate final {
+    /// Exact source spelling to check.
+    std::string name;
+    /// Namespace in which the name must be resolved.
+    std::string namespace_name;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelDataTypeNameOwnerCandidate&,
+                           const ProjectModelDataTypeNameOwnerCandidate&) = default;
 };
 
 /// Carries the stable identity and current indexed display name for one generated-file global member.
@@ -2612,6 +2640,16 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve a bounded batch of data-type names"));
+    }
+
+    /// Resolves a bounded set of exact type names without hydrating one event per name.
+    /// @param names Source name and namespace pairs selected by one generated header.
+    /// @return Existing current owners in deterministic input order, or a storage/argument diagnostic.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelDataTypeNameOwner>>
+    data_type_name_owners_checked(std::span<const ProjectModelDataTypeNameOwnerCandidate> names) const {
+        static_cast<void>(names);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot batch exact type-name owners"));
     }
 
     /// Returns one type whose exact canonical name and namespace match the supplied source spelling.

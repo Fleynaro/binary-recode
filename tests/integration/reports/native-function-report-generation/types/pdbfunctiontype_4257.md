@@ -47,7 +47,7 @@
 // Parameter param_5: No comment
 #ifndef RECODE_TYPE_DECL_7bde7336c6875bc7
 #define RECODE_TYPE_DECL_7bde7336c6875bc7
-using PdbFunctionType_4257 = void_t(*) (wchar_t*, wchar_t*, wchar_t*, uint4, uint8);
+using PdbFunctionType_4257 = void_t(*) (wchar_t *param_1, wchar_t *param_2, wchar_t *param_3, uint4 param_4, uint8 param_5);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_7bde7336c6875bc7
