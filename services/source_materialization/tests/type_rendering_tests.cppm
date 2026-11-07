@@ -1924,6 +1924,60 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         << header;
 }
 
+/// Verifies a reliable larger member uses the structure's trailing gap and retains the recovered ABI layout.
+TEST(SourceMaterializationTypeRendering, LetsReliableFieldExtentConsumeStructurePadding) {
+    core::DataTypeDescriptor uint8;
+    uint8.id = "type.uint8";
+    uint8.name = "uint8";
+    uint8.kind = core::DataTypeKind::unsigned_integer;
+    uint8.size = 8U;
+    uint8.alignment = 8U;
+    uint8.file_id = "type-file.primitives";
+
+    core::DataTypeDescriptor vehicle;
+    vehicle.id = "type.vehicle-tail-gap";
+    vehicle.name = "VehicleTailGap";
+    vehicle.kind = core::DataTypeKind::structure;
+    vehicle.size = 32U;
+    vehicle.alignment = 8U;
+    vehicle.fields = {core::DataTypeField{.id = "field.fuel",
+                                         .name = "fuel",
+                                         .type_id = uint8.id,
+                                         .offset = 24U,
+                                         .length = 4U,
+                                         .ordinal = 0U}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{uint8.id, uint8},
+                                                                             {vehicle.id, vehicle}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {uint8.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
+    };
+    const std::array declarations{uint8, vehicle};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/VehicleTailGap.h", context);
+
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint8 fuel; // offset 24"), std::string::npos) << header;
+    EXPECT_EQ(header.find("trailing layout gap (synthetic)"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(VehicleTailGap) == 32"), std::string::npos) << header;
+    EXPECT_NE(header.find("offsetof(VehicleTailGap, fuel) == 24"), std::string::npos) << header;
+}
+
 /// Verifies source offsets create synthetic leading and trailing storage without becoming persisted structure fields.
 TEST(SourceMaterializationTypeRendering, SynthesizesPaddingForImportedStructureGaps) {
     core::DataTypeDescriptor uint4;

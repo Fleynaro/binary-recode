@@ -505,6 +505,54 @@ TEST_F(BackendServiceIntegrationTest, TypeUpdateCreatesOrReusesHeaderAndRemovesE
               target_files.array().front().at("typeIds").array().end());
 }
 
+/// Verifies a retyped field can consume a compatible trailing layout gap without an artificial union overlay.
+TEST_F(BackendServiceIntegrationTest, RetypingFieldToUint8UsesTrailingGapWithoutUnion) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    constexpr std::string_view type_id{"type.rpc.retype.vehicle"};
+    constexpr std::string_view file_id{"type-file.rpc.retype.vehicle"};
+    constexpr std::string_view field_id{"field.rpc.retype.vehicle.fuel"};
+    auto vehicle = object({{"id", std::string{type_id}},
+                           {"name", "Vehicle"},
+                           {"kind", "struct"},
+                           {"size", std::int64_t{32}},
+                           {"alignment", std::int64_t{8}},
+                           {"fileId", std::string{file_id}},
+                           {"fields", JsonValue{JsonValue::Array{
+                                           object({{"id", std::string{field_id}},
+                                                   {"name", "fuel"},
+                                                   {"typeId", "type.uint4"},
+                                                   {"offset", std::int64_t{24}},
+                                                   {"length", std::int64_t{4}},
+                                                   {"ordinal", std::int64_t{0}}}),
+                                       }}}});
+    const auto created = service().handle(
+        "type/create", object({{"type", std::move(vehicle)}, {"relativePath", "types/rpc-retyped-vehicle.h"}}));
+    EXPECT_EQ(created.at("entityId").string(), type_id);
+
+    const auto retyped = service().handle(
+        "source/setSymbolType", object({{"symbolId", std::string{field_id}}, {"newTypeId", "type.uint8"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), field_id);
+
+    const auto updated_type = service().handle("type/get", object({{"typeId", std::string{type_id}}}));
+    ASSERT_EQ(updated_type.at("fields").array().size(), 1U);
+    EXPECT_EQ(updated_type.at("fields").array().front().at("typeId").string(), "type.uint8");
+    // Source-level retyping preserves the recovered four-byte length; the emitted eight-byte type can use the
+    // remaining structure extent instead of adding an overlay that grows the structure past its declared size.
+    EXPECT_EQ(updated_type.at("fields").array().front().at("length").integer(), 4);
+
+    const auto file = service().handle("type/file/list", object({{"fileId", std::string{file_id}}}));
+    ASSERT_EQ(file.array().size(), 1U);
+    const auto header_path = std::filesystem::path{file.array().front().at("absolutePath").string()};
+    std::ifstream input{header_path, std::ios::binary};
+    ASSERT_TRUE(input.is_open()) << header_path;
+    const std::string header{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("fuel; // offset 24 | No comment"), std::string::npos) << header;
+    EXPECT_EQ(header.find("trailing layout gap (synthetic)"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(Vehicle) == 32"), std::string::npos) << header;
+}
+
 /// Verifies rename, type assignment, enum-value, comment, refresh, and optimistic source mutations.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

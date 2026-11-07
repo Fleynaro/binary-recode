@@ -684,15 +684,79 @@ public:
                         active.erase(field_type->id);
                         return invalid;
                     };
+                    /// Determines whether a recovered descriptor size is trustworthy for padding placement.
+                    /// Compiler-native spellings and pointer/function widths require known target ABI metadata.
+                    const auto source_size_is_reliable = [&](const auto& self, std::string_view id,
+                                                              std::set<std::string>& active) -> bool {
+                        const auto* field_type = context.find_type(id);
+                        if (!field_type || !active.emplace(field_type->id).second)
+                            return false;
+                        bool reliable = false;
+                        if (field_type->name == "wchar_t" || field_type->source_name == "wchar_t")
+                            reliable = context.target_wchar_size != 0U;
+                        else {
+                            switch (field_type->kind) {
+                                case core::DataTypeKind::boolean:
+                                case core::DataTypeKind::signed_integer:
+                                case core::DataTypeKind::unsigned_integer:
+                                    reliable = field_type->size == 1U || field_type->size == 2U ||
+                                               field_type->size == 4U || field_type->size == 8U;
+                                    break;
+                                case core::DataTypeKind::floating_point:
+                                    reliable = field_type->size == 4U || field_type->size == 8U;
+                                    break;
+                                case core::DataTypeKind::enumeration:
+                                    reliable = field_type->size == 1U || field_type->size == 2U ||
+                                               field_type->size == 4U || field_type->size == 8U;
+                                    break;
+                                case core::DataTypeKind::pointer:
+                                    reliable = context.target_pointer_size != 0U;
+                                    break;
+                                case core::DataTypeKind::array:
+                                case core::DataTypeKind::typedef_type:
+                                    reliable = self(self, field_type->element_type, active);
+                                    break;
+                                case core::DataTypeKind::function_definition:
+                                    reliable = field_type->source_archive &&
+                                               *field_type->source_archive == "ghidra.gzf" &&
+                                               context.target_pointer_size != 0U;
+                                    break;
+                                default:
+                                    break;
+                            }
+                        }
+                        active.erase(field_type->id);
+                        return reliable;
+                    };
+                    struct EmittedMemberLayout final {
+                        bool invalid_type{};
+                        bool natural_size_is_reliable{};
+                        std::optional<std::uint32_t> natural_size;
+                    };
+                    std::unordered_map<const core::DataTypeField*, EmittedMemberLayout> member_layouts;
+                    member_layouts.reserve(ordered_fields.size());
+                    for (const auto* field : ordered_fields) {
+                        EmittedMemberLayout layout;
+                        if (field->bit_size == 0U) {
+                            std::set<std::string> active;
+                            layout.invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
+                            if (!layout.invalid_type) {
+                                layout.natural_size = TypeRendering::source_object_size(
+                                    field->type_id, context.find_type, context.target_pointer_size,
+                                    context.target_wchar_size);
+                                std::set<std::string> active_sizes;
+                                layout.natural_size_is_reliable =
+                                    source_size_is_reliable(source_size_is_reliable, field->type_id, active_sizes);
+                            }
+                        }
+                        member_layouts.emplace(field, std::move(layout));
+                    }
                     const auto member_declaration = [&](const core::DataTypeField* field) {
-                        std::set<std::string> active;
-                        const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
+                        const auto& layout = member_layouts.at(field);
+                        const bool invalid_type = layout.invalid_type;
                         if (field->length == 0U)
                             layout_assertions_valid = false;
-                        const auto natural_size = TypeRendering::source_object_size(
-                            field->type_id, context.find_type, context.target_pointer_size, context.target_wchar_size);
-                        if (natural_size && field->length != 0U && *natural_size > field->length)
-                            layout_assertions_valid = false;
+                        const auto& natural_size = layout.natural_size;
                         const auto& field_name = emitted_field_name(field);
                         if (invalid_type) {
                             // Preserve the archived byte extent when a partially recovered type cannot be represented
@@ -705,17 +769,22 @@ public:
                         }
                         return context.source_type_declaration(field->type_id, field_name);
                     };
-                    const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent) {
+                    const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent,
+                                                         bool extent_mismatch_uses_following_gap = false) {
                         const auto declaration = member_declaration(field);
-                        std::set<std::string> active;
-                        const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
-                        const auto natural_size = TypeRendering::source_object_size(
-                            field->type_id, context.find_type, context.target_pointer_size, context.target_wchar_size);
-                        // Keep an explicit byte overlay only when the recovered field extent differs from the
-                        // declared member type size. For ordinary fields the union is redundant and obscures
-                        // the recovered source without changing layout.
+                        const auto& layout = member_layouts.at(field);
+                        const bool invalid_type = layout.invalid_type;
+                        const auto& natural_size = layout.natural_size;
+                        // Preserve a recovered allocation with an overlay when the emitted object is larger or its
+                        // size is unknown. For a reliable standalone structure member, use the surrounding gap to
+                        // reconcile either a smaller or larger emitted extent with the recovered field length.
+                        const bool extent_mismatch = natural_size && field->length != 0U &&
+                                                     *natural_size != field->length;
+                        const bool mismatch_uses_gap = extent_mismatch && extent_mismatch_uses_following_gap &&
+                                                       layout.natural_size_is_reliable;
                         const bool needs_storage_overlay =
-                            !invalid_type && field->length != 0U && (!natural_size || *natural_size != field->length);
+                            !invalid_type && field->length != 0U && (!natural_size ||
+                                                                     (extent_mismatch && !mismatch_uses_gap));
                         const auto field_comment = field->comment.empty() ? "No comment" : comment(field->comment);
                         const auto field_annotation = "; // offset " + std::to_string(field->offset) + " | " + field_comment;
                         if (needs_storage_overlay) {
@@ -723,7 +792,7 @@ public:
                                       field_annotation + "\n" + std::string{indent} + "    std::uint8_t " +
                                       next_padding_name() + "[" +
                                       std::to_string(field->length) + "];\n" + std::string{indent} + "};\n";
-                            if (natural_size && *natural_size > field->length)
+                            if (natural_size && *natural_size > field->length && !mismatch_uses_gap)
                                 layout_assertions_valid = false;
                         } else {
                             result += std::string{indent} + declaration + field_annotation + "\n";
@@ -821,17 +890,26 @@ public:
 
                     std::uint64_t cursor = 0U;
                     std::size_t index = 0U;
+                    const auto component_field_extent = [&](const core::DataTypeField* field) {
+                        auto extent = std::max<std::uint64_t>(1U, field->length);
+                        if (is_structure && field->bit_size == 0U && field->length != 0U) {
+                            const auto& layout = member_layouts.at(field);
+                            if (layout.natural_size && layout.natural_size_is_reliable)
+                                extent = std::max<std::uint64_t>(extent, *layout.natural_size);
+                        }
+                        return extent;
+                    };
                     while (index < ordered_fields.size()) {
                         const auto component_start = static_cast<std::uint64_t>(ordered_fields[index]->offset);
                         std::uint64_t component_end =
-                            component_start + std::max<std::uint64_t>(1U, ordered_fields[index]->length);
+                            component_start + component_field_extent(ordered_fields[index]);
                         std::size_t component_limit = index + 1U;
                         while (component_limit < ordered_fields.size() &&
                                ordered_fields[component_limit]->offset < component_end) {
                             component_end =
                                 std::max(component_end,
                                          static_cast<std::uint64_t>(ordered_fields[component_limit]->offset) +
-                                             std::max<std::uint64_t>(1U, ordered_fields[component_limit]->length));
+                                             component_field_extent(ordered_fields[component_limit]));
                             ++component_limit;
                         }
                         if (is_structure && component_end > type.size)
@@ -916,11 +994,26 @@ public:
                                     layout_assertions_valid = false;
                             }
                         }
-                        if (is_structure && !overlapping)
-                            for (const auto* ordinary_field : ordinary_fields)
-                                emit_member_storage(ordinary_field, branch_indent);
-                        if (is_structure)
-                            cursor = std::max(cursor, component_end);
+                        bool standalone_member_uses_layout_gap = false;
+                        if (is_structure && !overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
+                            const auto* field = ordinary_fields.front();
+                            const auto& layout = member_layouts.at(field);
+                            standalone_member_uses_layout_gap =
+                                field->length != 0U && layout.natural_size && layout.natural_size_is_reliable &&
+                                static_cast<std::uint64_t>(field->offset) + *layout.natural_size <= type.size;
+                            emit_member_storage(field, branch_indent, standalone_member_uses_layout_gap);
+                        }
+                        if (is_structure) {
+                            auto emitted_component_end = component_end;
+                            if (!overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
+                                const auto* field = ordinary_fields.front();
+                                const auto& layout = member_layouts.at(field);
+                                if (standalone_member_uses_layout_gap)
+                                    emitted_component_end = static_cast<std::uint64_t>(field->offset) +
+                                                            *layout.natural_size;
+                            }
+                            cursor = std::max(cursor, emitted_component_end);
+                        }
                         index = component_limit;
                     }
                     if (is_structure && type.size > cursor)
