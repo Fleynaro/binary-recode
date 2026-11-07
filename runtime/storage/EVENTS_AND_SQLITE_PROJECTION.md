@@ -4,7 +4,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 ## 1. The model in brief
 
-The core event modules define 24 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+The core event modules define 25 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
 The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
 
@@ -130,6 +130,7 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | TypeFileStateChanged (1) | ProjectSession type-file commands; PDB header bindings in legacy adapter | Generated type-file binding snapshot | Upsert data_type_files |
 | TypeRemoved (1) | ProjectSession::remove_data_type | Remove the current type while retaining the history fact | Delete data_types row; event history remains |
 | TypeFileRemoved (1) | ProjectSession::remove_data_type_file | Remove the current generated-file binding | Delete data_type_files row; event history remains |
+| NamespacePathRenamed (1) | `source/renameNamespace` through ProjectSession | Map one imported namespace path to a new current path, preserving descendant overrides | Upsert bounded sparse rows in `project_namespace_paths`; entity snapshots remain unchanged |
 | AnalysisRunStateChanged (1) | AnalysisCoordinator and AnalysisRunTerminalGuard | Analysis-run lifecycle state | Upsert analysis_runs |
 
 ### Active persisted format versions
@@ -216,6 +217,8 @@ TypeFileStateChanged records ID, relative_path, readonly, DTO revision, type cou
 
 TypeRemoved and TypeFileRemoved are tombstone events: the history retains the deletion fact while the current row is removed. SQLite TypeRemoved deletes from data_types; TypeFileRemoved deletes from data_type_files. SQLite TypeRemoved deletes matching current_type_file_members rows; SoftwareModelProjection applies the matching in-memory binding update.
 
+`NamespacePathRenamed` carries `original_path`, the current canonical `current_path`, and `new_path`. The projection reads at most 4096 sparse rows and updates only mappings inside the renamed path; source and type snapshots remain immutable. `project_namespace_paths(project_id, original_path, current_path)` is a bounded overlay used by type-header generation and source maps. A map from an imported path to itself is retained when needed to override a renamed ancestor. The source RPC performs no project-wide entity scan and republishes the active header; other generated files apply the override when their normal generation path next republishes them.
+
 Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. GZF migration emits ordinary `TypeStateChanged` events, so migrated types use these same indexes and bounded query pages. The indexes live in the disposable SQLite projection and are rebuilt from `events.log`. FTS postings and searchable text grow in proportion to imported types and fields; query memory remains limited to one bounded result page and its unique parent descriptors.
 
 Prototype recovery also uses `data_type_search_by_unqualified_name(project_id,name,type_id)` when generated C omits a type's archive namespace. It reads at most two exact-name candidates and returns a type only when that spelling is unique across namespaces; ambiguous names remain unresolved. The partial index excludes field rows and is deferred during bulk projection construction, then rebuilt during finalization. At the observed GTA5 scale of 82,216 non-field type rows, its raw key payload is about 6.7 MB before SQLite B-tree overhead; estimate about 20 MB at 200,000 non-field type rows. The query keeps no process-wide RAM cache and changes work from a scan of every current type name to an indexed exact-name lookup.
@@ -257,6 +260,7 @@ applied_events records application, not payload. event_history stores searchable
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, empty payload placeholder, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
 | data_type_files | entity_id, relative_path, empty payload placeholder, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
+| project_namespace_paths | project, imported namespace path, current namespace path | NamespacePathRenamed sparse override; capped at 4096 rows and indexed by current path |
 | current_entity_events | project, aggregate family, entity identity, selected event ID and stable sequence keys | Latest full-snapshot event pointer for functions, symbols, memory regions, typed-data candidates, types, and type files; point reads resolve one type-file binding, while a partial recent-order index serves current symbol pages |
 | function_current_by_entry | project, space, exact entry, body end, entity identity, event ID and sequence | Function entry/body lookup and deterministic candidate pages; multiple entity IDs at one entry remain distinct |
 | function_current_by_range | project, space, exact start/end keys, range ordinal, entity identity, event ID and sequence | Exact containment candidates across disjoint ranges, overlapping candidates, and shared tails |
@@ -373,6 +377,7 @@ flowchart TD
     Payload --> Analysis[analysis_runs]
     Payload --> Types[data_types]
     Payload --> TypeFiles[data_type_files]
+    Payload --> NamespacePaths[project_namespace_paths]
     Payload --> Refs[references_projection]
     Payload --> DataObjects[data_objects]
 ~~~

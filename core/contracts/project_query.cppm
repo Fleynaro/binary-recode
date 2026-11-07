@@ -17,6 +17,7 @@ import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
 import recode.core.generated_source;
+import recode.core.source_materialization;
 
 export namespace recode::core::contracts {
 
@@ -2569,6 +2570,12 @@ public:
 
     /// Returns all current canonical data-type descriptors in stable ID order.
     [[nodiscard]] virtual std::vector<DataTypeDescriptor> data_types() const = 0;
+
+    /// Returns the sparse current namespace-path rename map from the pinned project revision.
+    /// The result contains only namespace paths explicitly edited by a user, not one row per project entity.
+    [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>> namespace_path_mappings_checked() const {
+        return std::vector<NamespacePathMapping>{};
+    }
 
     /// Returns one canonical data type by stable identity, if it exists.
     /// @param id Stable identity of the item to look up or change.

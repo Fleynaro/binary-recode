@@ -1896,6 +1896,121 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(typedef_target_symbol.at("typeKind").string(), "typedef");
     EXPECT_EQ(typedef_target_symbol.at("ownerTypeId").string(), "type.player_id");
 }
+
+/// Verifies type-header cursor lookup accepts the native path spelling returned by VS Code on Windows.
+TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionAcceptsNativeEditorPathSeparators) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto tree = service().handle("source/tree", object({}));
+    const auto player_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("relativePath").string() == "types/player.h";
+    });
+    ASSERT_NE(player_file, tree.at("files").array().end());
+    const auto path = player_file->at("absolutePath").string();
+    std::ifstream source_file(path);
+    ASSERT_TRUE(source_file) << "Unable to read generated player header: " << path;
+    std::ostringstream source;
+    source << source_file.rdbuf();
+    const auto source_text = source.str();
+    const auto field_marker = source_text.find("uint32_t id;");
+    ASSERT_NE(field_marker, std::string::npos);
+    const auto line_number = static_cast<std::int64_t>(
+        std::count(source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(field_marker), '\n'));
+    const auto line_start = source_text.rfind('\n', field_marker);
+    const auto line_text_start = line_start == std::string::npos ? 0U : line_start + 1U;
+    const auto type_position = source_text.find("uint32_t", line_text_start);
+    ASSERT_NE(type_position, std::string::npos);
+    const auto character = static_cast<std::int64_t>(type_position - line_text_start);
+
+    auto native_path = path;
+#ifdef _WIN32
+    std::ranges::replace(native_path, '/', '\\');
+#endif
+    const auto symbol = service().handle("source/resolveSymbol",
+                                         object({{"documentPath", native_path},
+                                                 {"line", line_number},
+                                                 {"character", character}}));
+
+    ASSERT_FALSE(symbol.is_null()) << "No editable field type resolved for native editor path " << native_path;
+    EXPECT_EQ(symbol.at("entityType").string(), "field");
+    EXPECT_EQ(symbol.at("entityId").string(), "type.player.field.id");
+    EXPECT_EQ(symbol.at("editTarget").string(), "type");
+
+    const auto field_name_position = source_text.find("id", type_position + std::string_view{"uint32_t"}.size());
+    ASSERT_NE(field_name_position, std::string::npos);
+    const auto field_name_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_path},
+                {"line", line_number},
+                {"character", static_cast<std::int64_t>(field_name_position - line_text_start)}}));
+    ASSERT_FALSE(field_name_symbol.is_null()) << "No editable field name resolved for native editor path " << native_path;
+    EXPECT_EQ(field_name_symbol.at("entityId").string(), "type.player.field.id");
+    EXPECT_EQ(field_name_symbol.at("editTarget").string(), "name");
+
+    const auto typedef_marker = source_text.find("using PlayerId =");
+    ASSERT_NE(typedef_marker, std::string::npos);
+    const auto typedef_line_number = static_cast<std::int64_t>(
+        std::count(source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(typedef_marker), '\n'));
+    const auto typedef_line_start = source_text.rfind('\n', typedef_marker);
+    const auto typedef_text_start = typedef_line_start == std::string::npos ? 0U : typedef_line_start + 1U;
+    const auto typedef_name_position = source_text.find("PlayerId", typedef_marker);
+    ASSERT_NE(typedef_name_position, std::string::npos);
+    const auto typedef_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_path},
+                {"line", typedef_line_number},
+                {"character", static_cast<std::int64_t>(typedef_name_position - typedef_text_start)}}));
+    ASSERT_FALSE(typedef_symbol.is_null()) << "No editable typedef name resolved for native editor path " << native_path;
+    EXPECT_EQ(typedef_symbol.at("entityId").string(), "type.player_id");
+    EXPECT_EQ(typedef_symbol.at("editTarget").string(), "name");
+    EXPECT_EQ(typedef_symbol.at("typeKind").string(), "typedef");
+
+    constexpr std::string_view signature_relative_path{"types/rpc-native-editor-signature.h"};
+    auto signature = signature_descriptor("type.rpc.native-editor-signature", "RpcNativeEditorSignature",
+                                          "type-file.rpc.native-editor-signature");
+    signature.object()["functionSignature"].object()["parameters"].array().front().object()["id"] =
+        "parameter.rpc.native-editor-signature.value";
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type", std::move(signature)}, {"relativePath", std::string{signature_relative_path}}})));
+    const auto signature_tree = service().handle("source/tree", object({}));
+    const auto signature_file = std::ranges::find_if(signature_tree.at("files").array(), [](const auto& file) {
+        return file.at("relativePath").string() == signature_relative_path;
+    });
+    ASSERT_NE(signature_file, signature_tree.at("files").array().end());
+    auto native_signature_path = signature_file->at("absolutePath").string();
+#ifdef _WIN32
+    std::ranges::replace(native_signature_path, '/', '\\');
+#endif
+    std::ifstream signature_source_file(signature_file->at("absolutePath").string());
+    ASSERT_TRUE(signature_source_file) << "Unable to read generated function-signature header: "
+                                       << signature_file->at("absolutePath").string();
+    std::ostringstream signature_source;
+    signature_source << signature_source_file.rdbuf();
+    const auto signature_source_text = signature_source.str();
+    const auto signature_declaration = signature_source_text.find("RpcNativeEditorSignature");
+    ASSERT_NE(signature_declaration, std::string::npos) << signature_source_text;
+    const auto return_type_position = signature_source_text.find("uint32_t", signature_declaration);
+    ASSERT_NE(return_type_position, std::string::npos) << signature_source_text;
+    const auto signature_line_number = static_cast<std::int64_t>(
+        std::count(signature_source_text.begin(),
+                   signature_source_text.begin() + static_cast<std::ptrdiff_t>(return_type_position), '\n'));
+    const auto signature_line_start = signature_source_text.rfind('\n', return_type_position);
+    const auto signature_line_text_start =
+        signature_line_start == std::string::npos ? 0U : signature_line_start + 1U;
+    const auto signature_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_signature_path},
+                {"line", signature_line_number},
+                {"character", static_cast<std::int64_t>(return_type_position - signature_line_text_start)}}));
+    ASSERT_FALSE(signature_symbol.is_null()) << "No editable function-signature type resolved for native editor path "
+                                             << native_signature_path;
+    EXPECT_EQ(signature_symbol.at("entityType").string(), "type");
+    EXPECT_EQ(signature_symbol.at("entityId").string(), "type.rpc.native-editor-signature");
+    EXPECT_EQ(signature_symbol.at("typeId").string(), "type.uint32");
+    EXPECT_EQ(signature_symbol.at("editTarget").string(), "type");
+    EXPECT_EQ(signature_symbol.at("typeKind").string(), "function-signature");
+}
+
 /// Verifies structure grouping moves the type declaration with pointer-first-parameter functions into one source pair.
 TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethodsIntoSharedFiles) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

@@ -3760,6 +3760,17 @@ public:
             core::contracts::ProjectModelEnumerationKind::data_types, "data_types");
     }
 
+    /// Reads the bounded sparse namespace-path overrides from this query's pinned SQLite revision.
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_path_mappings_checked() const override {
+        if (!reference_store_ && !pinned_entity_query_)
+            return std::vector<core::NamespacePathMapping>{};
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_path_mappings();
+    }
+
     /// Returns one canonical data type by stable identity.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
@@ -5724,7 +5735,15 @@ public:
                     core::DiagnosticCode::event_corrupt,
                     "Project migration event has an invalid producer, aggregate, or snapshot reference"));
         }
-        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
+        if (event.event_type == "NamespacePathRenamed") {
+            if (event.aggregate_kind != "namespace_path" ||
+                !core::events::has_supported_namespace_path_event_fields_v1(fields) ||
+                event.aggregate_id != fields.at("original_path"))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Namespace-path rename has an invalid aggregate or payload"));
+            // The SQLite sparse namespace-path table owns the edit. Canonical entity snapshots remain immutable.
+        } else if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
             event.event_type == core::events::analyzer_reference_set_part_event_type ||
             event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
             if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")

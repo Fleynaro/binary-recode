@@ -339,6 +339,21 @@ public:
                     }
                 }
 
+                if (method->string() == "source/renameNamespace") {
+                    if (const auto* namespace_path = actual_params.find("namespacePath");
+                        namespace_path != nullptr && namespace_path->is_string()) {
+                        span.attribute("recode.namespace.path", std::string_view{namespace_path->string()});
+                        completion_fields.emplace_back(
+                            telemetry::Field{"recode.namespace.path", namespace_path->string()});
+                    }
+                    if (const auto* new_name = actual_params.find("newName");
+                        new_name != nullptr && new_name->is_string()) {
+                        span.attribute("recode.namespace.new_name", std::string_view{new_name->string()});
+                        completion_fields.emplace_back(
+                            telemetry::Field{"recode.namespace.new_name", new_name->string()});
+                    }
+                }
+
                 if (method->string() == "type/create" || method->string() == "type/update") {
                     const auto* type = actual_params.find("type");
                     if (type == nullptr)

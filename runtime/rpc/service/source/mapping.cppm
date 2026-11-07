@@ -32,6 +32,12 @@ struct SourceMappingContext final {
     bool functions_match_document{};
     /// Optional editor cursor; when supplied, type mapping returns only the selected typed entry.
     std::optional<std::pair<std::uint32_t, std::uint32_t>> cursor_position;
+    /// Source spelling resolver shared with generated-file rendering, including collision suffixes.
+    std::function<std::string(const core::DataTypeDescriptor&)> source_type_name;
+    /// Converts stored namespace paths to their effective names for this pinned project revision.
+    std::function<std::string(std::string_view)> current_namespace_path;
+    /// Renders an effective namespace path exactly as generated C++ source does.
+    std::function<std::string(std::string_view)> source_namespace_name;
     /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
     /// Callback that renders the selected type descriptors as a generated file.
@@ -57,13 +63,16 @@ public:
         JsonValue::Array mappings;
         JsonValue::Array coverage_mappings;
         JsonValue::Array high_pcode_source_nodes;
+        // VS Code supplies native Windows paths with backslashes; generated file keys use generic forward slashes.
+        auto normalized_path = path;
+        std::ranges::replace(normalized_path, '\\', '/');
         if (std::filesystem::path(path).extension() == ".h" && context.global_entries) {
             entries = context.global_entries(path);
         }
 
         if (context.project_open) {
             for (const auto& file : context.data_type_files) {
-                if (path.find(file.relative_path) == std::string::npos)
+                if (normalized_path.find(file.relative_path) == std::string::npos)
                     continue;
                 if (!context.find_type || !context.render_type_file)
                     throw std::logic_error("Source-map type callbacks are not configured");
@@ -118,6 +127,9 @@ public:
                                 .file_id = file.id,
                                 .relative_path = file.relative_path,
                                 .file_generation = context.source_version,
+                                .source_type_name = context.source_type_name,
+                                .source_namespace_name = context.source_namespace_name,
+                                .current_namespace_path = context.current_namespace_path,
                             },
                     });
                 if (!typed_entries)
@@ -194,6 +206,9 @@ public:
                         case core::SourceMaterializationEntityKind::global:
                             entity_type = "global";
                             break;
+                        case core::SourceMaterializationEntityKind::name_space:
+                            entity_type = "namespace";
+                            break;
                     }
                     JsonValue::Object mapped{{"range", range},
                                              {"entityType", entity_type},
@@ -221,8 +236,14 @@ public:
                         mapped.emplace("fieldId", entry.entity_id);
                     if (!entry.edit_target.empty())
                         mapped.emplace("editTarget", entry.edit_target);
-                    if (entry.numeric_value)
-                        mapped.emplace("bitSize", static_cast<std::int64_t>(*entry.numeric_value));
+                    if (!entry.namespace_path.empty())
+                        mapped.emplace("namespacePath", entry.namespace_path);
+                    if (entry.numeric_value && entry.edit_target == "value")
+                        mapped.emplace("value", std::to_string(*entry.numeric_value));
+                    if (entry.numeric_value && entry.edit_target == "bit-size")
+                        mapped.emplace("bitSize", *entry.numeric_value);
+                    if (!entry.comment_value.empty() || entry.edit_target == "comment")
+                        mapped.emplace("comment", entry.comment_value);
                     entries.emplace_back(std::move(mapped));
                 }
                 break;

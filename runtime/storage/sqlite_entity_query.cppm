@@ -129,6 +129,41 @@ public:
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
 
+    /// Reads the sparse namespace-path rename index for this pinned project revision.
+    ///
+    /// The scan is bounded to at most 4096 user-edited namespace paths; it never walks type, function, or symbol
+    /// records. Rendering callers reuse this small map while applying it to their selected entity snapshots.
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>> namespace_path_mappings() const {
+        constexpr std::size_t maximum_namespace_path_mappings{4096U};
+        if (!connection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Namespace-path lookup requires a pinned SQLite reader"));
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT original_path,current_path FROM project_namespace_paths WHERE project_id=? "
+            "ORDER BY original_path;",
+            std::array<std::string, 1U>{project_.value()});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > maximum_namespace_path_mappings)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Namespace-path index exceeds its 4096-row budget"));
+        std::size_t total_bytes{};
+        std::vector<core::NamespacePathMapping> mappings;
+        mappings.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty() || row[0].size() > 4096U ||
+                row[1].size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Namespace-path index contains an invalid mapping"));
+            if (row[0].size() + row[1].size() > 16U * 1024U * 1024U - total_bytes)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Namespace-path index exceeds its 16 MiB memory budget"));
+            total_bytes += row[0].size() + row[1].size();
+            mappings.push_back({row[0], row[1]});
+        }
+        return mappings;
+    }
+
     /// Returns the checkpoint watermark for symbols or types from this exact pinned SQLite view.
     /// @param family Direct model family whose last changed event sequence is requested.
     /// @return Stable unsigned watermark read by checkpoint primary key.

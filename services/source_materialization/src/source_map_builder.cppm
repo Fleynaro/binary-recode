@@ -1558,13 +1558,25 @@ public:
             by_id.try_emplace(type.id, std::addressof(type));
 
         std::vector<core::SourceMapEntry> entries;
-        std::size_t expected_entries = types.size();
+        const auto saturated_add = [](std::size_t left, std::size_t right) {
+            return right > std::numeric_limits<std::size_t>::max() - left
+                       ? std::numeric_limits<std::size_t>::max()
+                       : left + right;
+        };
+        const auto saturated_multiply = [](std::size_t value, std::size_t factor) {
+            return value > std::numeric_limits<std::size_t>::max() / factor
+                       ? std::numeric_limits<std::size_t>::max()
+                       : value * factor;
+        };
+        // Reserve for each declaration and its optional type comment, plus all known child facets and comments.
+        std::size_t expected_entries = saturated_add(types.size(), types.size());
         for (const auto& type : types) {
-            const auto additional = type.fields.size() * 3U + type.enum_values.size() +
-                                    (type.function_signature ? type.function_signature->parameters.size() * 2U : 0U);
-            expected_entries = additional > std::numeric_limits<std::size_t>::max() - expected_entries
-                                   ? std::numeric_limits<std::size_t>::max()
-                                   : expected_entries + additional;
+            auto additional = saturated_multiply(type.fields.size(), 4U);
+            additional = saturated_add(additional, saturated_multiply(type.enum_values.size(), 3U));
+            additional = saturated_add(
+                additional,
+                type.function_signature ? saturated_multiply(type.function_signature->parameters.size(), 3U) : 0U);
+            expected_entries = saturated_add(expected_entries, additional);
         }
         entries.reserve(std::min(context.maximum_entries, expected_entries));
         bool exceeded = false;
@@ -1574,6 +1586,44 @@ public:
                 return;
             }
             entries.push_back(std::move(entry));
+        };
+        const auto single_line_comment = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return result;
+        };
+        const auto find_comment_value = [&](std::size_t line_index,
+                                            std::string_view comment) -> std::optional<core::SourceMapEntry> {
+            if (line_index >= lines.size())
+                return std::nullopt;
+            const auto line = lines[line_index];
+            const auto comment_marker = line.find("//");
+            if (comment_marker == std::string_view::npos)
+                return std::nullopt;
+            const auto rendered_comment = comment.empty() ? std::string{"No comment"} : single_line_comment(comment);
+            if (rendered_comment.empty() || rendered_comment.size() > line.size())
+                return std::nullopt;
+            const auto start = line.size() - rendered_comment.size();
+            if (start < comment_marker + 2U || line.substr(start) != rendered_comment)
+                return std::nullopt;
+            return core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(line_index),
+                                        .start_column = static_cast<std::uint32_t>(start),
+                                        .end_line = static_cast<std::uint32_t>(line_index),
+                                        .end_column = static_cast<std::uint32_t>(line.size())};
+        };
+        const auto find_labeled_comment_value = [&](std::size_t start_line, std::size_t end_line,
+                                                    std::string_view prefix,
+                                                    std::string_view comment) -> std::optional<core::SourceMapEntry> {
+            end_line = std::min(end_line, lines.size());
+            for (auto line_index = start_line; line_index < end_line; ++line_index) {
+                if (!lines[line_index].starts_with(prefix))
+                    continue;
+                if (auto range = find_comment_value(line_index, comment))
+                    return range;
+            }
+            return std::nullopt;
         };
 
         std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> sections;
@@ -1586,6 +1636,95 @@ public:
             sections.try_emplace(*id, std::pair{line_index, next});
         }
 
+        // Pair each emitted namespace prefix with its current canonical path. Only types with a section in this file
+        // contribute, so referenced types from another header cannot create false namespace declaration mappings.
+        std::unordered_map<std::string, std::string, TransparentStringHash, TransparentStringEqual>
+            current_paths_by_emitted_prefix;
+        current_paths_by_emitted_prefix.reserve(types.size() * 2U);
+        for (const auto& type : types) {
+            if (type.namespace_name.empty() || !sections.contains(type.id))
+                continue;
+            const auto current_path = context.current_namespace_path
+                                          ? context.current_namespace_path(type.namespace_name)
+                                          : type.namespace_name;
+            const auto emitted_path = context.source_namespace_name
+                                          ? context.source_namespace_name(type.namespace_name)
+                                          : TypeRendering::source_namespace_name(current_path);
+            const auto current_parts = split_namespace_components(current_path);
+            const auto emitted_parts = split_namespace_components(emitted_path);
+            if (current_parts.size() != emitted_parts.size())
+                continue;
+            std::string current_prefix;
+            std::string emitted_prefix;
+            for (std::size_t index{}; index < current_parts.size(); ++index) {
+                if (!current_prefix.empty()) {
+                    current_prefix += "::";
+                    emitted_prefix += "::";
+                }
+                current_prefix += current_parts[index];
+                emitted_prefix += emitted_parts[index];
+                current_paths_by_emitted_prefix.insert_or_assign(emitted_prefix, current_prefix);
+            }
+        }
+
+        std::vector<std::string> open_namespaces;
+        for (std::size_t line_index{}; line_index < lines.size(); ++line_index) {
+            const auto line = lines[line_index];
+            const auto comment = line.find("//");
+            const auto code = line.substr(0U, comment);
+            const auto declaration = code.find("namespace ");
+            if (declaration != std::string_view::npos) {
+                const auto name_start = declaration + std::string_view{"namespace "}.size();
+                const auto brace = code.find('{', name_start);
+                if (brace != std::string_view::npos) {
+                    auto name_end = brace;
+                    while (name_end > name_start && (code[name_end - 1U] == ' ' || code[name_end - 1U] == '\t'))
+                        --name_end;
+                    auto name_begin = name_start;
+                    while (name_begin < name_end && (code[name_begin] == ' ' || code[name_begin] == '\t'))
+                        ++name_begin;
+                    const auto component = code.substr(name_begin, name_end - name_begin);
+                    if (!component.empty() && component.find("::") == std::string_view::npos) {
+                        open_namespaces.emplace_back(component);
+                        std::string emitted_prefix;
+                        for (const auto& opened : open_namespaces) {
+                            if (!emitted_prefix.empty())
+                                emitted_prefix += "::";
+                            emitted_prefix += opened;
+                        }
+                        if (const auto mapped = current_paths_by_emitted_prefix.find(emitted_prefix);
+                            mapped != current_paths_by_emitted_prefix.end()) {
+                            const auto current_path = mapped->second;
+                            auto range = core::SourceMapEntry{
+                                .start_line = static_cast<std::uint32_t>(line_index),
+                                .start_column = static_cast<std::uint32_t>(name_begin),
+                                .end_line = static_cast<std::uint32_t>(line_index),
+                                .end_column = static_cast<std::uint32_t>(name_end)};
+                            auto entry = make_entry(context, current_path,
+                                                    core::SourceMaterializationEntityKind::name_space,
+                                                    core::SourceMaterializationRangeRole::declaration, range, {},
+                                                    std::string{component}, "name");
+                            entry.namespace_path = current_path;
+                            append(std::move(entry));
+                        }
+                    }
+                }
+            }
+
+            const auto namespace_close = line.find("// namespace ");
+            if (namespace_close != std::string_view::npos) {
+                auto close_begin = namespace_close + std::string_view{"// namespace "}.size();
+                while (close_begin < line.size() && (line[close_begin] == ' ' || line[close_begin] == '\t'))
+                    ++close_begin;
+                auto close_end = line.find_first_of(" \t\r", close_begin);
+                if (close_end == std::string_view::npos)
+                    close_end = line.size();
+                if (!open_namespaces.empty() &&
+                    std::string_view{open_namespaces.back()} == line.substr(close_begin, close_end - close_begin))
+                    open_namespaces.pop_back();
+            }
+        }
+
         for (const auto& type : types) {
             if (exceeded)
                 break;
@@ -1596,6 +1735,17 @@ public:
                 continue;
             const auto [marker_line, section_end] = section->second;
             const auto emitted_type_name = TypeRendering::source_name(type, context.source_type_name);
+            if (!type.comment.empty() && marker_line > 0U) {
+                const auto comment_line = lines[marker_line - 1U];
+                if (comment_line.starts_with("// "))
+                    if (const auto range = find_comment_value(marker_line - 1U, type.comment)) {
+                        auto entry = make_entry(context, type.id, core::SourceMaterializationEntityKind::data_type,
+                                                core::SourceMaterializationRangeRole::declaration, *range, type.id,
+                                                type.name, "comment");
+                        entry.comment_value = type.comment;
+                        append(std::move(entry));
+                    }
+            }
             const auto emitted_fields = emitted_field_names(type);
             std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> wanted_tokens;
             wanted_tokens.reserve(1U + emitted_fields.size() + type.enum_values.size() +
@@ -1631,6 +1781,7 @@ public:
             if (exceeded)
                 break;
 
+            std::unordered_set<std::string> mapped_signature_parameter_names;
             if (type.kind == core::DataTypeKind::typedef_type && declaration) {
                 const auto entry_count_before_alias_target = entries.size();
                 const auto alias_target = append_type_use(lines, by_id, context, type.element_type, type.id,
@@ -1663,6 +1814,15 @@ public:
                         entry.edit_target = "type";
                         append(std::move(entry));
                     }
+                    append(make_entry(context, parameter.id, core::SourceMaterializationEntityKind::type_parameter,
+                                      core::SourceMaterializationRangeRole::declaration,
+                                      core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(declaration_line),
+                                                           .start_column = static_cast<std::uint32_t>(*parameter_position),
+                                                           .end_line = static_cast<std::uint32_t>(declaration_line),
+                                                           .end_column = static_cast<std::uint32_t>(
+                                                               *parameter_position + parameter_name.size())},
+                                      type.id, parameter.name, "name"));
+                    mapped_signature_parameter_names.emplace(parameter.id);
                     cursor = *parameter_position + parameter_name.size();
                 }
             }
@@ -1683,6 +1843,16 @@ public:
                 if (exceeded)
                     break;
 
+                if (const auto comment_range = find_comment_value(field_range->start_line, field.comment)) {
+                    auto entry = make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
+                                            core::SourceMaterializationRangeRole::field_name, *comment_range, type.id,
+                                            field.name, "comment");
+                    entry.comment_value = field.comment;
+                    append(std::move(entry));
+                }
+                if (exceeded)
+                    break;
+
                 if (field.bit_size != 0U) {
                     const auto width_range =
                         find_bit_width(lines[field_range->start_line], *field_range, field.bit_size);
@@ -1690,7 +1860,7 @@ public:
                         auto bit_size = make_entry(context, field.id, core::SourceMaterializationEntityKind::field,
                                                    core::SourceMaterializationRangeRole::field_name, *width_range,
                                                    type.id, field.name, "bit-size");
-                        bit_size.numeric_value = field.bit_size;
+                        bit_size.numeric_value = static_cast<std::int64_t>(field.bit_size);
                         append(std::move(bit_size));
                     }
                 }
@@ -1707,16 +1877,54 @@ public:
             for (const auto& value : type.enum_values) {
                 if (exceeded)
                     break;
-                const auto value_range = find_indexed_token(TypeRendering::source_identifier(value.name));
-                if (value_range)
-                    append(make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
-                                      core::SourceMaterializationRangeRole::enum_value, *value_range, type.id,
-                                      value.name, "value"));
+                const auto name_range = find_indexed_token(TypeRendering::source_identifier(value.name));
+                if (!name_range)
+                    continue;
+                append(make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
+                                  core::SourceMaterializationRangeRole::enum_value, *name_range, type.id,
+                                  value.name, "name"));
+                if (exceeded)
+                    break;
+                const auto literal_range = find_enum_value_literal(lines, *name_range, value.value);
+                if (!literal_range)
+                    continue;
+                auto value_entry = make_entry(context, value.id, core::SourceMaterializationEntityKind::enum_value,
+                                              core::SourceMaterializationRangeRole::enum_value, *literal_range,
+                                              type.id, value.name, "value");
+                value_entry.numeric_value = value.value;
+                append(std::move(value_entry));
+                if (exceeded)
+                    break;
+                if (const auto comment_range = find_comment_value(name_range->start_line, value.comment)) {
+                    auto comment_entry = make_entry(context, value.id,
+                                                    core::SourceMaterializationEntityKind::enum_value,
+                                                    core::SourceMaterializationRangeRole::enum_value, *comment_range,
+                                                    type.id, value.name, "comment");
+                    comment_entry.comment_value = value.comment;
+                    append(std::move(comment_entry));
+                }
             }
             if (type.function_signature) {
+                auto parameter_comment_cursor = marker_line + 1U;
                 for (const auto& parameter : type.function_signature->parameters) {
                     if (exceeded)
                         break;
+                    const auto parameter_comment_prefix =
+                        "// Parameter " + single_line_comment(parameter.name) + ": ";
+                    if (const auto comment_range = find_labeled_comment_value(
+                            parameter_comment_cursor, section_end, parameter_comment_prefix, parameter.comment)) {
+                        auto comment_entry = make_entry(context, parameter.id,
+                                                        core::SourceMaterializationEntityKind::type_parameter,
+                                                        core::SourceMaterializationRangeRole::declaration,
+                                                        *comment_range, type.id, parameter.name, "comment");
+                        comment_entry.comment_value = parameter.comment;
+                        append(std::move(comment_entry));
+                        parameter_comment_cursor = static_cast<std::size_t>(comment_range->start_line) + 1U;
+                    }
+                    if (exceeded)
+                        break;
+                    if (mapped_signature_parameter_names.contains(parameter.id))
+                        continue;
                     const auto parameter_range = find_indexed_token(TypeRendering::source_identifier(parameter.name));
                     if (parameter_range)
                         append(make_entry(context, parameter.id, core::SourceMaterializationEntityKind::type_parameter,
@@ -2292,6 +2500,23 @@ private:
         return lines;
     }
 
+    /// Splits a rendered namespace path into its identifier components.
+    [[nodiscard]] static std::vector<std::string_view> split_namespace_components(std::string_view path) {
+        std::vector<std::string_view> components;
+        std::size_t begin{};
+        while (begin < path.size()) {
+            const auto separator = path.find("::", begin);
+            const auto end = separator == std::string_view::npos ? path.size() : separator;
+            if (end == begin)
+                return {};
+            components.push_back(path.substr(begin, end - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return components;
+    }
+
     [[nodiscard]] static std::optional<std::string> marker_identity(std::string_view line, std::string_view prefix,
                                                                     std::string_view suffix) {
         const auto start = line.find(prefix);
@@ -2410,6 +2635,36 @@ private:
         return core::SourceMapEntry{.start_line = field.start_line,
                                     .start_column = static_cast<std::uint32_t>(start),
                                     .end_line = field.start_line,
+                                    .end_column = static_cast<std::uint32_t>(end)};
+    }
+
+    /// Finds the exact decimal initializer emitted after one mapped enum member name.
+    [[nodiscard]] static std::optional<core::SourceMapEntry>
+    find_enum_value_literal(std::span<const std::string_view> lines, const core::SourceMapEntry& name,
+                            std::int64_t value) {
+        if (name.start_line >= lines.size())
+            return std::nullopt;
+        const auto line = lines[name.start_line];
+        const auto comment = line.find("//");
+        const auto code = line.substr(0U, comment);
+        const auto equals = code.find('=', name.end_column);
+        if (equals == std::string_view::npos)
+            return std::nullopt;
+        const auto start = code.find_first_not_of(" \t", equals + 1U);
+        if (start == std::string_view::npos)
+            return std::nullopt;
+        const auto literal = std::to_string(value);
+        if (code.substr(start, literal.size()) != literal)
+            return std::nullopt;
+        const auto end = start + literal.size();
+        if (end < code.size()) {
+            const auto next = static_cast<unsigned char>(code[end]);
+            if (std::isalnum(next) != 0 || next == '_')
+                return std::nullopt;
+        }
+        return core::SourceMapEntry{.start_line = name.start_line,
+                                    .start_column = static_cast<std::uint32_t>(start),
+                                    .end_line = name.start_line,
                                     .end_column = static_cast<std::uint32_t>(end)};
     }
 

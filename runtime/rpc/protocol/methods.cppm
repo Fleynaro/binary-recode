@@ -69,6 +69,7 @@ struct MethodMetadata final {
         MethodMetadata{"source/map"},
         MethodMetadata{"source/refreshEntity", true, true},
         MethodMetadata{"source/renameSymbol", true, true},
+        MethodMetadata{"source/renameNamespace", true, true},
         MethodMetadata{"source/resolveAddress"},
         MethodMetadata{"source/resolveSymbol"},
         MethodMetadata{"source/file/get"},

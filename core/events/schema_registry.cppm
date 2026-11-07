@@ -51,6 +51,8 @@ inline constexpr std::uint32_t type_file_state_changed{1U};
 inline constexpr std::uint32_t type_removed{1U};
 /// Active schema for generated type file removal tombstones.
 inline constexpr std::uint32_t type_file_removed{1U};
+/// Active schema for user-authored namespace path changes.
+inline constexpr std::uint32_t namespace_path_renamed{1U};
 /// Active schema for generated-source file membership and file-owned layout snapshots.
 inline constexpr std::uint32_t generated_source_file_state_changed{1U};
 /// Active schema for generated-source file removal tombstones.
@@ -96,6 +98,7 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"TypeFileStateChanged", event_schema_versions::type_file_state_changed},
     ActiveEventSchema{"TypeRemoved", event_schema_versions::type_removed},
     ActiveEventSchema{"TypeFileRemoved", event_schema_versions::type_file_removed},
+    ActiveEventSchema{"NamespacePathRenamed", event_schema_versions::namespace_path_renamed},
     ActiveEventSchema{"GeneratedSourceFileStateChanged", event_schema_versions::generated_source_file_state_changed},
     ActiveEventSchema{"GeneratedSourceFileRemoved", event_schema_versions::generated_source_file_removed},
     ActiveEventSchema{"GeneratedSourceMemberStateChanged", event_schema_versions::generated_source_member_state_changed},

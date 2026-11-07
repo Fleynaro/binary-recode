@@ -463,6 +463,66 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_EQ(lifecycle_search.at("results").array().front().at("id").string(), created_bookmark.at("id").string());
 }
 
+/// Verifies namespace F2 rename accepts a migrated type header that has no generic generated-source file layout row.
+TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeadersWithoutGenericFileLayout) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-namespace-rename-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service{DebuggerSessionHosting::managed_workers,
+                                     runtime_rpc_test_sqlite_configuration()};
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF namespace rename integration"}}));
+
+    constexpr std::string_view relative_path =
+        "types/ghidra/__acrt_enumsystemlocalesex/__acrt_enumsystemlocalesex.h";
+    constexpr std::string_view namespace_path = "__acrt_EnumSystemLocalesEx::__l2";
+    constexpr std::string_view renamed_namespace_path = "__acrt_EnumSystemLocalesEx::NamespaceRenamed";
+    const auto document_path = (project_root / "recode" / relative_path).string();
+    const auto source_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
+    const auto namespace_entry = std::ranges::find_if(source_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_path;
+    });
+    ASSERT_NE(namespace_entry, source_map.at("entries").array().end()) << source_map.stringify();
+
+    // This GZF header is owned by the legacy type-file binding. It is deliberately not represented in the newer
+    // generated-source layout index, which was the mismatch behind the failing migration-profile RPCs.
+    {
+        const auto projection = storage::SqliteConnection::open_readonly(
+            project_root / ".recode" / "runtime" / "projection.sqlite");
+        ASSERT_TRUE(projection.has_value()) << (projection ? "" : projection.error().message);
+        const std::array<std::string, 2U> parameters{imported.at("project").at("id").string(),
+                                                   std::string{relative_path}};
+        const auto generic_file_count = (*projection)->scalar_u64(
+            "SELECT COUNT(*) FROM generated_source_files WHERE project_id=? AND relative_path=?;", parameters);
+        ASSERT_TRUE(generic_file_count.has_value()) << (generic_file_count ? "" : generic_file_count.error().message);
+        EXPECT_EQ(*generic_file_count, 0U);
+    }
+
+    const auto renamed = migration_service.handle(
+        "source/renameNamespace", object({{"namespacePath", std::string{namespace_path}},
+                                           {"newName", "NamespaceRenamed"},
+                                           {"documentPath", document_path}}));
+    EXPECT_EQ(renamed.at("entityId").string(), std::string{namespace_path});
+
+    const auto refreshed_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
+    EXPECT_TRUE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == renamed_namespace_path;
+    })) << refreshed_map.stringify();
+    EXPECT_FALSE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_path;
+    })) << refreshed_map.stringify();
+}
+
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
 /// Exact counts and native type-file queries guard type visibility; the imported string verifies that its selected
 /// address-backed DataObject retains a decoded listing row without bulk-decompiling the full function catalog.
@@ -1041,6 +1101,83 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
         return type_id.string() == "ghidra.type.72057594037927958";
     }));
+    const auto migrated_ped = std::ranges::find_if(imported_types.array(), [](const auto& type) {
+        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+    });
+    ASSERT_NE(migrated_ped, imported_types.array().end()) << imported_types.stringify();
+    const auto migrated_ped_detail =
+        migration_service.handle("type/get", object({{"typeId", migrated_ped->at("id")}}));
+    const auto migrated_health = std::ranges::find_if(
+        migrated_ped_detail.at("fields").array(), [](const auto& field) {
+            return field.at("name").string() == "health";
+        });
+    ASSERT_NE(migrated_health, migrated_ped_detail.at("fields").array().end())
+        << migrated_ped_detail.stringify();
+    const auto migrated_engine_header_path = imported_ghidra_header->at("absolutePath").string();
+    std::ifstream migrated_engine_header{migrated_engine_header_path, std::ios::binary};
+    ASSERT_TRUE(migrated_engine_header.is_open()) << migrated_engine_header_path;
+    const std::string migrated_engine_header_text{std::istreambuf_iterator<char>{migrated_engine_header},
+                                                  std::istreambuf_iterator<char>{}};
+    migrated_engine_header.close();
+    const auto migrated_ped_marker =
+        "// <recode-type id=\"" + migrated_ped->at("id").string() + "\">";
+    const auto migrated_ped_marker_position = migrated_engine_header_text.find(migrated_ped_marker);
+    ASSERT_NE(migrated_ped_marker_position, std::string::npos) << migrated_ped_marker;
+    const auto migrated_health_field_position = migrated_engine_header_text.find("int4_1 health;",
+                                                                                migrated_ped_marker_position);
+    ASSERT_NE(migrated_health_field_position, std::string::npos) << migrated_ped_marker;
+    const auto migrated_health_line_start = migrated_engine_header_text.rfind('\n', migrated_health_field_position);
+    const auto migrated_health_text_start = migrated_health_line_start == std::string::npos
+                                                ? 0U
+                                                : migrated_health_line_start + 1U;
+    const auto migrated_health_line = static_cast<std::int64_t>(std::count(
+        migrated_engine_header_text.begin(),
+        migrated_engine_header_text.begin() + static_cast<std::ptrdiff_t>(migrated_health_field_position), '\n'));
+    auto native_migrated_engine_header_path = migrated_engine_header_path;
+#ifdef _WIN32
+    std::ranges::replace(native_migrated_engine_header_path, '/', '\\');
+#endif
+    const auto migrated_engine_source_map =
+        migration_service.handle("source/map", object({{"documentPath", native_migrated_engine_header_path}}));
+    const auto migrated_health_type_entry = std::ranges::find_if(
+        migrated_engine_source_map.at("entries").array(), [&](const auto& entry) {
+            const auto* field_id = entry.find("fieldId");
+            return field_id != nullptr && field_id->string() == migrated_health->at("id").string() &&
+                   entry.at("editTarget").string() == "type";
+        });
+    ASSERT_NE(migrated_health_type_entry, migrated_engine_source_map.at("entries").array().end())
+        << migrated_engine_source_map.stringify();
+    const auto migrated_health_type_position = migrated_engine_header_text.find("int4_1",
+                                                                               migrated_health_field_position);
+    ASSERT_NE(migrated_health_type_position, std::string::npos);
+    EXPECT_EQ(migrated_health_type_entry->at("range").at("startLine").integer(), migrated_health_line)
+        << migrated_engine_source_map.stringify();
+    EXPECT_EQ(migrated_health_type_entry->at("range").at("startCharacter").integer(),
+              static_cast<std::int64_t>(migrated_health_type_position - migrated_health_text_start))
+        << migrated_engine_source_map.stringify();
+    const auto migrated_health_type_symbol = migration_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_migrated_engine_header_path},
+                {"line", migrated_health_line},
+                {"character", static_cast<std::int64_t>(migrated_health_type_position -
+                                                         migrated_health_text_start)}}));
+    ASSERT_FALSE(migrated_health_type_symbol.is_null())
+        << "No editable Ped.health type resolved for native editor path " << native_migrated_engine_header_path;
+    EXPECT_EQ(migrated_health_type_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(migrated_health_type_symbol.at("entityId").string(), migrated_health->at("id").string());
+    EXPECT_EQ(migrated_health_type_symbol.at("editTarget").string(), "type");
+    const auto migrated_health_name_position = migrated_engine_header_text.find("health", migrated_health_type_position);
+    ASSERT_NE(migrated_health_name_position, std::string::npos);
+    const auto migrated_health_name_symbol = migration_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", native_migrated_engine_header_path},
+                {"line", migrated_health_line},
+                {"character", static_cast<std::int64_t>(migrated_health_name_position -
+                                                         migrated_health_text_start)}}));
+    ASSERT_FALSE(migrated_health_name_symbol.is_null())
+        << "No editable Ped.health name resolved for native editor path " << native_migrated_engine_header_path;
+    EXPECT_EQ(migrated_health_name_symbol.at("entityId").string(), migrated_health->at("id").string());
+    EXPECT_EQ(migrated_health_name_symbol.at("editTarget").string(), "name");
     const auto imported_void_header = std::ranges::find_if(
         imported_type_files.array(), [](const auto& file) {
             return std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {

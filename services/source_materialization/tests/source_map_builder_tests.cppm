@@ -110,11 +110,379 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
         return entry.entity_id == "field.flags" && entry.edit_target == "bit-size";
     });
     ASSERT_NE(bit_width, mapped->end());
-    EXPECT_EQ(bit_width->numeric_value, 3U);
+    EXPECT_EQ(bit_width->numeric_value, 3);
     EXPECT_EQ(source_text.substr(
                   source_text.find("3; // offset 4"),
                   bit_width->end_column - bit_width->start_column),
               "3");
+}
+
+/// Verifies a generated namespace token has its own editable mapping and keeps the canonical path separate from the
+/// emitted C++ identifier used by F2.
+TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath) {
+    auto type = make_player_type();
+    const std::vector<core::DataTypeDescriptor> types{type};
+    constexpr std::string_view source_text =
+        "namespace recode_scope_game {\n"
+        "// <recode-type id=\"type.player\">\n"
+        "struct Player {};\n"
+        "// </recode-type>\n"
+        "} // namespace recode_scope_game\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 43U,
+        .source_namespace_name = [](std::string_view) { return std::string{"recode_scope_game"}; },
+        .current_namespace_path = [](std::string_view) { return std::string{"renamed_game"}; },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto namespace_entry = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::name_space;
+    });
+    ASSERT_NE(namespace_entry, mapped->end());
+    EXPECT_EQ(namespace_entry->entity_id, "renamed_game");
+    EXPECT_EQ(namespace_entry->namespace_path, "renamed_game");
+    EXPECT_EQ(namespace_entry->name, "recode_scope_game");
+    EXPECT_EQ(namespace_entry->edit_target, "name");
+    EXPECT_EQ(namespace_entry->start_line, 0U);
+    EXPECT_EQ(source_text.substr(namespace_entry->start_column,
+                                 namespace_entry->end_column - namespace_entry->start_column),
+              "recode_scope_game");
+    const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, namespace_entry->start_line, namespace_entry->start_column + 4U);
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_TRUE(selected->has_value());
+    EXPECT_EQ((*mapped)[**selected].entity_kind, core::SourceMaterializationEntityKind::name_space);
+}
+
+/// Verifies a caret on a collision-suffixed field type token resolves to the editable field-type facet.
+TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTheCaret) {
+    core::DataTypeDescriptor entity;
+    entity.id = "type.entity";
+    entity.name = "Entity";
+    entity.kind = core::DataTypeKind::structure;
+    entity.size = 12U;
+    entity.fields = {core::DataTypeField{.id = "field.entity.id", .name = "id", .type_id = "ghidra.type.115",
+                                         .offset = 8U, .length = 4U, .ordinal = 0U}};
+
+    core::DataTypeDescriptor imported_integer;
+    imported_integer.id = "ghidra.type.115";
+    imported_integer.name = "int";
+    imported_integer.kind = core::DataTypeKind::signed_integer;
+    imported_integer.size = 4U;
+    imported_integer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor builtin_integer;
+    builtin_integer.id = "type.int4";
+    builtin_integer.name = "int4";
+    builtin_integer.kind = core::DataTypeKind::signed_integer;
+    builtin_integer.size = 4U;
+
+    const std::vector types{entity, imported_integer, builtin_integer};
+    const auto source_type_names = source::TypeRendering::index_source_type_names(types);
+    ASSERT_EQ(source_type_names.at(imported_integer.id), "int4_1");
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.entity\">\n"
+        "struct Entity {\n"
+        "    int4_1 id; // offset 8\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.entity",
+        .relative_path = "types/engine.h",
+        .file_generation = 7U,
+        .source_type_name = [source_type_names](const core::DataTypeDescriptor& type) {
+            const auto collision_name = source_type_names.find(type.id);
+            return collision_name != source_type_names.end() ? collision_name->second
+                                                             : source::TypeRendering::source_name(type);
+        },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto type_use = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.related_entity_id == "field.entity.id" && entry.edit_target == "type";
+    });
+    ASSERT_NE(type_use, mapped->end());
+    EXPECT_EQ(type_use->referenced_type_id, "ghidra.type.115");
+    const auto type_token_start = source_text.find("int4_1");
+    ASSERT_NE(type_token_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(type_token_start, type_use->end_column - type_use->start_column), "int4_1");
+
+    const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, type_use->start_line, type_use->start_column + 2U);
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_TRUE(selected->has_value());
+    EXPECT_EQ((*mapped)[**selected].edit_target, "type");
+    EXPECT_EQ((*mapped)[**selected].related_entity_id, "field.entity.id");
+}
+
+/// Verifies GZF callable aliases expose named parameter names and type tokens as independent cursor targets.
+TEST(SourceMaterializationSourceMap, MapsGzfFunctionSignatureParameterNamesAndTypes) {
+    core::DataTypeDescriptor integer;
+    integer.id = "ghidra.type.uint4";
+    integer.name = "uint4";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback;
+    callback.id = "ghidra.type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = integer.id,
+        .parameters = {core::DataTypeParameter{
+            .id = "ghidra.parameter.callback.value", .name = "value", .type_id = integer.id,
+            .ordinal = 0U, .comment = "Input value"}},
+        .calling_convention = "__thiscall",
+    };
+
+    const std::vector<core::DataTypeDescriptor> types{callback, integer};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"ghidra.type.callback\">\n"
+        "// Parameter value: Input value\n"
+        "using Callback = uint4 (__thiscall *)(uint4 value);\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.callback",
+        .relative_path = "types/callback.h",
+        .file_generation = 3U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto parameter_name = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "name";
+    });
+    ASSERT_NE(parameter_name, mapped->end());
+    EXPECT_EQ(parameter_name->start_line, 2U);
+    const auto parameter_name_start = source_text.find("value);");
+    ASSERT_NE(parameter_name_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(parameter_name_start, parameter_name->end_column - parameter_name->start_column),
+              "value");
+
+    const auto parameter_type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.related_entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "type";
+    });
+    ASSERT_NE(parameter_type, mapped->end());
+    EXPECT_EQ(parameter_type->referenced_type_id, integer.id);
+    const auto parameter_type_start = source_text.find("uint4 value)", source_text.find("using Callback"));
+    ASSERT_NE(parameter_type_start, std::string_view::npos);
+    EXPECT_EQ(source_text.substr(parameter_type_start, parameter_type->end_column - parameter_type->start_column),
+              "uint4");
+
+    const auto parameter_comment = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "ghidra.parameter.callback.value" && entry.edit_target == "comment";
+    });
+    ASSERT_NE(parameter_comment, mapped->end());
+    EXPECT_EQ(parameter_comment->comment_value, "Input value");
+    const auto selected_comment = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_comment->start_line, parameter_comment->start_column + 2U);
+    ASSERT_TRUE(selected_comment.has_value());
+    ASSERT_TRUE(selected_comment->has_value());
+    EXPECT_EQ((*mapped)[**selected_comment].entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_comment].edit_target, "comment");
+
+    const auto selected_name = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_name->start_line, parameter_name->start_column + 1U);
+    ASSERT_TRUE(selected_name.has_value());
+    ASSERT_TRUE(selected_name->has_value());
+    EXPECT_EQ((*mapped)[**selected_name].entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_name].edit_target, "name");
+    const auto selected_type = source::SourceMapBuilder::resolve_source_cursor(
+        *mapped, parameter_type->start_line, parameter_type->start_column + 1U);
+    ASSERT_TRUE(selected_type.has_value());
+    ASSERT_TRUE(selected_type->has_value());
+    EXPECT_EQ((*mapped)[**selected_type].related_entity_id, "ghidra.parameter.callback.value");
+    EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+}
+
+/// Verifies comments in generated type declarations map to their type, field, enum, and signature parameter.
+TEST(SourceMaterializationSourceMap, MapsEditableCommentsInGeneratedTypeHeaders) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "type.entity";
+    structure.name = "Entity";
+    structure.kind = core::DataTypeKind::structure;
+    structure.comment = "Stable entity";
+    structure.fields = {
+        core::DataTypeField{.id = "field.entity.id", .name = "id", .type_id = integer.id,
+                            .offset = 0U, .length = 4U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.entity.health", .name = "health", .type_id = integer.id,
+                            .offset = 4U, .length = 4U, .ordinal = 1U, .comment = "Current health"},
+    };
+
+    core::DataTypeDescriptor enumeration;
+    enumeration.id = "type.mode";
+    enumeration.name = "Mode";
+    enumeration.kind = core::DataTypeKind::enumeration;
+    enumeration.size = 4U;
+    enumeration.alignment = 4U;
+    enumeration.enum_values = {
+        core::DataTypeEnumValue{.id = "enum.mode.ready", .name = "Ready", .value = 0, .ordinal = 0U},
+        core::DataTypeEnumValue{.id = "enum.mode.sleeping", .name = "Sleeping", .value = 1, .ordinal = 1U,
+                                .comment = "Waiting for input"},
+    };
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = integer.id,
+        .parameters = {core::DataTypeParameter{.id = "parameter.callback.context", .name = "context",
+                                               .type_id = integer.id, .ordinal = 0U}},
+        .calling_convention = "__cdecl",
+    };
+
+    core::DataTypeDescriptor overlay;
+    overlay.id = "type.overlay";
+    overlay.name = "Overlay";
+    overlay.kind = core::DataTypeKind::structure;
+    overlay.fields = {
+        core::DataTypeField{.id = "field.overlay.wide", .name = "wide", .type_id = integer.id,
+                            .offset = 0U, .length = 8U, .ordinal = 0U, .comment = "Wide storage"},
+        core::DataTypeField{.id = "field.overlay.narrow", .name = "narrow", .type_id = integer.id,
+                            .offset = 0U, .length = 4U, .ordinal = 1U},
+    };
+
+    const std::vector<core::DataTypeDescriptor> types{structure, enumeration, callback, overlay, integer};
+    constexpr std::string_view source_text =
+        "// Stable entity\n"
+        "// <recode-type id=\"type.entity\">\n"
+        "struct Entity {\n"
+        "    int32 id; // offset 0 | No comment\n"
+        "    int32 health; // offset 4 | Current health\n"
+        "};\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.mode\">\n"
+        "enum class Mode : std::int32_t {\n"
+        "    Ready = 0, // No comment\n"
+        "    Sleeping = 1, // Waiting for input\n"
+        "};\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.callback\">\n"
+        "// Parameter context: No comment\n"
+        "using Callback = int32 (__cdecl *)(int32 context);\n"
+        "// </recode-type>\n"
+        "// <recode-type id=\"type.overlay\">\n"
+        "struct Overlay {\n"
+        "    union {\n"
+        "        int32 wide; // offset 0 | Wide storage\n"
+        "        int32 narrow; // offset 0 | No comment\n"
+        "    };\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.types.comments",
+        .relative_path = "types/comments.h",
+        .file_generation = 4U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find_comment = [&](std::string_view entity_id) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == entity_id && entry.edit_target == "comment";
+        });
+    };
+    const auto expect_comment_target = [&](std::string_view entity_id, std::string_view expected_comment) {
+        const auto entry = find_comment(entity_id);
+        ASSERT_NE(entry, mapped->end());
+        EXPECT_EQ(entry->comment_value, expected_comment);
+        ASSERT_LT(entry->start_line, entry->end_line + 1U);
+        const auto selected = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, entry->start_line, entry->start_column + 1U);
+        ASSERT_TRUE(selected.has_value());
+        ASSERT_TRUE(selected->has_value());
+        EXPECT_EQ((*mapped)[**selected].entity_id, entity_id);
+        EXPECT_EQ((*mapped)[**selected].edit_target, "comment");
+    };
+
+    expect_comment_target("type.entity", "Stable entity");
+    expect_comment_target("field.entity.id", "");
+    expect_comment_target("field.entity.health", "Current health");
+    expect_comment_target("enum.mode.ready", "");
+    expect_comment_target("enum.mode.sleeping", "Waiting for input");
+    expect_comment_target("parameter.callback.context", "");
+    expect_comment_target("field.overlay.wide", "Wide storage");
+    expect_comment_target("field.overlay.narrow", "");
+}
+
+TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericValues) {
+    core::DataTypeDescriptor flags;
+    flags.id = "type.flags";
+    flags.name = "SectionFlags";
+    flags.kind = core::DataTypeKind::enumeration;
+    flags.size = 4U;
+    flags.alignment = 4U;
+    flags.signed_value = true;
+    flags.enum_values = {
+        core::DataTypeEnumValue{.id = "enum.flags.no_pad", .name = "NO_PAD", .value = 8, .ordinal = 0U},
+        core::DataTypeEnumValue{.id = "enum.flags.negative", .name = "NEGATIVE", .value = -1, .ordinal = 1U},
+    };
+    const std::vector<core::DataTypeDescriptor> types{flags};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.flags\">\n"
+        "enum class SectionFlags : std::int32_t {\n"
+        "    NO_PAD = 8, // no padding\n"
+        "    NEGATIVE = -1, // sentinel\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.flags",
+        .relative_path = "types/flags.h",
+        .file_generation = 1U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find = [&](std::string_view id, std::string_view target) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == id && entry.edit_target == target;
+        });
+    };
+    for (const auto& expected : {std::tuple{"enum.flags.no_pad", "NO_PAD", "8"},
+                                 std::tuple{"enum.flags.negative", "NEGATIVE", "-1"}}) {
+        const auto [id, name, value] = expected;
+        const auto name_entry = find(id, "name");
+        ASSERT_NE(name_entry, mapped->end());
+        const auto value_entry = find(id, "value");
+        ASSERT_NE(value_entry, mapped->end());
+        EXPECT_EQ(source_text.substr(source_text.find(name), name_entry->end_column - name_entry->start_column), name);
+        ASSERT_TRUE(value_entry->numeric_value.has_value());
+        EXPECT_EQ(std::to_string(*value_entry->numeric_value), value);
+        EXPECT_EQ(source_text.substr(source_text.find(value, source_text.find(name)),
+                                     value_entry->end_column - value_entry->start_column),
+                  value);
+
+        const auto selected_name = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, name_entry->start_line, name_entry->start_column + 1U);
+        ASSERT_TRUE(selected_name.has_value());
+        ASSERT_TRUE(selected_name->has_value());
+        EXPECT_EQ((*mapped)[**selected_name].edit_target, "name");
+        const auto selected_value = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, value_entry->start_line, value_entry->start_column);
+        ASSERT_TRUE(selected_value.has_value());
+        ASSERT_TRUE(selected_value->has_value());
+        EXPECT_EQ((*mapped)[**selected_value].edit_target, "value");
+    }
 }
 
 TEST(SourceMaterializationSourceMap, UsesUtf8ByteColumnsForNonAsciiSourceLines) {

@@ -37,6 +37,18 @@ public:
         return render_type_name ? render_type_name(type) : source_name(type);
     }
 
+    /// Reports a collision against the spelling that generated C++ actually emits for a type.
+    /// @param type Canonical descriptor whose emitted name is checked.
+    /// @param resolve_owner_id Indexed lookup by namespace and emitted source spelling.
+    /// @return True when another project type owns the emitted spelling.
+    template <typename ResolveOwnerId>
+    [[nodiscard]] static bool has_duplicate_source_name(const core::DataTypeDescriptor& type,
+                                                        const ResolveOwnerId& resolve_owner_id) {
+        const auto emitted_name = source_name(type);
+        const auto owner_id = resolve_owner_id(type.namespace_name, emitted_name);
+        return owner_id.has_value() && *owner_id != type.id;
+    }
+
     /// Assigns stable numeric suffixes to duplicate recovered names and identifiers reserved by the host toolchain.
     ///
     /// The returned map contains only renamed IDs; ordinary names remain implicit and do not add one retained string
@@ -909,6 +921,9 @@ public:
             } else if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
                        type->source_archive && *type->source_archive == "ghidra.gzf") {
                 const auto& signature = *type->function_signature;
+                // Named top-level aliases preserve editable parameter names; nested function type-ids remain
+                // abstract so declarator recursion does not inject names into a different signature.
+                const bool include_parameter_names = current_id == id && current_declarator == "*";
                 auto convention = signature.calling_convention;
                 if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
                     convention == "thiscall" || convention == "vectorcall")
@@ -950,7 +965,9 @@ public:
                     for (std::size_t index{}; index < signature.parameters.size(); ++index) {
                         if (index != 0U)
                             nested_declarator += ", ";
-                        nested_declarator += self(self, signature.parameters[index].type_id, {});
+                        const auto& parameter = signature.parameters[index];
+                        const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
+                        nested_declarator += self(self, parameter.type_id, parameter_name);
                     }
                     if (signature.variadic) {
                         if (!signature.parameters.empty())
@@ -981,9 +998,8 @@ public:
                     if (index != 0U)
                         result += ", ";
                     const auto& parameter = signature.parameters[index];
-                    // Names belong to function declarations. These are abstract type-id declarators (including
-                    // nested function pointers), where parameter names are ill-formed or target-dependent.
-                    result += self(self, parameter.type_id, {});
+                    const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
+                    result += self(self, parameter.type_id, parameter_name);
                 }
                 if (signature.variadic) {
                     if (!signature.parameters.empty())
