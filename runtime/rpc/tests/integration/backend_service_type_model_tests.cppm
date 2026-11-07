@@ -532,6 +532,25 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                             object({{"id", "enum.rpc.layout.mode.negative"}, {"name", "Negative"}, {"value", "-1"}}),
                             object({{"id", "enum.rpc.layout.mode.active"}, {"name", "Active"}, {"value", "7"}})}}}});
     static_cast<void>(create_type(enum_type, "types/rpc-layout-mode.h"));
+    constexpr std::string_view grown_tail_id{"type.rpc.layout.grown-tail"};
+    constexpr std::string_view grown_tail_field_id{"field.rpc.layout.grown-tail.fuel"};
+    const auto grown_tail = object(
+        {{"id", std::string{grown_tail_id}},
+         {"name", "RpcLayoutGrownTail"},
+         {"kind", "struct"},
+         {"size", std::int64_t{32}},
+         {"alignment", std::int64_t{8}},
+         {"fileId", "type-file.rpc.layout.grown-tail"},
+         {"fields", JsonValue{JsonValue::Array{object({{"id", std::string{grown_tail_field_id}},
+                                                       {"name", "fuel"},
+                                                       {"typeId", "type.uint4"},
+                                                       {"offset", std::int64_t{24}},
+                                                       {"length", std::int64_t{4}},
+                                                       {"ordinal", std::int64_t{0}}})}}}});
+    static_cast<void>(create_type(grown_tail, "types/rpc-layout-grown-tail.h"));
+    const auto grown_tail_retype = service().handle(
+        "source/setSymbolType", object({{"symbolId", std::string{grown_tail_field_id}}, {"newTypeId", "type.uint8"}}));
+    EXPECT_EQ(grown_tail_retype.at("entityId").string(), grown_tail_field_id);
 
     const auto source_tree = service().handle("source/tree", object({}));
     const auto root = std::filesystem::path(source_tree.at("rootPath").string());
@@ -548,6 +567,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
 #include "types/rpc-layout-union.h"
 #include "types/rpc-layout-flags.h"
 #include "types/rpc-layout-mode.h"
+#include "types/rpc-layout-grown-tail.h"
 
 static_assert(sizeof(RpcLayoutInner) == 4);
 static_assert(alignof(RpcLayoutInner) == 4);
@@ -566,6 +586,9 @@ static_assert(sizeof(RpcLayoutMode) == 4);
 static_assert(alignof(RpcLayoutMode) == 4);
 static_assert(static_cast<std::int32_t>(RpcLayoutMode::Negative) == -1);
 static_assert(static_cast<std::int32_t>(RpcLayoutMode::Active) == 7);
+static_assert(sizeof(RpcLayoutGrownTail) == 32);
+static_assert(alignof(RpcLayoutGrownTail) == 8);
+static_assert(offsetof(RpcLayoutGrownTail, fuel) == 24);
 
 int main() {
     RpcLayoutFlags flags{};
