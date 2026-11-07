@@ -429,6 +429,20 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
               std::optional<std::string>{"types/pdb/Entity.h"});
     EXPECT_FALSE(source::GeneratedSourceRepository::type_header_relative_path("types/../outside.h",
                                                                               project_root.generic_string()));
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
+                  "classes/Ped/Ped.h", project_root.generic_string()),
+              std::optional<std::string>{"classes/Ped/Ped.h"});
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
+                  "recode/classes/Ped/Ped.h", project_root.generic_string()),
+              std::optional<std::string>{"classes/Ped/Ped.h"});
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
+                  (project_root / "recode" / "classes" / "Ped" / "Ped.h").generic_string(),
+                  project_root.generic_string()),
+              std::optional<std::string>{"classes/Ped/Ped.h"});
+    EXPECT_FALSE(source::GeneratedSourceRepository::generated_source_relative_path(
+        "classes/../outside.h", project_root.generic_string()));
+    EXPECT_FALSE(source::GeneratedSourceRepository::generated_source_relative_path(
+        (project_root / "outside.h").generic_string(), project_root.generic_string()));
 }
 
 /// Verifies default global declarations use stable shard paths and normalized location lookup.

@@ -5039,6 +5039,10 @@ public:
         bool target_implementation_existed{};
         auto target_implementation = load_or_create_target(
             implementation_path, core::GeneratedSourceFileKind::implementation, &target_implementation_existed);
+        target_header.order_mode = core::GeneratedSourceOrderMode::automatic;
+        target_header.group_by_namespace = true;
+        target_implementation.order_mode = core::GeneratedSourceOrderMode::automatic;
+        target_implementation.group_by_namespace = true;
 
         std::vector<core::GeneratedSourceFileMember> selected_members;
         selected_members.reserve(matching_functions.size() * 2U + 1U);
@@ -5091,11 +5095,16 @@ public:
         if (!relocated_header || !relocated_header->has_value())
             throw RpcError{-32001, "The structure was not assigned to its shared generated header."};
         target_header = relocated_header->value();
+        target_header.order_mode = core::GeneratedSourceOrderMode::automatic;
+        target_header.group_by_namespace = true;
         const auto relocated_implementation = snapshot->generated_source_file_by_path(implementation_path);
         if (!relocated_implementation)
             throw RpcError{-32001, "Unable to reload the structure-method implementation file."};
-        if (relocated_implementation->has_value())
+        if (relocated_implementation->has_value()) {
             target_implementation = relocated_implementation->value();
+            target_implementation.order_mode = core::GeneratedSourceOrderMode::automatic;
+            target_implementation.group_by_namespace = true;
+        }
 
         std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
         constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
@@ -8968,7 +8977,8 @@ public:
         const std::optional<core::FunctionSignature>& signature, std::string_view source_text, std::size_t search_start,
         std::shared_ptr<const core::contracts::IProjectQuery> query, std::string relative_path,
         const core::FunctionSignature* comment_signature = nullptr, bool include_prototype = true,
-        bool include_comments = true) const {
+        bool include_comments = true,
+        const source::GeneratedSourceTextContext* source_text_context = nullptr) const {
         std::vector<core::DataTypeDescriptor> types;
         constexpr std::size_t maximum_signature_type_closure{4096U};
         constexpr std::size_t query_batch_size{400U};
@@ -9028,18 +9038,22 @@ public:
             if (selected_file->has_value())
                 file_id = selected_file->value().id;
         }
+        core::SourceMaterializationSourceMapContext map_context{
+            .file_id = std::move(file_id),
+            .relative_path = std::move(relative_path),
+            .file_generation = source_version(),
+        };
+        if (source_text_context != nullptr) {
+            map_context.source_type_name = source_text_context->source_type_name;
+            map_context.source_namespace_name = source_text_context->source_namespace_name;
+        }
         const auto typed_entries = context_.materialization_service->map_function_declaration(
             core::SourceMaterializationFunctionDeclarationMapRequest{
                 .source = source_text,
                 .function = std::addressof(function),
                 .signature = std::addressof(signature),
                 .types = types,
-                .context =
-                    core::SourceMaterializationSourceMapContext{
-                        .file_id = std::move(file_id),
-                        .relative_path = std::move(relative_path),
-                        .file_generation = source_version(),
-                    },
+                .context = std::move(map_context),
                 .search_start = search_start,
                 .comment_signature = comment_signature,
                 .include_prototype = include_prototype,
@@ -9778,12 +9792,14 @@ public:
                     target.name, target.namespace_name, function_source_text_context.source_namespace_name);
             },
             .append_declaration_entries =
-                [this, query](auto& entries, const auto& target, const auto& signature, std::string_view source_text,
-                              std::size_t search_start) {
+                [this, query, &function_source_text_context](auto& entries, const auto& target,
+                                                             const auto& signature, std::string_view source_text,
+                                                             std::size_t search_start) {
                     const auto relative_path = assigned_function_source_relative_path(
                         query, target, core::GeneratedSourceEntityRole::definition);
                     append_function_declaration_source_map_entries(entries, target, signature, source_text,
-                                                                   search_start, query, relative_path.generic_string());
+                                                                   search_start, query, relative_path.generic_string(),
+                                                                   nullptr, true, true, &function_source_text_context);
                 },
             .timings = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
                            ? std::addressof(function_artifact_timings)
@@ -10849,6 +10865,7 @@ public:
             throw RpcError{-32001, "Generated function artifact could not be pinned for source-map generation"};
         const auto live_query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        const auto source_text_context = generated_source_text_context(query, {}, false, false);
         if (is_header) {
             const auto header = generated_function_header(function, artifact->source, artifact->signature);
             source_for_line_map = header;
@@ -10866,7 +10883,8 @@ public:
             const auto header_path = std::filesystem::path{path}.generic_string();
             append_function_declaration_source_map_entries(
                 entries, function, signature, header, declaration_search_start, query, header_path,
-                artifact->signature ? std::addressof(*artifact->signature) : nullptr);
+                artifact->signature ? std::addressof(*artifact->signature) : nullptr, true, true,
+                &source_text_context);
         } else {
             source_for_line_map = artifact->source;
             entries = artifact->entries;
@@ -10889,7 +10907,7 @@ public:
                     entries, function, signature, artifact->source, 0U, query,
                     std::filesystem::path{path}.generic_string(),
                     artifact->signature ? std::addressof(*artifact->signature) : nullptr, !has_declaration_map,
-                    !has_declaration_map);
+                    !has_declaration_map, &source_text_context);
             }
             // Global type selections are session overlays, so patch their source-map DTOs without rebuilding a
             // potentially expensive function artifact just to move a type range to the selected canonical type.

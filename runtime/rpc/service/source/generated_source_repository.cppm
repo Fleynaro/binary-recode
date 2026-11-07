@@ -469,6 +469,36 @@ public:
         return normalized;
     }
 
+    /// Converts a generated-source document path into its exact project-relative key.
+    /// @param path Absolute, `recode`-prefixed, or project-relative path under the generated root.
+    /// @param project_root Absolute root directory recorded for the open project.
+    /// @return A normalized relative key for a path inside `recode/`, or null for paths outside it.
+    [[nodiscard]] static std::optional<std::string> generated_source_relative_path(std::string path,
+                                                                                   std::string_view project_root) {
+        std::ranges::replace(path, '\\', '/');
+        const auto absolute_prefix =
+            (std::filesystem::path(project_root) / "recode").generic_string() + "/";
+        std::string relative_path;
+        if (generated_source_repository_detail::path_starts_with(path, absolute_prefix))
+            relative_path = path.substr(absolute_prefix.size());
+        else if (generated_source_repository_detail::path_starts_with(path, "recode/"))
+            relative_path = path.substr(std::string_view{"recode/"}.size());
+        else {
+            const std::filesystem::path candidate{path};
+            if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory())
+                return std::nullopt;
+            relative_path = std::move(path);
+        }
+
+        const std::filesystem::path candidate{relative_path};
+        const auto normalized = candidate.lexically_normal().generic_string();
+        if (relative_path.empty() || relative_path.find(':') != std::string::npos || normalized != relative_path ||
+            normalized == "." || normalized.starts_with("../") || normalized == ".." ||
+            candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory())
+            return std::nullopt;
+        return normalized;
+    }
+
     /// Returns the stable project-relative path of the generated global header.
     /// @return Relative path shared by source-tree publication and source-map requests.
     [[nodiscard]] static std::filesystem::path global_header_relative_path() {

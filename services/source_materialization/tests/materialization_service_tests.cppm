@@ -557,6 +557,7 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
     second.key.entity = core::EntityId{"function.reset"};
     second.key.entry.offset = 0x2000U;
     second.name = "reset";
+    second.namespace_name = "game::detail";
     input.file.id = "functions.group.implementation";
     input.file.relative_path = "functions/game.cpp";
     input.file.order_mode = core::GeneratedSourceOrderMode::automatic;
@@ -576,7 +577,8 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
          std::nullopt},
         {"function.reset",
          "#include \"functions/reset.h\"\n#include \"types/player.h\"\n#include \"globals/default.h\"\n"
-         "namespace game {\nvoid reset() { return; }\n} // namespace game\n",
+         "namespace game {\nnamespace detail {\nvoid reset() { return; }\n} // namespace detail\n"
+         "} // namespace game\n",
          std::nullopt},
     };
     input.dependency_files = {
@@ -598,9 +600,10 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
     EXPECT_EQ(content.find("functions/obsolete/old.h"), std::string::npos);
     EXPECT_EQ(content.find("#include \"functions/game.h\""), std::string::npos);
     EXPECT_EQ(content.find("namespace game {\nnamespace game {"), std::string::npos);
-    EXPECT_LT(content.find("// <recode-function id=\"function.reset\">"),
-              content.find("// <recode-function id=\"function.main\">"));
+    EXPECT_LT(content.find("// <recode-function id=\"function.main\">"),
+              content.find("// <recode-function id=\"function.reset\">"));
     EXPECT_EQ(content.find("namespace game {"), content.rfind("namespace game {"));
+    EXPECT_NE(content.find("namespace detail"), std::string::npos) << content;
     EXPECT_TRUE(output->files.front().source_map.empty());
 }
 
@@ -683,6 +686,75 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     EXPECT_TRUE(std::ranges::all_of(file.source_map, [](const auto& entry) {
         return entry.file_generation == 6U && entry.relative_path == "types/player.h";
     }));
+}
+
+// A grouped structure header keeps the complete layout ahead of methods and retains one scope for shared namespaces.
+TEST(SourceMaterializationService, GroupsMovedStructureAndAdjacentMemberDeclarationsByTheirRenderedNamespaces) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    auto make_method = [](std::string id, std::string name, std::uint64_t offset) {
+        auto function = make_function();
+        function.key.entity = core::EntityId{std::move(id)};
+        function.key.entry.offset = offset;
+        function.name = std::move(name);
+        function.namespace_name = "game::Player";
+        core::FunctionSignature signature;
+        signature.return_type = core::DataTypeId{"type.i32"};
+        signature.this_call = true;
+        function.signature = std::move(signature);
+        return function;
+    };
+    auto update = make_method("function.player.update", "update", 0x2000U);
+    auto reset = make_method("function.player.reset", "reset", 0x3000U);
+    auto global = make_function();
+    global.key.entity = core::EntityId{"function.snapshot"};
+    global.key.entry.offset = 0x4000U;
+    global.name = "snapshot";
+    global.namespace_name.clear();
+
+    input.file.relative_path = "classes/Player/Player.h";
+    input.file.group_by_namespace = true;
+    input.file.order_mode = core::GeneratedSourceOrderMode::automatic;
+    input.file.members.push_back({core::GeneratedSourceEntityKind::function, update.key.entity.value(),
+                                  core::GeneratedSourceEntityRole::declaration});
+    input.file.members.push_back({core::GeneratedSourceEntityKind::function, global.key.entity.value(),
+                                  core::GeneratedSourceEntityRole::declaration});
+    input.file.members.push_back({core::GeneratedSourceEntityKind::function, reset.key.entity.value(),
+                                  core::GeneratedSourceEntityRole::declaration});
+    input.functions = {update, global, reset};
+    input.function_artifacts = {
+        {update.key.entity.value(), "void update(void)\n{\n    return;\n}\n", update.signature},
+        {global.key.entity.value(), "int4 __cdecl snapshot(void)\n{\n    return 0;\n}\n", std::nullopt},
+        {reset.key.entity.value(), "void reset(void)\n{\n    return;\n}\n", reset.signature},
+    };
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& content = result->files.front().content;
+    const auto type_marker = content.find("// <recode-type id=\"type.player\">");
+    const auto update_marker = content.find("// <recode-function id=\"function.player.update\">");
+    const auto reset_marker = content.find("// <recode-function id=\"function.player.reset\">");
+    const auto snapshot_marker = content.find("// <recode-function id=\"function.snapshot\">");
+    ASSERT_NE(type_marker, std::string::npos) << content;
+    ASSERT_NE(update_marker, std::string::npos) << content;
+    ASSERT_NE(reset_marker, std::string::npos) << content;
+    ASSERT_NE(snapshot_marker, std::string::npos) << content;
+    const auto grouped_members = content.substr(type_marker);
+    EXPECT_LT(type_marker, std::min({update_marker, reset_marker, snapshot_marker})) << content;
+    EXPECT_LT(std::min(update_marker, reset_marker), snapshot_marker) << content;
+    EXPECT_EQ(grouped_members.find("namespace game {"), grouped_members.rfind("namespace game {")) << content;
+    EXPECT_EQ(grouped_members.find("namespace Player_1 {"), grouped_members.rfind("namespace Player_1 {")) << content;
+    EXPECT_NE(content.find("struct alignas(4) Player {"), std::string::npos) << content;
+    EXPECT_TRUE(std::ranges::any_of(result->files.front().source_map, [](const auto& entry) {
+        return entry.entity_id == "field.player.health" && entry.edit_target == "name" &&
+               entry.role == core::SourceMaterializationRangeRole::field_name;
+    })) << "The moved field name remains addressable for editor actions";
+    EXPECT_TRUE(std::ranges::any_of(result->files.front().source_map, [](const auto& entry) {
+        return entry.entity_id == "type.i32" && entry.related_entity_id == "field.player.health" &&
+               entry.edit_target == "type";
+    })) << "The moved field type remains addressable for type changes";
 }
 
 TEST(SourceMaterializationService, MixedHeaderReportsMissingFunctionArtifactWithoutPublishingPartialBytes) {

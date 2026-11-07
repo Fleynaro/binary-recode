@@ -643,6 +643,65 @@ TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAnd
     EXPECT_EQ(parameter_comment->comment_value, "Input entity");
 }
 
+TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedCollisionResolvedNamespace) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.engine.ped_ctor"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140001000U}};
+    function.name = "Ped";
+    function.namespace_name = "engine::Ped";
+    core::FunctionSignature signature;
+    signature.this_call = true;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "this_", .type = core::DataTypeId{"type.ped_pointer"}, .ordinal = 0U},
+    };
+    function.signature = signature;
+    constexpr std::string_view source_text =
+        "namespace engine {\n"
+        "namespace Ped_1 {\n"
+        "// <recode-function id=\"function.engine.ped_ctor\">\n"
+        "void_t __thiscall Ped(engine::Ped* this_);\n"
+        "// </recode-function>\n"
+        "} // namespace Ped_1\n"
+        "} // namespace engine\n";
+    constexpr std::string_view implementation_text =
+        "namespace engine {\n"
+        "namespace Ped_1 {\n"
+        "// <recode-function id=\"function.engine.ped_ctor\">\n"
+        "engine::Ped* __thiscall engine::Ped_1::Ped(engine::Ped* this_) {\n"
+        "    return this_;\n"
+        "}\n"
+        "// </recode-function>\n"
+        "} // namespace Ped_1\n"
+        "} // namespace engine\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "classes.Ped.header",
+        .relative_path = "classes/Ped/Ped.h",
+        .file_generation = 12U,
+        .source_namespace_name = [](std::string_view) { return std::string{"engine::Ped_1"}; },
+    };
+
+    const auto header_mapping = source::SourceMapBuilder::map_function_header(
+        source_text, std::span<const core::FunctionSnapshot>{std::addressof(function), 1U}, context);
+    const auto declaration_mapping = source::SourceMapBuilder::map_function_declaration(
+        source_text, function, std::optional<core::FunctionSignature>{signature}, {}, context);
+    const auto implementation_mapping = source::SourceMapBuilder::map_function_declaration(
+        implementation_text, function, std::optional<core::FunctionSignature>{signature}, {}, context);
+
+    ASSERT_TRUE(header_mapping.has_value());
+    ASSERT_TRUE(declaration_mapping.has_value());
+    ASSERT_TRUE(implementation_mapping.has_value());
+    EXPECT_TRUE(std::ranges::any_of(*header_mapping, [&](const auto& entry) {
+        return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
+    })) << "Grouped member declarations must map after their namespace receives a collision suffix";
+    EXPECT_TRUE(std::ranges::any_of(*declaration_mapping, [&](const auto& entry) {
+        return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
+    })) << "Runtime declaration mapping must use the same namespace spelling as generated source";
+    EXPECT_TRUE(std::ranges::any_of(*implementation_mapping, [&](const auto& entry) {
+        return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
+    })) << "Grouped implementation mapping must use the collision-resolved qualified method spelling";
+}
+
 TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAndStatementRanges) {
     constexpr std::string_view source_text =
         "void update_state() {\n"

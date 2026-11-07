@@ -194,16 +194,39 @@ public:
                 return JsonValue{std::move(result)};
             }
         }
-        const auto type_relative_path = GeneratedSourceRepository::type_header_relative_path(
+        auto type_relative_path = GeneratedSourceRepository::type_header_relative_path(
             normalized_path, context_.project_root);
+        bool selected_generic_type_header{};
+        if (!type_relative_path && context_.query && std::filesystem::path{normalized_path}.extension() == ".h") {
+            // Grouped types can live in any managed generated header. Classify a custom path only after an exact,
+            // indexed membership lookup confirms that this file owns a type declaration.
+            const auto generated_relative_path = GeneratedSourceRepository::generated_source_relative_path(
+                normalized_path, context_.project_root);
+            if (generated_relative_path) {
+                const auto generated_file = context_.query->generated_source_file_by_path(*generated_relative_path);
+                if (!generated_file)
+                    throw RpcError{-32000, generated_file.error().message};
+                if (generated_file->has_value() &&
+                    std::ranges::any_of(generated_file->value().members, [](const auto& member) {
+                        return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                               member.role == core::GeneratedSourceEntityRole::declaration;
+                    })) {
+                    type_relative_path = *generated_relative_path;
+                    selected_generic_type_header = true;
+                }
+            }
+        }
         if (context_.query && type_relative_path) {
             // source/map performs the indexed file lookup and builds ranges from the same current bytes. Reusing that
             // one response avoids a second data_type_file_by_path query for every cursor request.
             if (static_cast<std::uint64_t>(line) > std::numeric_limits<std::uint32_t>::max() ||
                 static_cast<std::uint64_t>(character) > std::numeric_limits<std::uint32_t>::max())
                 throw RpcError{-32602, "Source cursor exceeds the supported 32-bit coordinate range"};
+            JsonValue::Object source_map_params{{"documentPath", path}};
+            if (selected_generic_type_header)
+                source_map_params.emplace("typeFileRelativePath", *type_relative_path);
             const auto source_map = context_.source_map(
-                object({{"documentPath", path}}),
+                JsonValue{std::move(source_map_params)},
                 std::pair{static_cast<std::uint32_t>(line), static_cast<std::uint32_t>(character)});
             const auto& entries = source_map.at("entries").array();
             if (!entries.empty()) {

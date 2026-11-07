@@ -781,8 +781,8 @@ public:
                     if (stop.stop_requested())
                         return cancelled();
                     if (input.include_source_map) {
-                        const auto map =
-                            SourceMapBuilder::map_type_file(output_file.content, input.types, map_context(input));
+                        const auto map = SourceMapBuilder::map_type_file(
+                            output_file.content, input.types, map_context(input, render_context.source_namespace_name));
                         if (!map)
                             return std::unexpected(map.error());
                         output_file.source_map = *map;
@@ -816,8 +816,9 @@ public:
                     if (stop.stop_requested())
                         return cancelled();
                     if (input.include_source_map) {
-                        const auto map = SourceMapBuilder::map_global_file(output_file.content, selected_global_values,
-                                                                           map_context(input));
+                        const auto map = SourceMapBuilder::map_global_file(
+                            output_file.content, selected_global_values,
+                            map_context(input, render_context.source_namespace_name));
                         if (!map)
                             return std::unexpected(map.error());
                         output_file.source_map = *map;
@@ -1053,7 +1054,8 @@ private:
     }
 
     [[nodiscard]] static core::SourceMaterializationSourceMapContext
-    map_context(const core::SourceMaterializationInput& input) {
+    map_context(const core::SourceMaterializationInput& input,
+                const TypeRendering::SourceNamespaceNameRenderer& render_namespace = {}) {
         auto source_type_names = std::make_shared<std::unordered_map<std::string, std::string>>(
             TypeRendering::index_source_type_names(input.types));
         return core::SourceMaterializationSourceMapContext{
@@ -1069,7 +1071,49 @@ private:
                     const auto found = source_type_names->find(type.id);
                     return found == source_type_names->end() ? TypeRendering::source_name(type) : found->second;
                 },
+            .source_namespace_name = render_namespace,
         };
+    }
+
+    /// Splits a rendered namespace path into the scopes emitted by the source renderer.
+    [[nodiscard]] static std::vector<std::string> source_namespace_components(std::string_view name_space) {
+        std::vector<std::string> components;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            components.emplace_back(name_space.substr(begin, end - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return components;
+    }
+
+    /// Transitions namespace scopes while retaining the longest prefix shared with the next declaration.
+    [[nodiscard]] static std::string transition_source_namespace(std::vector<std::string>& open_components,
+                                                                  std::string_view name_space) {
+        const auto requested_components = source_namespace_components(name_space);
+        std::size_t common_prefix{};
+        while (common_prefix < open_components.size() && common_prefix < requested_components.size() &&
+               open_components[common_prefix] == requested_components[common_prefix])
+            ++common_prefix;
+        std::string output;
+        while (open_components.size() > common_prefix) {
+            output += "} // namespace " + open_components.back() + "\n";
+            open_components.pop_back();
+        }
+        while (open_components.size() < requested_components.size()) {
+            const auto& component = requested_components[open_components.size()];
+            output += "namespace " + component + " {\n";
+            open_components.push_back(component);
+        }
+        return output;
+    }
+
+    /// Closes every namespace scope left open by `transition_source_namespace`.
+    [[nodiscard]] static std::string close_source_namespaces(std::vector<std::string>& open_components) {
+        return transition_source_namespace(open_components, {});
     }
 
     /// Composes types, globals, and function declarations into one managed header generation.
@@ -1408,12 +1452,10 @@ private:
                 auto mapped_function = *function->second;
                 mapped_function.signature = rendered_signature;
                 map_functions.push_back(std::move(mapped_function));
-                const bool member_function = rendered_signature && rendered_signature->this_call;
-                const auto qualified = TypeRendering::source_qualified_function_name(function->second->name,
-                                                                                     function->second->namespace_name);
+                const auto qualified = TypeRendering::source_qualified_function_name(
+                    function->second->name, function->second->namespace_name, context.source_namespace_name);
                 const auto separator = qualified.rfind("::");
-                auto name_space = !member_function && separator != std::string::npos ? qualified.substr(0U, separator)
-                                                                                     : std::string{};
+                auto name_space = separator == std::string::npos ? std::string{} : qualified.substr(0U, separator);
                 const auto name = separator == std::string::npos ? qualified : qualified.substr(separator + 2U);
                 strip_namespace(body, name_space);
                 rendered_members.push_back({member, std::move(name_space), name, std::move(body), ordinal, ordinal});
@@ -1452,6 +1494,14 @@ private:
         };
         if (group_by_namespace) {
             std::ranges::stable_sort(rendered_members, [&](const auto& left, const auto& right) {
+                // A moved structure must be defined before the method declarations that refer to it, and before
+                // unrelated declarations that may otherwise sort ahead of its namespace.
+                const bool left_is_type = left.member.entity_kind == core::GeneratedSourceEntityKind::data_type;
+                const bool right_is_type = right.member.entity_kind == core::GeneratedSourceEntityKind::data_type;
+                if (left_is_type != right_is_type)
+                    return left_is_type;
+                if (left.name_space.empty() != right.name_space.empty())
+                    return !left.name_space.empty();
                 const auto left_namespace = namespace_rank(left.name_space);
                 const auto right_namespace = namespace_rank(right.name_space);
                 if (left_namespace != right_namespace)
@@ -1484,15 +1534,9 @@ private:
             rendered += extra_includes;
             rendered.push_back('\n');
         }
-        std::string open_namespace;
+        std::vector<std::string> open_namespace_components;
         for (const auto& item : rendered_members) {
-            if (item.name_space != open_namespace) {
-                if (!open_namespace.empty())
-                    rendered += TypeRendering::close_source_namespace(open_namespace);
-                open_namespace = item.name_space;
-                if (!open_namespace.empty())
-                    rendered += TypeRendering::open_source_namespace(open_namespace);
-            }
+            rendered += transition_source_namespace(open_namespace_components, item.name_space);
             const auto marker = item.member.entity_kind == core::GeneratedSourceEntityKind::data_type ? "type"
                                 : item.member.entity_kind == core::GeneratedSourceEntityKind::global  ? "global"
                                                                                                       : "function";
@@ -1502,12 +1546,11 @@ private:
                 rendered.push_back('\n');
             rendered += "// </recode-" + std::string{marker} + ">\n\n";
         }
-        if (!open_namespace.empty())
-            rendered += TypeRendering::close_source_namespace(open_namespace);
+        rendered += close_source_namespaces(open_namespace_components);
         result.content = std::move(rendered);
 
         if (input.include_source_map) {
-            auto map_build_context = map_context(input);
+            auto map_build_context = map_context(input, context.source_namespace_name);
             const auto append_mappings =
                 [&](core::Result<std::vector<core::SourceMapEntry>> mappings) -> std::optional<core::Error> {
                 if (!mappings)
@@ -1643,7 +1686,8 @@ private:
         if (!includes.empty())
             result.content.push_back('\n');
         result.content += bodies;
-        const auto map = SourceMapBuilder::map_function_header(result.content, map_functions, map_context(input));
+        const auto map = SourceMapBuilder::map_function_header(
+            result.content, map_functions, map_context(input, render_context.source_namespace_name));
         if (!map)
             return std::unexpected(map.error());
         result.map = *map;
@@ -1957,25 +2001,19 @@ private:
             result.content += include + "\n";
         if (!includes.empty())
             result.content.push_back('\n');
-        std::string open_namespace;
+        std::vector<std::string> open_namespace_components;
         for (const auto& definition : definitions) {
-            if (definition.name_space != open_namespace) {
-                if (!open_namespace.empty())
-                    result.content += TypeRendering::close_source_namespace(open_namespace);
-                open_namespace = definition.name_space;
-                if (!open_namespace.empty())
-                    result.content += TypeRendering::open_source_namespace(open_namespace);
-            }
+            result.content += transition_source_namespace(open_namespace_components, definition.name_space);
             result.content += "// <recode-function id=\"" + definition.entity_id + "\">\n";
             result.content += definition.body;
             if (!result.content.ends_with('\n'))
                 result.content.push_back('\n');
             result.content += "// </recode-function>\n\n";
         }
-        if (!open_namespace.empty())
-            result.content += TypeRendering::close_source_namespace(open_namespace);
+        result.content += close_source_namespaces(open_namespace_components);
         if (input.include_source_map) {
-            const auto map = SourceMapBuilder::map_function_header(result.content, map_functions, map_context(input));
+            const auto map = SourceMapBuilder::map_function_header(
+                result.content, map_functions, map_context(input, render_context.source_namespace_name));
             if (!map)
                 return std::unexpected(map.error());
             result.map = *map;

@@ -2146,7 +2146,7 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_EQ(rejected_logs.logs().front().message, "Structure method grouping failed");
     // Moving the already grouped structure to a user-selected header exercises path overrides after the default move.
     const auto regrouped = collect_with_index_retry(
-        object({{"typeId", "type.integration.entity"}, {"relativePath", "types/grouped/EntityMethods.h"}}));
+        object({{"typeId", "type.integration.entity"}, {"relativePath", "classes/grouped/EntityMethods.h"}}));
     EXPECT_EQ(regrouped.at("functionCount").integer(), grouped.at("functionCount").integer());
     const auto dependency_coverage =
         service().handle("function/dependents", object({{"entityKind", "dataType"},
@@ -2162,7 +2162,7 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         << dependency_coverage.stringify();
     const auto& changed_files = regrouped.at("changedFiles").array();
     const auto header_path = std::ranges::find_if(changed_files, [](const auto& path) {
-        return path.is_string() && path.string() == "types/grouped/EntityMethods.h";
+        return path.is_string() && path.string() == "classes/grouped/EntityMethods.h";
     });
     ASSERT_NE(header_path, changed_files.end()) << regrouped.stringify();
     auto implementation_path = header_path->string();
@@ -2181,6 +2181,10 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_TRUE(has_member(header_layout, "type", "type.integration.entity", "declaration"));
     EXPECT_TRUE(has_member(header_layout, "function", function_id, "declaration"));
     EXPECT_TRUE(has_member(implementation_layout, "function", function_id, "definition"));
+    EXPECT_EQ(header_layout.at("orderMode").string(), "automatic") << header_layout.stringify();
+    EXPECT_TRUE(header_layout.at("groupByNamespace").boolean()) << header_layout.stringify();
+    EXPECT_EQ(implementation_layout.at("orderMode").string(), "automatic") << implementation_layout.stringify();
+    EXPECT_TRUE(implementation_layout.at("groupByNamespace").boolean()) << implementation_layout.stringify();
 
     const auto read_generated_file = [](const std::string& path) {
         std::ifstream input(path, std::ios::binary);
@@ -2192,6 +2196,59 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_NE(header_text.find("// <recode-type id=\"type.integration.entity\">"), std::string::npos);
     EXPECT_NE(header_text.find("update_entity_pointer("), std::string::npos);
     EXPECT_NE(implementation_text.find("update_entity_pointer("), std::string::npos);
+
+    const auto selected_type_map = service().handle(
+        "source/map", object({{"documentPath", header_layout.at("absolutePath").string()},
+                              {"typeFileRelativePath", header_path->string()}}));
+    const auto field_type_entry = std::ranges::find_if(selected_type_map.at("entries").array(), [](const auto& entry) {
+        const auto* target = entry.find("editTarget");
+        return target != nullptr && target->is_string() && target->string() == "type" &&
+               entry.find("fieldId") != nullptr;
+    });
+    ASSERT_NE(field_type_entry, selected_type_map.at("entries").array().end()) << selected_type_map.stringify();
+    const auto& field_type_range = field_type_entry->at("range");
+    const auto resolved_field_type = service().handle(
+        "source/resolveSymbol", object({{"documentPath", header_layout.at("absolutePath").string()},
+                                        {"line", field_type_range.at("startLine").integer()},
+                                        {"character", field_type_range.at("startCharacter").integer()}}));
+    ASSERT_FALSE(resolved_field_type.is_null()) << selected_type_map.stringify();
+    EXPECT_EQ(resolved_field_type.at("editTarget").string(), "type") << resolved_field_type.stringify();
+    EXPECT_EQ(resolved_field_type.at("entityType").string(), "field") << resolved_field_type.stringify();
+    const auto field_id = field_type_entry->at("fieldId").string();
+    const auto field_name_entry = std::ranges::find_if(selected_type_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == field_id &&
+               entry.at("editTarget").string() == "name";
+    });
+    ASSERT_NE(field_name_entry, selected_type_map.at("entries").array().end()) << selected_type_map.stringify();
+    const auto& field_name_range = field_name_entry->at("range");
+    const auto resolved_field_name = service().handle(
+        "source/resolveSymbol", object({{"documentPath", header_layout.at("absolutePath").string()},
+                                        {"line", field_name_range.at("startLine").integer()},
+                                        {"character", field_name_range.at("startCharacter").integer()}}));
+    ASSERT_FALSE(resolved_field_name.is_null()) << selected_type_map.stringify();
+    EXPECT_EQ(resolved_field_name.at("editTarget").string(), "name") << resolved_field_name.stringify();
+    EXPECT_EQ(resolved_field_name.at("entityId").string(), field_id) << resolved_field_name.stringify();
+
+    const auto grouped_header_map = source_map_when_ready(
+        service(), object({{"documentPath", header_layout.at("absolutePath").string()},
+                           {"functionIds", JsonValue::Array{JsonValue{function_id}}}}),
+        function_id);
+    EXPECT_TRUE(std::ranges::any_of(grouped_header_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
+               entry.at("editTarget").string() == "prototype";
+    })) << grouped_header_map.stringify();
+    const auto grouped_implementation_map = source_map_when_ready(
+        service(), object({{"documentPath", implementation_layout.at("absolutePath").string()},
+                           {"functionIds", JsonValue::Array{JsonValue{function_id}}}}),
+        function_id);
+    const auto grouped_implementation_function = std::ranges::find_if(
+        grouped_implementation_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
+                   entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "prototype";
+        });
+    ASSERT_NE(grouped_implementation_function, grouped_implementation_map.at("entries").array().end())
+        << "Grouped implementation source map must expose the function signature used by CodeLens: "
+        << grouped_implementation_map.stringify();
 
     auto generated_root = std::filesystem::path{header_layout.at("absolutePath").string()};
     for (const auto& unused : std::filesystem::path{header_path->string()}) {

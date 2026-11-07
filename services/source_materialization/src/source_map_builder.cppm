@@ -2011,9 +2011,10 @@ public:
                 continue;
             const auto member_function = function.signature && function.signature->this_call;
             const auto emitted_name = TypeRendering::source_function_declaration_name(
-                function.name, function.namespace_name, member_function);
-            const auto range =
-                find_token(lines, emitted_name, marker->second + 1U, next_entity_marker(lines, marker->second + 1U));
+                function.name, function.namespace_name, member_function, context.source_namespace_name);
+            const auto range = find_function_declaration_name(
+                lines, emitted_name, marker->second + 1U, next_entity_marker(lines, marker->second + 1U),
+                member_function);
             if (!range)
                 continue;
             if (entries.size() >= context.maximum_entries)
@@ -2124,34 +2125,45 @@ public:
 
         const auto member_function =
             signature ? signature->this_call : function.signature && function.signature->this_call;
-        const auto emitted_name =
-            TypeRendering::source_function_declaration_name(function.name, function.namespace_name, member_function);
+        const auto emitted_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, member_function, context.source_namespace_name);
         const auto is_identifier_character = [](char character) {
             const auto value = static_cast<unsigned char>(character);
             return std::isalnum(value) || character == '_';
         };
-        auto name_offset = std::string_view::npos;
-        for (auto candidate = source.find(emitted_name, search_start); candidate != std::string_view::npos;
-             candidate = source.find(emitted_name, candidate + 1U)) {
-            const auto end = candidate + emitted_name.size();
-            if ((candidate > 0U && is_identifier_character(emitted_name.front()) &&
+        const auto find_declaration_name = [&](std::string_view token) {
+            for (auto candidate = source.find(token, search_start); candidate != std::string_view::npos;
+                 candidate = source.find(token, candidate + 1U)) {
+                const auto end = candidate + token.size();
+                if ((candidate > 0U && is_identifier_character(token.front()) &&
                  is_identifier_character(source[candidate - 1U])) ||
-                (end < source.size() && is_identifier_character(emitted_name.back()) &&
+                    (end < source.size() && is_identifier_character(token.back()) &&
                  is_identifier_character(source[end])))
-                continue;
-            const auto open = source.find_first_not_of(" \t\r\n", end);
-            if (open == std::string_view::npos || source[open] != '(')
-                continue;
-            const auto line_start = source.rfind('\n', candidate);
-            const auto line_begin = line_start == std::string_view::npos ? 0U : line_start + 1U;
-            const auto first = source.substr(line_begin, candidate - line_begin).find_first_not_of(" \t\r");
-            if (first != std::string_view::npos) {
-                const auto prefix = source.substr(line_begin + first, candidate - line_begin - first);
-                if (prefix.starts_with("//") || prefix.starts_with("*") || prefix.starts_with("#"))
                     continue;
+                const auto open = source.find_first_not_of(" \t\r\n", end);
+                if (open == std::string_view::npos || source[open] != '(')
+                    continue;
+                const auto line_start = source.rfind('\n', candidate);
+                const auto line_begin = line_start == std::string_view::npos ? 0U : line_start + 1U;
+                const auto first = source.substr(line_begin, candidate - line_begin).find_first_not_of(" \t\r");
+                if (first != std::string_view::npos) {
+                    const auto prefix = source.substr(line_begin + first, candidate - line_begin - first);
+                    if (prefix.starts_with("//") || prefix.starts_with("*") || prefix.starts_with("#"))
+                        continue;
+                }
+                return candidate;
             }
-            name_offset = candidate;
-            break;
+            return std::string_view::npos;
+        };
+        auto name_offset = find_declaration_name(emitted_name);
+        auto mapped_name_size = emitted_name.size();
+        if (name_offset == std::string_view::npos && member_function) {
+            const auto separator = emitted_name.rfind("::");
+            if (separator != std::string_view::npos) {
+                const auto unqualified_name = std::string_view{emitted_name}.substr(separator + 2U);
+                name_offset = find_declaration_name(unqualified_name);
+                mapped_name_size = unqualified_name.size();
+            }
         }
         if (name_offset == std::string_view::npos)
             return entries;
@@ -2159,11 +2171,11 @@ public:
         if (include_prototype &&
             !append_entity(function_id, core::SourceMaterializationEntityKind::function,
                            core::SourceMaterializationRangeRole::declaration, name_offset,
-                           name_offset + emitted_name.size(), {}, {}, {}, function.name, "prototype"))
+                           name_offset + mapped_name_size, {}, {}, {}, function.name, "prototype"))
             return std::unexpected(
                 core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
 
-        const auto open = source.find_first_not_of(" \t\r\n", name_offset + emitted_name.size());
+        const auto open = source.find_first_not_of(" \t\r\n", name_offset + mapped_name_size);
         std::size_t close = std::string_view::npos;
         std::size_t parenthesis_depth{};
         for (auto cursor = open; cursor < source.size(); ++cursor) {
@@ -2574,6 +2586,50 @@ private:
                                             .end_column = static_cast<std::uint32_t>(*position + token.size())};
         }
         return std::nullopt;
+    }
+
+    /// Finds a function's declaration name, accepting its leaf spelling when the renderer places a method inside
+    /// its namespace instead of emitting a qualified name.
+    [[nodiscard]] static std::optional<core::SourceMapEntry>
+    find_function_declaration_name(std::span<const std::string_view> lines, std::string_view emitted_name,
+                                   std::size_t start, std::size_t end, bool member_function) {
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        const auto find = [&](std::string_view token) -> std::optional<core::SourceMapEntry> {
+            end = std::min(end, lines.size());
+            for (auto line_index = start; line_index < end; ++line_index) {
+                const auto comment = lines[line_index].find("//");
+                const auto code = lines[line_index].substr(0U, comment);
+                for (auto position = code.find(token); position != std::string_view::npos;
+                     position = code.find(token, position + 1U)) {
+                    const auto token_end = position + token.size();
+                    if ((position > 0U && is_identifier_character(token.front()) &&
+                         is_identifier_character(code[position - 1U])) ||
+                        (token_end < code.size() && is_identifier_character(token.back()) &&
+                         is_identifier_character(code[token_end])))
+                        continue;
+                    auto call_open = token_end;
+                    while (call_open < code.size() &&
+                           std::isspace(static_cast<unsigned char>(code[call_open])) != 0)
+                        ++call_open;
+                    if (call_open >= code.size() || code[call_open] != '(')
+                        continue;
+                    return core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(line_index),
+                                                .start_column = static_cast<std::uint32_t>(position),
+                                                .end_line = static_cast<std::uint32_t>(line_index),
+                                                .end_column = static_cast<std::uint32_t>(token_end)};
+                }
+            }
+            return std::nullopt;
+        };
+        if (const auto qualified = find(emitted_name))
+            return qualified;
+        if (!member_function)
+            return std::nullopt;
+        const auto separator = emitted_name.rfind("::");
+        return separator == std::string_view::npos ? std::nullopt : find(emitted_name.substr(separator + 2U));
     }
 
     [[nodiscard]] static std::unordered_map<std::string, core::SourceMapEntry, TransparentStringHash,
