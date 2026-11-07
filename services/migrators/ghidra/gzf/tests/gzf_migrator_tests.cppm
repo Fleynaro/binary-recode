@@ -550,8 +550,8 @@ TEST_F(GzfArchiveReaderTest, LargeArchiveStreamingExtractionDiagnostic) {
               << " instructions=" << instruction_count << '\n';
 }
 
-/// Verifies native ProgramDB extraction emits its complete common type catalog as individual category-preserving
-/// headers, along with saved function parameters, direct control-flow targets, and manager records.
+/// Verifies native ProgramDB extraction preserves category groups and real field offsets while normalizing PDB filler
+/// as layout gaps, alongside saved function parameters, direct control-flow targets, and manager records.
 TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const TemporaryFile output{temporary_path("-entities.gbf")};
     const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
@@ -560,6 +560,44 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_TRUE(archive.has_value()) << (archive ? "" : archive.error().message);
     const auto source_catalog = gzf::GzfDatabaseReader::read_table_catalog(output.path());
     ASSERT_TRUE(source_catalog.has_value()) << (source_catalog ? "" : source_catalog.error().message);
+
+    const auto source_composite_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.indexed_column == -1 && table.name == "Composite Data Types";
+    });
+    ASSERT_NE(source_composite_table, source_catalog->end());
+    std::string source_player_id;
+    const auto source_player_scan = gzf::GzfDatabaseReader::for_each_table_record(
+        output.path(), *source_composite_table, [&](gzf::GzfDatabaseRecord row) {
+            if (field_value(row.fields_json, "Name") == "Player")
+                source_player_id = row.key;
+            return recode::core::Result<void>{};
+        });
+    ASSERT_TRUE(source_player_scan.has_value())
+        << (source_player_scan ? "" : source_player_scan.error().message);
+    ASSERT_FALSE(source_player_id.empty()) << "The checked-in archive must contain its engine Player structure";
+    const auto source_component_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Component Data Types";
+    });
+    ASSERT_NE(source_component_table, source_catalog->end());
+    std::size_t source_player_padding_count{};
+    std::size_t source_player_member_count{};
+    const auto source_component_scan = gzf::GzfDatabaseReader::for_each_table_record(
+        output.path(), *source_component_table, [&](gzf::GzfDatabaseRecord row) {
+            const auto parent = field_value(row.fields_json, "Parent");
+            if (!parent.is_number_integer() && !parent.is_number_unsigned())
+                return recode::core::Result<void>{};
+            if (std::to_string(parent.get<std::uint64_t>()) != source_player_id)
+                return recode::core::Result<void>{};
+            if (field_value(row.fields_json, "Field Name") == "_padding_")
+                ++source_player_padding_count;
+            else
+                ++source_player_member_count;
+            return recode::core::Result<void>{};
+        });
+    ASSERT_TRUE(source_component_scan.has_value())
+        << (source_component_scan ? "" : source_component_scan.error().message);
+    EXPECT_EQ(source_player_padding_count, 4U)
+        << "The source fixture must preserve the four physical PDB filler components in its engine layout";
 
     recode::core::contracts::MigrationSourceInspection inspection;
     inspection.format = recode::core::contracts::MigrationFormat{
@@ -1126,6 +1164,10 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
+            if (model.at("kind") == "structure" || model.at("kind") == "union") {
+                for (const auto& field : model.at("fields"))
+                    EXPECT_NE(field.value("name", std::string{}), "_padding_") << model.dump();
+            }
             const auto file_id = model.value("file_id", std::string{});
             EXPECT_TRUE(file_id.starts_with("type-file.ghidra.") || file_id == "type-file.primitives")
                 << entity.source_id << ": " << model.dump();
@@ -1420,16 +1462,28 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(entity_type.at("name"), "Entity");
     EXPECT_EQ(entity_type.at("namespace_name"), "engine");
     EXPECT_EQ(entity_type.at("size"), 24U);
-    ASSERT_EQ(entity_type.at("fields").size(), 3U);
-    EXPECT_EQ(entity_type.at("fields")[0].at("offset"), 0U);
-    EXPECT_EQ(entity_type.at("fields")[0].at("type_id"), "type.int8");
-    EXPECT_EQ(entity_type.at("fields")[1].at("offset"), 8U);
-    EXPECT_EQ(entity_type.at("fields")[1].at("type_id"), "type.int4");
-    EXPECT_EQ(entity_type.at("fields")[2].at("offset"), 16U);
-    const auto entity_name_type_id = entity_type.at("fields")[2].at("type_id").get<std::string>();
+    ASSERT_EQ(entity_type.at("fields").size(), 2U);
+    EXPECT_EQ(entity_type.at("fields")[0].at("offset"), 8U)
+        << "PDB filler at offset 0 must remain a layout gap before the first real member";
+    EXPECT_EQ(entity_type.at("fields")[0].at("type_id"), "type.int4");
+    EXPECT_EQ(entity_type.at("fields")[1].at("offset"), 16U)
+        << "The real second member must retain its source offset";
+    const auto entity_name_type_id = entity_type.at("fields")[1].at("type_id").get<std::string>();
     ASSERT_TRUE(data_type_models_by_id.contains(entity_name_type_id));
     EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("kind"), "pointer");
     EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("size"), 0U);
+    const auto player_type = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
+        return entry.second.value("name", std::string{}) == "Player" &&
+               entry.second.value("kind", std::string{}) == "structure";
+    });
+    ASSERT_NE(player_type, data_type_models_by_id.end());
+    EXPECT_EQ(player_type->second.at("size"), 40U);
+    const auto& player_fields = player_type->second.at("fields");
+    ASSERT_EQ(player_fields.size(), source_player_member_count);
+    ASSERT_EQ(player_fields.size(), 1U);
+    EXPECT_EQ(player_fields.front().at("name"), "selected_weapon");
+    EXPECT_EQ(player_fields.front().at("offset"), 32U)
+        << "Removing PDB filler must preserve the real member offset and leave a 32-byte layout gap";
     ASSERT_TRUE(update_entity_pointer_model.is_object());
     EXPECT_EQ(update_entity_pointer_model.value("return_type_id", std::string{}), "type.int4");
     EXPECT_EQ(update_entity_pointer_model.value("calling_convention", std::string{}), "__cdecl");

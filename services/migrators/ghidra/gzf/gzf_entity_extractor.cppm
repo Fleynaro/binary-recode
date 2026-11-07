@@ -6991,6 +6991,12 @@ private:
         } else if (kind == "structure" || kind == "union") {
             const auto components = source_index.for_each_related_record(
                 "Component Data Types", std::to_string(source_type_id), [&](const GzfDatabaseRecord& component) {
+                    const auto raw_name = field_value(component.fields_json, "Field Name");
+                    auto field_name = raw_name.is_string() ? raw_name.get<std::string>() : std::string{};
+                    // Ghidra's PDB importer marks filler members with this exact name; keep the parent extent and
+                    // real member offsets so the editor and source materializer can represent their gaps synthetically.
+                    if (field_name == "_padding_")
+                        return core::Result<void>{};
                     const auto field_type = unsigned_value(field_value(component.fields_json, "Data Type ID"));
                     if (!field_type)
                         return core::Result<void>{};
@@ -7001,8 +7007,6 @@ private:
                     if (!canonical)
                         return core::Result<void>{std::unexpected(canonical.error())};
                     const auto ordinal = unsigned_value(field_value(component.fields_json, "Ordinal")).value_or(0U);
-                    const auto raw_name = field_value(component.fields_json, "Field Name");
-                    auto field_name = raw_name.is_string() ? raw_name.get<std::string>() : std::string{};
                     if (field_name.empty())
                         field_name = "field_" + std::to_string(ordinal);
                     model["fields"].push_back(Json{

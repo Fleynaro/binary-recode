@@ -1924,6 +1924,64 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         << header;
 }
 
+/// Verifies source offsets create synthetic leading and trailing storage without becoming persisted structure fields.
+TEST(SourceMaterializationTypeRendering, SynthesizesPaddingForImportedStructureGaps) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+    uint4.file_id = "type-file.primitives";
+
+    core::DataTypeDescriptor player;
+    player.id = "type.player-padding-gap";
+    player.name = "PlayerPaddingGap";
+    player.kind = core::DataTypeKind::structure;
+    player.size = 40U;
+    player.alignment = 8U;
+    player.fields = {core::DataTypeField{.id = "field.selected-weapon",
+                                         .name = "selected_weapon",
+                                         .type_id = uint4.id,
+                                         .offset = 32U,
+                                         .length = 4U,
+                                         .ordinal = 4U}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{uint4.id, uint4},
+                                                                             {player.id, player}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/builtins.h", {uint4.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration =
+            [&resolve](std::string_view id, std::string declarator) {
+                return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+            },
+    };
+    const std::array<core::DataTypeDescriptor, 1> declarations{player};
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_type_file(declarations, "types/ghidra/engine/engine.h", context);
+
+    EXPECT_NE(header.find("std::uint8_t recode_padding_0[32]; // layout gap (synthetic)"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("uint4 selected_weapon; // offset 32"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("sizeof(PlayerPaddingGap) == 40"), std::string::npos) << header;
+    EXPECT_NE(header.find("offsetof(PlayerPaddingGap, selected_weapon) == 32"), std::string::npos) << header;
+    EXPECT_EQ(header.find("uint4 _padding_"), std::string::npos) << header;
+}
+
 /// Verifies pointer fields and pointer arrays use their architecture-derived C++ extent without redundant unions.
 TEST(SourceMaterializationTypeRendering, InfersPointerAndPointerArrayFieldSizesFromTargetArchitecture) {
     core::DataTypeDescriptor int1;
