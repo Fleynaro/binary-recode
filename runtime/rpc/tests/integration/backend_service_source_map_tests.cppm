@@ -437,6 +437,55 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     static_cast<void>(service().handle("type/delete", object({{"typeId", type_id}})));
 }
 
+/// Verifies namespace rename maps an indexed type header even when its path is outside the conventional types/ tree.
+TEST_F(BackendServiceIntegrationTest, NamespaceRenameUsesTheSelectedIndexedHeaderPath) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto namespace_path = "rpc_legacy_namespace_" + suffix;
+    const auto type_id = "type.rpc.legacy.namespace.rename." + suffix;
+    const auto relative_path = "migration/ghidra/namespace-rename-" + suffix + ".h";
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type",
+                 object({{"id", type_id},
+                         {"name", "RpcLegacyNamespaceRenameFixture"},
+                         {"namespaceName", namespace_path},
+                         {"kind", "struct"},
+                         {"size", std::int64_t{1}},
+                         {"alignment", std::int64_t{1}},
+                         {"fields", JsonValue::Array{}}})},
+                {"relativePath", relative_path}})));
+    const auto document_path = (project_root_ / "recode" / relative_path).string();
+    const auto initial_map = service().handle(
+        "source/map", object({{"documentPath", document_path}, {"typeFileRelativePath", relative_path}}));
+    ASSERT_TRUE(std::ranges::any_of(initial_map.at("entries").array(), [&](const auto& entry) {
+        const auto* path = entry.find("namespacePath");
+        return entry.at("entityType").string() == "namespace" && path != nullptr &&
+               path->string() == namespace_path;
+    })) << initial_map.stringify();
+
+    telemetry::SpanCaptureScope captured_rename;
+    const auto renamed = service().handle("source/renameNamespace",
+                                          object({{"namespacePath", namespace_path},
+                                                  {"newName", "rpc_legacy_namespace_after_" + suffix},
+                                                  {"documentPath", document_path}}));
+    EXPECT_EQ(renamed.at("entityId").string(), namespace_path);
+    EXPECT_TRUE(std::ranges::find(renamed.at("invalidatedFiles").array(), relative_path,
+                                 [](const auto& value) { return value.string(); }) !=
+                renamed.at("invalidatedFiles").array().end());
+
+    const auto selected_map_span = std::ranges::find_if(captured_rename.spans(), [](const auto& span) {
+        return span.name == "rpc.source.map";
+    });
+    ASSERT_NE(selected_map_span, captured_rename.spans().end());
+    const auto lookup_mode = std::ranges::find_if(selected_map_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.rpc.source.map.lookup_mode";
+    });
+    ASSERT_NE(lookup_mode, selected_map_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(lookup_mode->value));
+    EXPECT_EQ(std::get<std::string>(lookup_mode->value), "explicit_type_file");
+}
+
 /// Verifies selecting an already published function in a deferred listing does not invalidate or requeue it.
 TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeueMaterializedArtifact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

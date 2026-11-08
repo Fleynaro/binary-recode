@@ -13448,9 +13448,11 @@ public:
         const auto file_result = query->data_type_file_by_path(*relative_path);
         if (!file_result)
             throw RpcError{-32001, "Unable to resolve the generated type header: " + file_result.error().message};
+        const bool selected_type_file =
+            file_result->has_value() && file_result->value().relative_path == *relative_path;
         std::optional<std::string> publish_file_id;
         std::optional<core::SourceFileIdentity> source_file_seed;
-        if (file_result->has_value() && file_result->value().relative_path == *relative_path) {
+        if (selected_type_file) {
             publish_file_id = file_result->value().id;
             source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding,
                                                         file_result->value().id};
@@ -13478,6 +13480,10 @@ public:
         }
 
         JsonValue::Object source_map_params{{"documentPath", document_path}};
+        // A legacy indexed type binding may live outside the conventional types/ directory. Pass the exact owner
+        // resolved above so source_map does not classify it as an ordinary non-type document and return no entries.
+        if (selected_type_file)
+            source_map_params.emplace("typeFileRelativePath", *relative_path);
         if (selected_function_id != nullptr)
             source_map_params.emplace("functionId", selected_function_id->string());
         const auto selected_map = source_map(JsonValue{std::move(source_map_params)}, query);
