@@ -547,6 +547,52 @@ struct DecompilationFunctionPage final {
     std::optional<std::string> next_cursor;
 };
 
+/// Selects semantic entity uses or direct include relationships in the source-file reverse index.
+enum class SourceFileDependencyKind : std::uint8_t {
+    entity, ///< A generated file's bytes use one stable project entity.
+    included_file, ///< A generated file directly includes the selected typed source-file identity.
+};
+
+/// Holds one bounded page of generated source files affected by one entity or include target.
+struct DependentSourceFilePage final {
+    /// Typed file identities ordered by owner kind and stable owner ID.
+    std::vector<core::SourceFileIdentity> source_files;
+    /// Exclusive compound cursor; absent when this reverse-index page is exhausted.
+    std::optional<core::SourceFileIdentity> next_cursor;
+    /// Number of source files whose current publisher has not committed a dependency snapshot.
+    std::uint64_t pending_source_files{};
+    /// Number of source files with partial or unknown dependency extraction.
+    std::uint64_t incomplete_source_files{};
+    /// Highest project revision represented by the file snapshot query.
+    std::uint64_t indexed_revision{};
+};
+
+/// Holds one bounded keyset page of file identities whose publication was interrupted.
+struct PendingSourceFilePage final {
+    /// Typed file identities whose latest source generation remains pending.
+    std::vector<core::SourceFileIdentity> source_files;
+    /// Exclusive compound cursor; absent when the pending-file page is exhausted.
+    std::optional<core::SourceFileIdentity> next_cursor;
+};
+
+/// Describes the latest indexed output generation for one typed source-file owner.
+struct SourceFileIndexRecord final {
+    /// Typed owner identity whose state was read.
+    core::SourceFileIdentity identity;
+    /// Project-relative path of the last attempted or published source generation.
+    std::string relative_path;
+    /// Monotonic source generation used by per-file publication fencing.
+    std::uint64_t generation{};
+    /// Project revision used by the materializer for the latest source generation.
+    std::uint64_t project_revision{};
+    /// Digest of the bytes whose dependency snapshot was last committed.
+    std::string content_digest;
+    /// Semantic coverage state stored with the latest successful file snapshot.
+    core::SourceDependencyCoverage dependency_coverage{core::SourceDependencyCoverage::unknown};
+    /// Whether publication was interrupted before the dependency snapshot was committed.
+    bool pending{};
+};
+
 /// Owns transactional artifact publication and indexed bidirectional function/entity dependency lookup.
 class SqliteDependencyIndex final {
 public:
@@ -1350,6 +1396,303 @@ public:
         if (rows->size() > limit && !page.function_identities.empty())
             page.next_cursor = page.function_identities.back();
         return page;
+    }
+
+    /// Marks one physical source generation pending before its filesystem bytes are replaced.
+    /// Existing dependency edges remain queryable until the matching source snapshot commits.
+    /// @param identity Stable tagged identity of the physical generated file.
+    /// @param relative_path Current project-relative path captured with the file layout.
+    /// @param generation Monotonic source generation used to reject stale writers.
+    /// @param project_revision Project projection revision that supplied the file members.
+    /// @return Success, or a conflict when this generation is older than the durable file state.
+    [[nodiscard]] core::Result<void> mark_source_file_pending(const core::SourceFileIdentity& identity,
+                                                               std::string_view relative_path,
+                                                               std::uint64_t generation,
+                                                               std::uint64_t project_revision) {
+        if (identity.id.empty() || identity.id.size() > 4096U || relative_path.empty() ||
+            relative_path.size() > 4096U || generation > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Pending source publication requires a valid identity, path, and generation"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto current = connection_->query_text_rows(
+            "SELECT generation,project_revision FROM source_file_state WHERE project_id=? AND source_kind=? AND source_id=?;",
+            std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
+        if (!current)
+            return std::unexpected(current.error());
+        if (!current->empty()) {
+            const auto old_generation = dependency_index_detail::parse_u64(current->front()[0], "source generation");
+            const auto old_revision = dependency_index_detail::parse_u64(current->front()[1], "source revision");
+            if (!old_generation || !old_revision)
+                return std::unexpected(!old_generation ? old_generation.error() : old_revision.error());
+            if (*old_generation > generation || *old_revision > project_revision)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A newer source-file generation is already indexed"));
+        }
+        const auto written = connection_->execute_cached(
+            "INSERT INTO source_file_state(project_id,source_kind,source_id,relative_path,generation,project_revision,"
+            "content_digest,dependency_coverage,publication_state,updated_at_ms) VALUES(?,?,?,?,?,?,'','unknown','pending',?) "
+            "ON CONFLICT(project_id,source_kind,source_id) DO UPDATE SET generation=excluded.generation,"
+            "project_revision=excluded.project_revision,publication_state='pending',"
+            "updated_at_ms=excluded.updated_at_ms WHERE source_file_state.generation<=excluded.generation AND "
+            "source_file_state.project_revision<=excluded.project_revision;",
+            std::array<std::string, 7>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
+                                      std::string(relative_path), std::to_string(generation),
+                                      std::to_string(project_revision), std::to_string(now_milliseconds())});
+        if (!written)
+            return std::unexpected(written.error());
+        return transaction->commit();
+    }
+
+    /// Commits one materialized file's complete semantic and direct-include snapshot.
+    /// The content digest is not used to skip edge replacement: typed owner/path changes may leave bytes unchanged.
+    /// @param file Exact output bytes, identity, coverage, semantic dependencies, and include identities that won.
+    /// @return Success after the state row and both reverse-index edge families commit together.
+    [[nodiscard]] core::Result<void> publish_source_file_snapshot(const core::SourceMaterializedFile& file) {
+        const auto& identity = file.source_identity;
+        if (identity.id.empty() || identity.id.size() > 4096U || file.relative_path.empty() ||
+            file.relative_path.size() > 4096U || file.generation == 0U ||
+            file.generation > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            file.project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            file.content_digest.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-file index snapshot is missing identity, path, generation, or digest"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto current = connection_->query_text_rows(
+            "SELECT generation,project_revision FROM source_file_state WHERE project_id=? AND source_kind=? AND source_id=?;",
+            std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
+        if (!current)
+            return std::unexpected(current.error());
+        if (!current->empty()) {
+            const auto old_generation = dependency_index_detail::parse_u64(current->front()[0], "source generation");
+            const auto old_revision = dependency_index_detail::parse_u64(current->front()[1], "source revision");
+            if (!old_generation || !old_revision)
+                return std::unexpected(!old_generation ? old_generation.error() : old_revision.error());
+            if (*old_generation > file.generation || *old_revision > file.project_revision)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A stale source-file snapshot cannot replace a newer generation"));
+        }
+        if (const auto removed = connection_->execute_cached(
+                "DELETE FROM source_file_dependencies WHERE project_id=? AND source_kind=? AND source_id=?;",
+                std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id}); !removed)
+            return std::unexpected(removed.error());
+        for (const auto& dependency : file.dependencies) {
+            if (dependency.entity_id.empty() || dependency.entity_id.size() > 4096U || dependency.facet.size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Source-file semantic dependency exceeds its stable-key bounds"));
+            if (const auto inserted = connection_->execute_cached(
+                    "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
+                    "entity_id,facet,target_source_kind,target_source_id) VALUES(?,?,?,'entity',?,?,?,'','');",
+                    std::array<std::string, 6>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
+                                              std::string(dependency_index_detail::entity_kind_name(
+                                                  static_cast<std::uint8_t>(dependency.entity_kind))),
+                                              dependency.entity_id, dependency.facet}); !inserted)
+                return std::unexpected(inserted.error());
+        }
+        for (const auto& included : file.included_source_files) {
+            if (included.id.empty() || included.id.size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Included source-file identity exceeds its stable-key bounds"));
+            if (included == identity)
+                continue;
+            if (const auto inserted = connection_->execute_cached(
+                    "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
+                    "entity_id,facet,target_source_kind,target_source_id) VALUES(?,?,?,'included_file','','','',?,?);",
+                    std::array<std::string, 5>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
+                                              std::string{source_file_kind_name(included.kind)}, included.id}); !inserted)
+                return std::unexpected(inserted.error());
+        }
+        const auto state = connection_->execute_cached(
+            "INSERT INTO source_file_state(project_id,source_kind,source_id,relative_path,generation,project_revision,"
+            "content_digest,dependency_coverage,publication_state,updated_at_ms) VALUES(?,?,?,?,?,?,?,?, 'current',?) "
+            "ON CONFLICT(project_id,source_kind,source_id) DO UPDATE SET relative_path=excluded.relative_path,"
+            "generation=excluded.generation,project_revision=excluded.project_revision,content_digest=excluded.content_digest,"
+            "dependency_coverage=excluded.dependency_coverage,publication_state='current',updated_at_ms=excluded.updated_at_ms "
+            "WHERE source_file_state.generation<=excluded.generation AND "
+            "source_file_state.project_revision<=excluded.project_revision;",
+            std::array<std::string, 9>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id, file.relative_path,
+                                      std::to_string(file.generation), std::to_string(file.project_revision),
+                                      file.content_digest, std::string{source_coverage_name(file.dependency_coverage)},
+                                      std::to_string(now_milliseconds())});
+        if (!state)
+            return std::unexpected(state.error());
+        return transaction->commit();
+    }
+
+    /// Removes only one file's indexed generation and outgoing semantic/include edges.
+    /// @param identity Typed owner identity that was removed or replaced by a current layout.
+    /// @return Success after dependent-file summary counters and outgoing edges update transactionally.
+    [[nodiscard]] core::Result<void> remove_source_file(const core::SourceFileIdentity& identity) {
+        if (identity.id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Removing a source-file index row requires a stable identity"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        for (const auto table : {"source_file_dependencies", "source_file_state"}) {
+            const auto result = connection_->execute_cached(
+                std::string("DELETE FROM ") + table + " WHERE project_id=? AND source_kind=? AND source_id=?;",
+                std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
+            if (!result)
+                return std::unexpected(result.error());
+        }
+        return transaction->commit();
+    }
+
+    /// Returns files that use one entity or directly include one typed target, with bounded keyset paging.
+    /// @param kind Entity-use or direct-include edge selector.
+    /// @param entity Entity key required for semantic-use lookups; ignored for include lookups.
+    /// @param included_file Typed target required for direct-include lookups; ignored for entity lookups.
+    /// @param after Exclusive typed file cursor; an empty identity starts at the first indexed result.
+    /// @param limit Maximum returned file identities, bounded at 500.
+    /// @return Reverse-index page plus O(1) trigger-maintained pending/incomplete coverage counters.
+    [[nodiscard]] core::Result<DependentSourceFilePage>
+    query_dependent_source_files(SourceFileDependencyKind kind, const DependencyKey& entity,
+                                 const core::SourceFileIdentity& included_file,
+                                 const core::SourceFileIdentity& after, std::uint32_t limit) const {
+        if (limit == 0U || limit > 500U ||
+            (kind == SourceFileDependencyKind::entity && entity.entity_id.empty()) ||
+            (kind == SourceFileDependencyKind::included_file && included_file.id.empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-file reverse lookup requires a key and limit 1..500"));
+        std::scoped_lock lock{mutex_};
+        auto page = query_source_file_page_locked(kind, entity, included_file, after, limit);
+        if (!page)
+            return std::unexpected(page.error());
+        return page;
+    }
+
+    /// Returns one bounded keyset page of file rows left pending by an interrupted publisher.
+    [[nodiscard]] core::Result<PendingSourceFilePage>
+    query_pending_source_files(const core::SourceFileIdentity& after, std::uint32_t limit) const {
+        if (limit == 0U || limit > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Pending-file recovery page size must be between 1 and 500"));
+        std::scoped_lock lock{mutex_};
+        std::string sql = "SELECT source_kind,source_id FROM source_file_state WHERE project_id=? "
+                          "AND publication_state='pending' ";
+        std::vector<std::string> values{project_id_};
+        if (!after.id.empty()) {
+            sql += "AND (source_kind>? OR (source_kind=? AND source_id>?)) ";
+            values.emplace_back(source_file_kind_name(after.kind));
+            values.emplace_back(source_file_kind_name(after.kind));
+            values.push_back(after.id);
+        }
+        sql += "ORDER BY source_kind,source_id LIMIT ?;";
+        values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        PendingSourceFilePage page;
+        const auto count = std::min<std::size_t>(rows->size(), limit);
+        page.source_files.reserve(count);
+        for (std::size_t index{}; index < count; ++index) {
+            const auto identity = parse_source_file_identity((*rows)[index]);
+            if (!identity)
+                return std::unexpected(identity.error());
+            page.source_files.push_back(*identity);
+        }
+        if (rows->size() > limit && !page.source_files.empty())
+            page.next_cursor = page.source_files.back();
+        return page;
+    }
+
+    /// Resolves one source-file index row so obsolete regeneration can remove its prior generated path.
+    [[nodiscard]] core::Result<std::optional<SourceFileIndexRecord>>
+    source_file_record(const core::SourceFileIdentity& identity) const {
+        if (identity.id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-file state lookup requires a stable identity"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT relative_path,generation,project_revision,content_digest,dependency_coverage,publication_state "
+            "FROM source_file_state WHERE project_id=? AND source_kind=? AND source_id=?;",
+            std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<SourceFileIndexRecord>{};
+        if (rows->size() != 1U || rows->front().size() != 6U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-file state lookup returned a malformed row"));
+        const auto generation = dependency_index_detail::parse_u64(rows->front()[1], "source generation");
+        const auto revision = dependency_index_detail::parse_u64(rows->front()[2], "source revision");
+        const auto coverage = parse_source_coverage(rows->front()[4]);
+        if (!generation || !revision || !coverage)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error() : coverage.error());
+        return std::optional<SourceFileIndexRecord>{SourceFileIndexRecord{
+            identity, rows->front()[0], *generation, *revision, rows->front()[3], *coverage,
+            rows->front()[5] == "pending"}};
+    }
+
+    /// Loads durable function dependency snapshots for one bounded function batch without per-function queries.
+    /// @param function_identities Stable identities already selected for one generated physical file.
+    /// @return One coverage/dependency snapshot per found function, ordered by stable identity.
+    [[nodiscard]] core::Result<std::vector<core::SourceFunctionDependencySnapshot>>
+    query_source_function_dependencies(std::span<const std::string> function_identities) const {
+        if (function_identities.size() > 500U ||
+            std::ranges::any_of(function_identities, [](const auto& identity) { return identity.empty(); }))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function source-dependency batch is limited to 500 stable IDs"));
+        if (function_identities.empty())
+            return std::vector<core::SourceFunctionDependencySnapshot>{};
+        std::scoped_lock lock{mutex_};
+        std::vector<std::string> values{project_id_};
+        std::string placeholders;
+        placeholders.reserve(function_identities.size() * 2U);
+        for (const auto& identity : function_identities) {
+            if (!placeholders.empty())
+                placeholders.push_back(',');
+            placeholders.push_back('?');
+            values.push_back(identity);
+        }
+        const auto coverage_rows = connection_->query_text_rows(
+            "SELECT function_identity,coverage FROM dependency_coverage WHERE project_id=? AND function_identity IN (" +
+                placeholders + ") ORDER BY function_identity;",
+            values);
+        if (!coverage_rows)
+            return std::unexpected(coverage_rows.error());
+        std::map<std::string, core::SourceFunctionDependencySnapshot, std::less<>> snapshots;
+        for (const auto& row : *coverage_rows) {
+            if (row.size() != 2U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Function source dependency coverage row is malformed"));
+            const auto coverage = parse_source_coverage(row[1]);
+            if (!coverage)
+                return std::unexpected(coverage.error());
+            snapshots.emplace(row[0], core::SourceFunctionDependencySnapshot{row[0], *coverage, {}});
+        }
+        const auto dependency_rows = connection_->query_text_rows(
+            "SELECT function_identity,entity_kind,entity_id,facet FROM function_dependencies WHERE project_id=? "
+            "AND function_identity IN (" + placeholders + ") ORDER BY function_identity,entity_kind,entity_id,facet;",
+            values);
+        if (!dependency_rows)
+            return std::unexpected(dependency_rows.error());
+        for (const auto& row : *dependency_rows) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Function source dependency row is malformed"));
+            const auto kind = parse_entity_kind(row[1]);
+            if (!kind)
+                return std::unexpected(kind.error());
+            const auto found = snapshots.find(row[0]);
+            if (found != snapshots.end())
+                found->second.dependencies.push_back({*kind, row[2], row[3]});
+        }
+        std::vector<core::SourceFunctionDependencySnapshot> result;
+        result.reserve(snapshots.size());
+        for (auto& [identity, snapshot] : snapshots) {
+            static_cast<void>(identity);
+            result.push_back(std::move(snapshot));
+        }
+        return result;
     }
 
     /// Reads distinct direct function call targets from one function's forward dependency index.
@@ -2232,6 +2575,165 @@ public:
     }
 
 private:
+    /// Maps the tagged owner kind to its stable persisted spelling.
+    [[nodiscard]] static constexpr std::string_view source_file_kind_name(core::SourceFileIdentityKind kind) noexcept {
+        switch (kind) {
+        case core::SourceFileIdentityKind::generated_layout:
+            return "generated_layout";
+        case core::SourceFileIdentityKind::data_type_binding:
+            return "data_type_binding";
+        case core::SourceFileIdentityKind::global_shard:
+            return "global_shard";
+        case core::SourceFileIdentityKind::function_layout:
+            return "function_layout";
+        }
+        return "generated_layout";
+    }
+
+    /// Parses one persisted owner tag and stable ID into a typed source-file identity.
+    [[nodiscard]] static core::Result<core::SourceFileIdentity>
+    parse_source_file_identity(const std::vector<std::string>& row) {
+        if (row.size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-file identity row has an invalid shape"));
+        for (const auto kind : {core::SourceFileIdentityKind::generated_layout,
+                                core::SourceFileIdentityKind::data_type_binding,
+                                core::SourceFileIdentityKind::global_shard,
+                                core::SourceFileIdentityKind::function_layout})
+            if (row[0] == source_file_kind_name(kind) && !row[1].empty())
+                return core::SourceFileIdentity{kind, row[1]};
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source index contains an unsupported owner identity"));
+    }
+
+    /// Parses one persisted entity-kind spelling into the shared source dependency category.
+    [[nodiscard]] static core::Result<core::SourceDependencyEntityKind> parse_entity_kind(std::string_view value) {
+        for (std::uint8_t kind{}; kind <= static_cast<std::uint8_t>(DependencyEntityKind::other); ++kind)
+            if (value == dependency_index_detail::entity_kind_name(kind))
+                return static_cast<core::SourceDependencyEntityKind>(kind);
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source index contains an unsupported entity kind"));
+    }
+
+    /// Parses one persisted coverage spelling while preserving incomplete versus unavailable facts.
+    [[nodiscard]] static core::Result<core::SourceDependencyCoverage> parse_source_coverage(std::string_view value) {
+        for (std::uint8_t coverage{}; coverage <= static_cast<std::uint8_t>(core::SourceDependencyCoverage::unknown);
+             ++coverage)
+            if (value == dependency_index_detail::coverage_name(coverage))
+                return static_cast<core::SourceDependencyCoverage>(coverage);
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source index contains an unsupported coverage value"));
+    }
+
+    /// Maps source dependency certainty to its stable persisted spelling.
+    [[nodiscard]] static constexpr std::string_view source_coverage_name(core::SourceDependencyCoverage coverage) {
+        return dependency_index_detail::coverage_name(static_cast<std::uint8_t>(coverage));
+    }
+
+    /// Executes one semantic or direct-include reverse page while the caller owns the index mutex.
+    [[nodiscard]] core::Result<DependentSourceFilePage>
+    query_source_file_page_locked(SourceFileDependencyKind kind, const DependencyKey& entity,
+                                  const core::SourceFileIdentity& included_file,
+                                  const core::SourceFileIdentity& after, std::uint32_t limit) const {
+        const auto memory_region_alias = kind == SourceFileDependencyKind::entity &&
+                                                 entity.entity_kind == DependencyEntityKind::global_symbol
+                                             ? dependency_index_detail::memory_region_alias_for_global_symbol(
+                                                   entity.entity_id)
+                                             : std::nullopt;
+        const bool use_file_ordered_entity_index = kind == SourceFileDependencyKind::entity && entity.facet.empty();
+        std::string sql;
+        std::vector<std::string> values;
+        if (kind == SourceFileDependencyKind::included_file) {
+            sql = "SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d "
+                  "WHERE d.project_id=? AND ";
+            values.push_back(project_id_);
+            sql += "d.edge_kind='included_file' AND d.target_source_kind=? AND d.target_source_id=? ";
+            values.emplace_back(source_file_kind_name(included_file.kind));
+            values.push_back(included_file.id);
+        } else if (memory_region_alias) {
+            const auto append_alias_candidate_page = [&](std::string_view entity_kind, std::string_view entity_id) {
+                sql += "SELECT * FROM (SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d INDEXED BY ";
+                sql += use_file_ordered_entity_index ? "source_file_dependencies_entity_reverse_page "
+                                                     : "source_file_dependencies_entity_reverse ";
+                sql += "WHERE d.project_id=? AND d.edge_kind='entity' AND d.entity_kind=? AND d.entity_id=? ";
+                values.push_back(project_id_);
+                values.emplace_back(entity_kind);
+                values.emplace_back(entity_id);
+                if (!entity.facet.empty()) {
+                    sql += "AND d.facet=? ";
+                    values.push_back(entity.facet);
+                }
+                if (!after.id.empty()) {
+                    sql += "AND (d.source_kind>? OR (d.source_kind=? AND d.source_id>?)) ";
+                    values.emplace_back(source_file_kind_name(after.kind));
+                    values.emplace_back(source_file_kind_name(after.kind));
+                    values.push_back(after.id);
+                }
+                sql += "GROUP BY d.source_kind,d.source_id ORDER BY d.source_kind,d.source_id LIMIT ?) ";
+                values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+            };
+            sql = "SELECT source_kind,source_id FROM (";
+            append_alias_candidate_page(dependency_index_detail::entity_kind_name(
+                                           static_cast<std::uint8_t>(entity.entity_kind)),
+                                       entity.entity_id);
+            sql += "UNION ALL ";
+            append_alias_candidate_page("memory_region", *memory_region_alias);
+            sql += ") ";
+        } else {
+            sql = "SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d INDEXED BY ";
+            sql += use_file_ordered_entity_index ? "source_file_dependencies_entity_reverse_page "
+                                                 : "source_file_dependencies_entity_reverse ";
+            sql += "WHERE d.project_id=? AND ";
+            values.push_back(project_id_);
+            sql += "d.edge_kind='entity' AND ((d.entity_kind=? AND d.entity_id=?)";
+            values.emplace_back(dependency_index_detail::entity_kind_name(
+                static_cast<std::uint8_t>(entity.entity_kind)));
+            values.push_back(entity.entity_id);
+            sql += ") ";
+            if (!entity.facet.empty()) {
+                sql += "AND d.facet=? ";
+                values.push_back(entity.facet);
+            }
+        }
+        if (!memory_region_alias && !after.id.empty()) {
+            sql += "AND (d.source_kind>? OR (d.source_kind=? AND d.source_id>?)) ";
+            values.emplace_back(source_file_kind_name(after.kind));
+            values.emplace_back(source_file_kind_name(after.kind));
+            values.push_back(after.id);
+        }
+        sql += "GROUP BY d.source_kind,d.source_id ORDER BY d.source_kind,d.source_id LIMIT ?;";
+        values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        const auto summary = connection_->query_text_rows(
+            "SELECT pending_files,incomplete_files FROM source_file_index_summary WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!summary)
+            return std::unexpected(summary.error());
+        if (summary->size() != 1U || summary->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-file index summary row is missing or malformed"));
+        const auto pending = dependency_index_detail::parse_u64(summary->front()[0], "pending source-file count");
+        const auto incomplete = dependency_index_detail::parse_u64(summary->front()[1], "incomplete source-file count");
+        if (!pending || !incomplete)
+            return std::unexpected(!pending ? pending.error() : incomplete.error());
+        DependentSourceFilePage page;
+        page.pending_source_files = *pending;
+        page.incomplete_source_files = *incomplete;
+        const auto count = std::min<std::size_t>(rows->size(), limit);
+        page.source_files.reserve(count);
+        for (std::size_t index{}; index < count; ++index) {
+            const auto identity = parse_source_file_identity((*rows)[index]);
+            if (!identity)
+                return std::unexpected(identity.error());
+            page.source_files.push_back(*identity);
+        }
+        if (rows->size() > limit && !page.source_files.empty())
+            page.next_cursor = page.source_files.back();
+        return page;
+    }
+
     /// Takes ownership of the runtime sidecar connection and stable project namespace.
     /// @param connection Open SQLite runtime database with WAL/FULL durability.
     /// @param project_id Project identity used in reverse dependency edges.
@@ -2256,6 +2758,29 @@ private:
                 "input_fingerprint TEXT NOT NULL,entity_kind TEXT NOT NULL,entity_id TEXT NOT NULL,facet TEXT NOT NULL,"
                 "relation TEXT NOT NULL,site_identity TEXT NOT NULL DEFAULT '',PRIMARY KEY(project_id,function_identity,"
                 "entity_kind,entity_id,facet,relation,site_identity));"
+                "CREATE TABLE IF NOT EXISTS source_file_state(project_id TEXT NOT NULL,source_kind TEXT NOT NULL,"
+                "source_id TEXT NOT NULL,relative_path TEXT NOT NULL,generation INTEGER NOT NULL,project_revision INTEGER NOT NULL,"
+                "content_digest TEXT NOT NULL,dependency_coverage TEXT NOT NULL CHECK(dependency_coverage IN "
+                "('complete','partial','unknown')),publication_state TEXT NOT NULL CHECK(publication_state IN "
+                "('pending','current')),updated_at_ms INTEGER NOT NULL,PRIMARY KEY(project_id,source_kind,source_id));"
+                "CREATE INDEX IF NOT EXISTS source_file_state_recovery ON source_file_state(project_id,publication_state,"
+                "source_kind,source_id);"
+                "CREATE TABLE IF NOT EXISTS source_file_dependencies(project_id TEXT NOT NULL,source_kind TEXT NOT NULL,"
+                "source_id TEXT NOT NULL,edge_kind TEXT NOT NULL CHECK(edge_kind IN ('entity','included_file')),"
+                "entity_kind TEXT NOT NULL,entity_id TEXT NOT NULL,facet TEXT NOT NULL,target_source_kind TEXT NOT NULL,"
+                "target_source_id TEXT NOT NULL,PRIMARY KEY(project_id,source_kind,source_id,edge_kind,entity_kind,"
+                "entity_id,facet,target_source_kind,target_source_id));"
+                "CREATE INDEX IF NOT EXISTS source_file_dependencies_entity_reverse ON source_file_dependencies(project_id,"
+                "edge_kind,entity_kind,entity_id,facet,source_kind,source_id);"
+                "CREATE INDEX IF NOT EXISTS source_file_dependencies_entity_reverse_page ON source_file_dependencies(project_id,"
+                "entity_kind,entity_id,source_kind,source_id,facet) WHERE edge_kind='entity';"
+                "CREATE INDEX IF NOT EXISTS source_file_dependencies_include_reverse ON source_file_dependencies(project_id,"
+                "edge_kind,target_source_kind,target_source_id,source_kind,source_id);"
+                "CREATE INDEX IF NOT EXISTS source_file_dependencies_forward ON source_file_dependencies(project_id,source_kind,"
+                "source_id,edge_kind,entity_kind,entity_id,facet,target_source_kind,target_source_id);"
+                "CREATE TABLE IF NOT EXISTS source_file_index_summary(project_id TEXT PRIMARY KEY,pending_files INTEGER NOT NULL "
+                "DEFAULT 0 CHECK(pending_files>=0),incomplete_files INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(incomplete_files>=0));"
                 "CREATE INDEX IF NOT EXISTS function_dependencies_reverse ON function_dependencies(project_id,entity_kind,"
                 "entity_id,facet,function_identity);"
                 "CREATE INDEX IF NOT EXISTS function_dependencies_forward ON function_dependencies(project_id,"
@@ -2304,12 +2829,15 @@ private:
                 dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored > 9U)
+            if (*stored > 10U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
                     "Back up the project and open it with a backend that supports this sidecar version."));
-            if (*stored == 9U)
-                return ensure_source_coverage_support();
+            if (*stored == 10U) {
+                if (const auto coverage = ensure_source_coverage_support(); !coverage)
+                    return std::unexpected(coverage.error());
+                return ensure_source_index_support();
+            }
             auto current_version = *stored;
             if (current_version < 4U) {
                 const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
@@ -2502,13 +3030,46 @@ private:
                         "UPDATE runtime_schema_versions SET version='9' WHERE component='dependency_index';"); !migrated)
                     return std::unexpected(migrated.error());
             }
-            return ensure_source_coverage_support();
+            if (const auto coverage = ensure_source_coverage_support(); !coverage)
+                return std::unexpected(coverage.error());
+            if (const auto migrated = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='10' WHERE component='dependency_index';"); !migrated)
+                return std::unexpected(migrated.error());
+            return ensure_source_index_support();
         }
         if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','9');");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','10');");
             !recorded)
             return std::unexpected(recorded.error());
-        return ensure_source_coverage_support();
+        if (const auto coverage = ensure_source_coverage_support(); !coverage)
+            return std::unexpected(coverage.error());
+        return ensure_source_index_support();
+    }
+
+    /// Creates trigger-maintained source impact totals without scanning generated files on project open.
+    [[nodiscard]] core::Result<void> ensure_source_index_support() {
+        if (const auto summary = connection_->execute_cached(
+                "INSERT OR IGNORE INTO source_file_index_summary(project_id,pending_files,incomplete_files) VALUES(?,0,0);",
+                std::array<std::string, 1>{project_id_}); !summary)
+            return std::unexpected(summary.error());
+        if (const auto support = connection_->execute(
+                "CREATE TRIGGER IF NOT EXISTS source_file_index_summary_insert AFTER INSERT ON source_file_state BEGIN "
+                "UPDATE source_file_index_summary SET pending_files=pending_files+CASE WHEN NEW.publication_state='pending' "
+                "THEN 1 ELSE 0 END,incomplete_files=incomplete_files+CASE WHEN NEW.dependency_coverage<>'complete' "
+                "THEN 1 ELSE 0 END WHERE project_id=NEW.project_id; END;"
+                "CREATE TRIGGER IF NOT EXISTS source_file_index_summary_update AFTER UPDATE ON source_file_state BEGIN "
+                "UPDATE source_file_index_summary SET pending_files=MAX(0,pending_files+"
+                "CASE WHEN NEW.publication_state='pending' THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.publication_state='pending' THEN 1 ELSE 0 END),incomplete_files=MAX(0,incomplete_files+"
+                "CASE WHEN NEW.dependency_coverage<>'complete' THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.dependency_coverage<>'complete' THEN 1 ELSE 0 END) WHERE project_id=NEW.project_id; END;"
+                "CREATE TRIGGER IF NOT EXISTS source_file_index_summary_delete AFTER DELETE ON source_file_state BEGIN "
+                "UPDATE source_file_index_summary SET pending_files=MAX(0,pending_files-"
+                "CASE WHEN OLD.publication_state='pending' THEN 1 ELSE 0 END),incomplete_files=MAX(0,incomplete_files-"
+                "CASE WHEN OLD.dependency_coverage<>'complete' THEN 1 ELSE 0 END) WHERE project_id=OLD.project_id; END;");
+            !support)
+            return std::unexpected(support.error());
+        return {};
     }
 
     /// Installs narrow indexes and trigger-maintained source coverage without scanning current project rows.

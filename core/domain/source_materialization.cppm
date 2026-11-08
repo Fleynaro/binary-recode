@@ -6,6 +6,67 @@ import std;
 
 export namespace recode::core {
 
+/// Identifies which authoritative owner table supplies one generated source-file identity.
+enum class SourceFileIdentityKind : std::uint8_t {
+    generated_layout, ///< A row in the grouped generated-source layout projection.
+    data_type_binding, ///< A legacy or type-specific DataTypeFileBinding row.
+    global_shard, ///< A SourceTreeGlobalFile identity whose shard is managed outside a mixed layout.
+    function_layout, ///< A stable per-function output identity used before a grouped layout exists.
+};
+
+/// Names one physical generated source file without allowing IDs from different owner tables to collide.
+struct SourceFileIdentity final {
+    /// Owner model discriminator persisted with every file dependency edge.
+    SourceFileIdentityKind kind{SourceFileIdentityKind::generated_layout};
+    /// Stable identity within the selected owner model; mutable paths are resolved separately.
+    std::string id;
+    /// Compares the tagged identity for bounded deduplication and stable keyset ordering.
+    auto operator<=>(const SourceFileIdentity&) const = default;
+};
+
+/// Identifies a semantic project entity kind shared by source files and native dependency extraction.
+enum class SourceDependencyEntityKind : std::uint8_t {
+    function, ///< A function identity whose declaration or generated body is used by this file.
+    global_symbol, ///< A global symbol identity used by a declaration or generated body.
+    data_type, ///< A data type identity appearing in this file's declaration or type closure.
+    structure_field, ///< A stable structure or union field identity rendered or referenced by this file.
+    enum_value, ///< A stable enumerator identity rendered or referenced by this file.
+    function_parameter, ///< A stable parameter identity in a generated function declaration or body.
+    function_return, ///< A function identity whose return-type facet is rendered by this file.
+    memory_region, ///< A stable memory-region key used by a native function represented in this file.
+    call_target, ///< A resolved or unresolved call target used by a native function represented in this file.
+    other, ///< A future semantic category retained conservatively for source fan-out.
+};
+
+/// Records whether all supported semantic inputs to one generated source file were captured.
+enum class SourceDependencyCoverage : std::uint8_t {
+    complete, ///< Every supported structured and native dependency class was accounted for.
+    partial, ///< Some dependencies are known, but at least one relevant input was unresolved.
+    unknown, ///< No trustworthy dependency extraction result is available for this file.
+};
+
+/// Names one stable semantic entity used by a materialized source file.
+struct SourceEntityDependency final {
+    /// Semantic entity kind persisted in the reverse source-file index.
+    SourceDependencyEntityKind entity_kind{SourceDependencyEntityKind::other};
+    /// Stable entity identity; display names are not sufficient for reverse lookup.
+    std::string entity_id;
+    /// Optional entity facet; empty means any source-level use of this entity.
+    std::string facet;
+    /// Compares source dependency keys so repeated structured uses collapse into one file edge.
+    auto operator<=>(const SourceEntityDependency&) const = default;
+};
+
+/// Carries one function's durable semantic dependencies into bounded file materialization.
+struct SourceFunctionDependencySnapshot final {
+    /// Function identity that owns the native dependency rows.
+    std::string function_id;
+    /// Extraction certainty for this function's current durable artifact.
+    SourceDependencyCoverage coverage{SourceDependencyCoverage::unknown};
+    /// Semantic keys extracted from the current function artifact.
+    std::vector<SourceEntityDependency> dependencies;
+};
+
 /// One persisted namespace-path override. Project entity snapshots keep their imported namespace spelling, while this
 /// sparse map supplies the current user-edited path without rewriting every type, function, and symbol snapshot.
 struct NamespacePathMapping final {

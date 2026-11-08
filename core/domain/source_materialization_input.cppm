@@ -350,6 +350,8 @@ struct SourceMaterializationInput final {
     std::uint64_t file_generation{};
     /// File layout and membership selected for this composition.
     GeneratedSourceFile file;
+    /// Typed authoritative identity for this output; an empty ID falls back to `file.id` as a generated layout.
+    SourceFileIdentity source_identity;
     /// The matching declaration header for implementation files, when the layout uses a non-default path.
     std::string paired_header_relative_path;
     /// Whether implementations include `paired_header_relative_path` or the conventional sibling `.h` file.
@@ -365,6 +367,8 @@ struct SourceMaterializationInput final {
     std::vector<GeneratedGlobalSymbol> globals;
     /// Function snapshots assigned to this physical file.
     std::vector<FunctionSnapshot> functions;
+    /// Durable native dependency snapshots for function members, loaded in bounded identity batches by runtime.
+    std::vector<SourceFunctionDependencySnapshot> function_dependencies;
     /// Durable native results for requested functions, matched by stable function identity.
     std::vector<Decompilation> decompilations;
     /// Already-built source artifacts needed when composition uses runtime artifact presentation overlays.

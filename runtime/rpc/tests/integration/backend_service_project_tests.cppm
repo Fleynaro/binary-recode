@@ -698,13 +698,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("memory_file_bytes").integer(), 1);
     EXPECT_GT(counts.at("memory_bytes").integer(), 0);
 
-    const auto imported_queue = migration_service.handle("taskQueue/status", object({}));
-    const auto& imported_task_counts = imported_queue.at("counts");
-    EXPECT_EQ(imported_task_counts.at("pending").integer() + imported_task_counts.at("running").integer() +
-                  imported_task_counts.at("retryWait").integer() + imported_task_counts.at("completed").integer() +
-                  imported_task_counts.at("failed").integer() + imported_task_counts.at("cancelled").integer() +
-                  imported_task_counts.at("superseded").integer() + imported_task_counts.at("paused").integer(),
-              0) << "Migration and project open must not automatically queue any function decompilation";
+    const auto expect_no_function_decompilation_tasks = [&] {
+        for (const auto task_kind : {"decompile_function", "decompile_all_functions"}) {
+            const auto tasks = migration_service.handle(
+                "taskQueue/list", object({{"taskKind", std::string{task_kind}}, {"limit", std::int64_t{10}}}));
+            EXPECT_TRUE(tasks.at("tasks").array().empty())
+                << "Migration and indexing must not automatically queue " << task_kind << ": " << tasks.stringify();
+        }
+    };
+    expect_no_function_decompilation_tasks();
 
     // Migration completion must leave the editor-facing source tree and Patch SDK ready before the new window opens.
     const auto generated_root = project_root / "recode";
@@ -1589,13 +1591,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
         FAIL() << diagnostics;
     }
-    const auto& initial_counts = migration_queue_status.at("counts");
-    EXPECT_EQ(initial_counts.at("pending").integer() + initial_counts.at("running").integer() +
-                  initial_counts.at("retryWait").integer() + initial_counts.at("completed").integer() +
-                  initial_counts.at("failed").integer() + initial_counts.at("cancelled").integer() +
-                  initial_counts.at("superseded").integer() + initial_counts.at("paused").integer(),
-              0) << "Migration and indexing must not automatically admit function decompilation tasks: "
-                 << migration_queue_status.stringify();
+    expect_no_function_decompilation_tasks();
 
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = decompiler_get_when_ready(

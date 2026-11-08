@@ -2517,6 +2517,10 @@ private:
             [this](const auto& function, const auto& artifact, const auto* native_decompilation) {
                 return source_rpc_.publish_queued_function_source(function, artifact, native_decompilation);
             });
+        project_state_.facade->set_generated_source_file_task_publisher(
+            [this](const auto& identity, auto revision, std::string_view fingerprint, std::stop_token stop) {
+                return source_rpc_.regenerate_source_file(identity, revision, fingerprint, stop);
+            });
         project_state_.facade->set_generated_source_function_layout_preparer(
             [this](std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {
                 return source_rpc_.prepare_queued_function_layouts(functions, expected_revision);

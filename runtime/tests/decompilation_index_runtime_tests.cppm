@@ -595,7 +595,7 @@ TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
     ASSERT_EQ(schema_version->front().size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "9");
+    EXPECT_EQ(schema_version->front().front(), "10");
 }
 
 /// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
@@ -938,6 +938,206 @@ TEST(RuntimeDependencyIndex, TwoHundredThousandFunctionLookupUsesBoundedPages) {
     ASSERT_TRUE(report) << "Unable to finish writing the generated scale measurement";
 }
 
+/// Verifies per-file semantic/include edges, generation replacement, and trigger-maintained coverage counters.
+TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIncrementally) {
+    ScopedDependencyIndexDirectory directory{"source-file-index"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-file-index");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
 
+    core::SourceMaterializedFile header;
+    header.file_id = "layout:x";
+    header.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout:x"};
+    header.relative_path = "x.h";
+    header.file_kind = core::GeneratedSourceFileKind::header;
+    header.generation = 1U;
+    header.project_revision = 8U;
+    header.content_digest = "sha256:x1";
+    header.dependency_coverage = core::SourceDependencyCoverage::complete;
+    header.dependencies = {
+        {core::SourceDependencyEntityKind::data_type, "type:used", {}},
+        {core::SourceDependencyEntityKind::global_symbol, "global:used", {}}};
+    header.included_source_files = {{core::SourceFileIdentityKind::generated_layout, "layout:types"}};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+
+    const auto entity_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:used", {}}, {}, {}, 10U);
+    ASSERT_TRUE(entity_page) << (entity_page ? "" : entity_page.error().message);
+    ASSERT_EQ(entity_page->source_files.size(), 1U);
+    EXPECT_EQ(entity_page->source_files.front(), header.source_identity);
+    EXPECT_EQ(entity_page->pending_source_files, 0U);
+    EXPECT_EQ(entity_page->incomplete_source_files, 0U);
+
+    auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection);
+    const std::array<std::string, 4> entity_plan_parameters{
+        "project:source-file-index", "data_type", "type:used", "11"};
+    const auto entity_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d "
+        "INDEXED BY source_file_dependencies_entity_reverse_page WHERE d.project_id=? AND d.edge_kind='entity' "
+        "AND d.entity_kind=? AND d.entity_id=? GROUP BY d.source_kind,d.source_id "
+        "ORDER BY d.source_kind,d.source_id LIMIT ?;",
+        entity_plan_parameters);
+    ASSERT_TRUE(entity_plan) << (entity_plan ? "" : entity_plan.error().message);
+    std::string entity_plan_text;
+    for (const auto& row : *entity_plan)
+        for (const auto& cell : row)
+            entity_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(entity_plan_text.find("source_file_dependencies_entity_reverse_page"), std::string::npos);
+    EXPECT_EQ(entity_plan_text.find("USE TEMP B-TREE"), std::string::npos);
+
+    const std::array<std::string, 9> global_alias_plan_parameters{
+        "project:source-file-index", "global_symbol", "symbol:used", "11", "project:source-file-index",
+        "memory_region", "ram:0x1000", "11", "11"};
+    const auto global_alias_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT source_kind,source_id FROM ("
+        "SELECT * FROM (SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d "
+        "INDEXED BY source_file_dependencies_entity_reverse_page WHERE d.project_id=? AND d.edge_kind='entity' "
+        "AND d.entity_kind=? AND d.entity_id=? GROUP BY d.source_kind,d.source_id "
+        "ORDER BY d.source_kind,d.source_id LIMIT ?) UNION ALL "
+        "SELECT * FROM (SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d "
+        "INDEXED BY source_file_dependencies_entity_reverse_page WHERE d.project_id=? AND d.edge_kind='entity' "
+        "AND d.entity_kind=? AND d.entity_id=? GROUP BY d.source_kind,d.source_id "
+        "ORDER BY d.source_kind,d.source_id LIMIT ?)) GROUP BY source_kind,source_id "
+        "ORDER BY source_kind,source_id LIMIT ?;",
+        global_alias_plan_parameters);
+    ASSERT_TRUE(global_alias_plan) << (global_alias_plan ? "" : global_alias_plan.error().message);
+    const auto indexed_alias_terms = std::ranges::count_if(*global_alias_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("SEARCH d USING COVERING INDEX ") != std::string::npos &&
+               row.back().find("entity_kind=? AND entity_id=?") != std::string::npos;
+    });
+    EXPECT_EQ(indexed_alias_terms, 2U);
+    EXPECT_FALSE(std::ranges::any_of(*global_alias_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("SCAN d") != std::string::npos;
+    }));
+
+    const auto include_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {},
+        {core::SourceFileIdentityKind::generated_layout, "layout:types"}, {}, 10U);
+    ASSERT_TRUE(include_page) << (include_page ? "" : include_page.error().message);
+    ASSERT_EQ(include_page->source_files.size(), 1U);
+    EXPECT_EQ(include_page->source_files.front(), header.source_identity);
+
+    header.generation = 2U;
+    header.project_revision = 9U;
+    header.content_digest = "sha256:x2";
+    header.dependencies = {{core::SourceDependencyEntityKind::data_type, "type:other", {}}};
+    header.included_source_files = {{core::SourceFileIdentityKind::data_type_binding, "binding:new-types"}};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+
+    const auto removed_entity_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:used", {}}, {}, {}, 10U);
+    ASSERT_TRUE(removed_entity_page) << (removed_entity_page ? "" : removed_entity_page.error().message);
+    EXPECT_TRUE(removed_entity_page->source_files.empty());
+    const auto new_include_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {},
+        {core::SourceFileIdentityKind::data_type_binding, "binding:new-types"}, {}, 10U);
+    ASSERT_TRUE(new_include_page) << (new_include_page ? "" : new_include_page.error().message);
+    ASSERT_EQ(new_include_page->source_files.size(), 1U);
+
+    core::SourceMaterializedFile consumer;
+    consumer.file_id = "layout:consumer";
+    consumer.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout:consumer"};
+    consumer.relative_path = "consumer.h";
+    consumer.file_kind = core::GeneratedSourceFileKind::header;
+    consumer.generation = 1U;
+    consumer.project_revision = 9U;
+    consumer.content_digest = "sha256:consumer";
+    consumer.dependency_coverage = core::SourceDependencyCoverage::complete;
+    consumer.included_source_files = {header.source_identity};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(consumer));
+
+    ASSERT_TRUE((*opened)->mark_source_file_pending(header.source_identity, "x-moved.h", 3U, 10U));
+    const auto pending_recovery_page = (*opened)->query_pending_source_files({}, 10U);
+    ASSERT_TRUE(pending_recovery_page) << (pending_recovery_page ? "" : pending_recovery_page.error().message);
+    EXPECT_EQ(pending_recovery_page->source_files,
+              (std::vector<core::SourceFileIdentity>{header.source_identity}));
+    const auto prior_generation = (*opened)->source_file_record(header.source_identity);
+    ASSERT_TRUE(prior_generation) << (prior_generation ? "" : prior_generation.error().message);
+    ASSERT_TRUE(prior_generation->has_value());
+    EXPECT_EQ(prior_generation->value().relative_path, "x.h")
+        << "The previous path remains authoritative until the new file generation commits";
+    const auto pending_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:other", {}}, {}, {}, 10U);
+    ASSERT_TRUE(pending_page) << (pending_page ? "" : pending_page.error().message);
+    EXPECT_EQ(pending_page->pending_source_files, 1U);
+    EXPECT_EQ(pending_page->incomplete_source_files, 0U);
+    const auto pending_include_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {}, header.source_identity, {}, 10U);
+    ASSERT_TRUE(pending_include_page) << (pending_include_page ? "" : pending_include_page.error().message);
+    ASSERT_EQ(pending_include_page->source_files, (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
+
+    header.relative_path = "x-moved.h";
+    header.generation = 3U;
+    header.project_revision = 10U;
+    header.content_digest = "sha256:x2";
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+    const auto cleared_recovery_page = (*opened)->query_pending_source_files({}, 10U);
+    ASSERT_TRUE(cleared_recovery_page) << (cleared_recovery_page ? "" : cleared_recovery_page.error().message);
+    EXPECT_TRUE(cleared_recovery_page->source_files.empty());
+    const auto moved_generation = (*opened)->source_file_record(header.source_identity);
+    ASSERT_TRUE(moved_generation) << (moved_generation ? "" : moved_generation.error().message);
+    ASSERT_TRUE(moved_generation->has_value());
+    EXPECT_EQ(moved_generation->value().relative_path, "x-moved.h");
+    const auto moved_include_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {}, header.source_identity, {}, 10U);
+    ASSERT_TRUE(moved_include_page) << (moved_include_page ? "" : moved_include_page.error().message);
+    ASSERT_EQ(moved_include_page->source_files, (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
+
+    ASSERT_TRUE((*opened)->remove_source_file(header.source_identity));
+    const auto removed_include_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {},
+        {core::SourceFileIdentityKind::data_type_binding, "binding:new-types"}, {}, 10U);
+    ASSERT_TRUE(removed_include_page) << (removed_include_page ? "" : removed_include_page.error().message);
+    EXPECT_TRUE(removed_include_page->source_files.empty());
+    EXPECT_EQ(removed_include_page->pending_source_files, 0U);
+    EXPECT_EQ(removed_include_page->incomplete_source_files, 0U);
+    const auto inbound_include_after_owner_removal = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {}, header.source_identity, {}, 10U);
+    ASSERT_TRUE(inbound_include_after_owner_removal)
+        << (inbound_include_after_owner_removal ? "" : inbound_include_after_owner_removal.error().message);
+    ASSERT_EQ(inbound_include_after_owner_removal->source_files,
+              (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
+}
+
+/// Measures a selective source-file reverse lookup over 40,000 distinct types and 1,000 dependents.
+TEST(RuntimeDependencyIndex, SourceFileReverseLookupPagesFortyThousandTypesWithoutProjectScan) {
+    ScopedDependencyIndexDirectory directory{"source-file-index-scale"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-file-index-scale");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto writer = storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    ASSERT_TRUE((*writer)->execute(
+        "WITH RECURSIVE files(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM files WHERE i<999), "
+        "slots(j) AS (VALUES(0) UNION ALL SELECT j+1 FROM slots WHERE j<39) "
+        "INSERT INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,entity_id,facet,"
+        "target_source_kind,target_source_id) "
+        "SELECT 'project:source-file-index-scale','generated_layout',printf('layout:%04d',i),'entity','data_type',"
+        "printf('type:%04d:%02d',i,j),'','','' FROM files CROSS JOIN slots "
+        "UNION ALL SELECT 'project:source-file-index-scale','generated_layout',printf('layout:%04d',i),'entity',"
+        "'data_type','type:hot','','','' FROM files;"));
+
+    const auto lookup_started = std::chrono::steady_clock::now();
+    const auto first_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:hot", {}}, {}, {}, 500U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    ASSERT_EQ(first_page->source_files.size(), 500U);
+    ASSERT_TRUE(first_page->next_cursor.has_value());
+    const auto second_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:hot", {}}, {},
+        *first_page->next_cursor, 500U);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    EXPECT_EQ(second_page->source_files.size(), 500U);
+    EXPECT_FALSE(second_page->next_cursor.has_value());
+    const auto lookup_elapsed = std::chrono::steady_clock::now() - lookup_started;
+    EXPECT_LT(lookup_elapsed, std::chrono::seconds{1})
+        << "Two indexed pages for 1,000 dependent files exceeded the one-second service target";
+}
 
 } // namespace recode::runtime::tests

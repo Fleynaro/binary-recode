@@ -102,19 +102,25 @@ O(log M + K) for M project entries and K entries owned by this function instead
 of scanning unrelated functions on every source publication. This adds no
 project-sized temporary index or persistent storage.
 Dependency-index backfill records function fingerprints and a compact materialization summary without queueing decompilation. On-demand source requests use the durable queue and promote a matching pending function task to interactive priority. Project-wide generation is started explicitly through the persistent task-queue coordinator.
-An indexed entity mutation first admits one durable `dependency_fanout` task per
-changed dependency key; the worker walks reverse-index pages of at most 500
-function IDs and atomically admits each page plus its continuation. Mutations do
-not enumerate dependents or uncovered project functions synchronously. If the
-dependency registry is not initialized yet, the resumable backfill records
-current function inputs without admitting decompilation. Requests with identical
-task parameters reuse one stable task row. Changed project/global inputs create
-a new execution run under that row; an older active run is fenced and releases
-the task for its newest input when it settles. Missing files for an already-
-current SQLite generation are repaired by a durable publication task that can
-reuse saved native builder input without rerunning the decompiler. If a queued
-task fails to publish either output, the queue retries it and does not report it
-as completed. Background recovery keeps up to the configured lane concurrency
+An indexed entity mutation first admits one durable `source_impact_fanout` task
+per changed dependency key. The worker walks reverse-index pages of at most 500
+function IDs and admits `decompile_function` work, then walks Source Impact
+Index pages of at most 500 physical source-file identities and admits
+`regenerate_source_file` work. A changed typed file identity or include path
+uses the same coordinator with an include-only seed, so only direct includers
+are refreshed. After the entity/include walk, the coordinator recovers
+interrupted publications by paging indexed `pending` file rows and queueing the
+same one-file task. Mutations do not enumerate dependents or uncovered project
+functions synchronously. If the dependency registry is not initialized yet,
+the resumable backfill records current function inputs without admitting
+decompilation. Requests with identical task parameters reuse one stable task
+row. Changed project/global inputs create a new execution run under that row;
+an older active run is fenced and releases the task for its newest input when
+it settles. Missing files for an already-current SQLite generation are repaired
+by a durable publication task that can reuse saved native builder input without
+rerunning the decompiler. If a queued task fails to publish either output, the
+queue retries it and does not report it as completed. The old
+`dependency_fanout` kind remains readable for durable queued work. Background recovery keeps up to the configured lane concurrency
 in flight instead of waiting for each function before queuing the next.
 `SourceMappingService` owns source-map DTO assembly and delegates type-header
 cursor range selection to `SourceMaterializationService` over its typed map
@@ -219,8 +225,8 @@ backend checks only the selected `.cpp` path and preserves an already published
 file instead of invalidating or duplicating its task. The queue publishes that
 function's `.cpp` and `.h` before task completion. Dependency backfill and direct
 source requests use the `decompile_function` task kind; indexed mutation
-refreshes use the preceding durable fan-out chain to queue only dependent
-functions. An identical source request joins the stable task; a new input
+refreshes use the preceding durable fan-out chain to queue dependent functions
+and dependent files. An identical source request joins the stable task; a new input
 revision or event-gated mutation advances its execution run. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 

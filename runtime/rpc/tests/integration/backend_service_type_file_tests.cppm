@@ -302,6 +302,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMate
     static_cast<void>(service().handle(
         "type/create", object({{"type", descriptor}, {"relativePath", std::string{relative_path}}})));
 
+    // Type creation now schedules durable owner-file regeneration. Wait for it before editing the fixture file so
+    // the background publisher cannot race the manual declaration marker below.
+    const auto file_task_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    JsonValue file_task_page;
+    bool file_task_completed{};
+    while (!file_task_completed && std::chrono::steady_clock::now() < file_task_deadline) {
+        file_task_page = service().handle("taskQueue/list", object({{"limit", std::int64_t{100}}}));
+        std::size_t matching_file_task_count{};
+        bool file_tasks_terminal{true};
+        for (const auto& task : file_task_page.at("tasks").array()) {
+            if (task.at("kind").string() != "regenerate_source_file" ||
+                task.at("taskName").string() !=
+                    "Regenerate source file: type-file.rpc.layout.source-backed")
+                continue;
+            ++matching_file_task_count;
+            const auto status = task.at("status").string();
+            ASSERT_NE(status, "failed") << task.stringify();
+            ASSERT_NE(status, "cancelled") << task.stringify();
+            file_tasks_terminal = file_tasks_terminal && status == "completed";
+        }
+        file_task_completed = matching_file_task_count != 0U && file_tasks_terminal;
+        if (!file_task_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(file_task_completed) << file_task_page.stringify();
+
     const auto pointer_only = service().handle(
         "source/file/get", object({{"relativePath", std::string{relative_path}}}));
     const auto find_member = [](const JsonValue& layout) {
@@ -331,7 +357,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMate
         "source/file/get", object({{"relativePath", std::string{relative_path}}}));
     member = find_member(materialized);
     ASSERT_NE(member, materialized.at("members").array().end()) << materialized.stringify();
-    EXPECT_TRUE(member->at("hasSourceDeclaration").boolean());
+    std::ifstream verify_header{header_path, std::ios::binary};
+    const std::string header_contents{std::istreambuf_iterator<char>{verify_header},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_TRUE(member->at("hasSourceDeclaration").boolean())
+        << "Materialized layout: " << materialized.stringify() << "\nHeader bytes: " << header_contents
+        << "\nRecent tasks: " << file_task_page.stringify();
 }
 
 /// Verifies imported wchar_t arrays use the project compiler ABI instead of an inaccurate GZF scalar size.

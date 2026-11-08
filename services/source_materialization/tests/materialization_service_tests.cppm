@@ -113,8 +113,19 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_NE(file.content.find("#include \"types/builtins.h\""), std::string::npos);
     EXPECT_TRUE(file.content_digest.starts_with("sha256:"));
     EXPECT_EQ(file.content_digest, second->files.front().content_digest);
-    ASSERT_EQ(file.included_file_ids.size(), 1U);
-    EXPECT_EQ(file.included_file_ids.front(), "types.primitives");
+    ASSERT_EQ(file.included_source_files.size(), 1U);
+    EXPECT_EQ(file.included_source_files.front(),
+              (core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding, "types.primitives"}));
+    EXPECT_EQ(file.dependency_coverage, core::SourceDependencyCoverage::complete);
+    EXPECT_TRUE(std::ranges::contains(file.dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::data_type,
+                                                                   "type.player", {}}));
+    EXPECT_TRUE(std::ranges::contains(file.dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::structure_field,
+                                                                   "field.player.health", {}}));
+    EXPECT_TRUE(std::ranges::contains(file.dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::data_type,
+                                                                   "type.i32", {}}));
 
     const auto type = std::ranges::find_if(file.source_map, [](const auto& entry) {
         return entry.entity_id == "type.player";
@@ -741,8 +752,27 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->files.size(), 1U);
     EXPECT_NE(result->files.front().content.find("#include \"globals/default_0001.h\""), std::string::npos);
-    const std::vector<std::string> expected_included_files{"globals.shard.1", "types.primitives"};
-    EXPECT_EQ(result->files.front().included_file_ids, expected_included_files);
+    const std::vector<core::SourceFileIdentity> expected_included_files{
+        {core::SourceFileIdentityKind::generated_layout, "globals.shard.1"},
+        {core::SourceFileIdentityKind::data_type_binding, "types.primitives"}};
+    EXPECT_EQ(result->files.front().included_source_files, expected_included_files);
+}
+
+TEST(SourceMaterializationService, CarriesTypedOwnerChangesEvenWhenTheRenderedBytesDoNotChange) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    const auto old_owner = renderer.materialize(input, {});
+    ASSERT_TRUE(old_owner.has_value());
+    ASSERT_EQ(old_owner->files.size(), 1U);
+
+    input.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout.types.player"};
+    const auto new_owner = renderer.materialize(input, {});
+
+    ASSERT_TRUE(new_owner.has_value());
+    ASSERT_EQ(new_owner->files.size(), 1U);
+    EXPECT_EQ(new_owner->files.front().content_digest, old_owner->files.front().content_digest);
+    EXPECT_EQ(new_owner->files.front().source_identity,
+              (core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, "layout.types.player"}));
 }
 
 TEST(SourceMaterializationService, RendersNamespacedUntypedGlobalReferenceDeclarations) {

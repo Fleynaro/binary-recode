@@ -164,6 +164,11 @@ public:
         session_->set_generated_source_task_publisher(std::move(publisher));
     }
 
+    /// Registers source-layer file regeneration for typed file-only fan-out work.
+    void set_generated_source_file_task_publisher(project::GeneratedSourceFileTaskPublisher publisher) {
+        session_->set_generated_source_file_task_publisher(std::move(publisher));
+    }
+
     /// Registers bounded generated-file layout preparation before coordinator child tasks are admitted.
     void set_generated_source_function_layout_preparer(
         project::GeneratedSourceFunctionLayoutPreparer preparer) {
@@ -261,10 +266,11 @@ public:
         const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
         bool publish_generated_source, std::int32_t priority = 0,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
-        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U) const {
+        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
+        const std::vector<core::SourceFileIdentity>& include_file_seeds = {}) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
                                                   publish_generated_source, priority, on_functions_queued,
-                                                  restart_existing_tasks, source_overlay_revision);
+                                                  restart_existing_tasks, source_overlay_revision, include_file_seeds);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
