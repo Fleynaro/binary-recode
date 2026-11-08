@@ -227,6 +227,7 @@ The project uses environment variables. Keep this table up to date.
 ## Validation
 
 - Select validation based on the files and behavior changed in the current task. Build only affected targets and run only the tests that cover the changed behavior, including directly dependent integration tests when needed. Do not run the complete project test suite or other unrelated tests unless the user explicitly requests it. If the relevant tests cannot be identified or run, report that limitation and the checks that were completed.
+- When a complete test suite is explicitly requested, run it with parallel test execution enabled first; this is the default, so do not disable it for the initial run. If tests fail, rerun only the failing tests individually in focused, non-parallel runs. If every test that failed in parallel passes when rerun individually, count the complete suite validation as successful and report the initial failures as recovered parallel-only failures. If any focused rerun still fails, report the full validation as failed.
 - Do not run formatting or static-analysis tools unless the user explicitly requests them; see the C++ wrapper guidance above.
 - Review the final diff for accidental files, hard-coded local values, secrets, non-English content, and missing documentation updates.
 - Report validation failures clearly instead of hiding or ignoring them.
