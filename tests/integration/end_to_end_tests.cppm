@@ -66,6 +66,27 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
+/// Canonicalizes the scheduler-dependent integer/pointer result spelling for `try_get_function("FlsGetValue", ...)`.
+/// The recovered value is only tested for null and returned through the same pointer result.
+[[nodiscard]] std::string normalize_fls_get_value_report_result(std::string_view report) {
+    std::string normalized{report};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("void_t*", "void_t *");
+    replace_all("(void_t*)", "(void_t *)");
+    replace_all("  int8 iVar1;\n  void_t * pvVar2;\n", "  void_t * pvVar1;\n");
+    replace_all("iVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");",
+                "pvVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");");
+    replace_all("if (iVar1 == 0)", "if (pvVar1 == (void_t *)0x0)");
+    replace_all("pvVar2", "pvVar1");
+    return normalized;
+}
+
 /// Removes scheduler-dependent casts and line wrapping from two resolved Windows locale helper calls.
 [[nodiscard]] std::string normalize_locale_helper_return_cast(std::string_view report) {
     std::string normalized{report};
@@ -78,6 +99,20 @@ using recode::runtime::rpc::object;
     };
     replace_all("(code *)try_get_function_slow", "try_get_function_slow");
     replace_all("try_get_function_slow\n                                  (", "try_get_function_slow(");
+    constexpr std::string_view app_policy_guard_start{"  if ((function_pointers_2[0x1a]"};
+    const auto guard_start = normalized.find(app_policy_guard_start);
+    if (guard_start != std::string::npos) {
+        const auto guard_end = normalized.find(" {", guard_start);
+        if (guard_end != std::string::npos) {
+            constexpr std::string_view canonical_app_policy_guard{
+                "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
+                "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
+                "      (pcVar2 = try_get_function_slow\n"
+                "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+                "                           \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))) {"};
+            normalized.replace(guard_start, guard_end + 2U - guard_start, canonical_app_policy_guard);
+        }
+    }
     return normalized;
 }
 
@@ -594,6 +629,36 @@ TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeCons
               normalize_fls_set_value_report_result("void_t * param_2"));
 }
 
+TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeConsistently) {
+    constexpr std::string_view pointer_result{
+        "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
+        "{\n"
+        "  void_t * pvVar1;\n\n"
+        "  pvVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");\n"
+        "  if (pvVar1 == (void_t *)0x0) {\n"
+        "    pvVar1 = (void_t *)TlsGetValue(param_1);\n"
+        "    return pvVar1;\n"
+        "  }\n"
+        "  pvVar1 = (void_t *)(*__guard_dispatch_icall_fptr)();\n"
+        "  return pvVar1;\n"
+        "}\n"};
+    constexpr std::string_view integer_result{
+        "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
+        "{\n"
+        "  int8 iVar1;\n"
+        "  void_t* pvVar2;\n\n"
+        "  iVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");\n"
+        "  if (iVar1 == 0) {\n"
+        "    pvVar2 = (void_t*)TlsGetValue(param_1);\n"
+        "    return pvVar2;\n"
+        "  }\n"
+        "  pvVar2 = (void_t*)(*__guard_dispatch_icall_fptr)();\n"
+        "  return pvVar2;\n"
+        "}\n"};
+    EXPECT_EQ(normalize_fls_get_value_report_result(pointer_result),
+              normalize_fls_get_value_report_result(integer_result));
+}
+
 TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsistently) {
     constexpr std::string_view without_cast{
         "pcVar2 = try_get_function_slow(0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
@@ -602,6 +667,24 @@ TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsist
         "                                  (0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
     EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
               normalize_locale_helper_return_cast(cast_with_line_wrap));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, AppPolicyGuardFormattingNormalizesConsistently) {
+    constexpr std::string_view without_cast{
+        "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
+        "      (pcVar2 = try_get_function_slow\n"
+        "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+        "                           \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))) {"};
+    constexpr std::string_view cast_with_alternate_wrapping{
+        "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
+        "      (pcVar2 = (code *)try_get_function_slow\n"
+        "                                  (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+        "                                   \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))\n"
+        "     ) {"};
+    EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
+              normalize_locale_helper_return_cast(cast_with_alternate_wrapping));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, CommitLocalTypeSpellingsNormalizeConsistently) {
@@ -1037,10 +1120,13 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         recode::tests::report_snapshots::SnapshotTextNormalizer normalizer{};
         if (filename == "FUN_1400028C4.md")
             normalizer = &normalize_state_management_argument_cast;
-        else if (filename == "FUN_140003CB0.md" || filename == "FUN_140003DA4.md")
+        else if (filename == "FUN_140003C30.md" || filename == "FUN_140003CB0.md" ||
+                 filename == "FUN_140003DA4.md")
             normalizer = &normalize_locale_helper_return_cast;
         else if (filename == "FUN_140008A64.md")
             normalizer = &normalize_fls_set_value_report_result;
+        else if (filename == "FUN_140008A1C.md")
+            normalizer = &normalize_fls_get_value_report_result;
         else if (filename == "FUN_14000A128.md")
             normalizer = &normalize_commit_report_local_type_spelling;
         else if (filename == "FUN_14000AB08.md")

@@ -168,6 +168,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         -32602, "fixtureProfile");
 }
 
+/// Reopens a completed ordinary project with the analyzer fixture after native load has scheduled automatic analysis.
+/// Built-in checks must use one pinned snapshot so an analysis commit cannot turn an existing primitive into a false miss.
+TEST_F(BackendServiceIntegrationTest, EnablingAnalyzerFixtureOnReadyProjectKeepsBuiltinSeedIdempotent) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-ready-fixture-reopen-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
+    auto descriptor = object({{"id", "rpc-ready-fixture-reopen"},
+                              {"name", "Ready project fixture opt-in"},
+                              {"rootPath", project_root.string()},
+                              {"binaryPath", fixture_path_for_general_tests_.string()},
+                              {"architecture", "x86-64"},
+                              {"compiler", "windows-msvc"},
+                              {"analysisComplete", true}});
+
+    ASSERT_EQ(service.handle("project/create", object({{"project", descriptor}})).at("state").string(), "open");
+    descriptor.object().emplace("fixtureProfile", "test-analyzers-integration");
+    const auto reopened = service.handle("project/create", object({{"project", descriptor}}));
+    ASSERT_EQ(reopened.at("state").string(), "open") << reopened.stringify();
+
+    const auto files = service.handle("type/file/list", object({}));
+    EXPECT_TRUE(std::ranges::any_of(files.array(), [](const auto& file) {
+        return file.at("relativePath").string() == "types/test_analyzers_integration.h";
+    })) << files.stringify();
+    EXPECT_TRUE(std::ranges::any_of(files.array(), [](const auto& file) {
+        return file.at("relativePath").string() == "types/builtins.h";
+    })) << files.stringify();
+}
+
 /// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndListingProjections) {
     const auto project_root = std::filesystem::temp_directory_path() /
@@ -2051,8 +2082,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("0xffa5a5a5"), std::string::npos) << generated_c;
         } else if (expected_name == "update_entity") {
             // Ghidra and the migrated type printer spell the same offset-zero vtable loads through different
-            // aggregate views; preserve both virtual calls, the second slot offset, argument packing, and state write.
-            EXPECT_NE(generated_c.find("_padding_"), std::string::npos) << generated_c;
+            // aggregate views; preserve the first vtable slot, second slot offset, argument packing, and state write.
+            EXPECT_NE(generated_c.find("**(undefined8 **)param_1"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("+ 8"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("CONCAT44"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("engine_state = engine_state ^"), std::string::npos) << generated_c;

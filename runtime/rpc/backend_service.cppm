@@ -2555,7 +2555,13 @@ private:
         // Workspace initialization can reach this helper before a native project has opened.
         if (!project_state_.facade)
             return;
-        const auto query = project_state_.facade->query();
+        // Keep every existence check on one immutable revision. Project open can publish an analysis trigger while
+        // built-ins are being checked; a live query would then observe a newer SQLite checkpoint than the model
+        // snapshot during that short asynchronous commit window and could misread an existing type as absent.
+        const auto live_query = project_state_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to pin the project snapshot while initializing native built-in types."};
         std::vector<core::DataTypeDescriptor> builtins;
         /// Constructs one built-in descriptor under the canonical built-ins header.
         /// @param id Stable identity used by project events and type mutations.

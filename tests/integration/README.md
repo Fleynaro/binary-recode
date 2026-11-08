@@ -22,3 +22,5 @@ code section for each type.
 The integration executable links `ReCode::RuntimeRpc` so this architecture-level test exercises the runtime report
 endpoints directly. Per-function reports omit `Memory blocks` and show direct caller/callee counts above the expandable
 relationship links. Snapshot mode is shared with the decompiler and runtime tests.
+Snapshot comparison canonicalizes the documented scheduler-dependent ABI spellings for locale and FLS helper calls;
+the raw generated reports under `build/test-reports` retain the recovered spelling from that run.

@@ -40,6 +40,8 @@ constexpr std::array snapshot_capture_function_names{
     std::string_view{"snapshot_global_write_helper"},
     std::string_view{"snapshot_static_qsort"},
     std::string_view{"qsort"},
+    std::string_view{"snapshot_compare_ints"},
+    std::string_view{"memset"},
     std::string_view{"snapshot_nested_control_flow"},
     std::string_view{"snapshot_nested_leaf"},
     std::string_view{"snapshot_pointer_retarget"},

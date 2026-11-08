@@ -30,14 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace EHExceptionRecord {
+namespace EHExceptionRecord_1 {
 struct EHParameters;
-} // namespace EHExceptionRecord
+} // namespace EHExceptionRecord_1
 struct _s_ThrowInfo;
 
 #include "types/builtins.h"
 
-namespace EHExceptionRecord {
+namespace EHExceptionRecord_1 {
 // <recode-type id="type.pdb.named.26ce04e5e883c4109857e70246783decc73b33ff2fc3b4da2868f4274af00994">
 #ifndef RECODE_TYPE_DECL_ee7ea48227d77f39
 #define RECODE_TYPE_DECL_ee7ea48227d77f39
@@ -62,6 +62,6 @@ static_assert(offsetof(EHParameters, pThrowImageBase) == 24, "ReCode field offse
 
 #endif // RECODE_TYPE_DECL_ee7ea48227d77f39
 
-} // namespace EHExceptionRecord
+} // namespace EHExceptionRecord_1
 
 ```

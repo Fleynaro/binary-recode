@@ -28,19 +28,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace _HeapManager {
+namespace recode_scope__HeapManager_1 {
 struct Block;
-} // namespace _HeapManager
+} // namespace recode_scope__HeapManager_1
 
 #include "types/builtins.h"
 
-namespace _HeapManager {
+namespace recode_scope__HeapManager_1 {
 // <recode-type id="type.pdb.named.8f1a588e3543f737f59d0c5c780eb0917aff0e7d46c9eb4b06c45085c39a5e3e">
 #ifndef RECODE_TYPE_DECL_acfc196e1b0b94fd
 #define RECODE_TYPE_DECL_acfc196e1b0b94fd
 #pragma pack(push, 1)
 struct alignas(1) Block {
-    _HeapManager::Block *next; // offset 0 | No comment
+    recode_scope__HeapManager_1::Block *next; // offset 0 | No comment
     int1 memBlock[4096]; // offset 8 | No comment
 };
 #pragma pack(pop)
@@ -54,6 +54,6 @@ static_assert(offsetof(Block, memBlock) == 8, "ReCode field offset mismatch: mem
 
 #endif // RECODE_TYPE_DECL_acfc196e1b0b94fd
 
-} // namespace _HeapManager
+} // namespace recode_scope__HeapManager_1
 
 ```

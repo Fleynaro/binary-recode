@@ -3,6 +3,9 @@
 This directory owns the runtime RPC snapshot scenario and the complete golden JSON artifacts it validates. The scenario
 starts the real backend over the shared RPC integration fixture, analyzes fixture functions, invokes the production
 snapshot RPC over a checked-in TTD recording, and compares each persisted snapshot and recording schema byte-for-byte.
+Before the first capture in each shard, the fixture imports the PDB prototypes for the full snapshot callee set,
+including `snapshot_compare_ints` and qsort's `memset` callee, so callback and memory effects do not depend on which
+neighboring example ran first.
 
 ## Module and golden files
 

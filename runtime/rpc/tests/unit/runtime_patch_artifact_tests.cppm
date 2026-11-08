@@ -76,7 +76,12 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
         const std::string config_text{std::istreambuf_iterator<char>{config_input}, std::istreambuf_iterator<char>{}};
         EXPECT_NE(config_text.find("\"mode\": \"selected\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
-        EXPECT_NE(config_text.find("\"pathRules\": []"), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"pathRules\": ["), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"classes\", \"action\": \"include\""), std::string::npos)
+            << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"functions.cpp\", \"action\": \"include\""),
+                  std::string::npos)
+            << config_text;
         const std::string user_config{
             "{\n  \"mode\": \"types\",\n  \"includeAllHeaders\": true,\n  \"pathRules\": []\n}\n"};
         std::ofstream config_output{selection_config_path, std::ios::binary | std::ios::trunc};
