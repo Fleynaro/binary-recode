@@ -332,6 +332,12 @@ struct TaskPageRecord final {
     std::uint64_t progress_total{};
     /// Human-readable title stored at task admission and included in the SQLite search index.
     std::string task_name;
+    /// Lifecycle state of the newest logical run referenced by current_run_id.
+    std::string last_run_status;
+    /// Unix time in milliseconds when the newest logical run was first claimed by a worker.
+    std::int64_t last_run_started_at_ms{};
+    /// Unix time in milliseconds when the newest logical run reached a terminal state.
+    std::int64_t last_run_completed_at_ms{};
 };
 
 /// Represents one bounded execution history entry beneath a stable logical task row.
@@ -1432,7 +1438,11 @@ public:
                "COALESCE(t.started_at_ms,0),COALESCE(t.completed_at_ms,0),t.result_key,t.last_error,"
                "t.operation_id,COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),"
                "t.parameters_hash,t.parameters_json,COALESCE(t.parent_task_id,0),t.persistent,t.paused,"
-               "t.pause_requested,t.progress_completed,t.progress_total,t.task_name FROM runtime_tasks t";
+               "t.pause_requested,t.progress_completed,t.progress_total,t.task_name,COALESCE(latest_run.status,''),"
+               "COALESCE(latest_run.started_at_ms,0),COALESCE(latest_run.completed_at_ms,0) FROM runtime_tasks t";
+        // current_run_id identifies the newest logical run, and run_id is the table primary key, so this adds one
+        // indexed lookup per bounded task-page row without scanning or sorting retained run history.
+        sql += " LEFT JOIN runtime_task_runs latest_run ON latest_run.run_id=t.current_run_id";
         if (search_text && !search_text->empty()) {
             // FTS5 trigram postings narrow long-history searches before SQLite applies filters and keyset paging.
             sql += " JOIN runtime_task_search_fts search ON search.rowid=t.task_id";
@@ -1470,7 +1480,7 @@ public:
         std::vector<TaskPageRecord> records;
         records.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 28U)
+            if (row.size() != 31U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Runtime task page row has an invalid shape"));
             const auto task_id = task_queue_detail::parse_i64(row[0], "task identity");
@@ -1486,8 +1496,12 @@ public:
             const auto parent_task = task_queue_detail::parse_i64(row[21], "parent task identity");
             const auto progress_completed = task_queue_detail::parse_u64(row[25], "completed task progress");
             const auto progress_total = task_queue_detail::parse_u64(row[26], "total task progress");
+            const auto last_run_started_at = task_queue_detail::parse_i64(row[29], "latest task run start time");
+            const auto last_run_completed_at =
+                task_queue_detail::parse_i64(row[30], "latest task run completion time");
             if (!task_id || !revision || !attempts || !lease_expiry || !created_at || !updated_at || !started_at ||
-                !completed_at || !active_run || !current_run || !parent_task || !progress_completed || !progress_total)
+                !completed_at || !active_run || !current_run || !parent_task || !progress_completed ||
+                !progress_total || !last_run_started_at || !last_run_completed_at)
                 return std::unexpected(!task_id ? task_id.error() : !revision ? revision.error()
                                                 : !attempts ? attempts.error()
                                                 : !lease_expiry ? lease_expiry.error()
@@ -1499,7 +1513,9 @@ public:
                                                 : !current_run ? current_run.error()
                                                 : !parent_task ? parent_task.error()
                                                 : !progress_completed ? progress_completed.error()
-                                                                      : progress_total.error());
+                                                : !progress_total ? progress_total.error()
+                                                : !last_run_started_at ? last_run_started_at.error()
+                                                                       : last_run_completed_at.error());
             if (*attempts > std::numeric_limits<std::uint32_t>::max())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Runtime task attempt count exceeds its supported range"));
@@ -1534,7 +1550,10 @@ public:
                                              row[24] == "1",
                                              *progress_completed,
                                              *progress_total,
-                                             row[27]});
+                                             row[27],
+                                             row[28],
+                                             *last_run_started_at,
+                                             *last_run_completed_at});
         }
         return records;
     }
@@ -2320,6 +2339,8 @@ private:
                 "DROP INDEX IF EXISTS runtime_tasks_one_pending_resource;"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_identity_lookup "
                 "ON runtime_tasks(queue_name,task_kind,parameters_hash,task_id DESC);"
+                "CREATE INDEX IF NOT EXISTS runtime_tasks_queue_history "
+                "ON runtime_tasks(queue_name,task_id DESC);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_history_kind "
                 "ON runtime_tasks(queue_name,task_kind,task_id DESC);"
                 "CREATE UNIQUE INDEX IF NOT EXISTS runtime_tasks_stable_identity "
