@@ -690,6 +690,13 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         ASSERT_TRUE(task_completed) << "Decompilation/index task did not complete for " << function_symbol
                                    << "; last state=" << task_state;
 
+        const auto [namespace_contains_function, namespace_coverage, namespace_display_name] =
+            includes_function("namespacePath", "engine", function_id);
+        EXPECT_TRUE(namespace_contains_function)
+            << "Namespace lookup omitted " << function_symbol << "; coverage=" << namespace_coverage;
+        EXPECT_EQ(namespace_display_name, function_symbol)
+            << "Namespace lookup did not preserve the qualified function identity";
+
         const auto type_search = service().handle(
             "search/global", object({{"query", std::string{type_name}}, {"filter", "types"},
                                       {"requestId", "rpc-dependent-type-" + std::string{type_name}}}));

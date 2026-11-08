@@ -36,6 +36,7 @@ enum class SourceDependencyEntityKind : std::uint8_t {
     memory_region, ///< A stable memory-region key used by a native function represented in this file.
     call_target, ///< A resolved or unresolved call target used by a native function represented in this file.
     other, ///< A future semantic category retained conservatively for source fan-out.
+    namespace_path, ///< A canonical namespace path used by a declaration or generated implementation.
 };
 
 /// Records whether all supported semantic inputs to one generated source file were captured.
@@ -97,6 +98,47 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
 [[nodiscard]] inline bool namespace_path_is_within(std::string_view path, std::string_view prefix) noexcept {
     return path == prefix || (path.size() > prefix.size() && path.starts_with(prefix) &&
                               path.substr(prefix.size(), 2U) == "::");
+}
+
+/// Splits a canonical namespace into every ancestor path, including the complete path itself.
+/// A dependency on each prefix makes a rename of a parent namespace find uses in nested namespaces too.
+/// Malformed paths with empty components produce no keys rather than a misleading partial prefix.
+[[nodiscard]] inline std::vector<std::string> namespace_path_prefixes(std::string_view path) {
+    std::vector<std::string> result;
+    if (path.empty())
+        return result;
+    std::size_t component_start{};
+    for (;;) {
+        const auto separator = path.find("::", component_start);
+        const auto component_end = separator == std::string_view::npos ? path.size() : separator;
+        if (component_end == component_start)
+            return {};
+        if (separator != std::string_view::npos && separator + 2U == path.size())
+            return {};
+        result.emplace_back(path.substr(0U, component_end));
+        if (separator == std::string_view::npos)
+            return result;
+        component_start = separator + 2U;
+    }
+}
+
+/// Resolves a qualified source name to the namespace path its renderer will emit.
+/// Explicit namespace metadata takes precedence unless the name carries a compatible qualified prefix, matching
+/// source rendering for names such as `engine::run` whose namespace field is empty.
+[[nodiscard]] inline std::string_view namespace_path_for_qualified_name(std::string_view name,
+                                                                        std::string_view explicit_namespace) noexcept {
+    const auto separator = name.rfind("::");
+    if (separator == std::string_view::npos)
+        return explicit_namespace;
+    const auto embedded_namespace = name.substr(0U, separator);
+    const auto has_prefix = [](std::string_view path, std::string_view prefix) noexcept {
+        return path.size() > prefix.size() && path.starts_with(prefix) &&
+               path.substr(prefix.size(), 2U) == "::";
+    };
+    if (explicit_namespace.empty() || embedded_namespace == explicit_namespace ||
+        has_prefix(embedded_namespace, explicit_namespace) || has_prefix(explicit_namespace, embedded_namespace))
+        return embedded_namespace;
+    return explicit_namespace;
 }
 
 /// Applies the most specific persisted namespace mapping to one snapshot path.

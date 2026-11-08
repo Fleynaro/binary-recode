@@ -29,8 +29,10 @@ public:
     /// Binds one active project facade for the duration of the current serialized RPC request.
     /// @param facade Project facade that owns the decompilation index, or null when no project is open.
     explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade,
-                                          NamespacePathResolver namespace_path_resolver = {})
-        : facade_(std::move(facade)), namespace_path_resolver_(std::move(namespace_path_resolver)) {}
+                                          NamespacePathResolver namespace_path_resolver = {},
+                                          NamespacePathResolver original_namespace_path_resolver = {})
+        : facade_(std::move(facade)), namespace_path_resolver_(std::move(namespace_path_resolver)),
+          original_namespace_path_resolver_(std::move(original_namespace_path_resolver)) {}
 
     /// Returns one bounded page of functions using an entity and its index coverage state.
     /// @param params JSON-RPC object with entityKind, entityId, and optional facet, cursor, and limit fields.
@@ -38,7 +40,15 @@ public:
     /// @throws RpcError for invalid identities/paging, a missing project, or index storage failures.
     [[nodiscard]] JsonValue dependents(const JsonValue& params) const {
         const auto facade = require_facade();
-        const auto key = dependency_key(params);
+        auto key = dependency_key(params);
+        const auto requested_entity_id = key.entity_id;
+        if (key.entity_kind == decompilation_index::DependencyEntityKind::namespace_path &&
+            original_namespace_path_resolver_) {
+            const auto live_query = facade->query();
+            const auto namespace_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (namespace_query)
+                key.entity_id = original_namespace_path_resolver_(key.entity_id, namespace_query);
+        }
         const auto cursor = optional_string(params, "afterFunctionId");
         const auto limit = bounded_limit(params, 100U);
         telemetry::Span span{"rpc.function.dependents", telemetry::current_operation_id(),
@@ -86,7 +96,7 @@ public:
         span.attribute("recode.dependency.coverage", coverage_name(page->coverage));
         span.result("ok");
         return object({{"entityKind", std::string(entity_kind_name(key.entity_kind))},
-                       {"entityId", key.entity_id},
+                       {"entityId", requested_entity_id},
                        {"functions", std::move(functions)},
                        {"functionDetails", std::move(function_details)},
                        {"nextCursor", page->next_cursor ? JsonValue{*page->next_cursor} : JsonValue{}},
@@ -106,6 +116,7 @@ private:
     }
 
     NamespacePathResolver namespace_path_resolver_;
+    NamespacePathResolver original_namespace_path_resolver_;
 
     /// Parses a required entity kind, stable identity, and optional result facet.
     /// @param params JSON object supplied by the dependency-query caller.
@@ -149,6 +160,8 @@ private:
             return call_target;
         if (spelling == "other")
             return other;
+        if (spelling == "namespacePath")
+            return namespace_path;
         return std::nullopt;
     }
 
@@ -178,6 +191,8 @@ private:
                 return "callTarget";
             case other:
                 return "other";
+            case namespace_path:
+                return "namespacePath";
         }
         return "other";
     }

@@ -769,6 +769,51 @@ TEST(RuntimeDependencyIndex, InvalidReplacementLeavesPriorGenerationAvailable) {
     EXPECT_EQ(previous->function_identities, (std::vector<std::string>{"function:consumer"}));
 }
 
+/// Verifies namespace dependencies use the indexed reverse lookups for functions and materialized source files.
+TEST(RuntimeDependencyIndex, NamespacePathFindsDependentFunctionsAndPhysicalSourceFiles) {
+    ScopedDependencyIndexDirectory directory{"namespace-dependencies"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:namespace-dependencies");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+    decompilation_index::FunctionArtifactEnvelope artifact{
+        "function:engine::uses_type", "input:1", 1U,
+        R"({"schemaVersion":1,"source":"void engine_use(void) {}"})", R"({"nodes":[]})",
+        R"({"ops":[],"values":[]})", R"({"returnType":"void","inferred":true})", 1U};
+    decompilation_index::FunctionDependencySnapshot function_dependencies{
+        "function:engine::uses_type", "input:1", 1U, decompilation_index::DependencyCoverage::complete,
+        {{{decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, "function_namespace", std::nullopt},
+         {{decompilation_index::DependencyEntityKind::namespace_path, "engine::types", {}},
+          "function_parameter_type_namespace", std::nullopt}}};
+    ASSERT_TRUE((*opened)->publish(std::move(artifact), std::move(function_dependencies)));
+
+    const auto function_page = (*opened)->query_dependents(
+        {decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, {}, 10U);
+    ASSERT_TRUE(function_page) << (function_page ? "" : function_page.error().message);
+    EXPECT_EQ(function_page->function_identities, (std::vector<std::string>{"function:engine::uses_type"}));
+
+    core::SourceMaterializedFile source_file;
+    source_file.file_id = "layout:engine-types";
+    source_file.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout:engine-types"};
+    source_file.relative_path = "engine/types.h";
+    source_file.file_kind = core::GeneratedSourceFileKind::header;
+    source_file.generation = 1U;
+    source_file.project_revision = 1U;
+    source_file.content_digest = "sha256:namespace";
+    source_file.dependency_coverage = core::SourceDependencyCoverage::complete;
+    source_file.dependencies = {
+        {core::SourceDependencyEntityKind::namespace_path, "engine", {}},
+        {core::SourceDependencyEntityKind::namespace_path, "engine::types", {}},
+    };
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(source_file));
+    const auto source_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, {}, {}, 10U);
+    ASSERT_TRUE(source_page) << (source_page ? "" : source_page.error().message);
+    EXPECT_EQ(source_page->source_files,
+              (std::vector<core::SourceFileIdentity>{source_file.source_identity}));
+}
+
 
 
 

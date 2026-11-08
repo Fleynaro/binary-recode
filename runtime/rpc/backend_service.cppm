@@ -775,6 +775,10 @@ public:
                 [this](std::string_view path,
                        std::shared_ptr<const core::contracts::IProjectQuery> query) {
                     return source_rpc_.current_namespace_path_for(path, std::move(query));
+                },
+                [this](std::string_view path,
+                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
+                    return source_rpc_.original_namespace_path_for(path, std::move(query));
                 }}.dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);

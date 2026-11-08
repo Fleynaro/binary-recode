@@ -1570,7 +1570,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
             json["schemaVersion"].get<int>() != (has_current_payload ? 5 : has_previous_source_payload ? 4 : 3) ||
             !json.contains("entityKind") || !json["entityKind"].is_number_unsigned() ||
             json["entityKind"].get<std::uint64_t>() > static_cast<std::uint8_t>(
-                                                         recode::runtime::decompilation_index::DependencyEntityKind::other) ||
+                                                         recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
             !json.contains("entityId") || !json["entityId"].is_string() ||
             json["entityId"].get_ref<const std::string&>().empty() ||
             json["entityId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
@@ -1744,7 +1744,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     const auto priority = read_number(';');
     const auto restart_existing_tasks = has_restart_flag ? read_number(';') : std::optional<std::uint64_t>{0U};
     if (!entity_kind || *entity_kind > static_cast<std::uint8_t>(
-                                         recode::runtime::decompilation_index::DependencyEntityKind::other) ||
+                                         recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
         !publish_source || *publish_source > 1U || !force_native || *force_native > 1U || !priority ||
         *priority > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
         !restart_existing_tasks || *restart_existing_tasks > 1U)
@@ -5708,10 +5708,19 @@ public:
             core::namespace_path_is_within(new_path, current_path))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Namespace paths are malformed or create a recursive rename"));
+        const auto current_dependency_path = current_path;
         const auto correlation = core::CorrelationId{core::make_identifier("namespace-rename", next_operation_++)};
         const auto event = core::events::namespace_path_renamed(config_.id, std::move(original_path),
                                                                 std::move(current_path), std::move(new_path), correlation);
-        const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision));
+        std::vector<decompilation_index::DependencyKey> namespace_dependencies{
+            {decompilation_index::DependencyEntityKind::namespace_path, event.aggregate_id, {}}};
+        // Function dependency snapshots retain imported namespace paths, while a regenerated source-file snapshot
+        // may record the current mapped spelling. Query both identities so later renames still reach both indexes.
+        if (current_dependency_path != event.aggregate_id)
+            namespace_dependencies.push_back(
+                {decompilation_index::DependencyEntityKind::namespace_path, current_dependency_path, {}});
+        const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision),
+                                      std::move(namespace_dependencies));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;

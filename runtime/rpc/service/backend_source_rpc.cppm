@@ -1170,6 +1170,16 @@ private:
         file.dependency_coverage = core::SourceDependencyCoverage::complete;
         std::vector<std::string> function_ids;
         std::set<core::SourceEntityDependency> semantic_dependencies;
+        const auto add_namespace_dependencies = [&](std::string_view namespace_name) {
+            for (const auto& prefix : core::namespace_path_prefixes(namespace_name))
+                semantic_dependencies.emplace(core::SourceDependencyEntityKind::namespace_path, prefix, "");
+        };
+        const auto add_qualified_namespace_dependencies = [&](std::string_view name,
+                                                              std::string_view explicit_namespace) {
+            add_namespace_dependencies(core::namespace_path_for_qualified_name(name, explicit_namespace));
+        };
+        for (const auto& namespace_name : layout.namespace_order)
+            add_namespace_dependencies(namespace_name);
         for (const auto& member : layout.members) {
             switch (member.entity_kind) {
             case core::GeneratedSourceEntityKind::function:
@@ -1246,6 +1256,7 @@ private:
                 semantic_dependencies.emplace(kind, std::string{entity_id}, "");
         };
         for (const auto& type : dependency_types) {
+            add_qualified_namespace_dependencies(type.name, type.namespace_name);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, type.id);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, type.element_type);
             for (const auto& field : type.fields) {
@@ -1264,6 +1275,7 @@ private:
             }
         }
         for (const auto& global : globals) {
+            add_qualified_namespace_dependencies(global.name, global.namespace_name);
             add_semantic_dependency(core::SourceDependencyEntityKind::global_symbol, global.id);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, global.type_id);
         }
