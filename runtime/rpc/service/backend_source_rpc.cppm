@@ -7327,6 +7327,127 @@ public:
         }
     }
 
+    /// Adds only indexed type declarations that collide with namespace components in this file's selected type
+    /// closure. The renderer needs these names to choose one stable spelling across independently rendered headers;
+    /// querying candidates and hydrating only owners avoids a project-wide type catalog scan.
+    static void include_namespace_type_collision_owners(
+        core::SourceMaterializationInput& input,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query) {
+        if (!query || input.types.empty())
+            return;
+
+        telemetry::Span span{"source.materialization.namespace_type_collision_owners",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.namespace_collision.input_type_count",
+                       static_cast<std::int64_t>(input.types.size()));
+
+        using NameKey = std::pair<std::string, std::string>;
+        std::set<NameKey> known_names;
+        std::set<NameKey> candidate_names;
+        std::unordered_set<std::string> known_type_ids;
+        known_names.clear();
+        known_type_ids.reserve(input.types.size());
+        for (const auto& type : input.types) {
+            known_type_ids.emplace(type.id);
+            if (type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array)
+                known_names.emplace(type.namespace_name, TypeRendering::source_name(type));
+        }
+
+        for (const auto& type : input.types) {
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
+                continue;
+            static_cast<void>(TypeRendering::source_namespace_name(
+                type.namespace_name,
+                [&known_names, &candidate_names](std::string_view parent, std::string_view,
+                                                 std::string_view emitted_identifier) {
+                    NameKey key{std::string{parent}, std::string{emitted_identifier}};
+                    if (!known_names.contains(key))
+                        candidate_names.emplace(std::move(key));
+                    if (candidate_names.size() >
+                        core::contracts::maximum_project_model_type_name_owner_lookup_count)
+                        throw RpcError{-32602,
+                                       "Selected source namespace collision lookup exceeds the 50,000-name limit."};
+                    return false;
+                }));
+        }
+        if (candidate_names.empty()) {
+            span.result("all_namespace_owners_in_local_closure");
+            return;
+        }
+
+        std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate> candidates;
+        candidates.reserve(candidate_names.size());
+        for (const auto& [name_space, name] : candidate_names)
+            candidates.push_back({name, name_space});
+        span.attribute("recode.source.namespace_collision.candidate_count",
+                       static_cast<std::int64_t>(candidates.size()));
+
+        auto owners = query->data_type_name_owners_checked(candidates);
+        if (!owners) {
+            if (owners.error().code == core::DiagnosticCode::unsupported) {
+                span.result("provider_does_not_support_batched_type_name_owners");
+                return;
+            }
+            span.fail(owners.error(), "lookup_namespace_type_collision_owners");
+            throw RpcError{-32001, "Unable to resolve generated namespace/type collisions: " + owners.error().message};
+        }
+        std::vector<std::string> owner_ids;
+        owner_ids.reserve(owners->size());
+        for (const auto& owner : *owners)
+            if (!known_type_ids.contains(owner.type_id))
+                owner_ids.push_back(owner.type_id);
+        std::ranges::sort(owner_ids);
+        owner_ids.erase(std::unique(owner_ids.begin(), owner_ids.end()), owner_ids.end());
+        if (owner_ids.empty()) {
+            span.attribute("recode.source.namespace_collision.owner_count", std::int64_t{0});
+            span.result("no_external_namespace_type_owners");
+            return;
+        }
+
+        constexpr std::size_t batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
+        std::size_t batch_count{};
+        for (std::size_t offset{}; offset < owner_ids.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, owner_ids.size() - offset);
+            const auto batch = std::span<const std::string>{owner_ids}.subspan(offset, count);
+            auto descriptors = query->data_types_by_identity_checked(batch);
+            if (!descriptors) {
+                if (descriptors.error().code == core::DiagnosticCode::unsupported) {
+                    for (const auto& id : batch)
+                        if (auto descriptor = query->data_type(id))
+                            input.types.push_back(std::move(*descriptor));
+                    ++batch_count;
+                    continue;
+                }
+                span.fail(descriptors.error(), "read_namespace_type_collision_descriptors");
+                throw RpcError{-32001,
+                               "Unable to read generated namespace/type collision descriptors: " +
+                                   descriptors.error().message};
+            }
+            std::unordered_set<std::string> requested(batch.begin(), batch.end());
+            for (auto& descriptor : *descriptors) {
+                if (!requested.erase(descriptor.id)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Namespace/type collision lookup returned an unexpected or duplicate identity");
+                    span.fail(error, "validate_namespace_type_collision_descriptor");
+                    throw RpcError{-32001, error.message};
+                }
+                input.types.push_back(std::move(descriptor));
+            }
+            ++batch_count;
+        }
+        std::ranges::sort(input.types, {}, &core::DataTypeDescriptor::id);
+        input.types.erase(std::unique(input.types.begin(), input.types.end(), [](const auto& left, const auto& right) {
+                              return left.id == right.id;
+                          }),
+                          input.types.end());
+        span.attribute("recode.source.namespace_collision.owner_count",
+                       static_cast<std::int64_t>(owner_ids.size()));
+        span.attribute("recode.source.namespace_collision.descriptor_batch_count",
+                       static_cast<std::int64_t>(batch_count));
+        span.result("namespace_type_collision_owners_loaded");
+    }
+
     /// Renders one selected type header using its pinned binding and indexed dependency paths only.
     /// @param types Canonical descriptors already selected for this generated header.
     /// @param relative_path Exact project-relative path whose source map is being built.
@@ -7500,18 +7621,13 @@ public:
         input.file.revision = known_binding->revision;
         input.type_files = std::move(bounded_bindings);
         input.types.reserve(type_cache->size());
-        const auto namespace_mapping_index = namespace_path_mapping_index(query);
-        if (!namespace_mapping_index)
-            throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_mapping_index.error().message};
         for (const auto& [type_id, type] : *type_cache) {
             static_cast<void>(type_id);
-            if (type) {
-                auto rendered_type = *type;
-                rendered_type.namespace_name =
-                    core::current_namespace_path(**namespace_mapping_index, rendered_type.namespace_name);
-                input.types.push_back(std::move(rendered_type));
-            }
+            if (type)
+                input.types.push_back(*type);
         }
+        include_namespace_type_collision_owners(input, query);
+        apply_current_namespace_paths(input, query);
         input.include_source_map = false;
 
         const auto& materializer = *context_.materialization_service;
@@ -8056,6 +8172,7 @@ public:
                 if (metadata->string_global_addresses.contains(std::pair{global.space, global.address}))
                     input.string_data_addresses.push_back({global.space, global.address});
 
+        include_namespace_type_collision_owners(input, query);
         apply_current_namespace_paths(input, query);
         const auto& materializer = *context_.materialization_service;
         const auto output = materializer.materialize(input, {});
@@ -8319,6 +8436,7 @@ public:
             } while (after_path.has_value());
         }
 
+        include_namespace_type_collision_owners(input, query);
         apply_current_namespace_paths(input, query);
         const auto& materializer = *context_.materialization_service;
         const auto output = materializer.materialize(input, {});

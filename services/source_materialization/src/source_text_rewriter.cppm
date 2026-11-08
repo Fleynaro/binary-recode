@@ -505,6 +505,122 @@ public:
         return changed;
     }
 
+    /// Preserves C string-literal return semantics when recovered C is emitted as C++ with a writable byte pointer.
+    /// @param source One generated function definition.
+    /// @param pointer_type The canonical C++ spelling of the function's one-byte integer pointer return type.
+    /// @return True when a direct string-literal return expression was explicitly converted to that pointer type.
+    [[nodiscard]] static bool rewrite_c_character_string_returns(std::string& source,
+                                                                   std::string_view pointer_type) {
+        if (pointer_type.empty())
+            return false;
+        const auto is_identifier = [](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalnum(character) != 0 || value == '_';
+        };
+        const auto skip_quoted_literal = [&source](std::size_t start) {
+            std::size_t cursor = start + 1U;
+            while (cursor < source.size()) {
+                if (source[cursor] == '\\') {
+                    cursor = std::min(source.size(), cursor + 2U);
+                    continue;
+                }
+                if (source[cursor++] == '"')
+                    break;
+            }
+            return cursor;
+        };
+
+        std::string rewritten;
+        rewritten.reserve(source.size());
+        std::size_t copied_until{};
+        bool changed{};
+        for (std::size_t cursor{}; cursor < source.size();) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto line_end = source.find('\n', cursor + 2U);
+                cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto comment_end = source.find("*/", cursor + 2U);
+                cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                continue;
+            }
+            if (source.compare(cursor, 2U, "R\"") == 0) {
+                const auto delimiter_end = source.find('(', cursor + 2U);
+                if (delimiter_end != std::string::npos && delimiter_end - (cursor + 2U) <= 16U) {
+                    const auto delimiter = std::string_view{source}.substr(
+                        cursor + 2U, delimiter_end - (cursor + 2U));
+                    const auto terminator = ")" + std::string{delimiter} + "\"";
+                    const auto literal_end = source.find(terminator, delimiter_end + 1U);
+                    cursor = literal_end == std::string::npos ? source.size() : literal_end + terminator.size();
+                    continue;
+                }
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            constexpr std::string_view return_token{"return"};
+            if (source.compare(cursor, return_token.size(), return_token) != 0 ||
+                (cursor != 0U && is_identifier(source[cursor - 1U])) ||
+                (cursor + return_token.size() < source.size() && is_identifier(source[cursor + return_token.size()]))) {
+                ++cursor;
+                continue;
+            }
+
+            auto literal_start = cursor + return_token.size();
+            while (literal_start < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[literal_start])) != 0)
+                ++literal_start;
+            if (literal_start >= source.size() || source[literal_start] != '"') {
+                cursor += return_token.size();
+                continue;
+            }
+            auto literal_end = skip_quoted_literal(literal_start);
+            // Adjacent C string literals form one expression; keep that concatenation inside the cast.
+            while (literal_end < source.size()) {
+                auto next_literal = literal_end;
+                while (next_literal < source.size() &&
+                       std::isspace(static_cast<unsigned char>(source[next_literal])) != 0)
+                    ++next_literal;
+                if (next_literal >= source.size() || source[next_literal] != '"')
+                    break;
+                literal_end = skip_quoted_literal(next_literal);
+            }
+            auto statement_end = literal_end;
+            while (statement_end < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[statement_end])) != 0)
+                ++statement_end;
+            if (statement_end >= source.size() || source[statement_end] != ';') {
+                cursor = literal_end;
+                continue;
+            }
+
+            rewritten.append(source, copied_until, literal_start - copied_until);
+            rewritten += "reinterpret_cast<";
+            rewritten.append(pointer_type);
+            rewritten += ">(const_cast<char*>(";
+            rewritten.append(source, literal_start, literal_end - literal_start);
+            rewritten += "))";
+            copied_until = literal_end;
+            cursor = literal_end;
+            changed = true;
+        }
+        if (changed) {
+            rewritten.append(source, copied_until, std::string::npos);
+            source = std::move(rewritten);
+        }
+        return changed;
+    }
+
     /// Calls an imported function through its generated IAT slot without including Windows SDK declarations in the
     /// recovered type namespace.
     /// @param source One generated decompiler function source.

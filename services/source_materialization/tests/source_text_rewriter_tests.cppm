@@ -20,6 +20,22 @@ TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes)
     EXPECT_EQ(text.find("type.pdb.primitive.void_pointer"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, AdaptsCCharacterStringReturnsToRecoveredPointerType) {
+    std::string text = "int1* kind() { return \"Ped\"; }\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_c_character_string_returns(text, "int1*"));
+    EXPECT_NE(text.find("return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, PreservesCommentsAndAdjacentStringLiteralReturns) {
+    std::string text = "int1* kind() { // return \"comment\";\n return \"Ve\" \"hicle\"; }\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_c_character_string_returns(text, "int1*"));
+    EXPECT_NE(text.find("// return \"comment\";"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<int1*>(const_cast<char*>(\"Ve\" \"hicle\"))"), std::string::npos)
+        << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RewritesImportedFunctionCallsButPreservesOtherText) {
     std::string text =
         "void f() { __imp_GetTickCount(); __imp_pointer; // __imp_CommentedOut()\n"

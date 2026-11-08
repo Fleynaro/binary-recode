@@ -698,6 +698,8 @@ public:
         std::unordered_set<std::string> exact_source_type_names;
         exact_source_type_names.reserve(input.types.size());
         for (const auto& type : input.types) {
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
+                continue;
             auto key = type.namespace_name;
             key.push_back('\0');
             key += TypeRendering::source_name(type);
@@ -2116,6 +2118,68 @@ private:
             definition = remove_source_includes(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(definition));
+            bool adapted_c_string_returns{};
+            if (signature && render_context.find_type && render_context.source_type_spelling) {
+                const auto* return_type = render_context.find_type(signature->return_type.value());
+                const auto* character_type =
+                    return_type != nullptr && return_type->kind == core::DataTypeKind::pointer
+                        ? render_context.find_type(return_type->element_type)
+                        : nullptr;
+                // Imported pointers can retain a canonical builtin byte ID even when that child descriptor was
+                // omitted from the bounded closure or normalized as unknown; the stable ID still determines the
+                // emitted signed/unsigned byte-pointer spelling.
+                const auto builtin_byte_target =
+                    return_type != nullptr &&
+                    return_type->kind == core::DataTypeKind::pointer &&
+                    (return_type->element_type == "type.int1" || return_type->element_type == "type.uint1");
+                if ((character_type != nullptr && character_type->size == 1U &&
+                     (character_type->kind == core::DataTypeKind::signed_integer ||
+                      character_type->kind == core::DataTypeKind::unsigned_integer)) ||
+                    builtin_byte_target) {
+                    const auto pointer_spelling =
+                        builtin_byte_target
+                            ? (return_type->element_type == "type.int1" ? std::string{"int1*"}
+                                                                         : std::string{"uint1*"})
+                            : render_context.source_type_spelling(signature->return_type.value());
+                    adapted_c_string_returns =
+                        SourceTextRewriter::rewrite_c_character_string_returns(definition, pointer_spelling);
+                }
+            }
+            // Some imported GZF artifacts carry the recovered pointer spelling in the native definition but omit
+            // the FunctionSignature from both the artifact and its indexed snapshot. Preserve that emitted ABI when
+            // adapting a direct C string literal return; only inspect the declaration prefix before its parameter
+            // list so a byte-pointer parameter cannot trigger a rewrite on an unrelated return type.
+            if (!adapted_c_string_returns) {
+                const auto parameter_list = definition.find('(');
+                if (parameter_list != std::string::npos) {
+                    const auto declaration_prefix = std::string_view{definition}.substr(0U, parameter_list);
+                    const auto has_emitted_return_type = [&](std::string_view type) {
+                        auto declaration_start = declaration_prefix.find_first_not_of(" \t\r\n");
+                        while (declaration_start != std::string_view::npos &&
+                               declaration_prefix.substr(declaration_start).starts_with("//")) {
+                            const auto line_end = declaration_prefix.find('\n', declaration_start);
+                            if (line_end == std::string_view::npos)
+                                return false;
+                            declaration_start = declaration_prefix.find_first_not_of(" \t\r\n", line_end + 1U);
+                        }
+                        if (declaration_start == std::string_view::npos)
+                            return false;
+                        const auto emitted = declaration_prefix.substr(declaration_start);
+                        return emitted.starts_with(type) &&
+                               (emitted.size() == type.size() ||
+                                !std::isalnum(static_cast<unsigned char>(emitted[type.size()])) &&
+                                    emitted[type.size()] != '_');
+                    };
+                    const auto fallback_pointer = has_emitted_return_type("int1*") ? std::string_view{"int1*"}
+                                                  : has_emitted_return_type("int1 *") ? std::string_view{"int1 *"}
+                                                  : has_emitted_return_type("uint1*") ? std::string_view{"uint1*"}
+                                                  : has_emitted_return_type("uint1 *") ? std::string_view{"uint1 *"}
+                                                                                         : std::string_view{};
+                    if (!fallback_pointer.empty())
+                        static_cast<void>(SourceTextRewriter::rewrite_c_character_string_returns(
+                            definition, fallback_pointer));
+                }
+            }
             const bool member_function = signature && signature->this_call &&
                                          leading_function_namespace(definition).empty();
             auto original_namespace = mapped_function.namespace_name;

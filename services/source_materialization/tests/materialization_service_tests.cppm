@@ -141,6 +141,47 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_EQ(field->referenced_type_id, "type.i32");
 }
 
+/// A bounded render input can include an indexed type-name owner outside the selected header's member list.
+/// Its presence keeps namespace collision suffixes identical across separately materialized type headers.
+TEST(SourceMaterializationService, UsesExternalTypeOwnerToKeepNamespaceSpellingStable) {
+    const service::SourceMaterializationService renderer;
+    core::DataTypeDescriptor owner;
+    owner.id = "type.game.container-owner";
+    owner.name = "Container";
+    owner.namespace_name = "game";
+    owner.kind = core::DataTypeKind::structure;
+    owner.size = 1U;
+    owner.alignment = 1U;
+
+    core::DataTypeDescriptor nested;
+    nested.id = "type.game.container.nested";
+    nested.name = "Nested";
+    nested.namespace_name = "game::Container";
+    nested.kind = core::DataTypeKind::structure;
+    nested.size = 1U;
+    nested.alignment = 1U;
+
+    core::SourceMaterializationInput input;
+    input.project_id = "project.namespace-collision";
+    input.project_revision = 5U;
+    input.file_generation = 2U;
+    input.file.id = "types.game.container";
+    input.file.relative_path = "types/game/container.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::data_type, nested.id, core::GeneratedSourceEntityRole::declaration}};
+    input.types = {owner, nested};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find("namespace Container_1"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("namespace Container\n"), std::string::npos)
+        << output->files.front().content;
+}
+
 TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArrayFields) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_file_input();
@@ -395,6 +436,74 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     EXPECT_EQ(header->files.front().source_map.front().edit_target, "prototype");
     ASSERT_EQ(implementation->files.front().source_map.size(), 1U);
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
+}
+
+TEST(SourceMaterializationService, AdaptsRecoveredCStringReturnToTheCanonicalWritableBytePointer) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+
+    core::DataTypeDescriptor byte_pointer;
+    byte_pointer.id = "type.int1.pointer";
+    byte_pointer.name = "int1*";
+    byte_pointer.kind = core::DataTypeKind::pointer;
+    byte_pointer.size = 8U;
+    byte_pointer.element_type = "type.int1";
+
+    auto function = make_function();
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{byte_pointer.id};
+    function.signature = signature;
+    input.functions = {function};
+    // Type materialization can omit canonical builtin descriptors from a bounded dependency closure. The pointer
+    // retains its stable builtin target ID, which is sufficient to preserve the emitted int1* return spelling.
+    input.types = {byte_pointer};
+    input.decompilations.front().c_source = "int1* update(void)\n{\n    return \"Ped\";\n}\n";
+    input.decompilations.front().recovered_signature = signature;
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"),
+              std::string::npos)
+        << output->files.front().content;
+
+    // GZF builtin descriptors may be projected as unknown even though their stable target IDs are canonical.
+    core::DataTypeDescriptor imported_builtin;
+    imported_builtin.id = "type.int1";
+    imported_builtin.name = "int1";
+    imported_builtin.kind = core::DataTypeKind::unknown;
+    imported_builtin.size = 1U;
+    input.types.push_back(imported_builtin);
+    const auto output_with_builtin = renderer.materialize(input, {});
+    ASSERT_TRUE(output_with_builtin.has_value()) << output_with_builtin.error().message;
+    ASSERT_EQ(output_with_builtin->files.size(), 1U);
+    EXPECT_NE(output_with_builtin->files.front().content.find(
+                  "return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"),
+              std::string::npos)
+        << output_with_builtin->files.front().content;
+}
+
+TEST(SourceMaterializationService, AdaptsCStringReturnsWhenGzfArtifactOmitsItsRecoveredSignature) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions.front().signature.reset();
+    input.function_artifacts = {
+        {"function.main", "int1* __thiscall game::Player::kind(void)\n{\n    return \"Ped\";\n}\n", std::nullopt},
+    };
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"),
+              std::string::npos)
+        << output->files.front().content;
 }
 
 TEST(SourceMaterializationService, RemovesPaddingAroundEveryFunctionDefinition) {
