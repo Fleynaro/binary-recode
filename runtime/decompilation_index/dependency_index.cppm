@@ -49,7 +49,8 @@ namespace core = recode::core;
 /// @return Versioned storage spelling that remains stable across restarts.
 [[nodiscard]] constexpr std::string_view entity_kind_name(std::uint8_t kind) noexcept {
     constexpr std::array names{"function", "global_symbol", "data_type", "structure_field", "enum_value",
-                               "function_parameter", "function_return", "memory_region", "call_target", "other"};
+                               "function_parameter", "function_return", "memory_region", "call_target", "other",
+                               "namespace_path"};
     return kind < names.size() ? names[kind] : "other";
 }
 
@@ -343,6 +344,7 @@ enum class DependencyEntityKind : std::uint8_t {
     memory_region,      ///< A mapped memory region affecting a function result.
     call_target,        ///< A resolved or unresolved call-target identity.
     other,              ///< An extension point for another supported dependency.
+    namespace_path,     ///< A canonical namespace path used by a function's source or identity.
 };
 
 /// Identifies an ordered semantic step in a decompiler-derived access path.
@@ -2608,7 +2610,7 @@ private:
 
     /// Parses one persisted entity-kind spelling into the shared source dependency category.
     [[nodiscard]] static core::Result<core::SourceDependencyEntityKind> parse_entity_kind(std::string_view value) {
-        for (std::uint8_t kind{}; kind <= static_cast<std::uint8_t>(DependencyEntityKind::other); ++kind)
+        for (std::uint8_t kind{}; kind <= static_cast<std::uint8_t>(DependencyEntityKind::namespace_path); ++kind)
             if (value == dependency_index_detail::entity_kind_name(kind))
                 return static_cast<core::SourceDependencyEntityKind>(kind);
         return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,

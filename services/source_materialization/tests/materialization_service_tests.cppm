@@ -15,6 +15,21 @@ namespace service = recode::services::source_materialization;
 
 namespace {
 
+TEST(SourceMaterializationService, NamespacePathPrefixesIncludeEveryAncestorAndRejectMalformedPaths) {
+    EXPECT_EQ(core::namespace_path_prefixes("engine::types::detail"),
+              (std::vector<std::string>{"engine", "engine::types", "engine::types::detail"}));
+    EXPECT_TRUE(core::namespace_path_prefixes("engine::::types").empty());
+    EXPECT_TRUE(core::namespace_path_prefixes("").empty());
+}
+
+TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath) {
+    EXPECT_EQ(core::namespace_path_for_qualified_name("engine::run", {}), "engine");
+    EXPECT_EQ(core::namespace_path_for_qualified_name("engine::types::Node", "engine"), "engine::types");
+    EXPECT_EQ(core::namespace_path_for_qualified_name("engine::Node", "engine::types"), "engine");
+    EXPECT_EQ(core::namespace_path_for_qualified_name("core::Node", "engine::types"), "engine::types");
+    EXPECT_EQ(core::namespace_path_for_qualified_name("global_function", "engine"), "engine");
+}
+
 [[nodiscard]] core::SourceMaterializationInput make_type_file_input() {
     core::DataTypeDescriptor integer;
     integer.id = "type.i32";
@@ -93,6 +108,24 @@ namespace {
     input.functions = {function};
     input.decompilations = {make_decompilation(function)};
     return input;
+}
+
+TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSourceFile) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.functions.front().name = "engine::types::update";
+    input.functions.front().namespace_name.clear();
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& dependencies = result->files.front().dependencies;
+    EXPECT_TRUE(std::ranges::contains(dependencies, core::SourceEntityDependency{
+                                                         core::SourceDependencyEntityKind::namespace_path, "engine", {}}));
+    EXPECT_TRUE(std::ranges::contains(dependencies, core::SourceEntityDependency{
+                                                         core::SourceDependencyEntityKind::namespace_path,
+                                                         "engine::types", {}}));
 }
 
 TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncludeIdentity) {
@@ -693,6 +726,38 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     EXPECT_TRUE(field_comment->comment_value.empty());
     EXPECT_TRUE(std::ranges::all_of(file.source_map, [](const auto& entry) {
         return entry.file_generation == 6U && entry.relative_path == "types/player.h";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(file.dependencies, [](const auto& dependency) {
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
+               dependency.entity_id == "game";
+    })) << "A generated file must index namespaces used by its declarations";
+}
+
+TEST(SourceMaterializationService, IndexesNamespaceAncestorsAndFunctionDependenciesPerPhysicalFile) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.types.back().namespace_name = "engine::types";
+    input.file.namespace_order = {"engine::types"};
+    input.function_dependencies.push_back(core::SourceFunctionDependencySnapshot{
+        "function:caller", core::SourceDependencyCoverage::complete,
+        {{core::SourceDependencyEntityKind::namespace_path, "engine::calls", {}}}});
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& dependencies = result->files.front().dependencies;
+    EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
+               dependency.entity_id == "engine";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
+               dependency.entity_id == "engine::types";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
+               dependency.entity_id == "engine::calls";
     }));
 }
 

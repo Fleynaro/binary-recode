@@ -877,6 +877,7 @@ public:
         const auto function_identity = function.key.entity.value();
         const auto fingerprint = input_fingerprint(function);
         std::vector<DependencyVariableType> variable_types;
+        std::vector<std::string> resolved_global_type_ids;
         if (function.signature) {
             for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
                 const auto& parameter = function.signature->parameters[index];
@@ -897,6 +898,19 @@ public:
                                                  DependencyCoverage::partial, {}};
         dependencies.dependencies.push_back(FunctionDependency{
             {DependencyEntityKind::function, function_identity, {}}, "function_body", std::nullopt});
+        const auto add_namespace_dependencies = [&](std::string_view namespace_name, std::string relation) {
+            for (const auto& prefix : core::namespace_path_prefixes(namespace_name))
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::namespace_path, prefix, {}}, relation, std::nullopt});
+        };
+        const auto add_qualified_namespace_dependencies = [&](std::string_view name,
+                                                              std::string_view explicit_namespace,
+                                                              std::string relation) {
+            add_namespace_dependencies(core::namespace_path_for_qualified_name(name, explicit_namespace),
+                                       std::move(relation));
+        };
+        // A function's own qualified name is part of its generated declaration and implementation.
+        add_qualified_namespace_dependencies(function.name, function.namespace_name, "function_namespace");
         bool extraction_complete = true;
         telemetry::Span type_scope_span{"decompilation_index.snapshot.type_scope", telemetry::current_operation_id(),
                                         telemetry::SpanKind::internal, "decompilation_index"};
@@ -963,9 +977,16 @@ public:
                                  .first;
                     resolved_symbol = true;
                 }
-                if (resolved_symbol && symbol->second && symbol->second->data_type && !symbol->second->name.empty())
-                    variable_types.push_back(
-                        {symbol->second->id.value(), symbol->second->name, symbol->second->data_type->value()});
+                if (resolved_symbol && symbol->second) {
+                    add_qualified_namespace_dependencies(symbol->second->name, symbol->second->namespace_name,
+                                                         "global_namespace");
+                    if (symbol->second->data_type) {
+                        resolved_global_type_ids.push_back(symbol->second->data_type->value());
+                        if (!symbol->second->name.empty())
+                            variable_types.push_back(
+                                {symbol->second->id.value(), symbol->second->name, symbol->second->data_type->value()});
+                    }
+                }
                 return;
             }
             if (reference.target)
@@ -1052,7 +1073,13 @@ public:
             if (varnode.space == "ram" && !varnode.high_variable_name.empty())
                 high_global_offsets.insert(varnode.offset);
 
-        std::map<std::uint64_t, std::vector<std::string>> project_global_identities_by_offset;
+        struct ProjectGlobalIdentity final {
+            std::string identity;
+            std::string namespace_name;
+            std::string data_type_identity;
+            std::string name;
+        };
+        std::map<std::uint64_t, std::vector<ProjectGlobalIdentity>> project_global_identities_by_offset;
         constexpr std::size_t symbol_address_range_batch_size{
             core::contracts::maximum_project_model_symbol_address_ranges};
         const std::vector<std::uint64_t> high_global_offset_list{high_global_offsets.begin(), high_global_offsets.end()};
@@ -1075,7 +1102,9 @@ public:
             for (const auto& symbol : *project_symbols) {
                 if (!symbol.address || symbol.address->space.name() != "ram")
                     continue;
-                project_global_identities_by_offset[symbol.address->offset].push_back(symbol.id.value());
+                project_global_identities_by_offset[symbol.address->offset].push_back(
+                    ProjectGlobalIdentity{symbol.id.value(), symbol.namespace_name,
+                                           symbol.data_type ? symbol.data_type->value() : std::string{}, symbol.name});
             }
         }
 
@@ -1089,21 +1118,31 @@ public:
                 std::format("global.{}.0x{:X}", varnode.space, varnode.offset);
             const auto site_identity_prefix =
                 function_identity + ":high-symbol-global:" + std::to_string(varnode.create_index);
-            const auto add_global_identity = [&](const std::string& identity) {
-                if (!indexed_global_identities.insert(identity).second)
+            const auto add_global_identity = [&](const std::string& identity, std::string_view name,
+                                                 std::string_view namespace_name) {
+                if (!indexed_global_identities.insert(identity).second) {
                     return;
+                }
                 // Each canonical alias is a separate dependency edge; keep access-site IDs distinct so their
                 // stable target identities cannot be mistaken for conflicting evidence at one site.
                 const auto site_identity = site_identity_prefix + ":" + identity;
                 const DependencyAccessSite site{site_identity, identity, {}, {}, varnode.create_index};
                 dependencies.dependencies.push_back(FunctionDependency{
                     {DependencyEntityKind::global_symbol, identity, {}}, "high_symbol_global", site});
+                add_qualified_namespace_dependencies(name, namespace_name, "global_namespace");
             };
-            add_global_identity(raw_global_identity);
+            add_global_identity(raw_global_identity, {}, {});
             if (const auto symbols = project_global_identities_by_offset.find(varnode.offset);
                 symbols != project_global_identities_by_offset.end())
-                for (const auto& identity : symbols->second)
-                    add_global_identity(identity);
+                for (const auto& symbol : symbols->second) {
+                    add_global_identity(symbol.identity, symbol.name, symbol.namespace_name);
+                    if (!symbol.data_type_identity.empty()) {
+                        resolved_global_type_ids.push_back(symbol.data_type_identity);
+                        if (!symbol.name.empty())
+                            variable_types.push_back(
+                                {symbol.identity, symbol.name, symbol.data_type_identity});
+                    }
+                }
         }
 
         const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths_with_lookup(
@@ -1122,18 +1161,31 @@ public:
         /// @param relation Stable edge relation that explains why this function uses the type chain.
         const auto add_type = [&](std::string_view type_id, std::string relation) {
             std::set<std::string, std::less<>> visited;
-            std::string current_type_id{type_id};
-            while (!current_type_id.empty() && visited.insert(current_type_id).second) {
+            std::vector<std::string> pending_type_ids{std::string{type_id}};
+            while (!pending_type_ids.empty()) {
+                auto current_type_id = std::move(pending_type_ids.back());
+                pending_type_ids.pop_back();
+                if (current_type_id.empty() || !visited.insert(current_type_id).second)
+                    continue;
                 dependencies.dependencies.push_back(FunctionDependency{
                     {DependencyEntityKind::data_type, current_type_id, {}}, relation, std::nullopt});
                 // Only derived wrappers expose another direct type identity; traversing a structure's fields here
                 // would turn a type-use query into a whole-graph dependency walk.
                 const auto* current = find_function_type(current_type_id);
-                if (current == nullptr ||
-                    (current->kind != core::DataTypeKind::pointer && current->kind != core::DataTypeKind::array &&
-                     current->kind != core::DataTypeKind::typedef_type))
-                    break;
-                current_type_id = current->element_type;
+                if (current != nullptr)
+                    add_qualified_namespace_dependencies(current->name, current->namespace_name, "type_namespace");
+                if (current == nullptr)
+                    continue;
+                if ((current->kind == core::DataTypeKind::pointer || current->kind == core::DataTypeKind::array ||
+                     current->kind == core::DataTypeKind::typedef_type) && !current->element_type.empty())
+                    pending_type_ids.push_back(current->element_type);
+                if (current->function_signature) {
+                    if (!current->function_signature->return_type.empty())
+                        pending_type_ids.push_back(current->function_signature->return_type);
+                    for (const auto& parameter : current->function_signature->parameters)
+                        if (!parameter.type_id.empty())
+                            pending_type_ids.push_back(parameter.type_id);
+                }
             }
         };
         const auto effective_signature = function.signature ? function.signature : decompilation.recovered_signature;
@@ -1152,9 +1204,26 @@ public:
                     "function_parameter_type", std::nullopt});
             }
         }
+        // This collection includes declared parameters/locals, recovered locals, and typed globals resolved from
+        // memory references. Iterating it ensures every source-level type use receives its reverse namespace edge.
+        std::set<std::string, std::less<>> indexed_variable_type_ids;
+        for (const auto& variable : variable_types)
+            if (indexed_variable_type_ids.insert(variable.type_identity).second)
+                add_type(variable.type_identity, "function_variable_type");
+        for (const auto& type_identity : resolved_global_type_ids)
+            if (indexed_variable_type_ids.insert(type_identity).second)
+                add_type(type_identity, "function_global_type");
         for (const auto& variable : function.variables)
-            if (variable.type_state == core::FactState::present)
+            if (variable.type_state == core::FactState::present &&
+                indexed_variable_type_ids.insert(variable.type.value()).second)
                 add_type(variable.type.value(), "function_local_type");
+        for (const auto& variable : decompilation.recovered_variables)
+            if (variable.type_state == core::FactState::present &&
+                indexed_variable_type_ids.insert(variable.type.value()).second)
+                add_type(variable.type.value(), "function_recovered_local_type");
+        for (const auto& dependency : field_facts->dependencies)
+            if (dependency.key.entity_kind == DependencyEntityKind::data_type)
+                add_type(dependency.key.entity_id, "function_field_type");
         dependencies.dependencies.insert(dependencies.dependencies.end(), field_facts->dependencies.begin(),
                                          field_facts->dependencies.end());
 
@@ -1247,9 +1316,12 @@ public:
                         "unresolved_direct_call", std::nullopt});
                     extraction_complete = false;
                 }
-                for (const auto& candidate : *candidates)
+                for (const auto& candidate : *candidates) {
                     dependencies.dependencies.push_back(FunctionDependency{
                         {DependencyEntityKind::function, candidate.key.entity.value(), {}}, "direct_call", std::nullopt});
+                    add_qualified_namespace_dependencies(candidate.name, candidate.namespace_name,
+                                                         "callee_namespace");
+                }
             }
         }
         if (decompilation.pcode_provenance.empty() && !instructions.empty())

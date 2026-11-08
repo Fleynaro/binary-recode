@@ -295,21 +295,56 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     EXPECT_EQ(resolved_namespace.at("entityType").string(), "namespace");
     EXPECT_EQ(resolved_namespace.at("namespacePath").string(), initial_path);
 
+    std::vector<std::chrono::milliseconds> namespace_rename_latencies;
     const auto rename_namespace = [&](std::string current_path, std::string new_name, std::string_view step) {
+        const auto started_at = std::chrono::steady_clock::now();
         try {
-            return service().handle("source/renameNamespace",
-                                    object({{"namespacePath", std::move(current_path)},
-                                            {"newName", std::move(new_name)},
-                                            {"documentPath", document_path}}));
+            auto response = service().handle("source/renameNamespace",
+                                             object({{"namespacePath", std::move(current_path)},
+                                                     {"newName", std::move(new_name)},
+                                                     {"documentPath", document_path}}));
+            namespace_rename_latencies.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started_at));
+            return response;
         } catch (const std::exception& error) {
+            namespace_rename_latencies.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started_at));
             throw std::runtime_error{std::string{step} + " failed: " + error.what()};
         }
     };
+    const auto rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count();
     const auto outer_rename = rename_namespace(namespace_name, "rpc_namespace_after_" + suffix, "parent rename");
     EXPECT_EQ(outer_rename.at("entityId").string(), namespace_name);
     EXPECT_TRUE(std::ranges::find(outer_rename.at("changedFiles").array(), relative_path,
                                   [](const auto& value) { return value.string(); }) !=
                 outer_rename.at("changedFiles").array().end());
+    const auto namespace_fanouts = service().handle(
+        "taskQueue/list", object({{"query", namespace_name}, {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(namespace_fanouts.at("tasks").array(), [&](const auto& task) {
+        return task.at("kind").string() == "source_impact_fanout" &&
+               task.at("taskName").string() == "Refresh source dependents: " + namespace_name &&
+               task.at("updatedAtMs").integer() >= rename_requested_unix_ms;
+    })) << "A namespace rename must schedule the shared function/file dependency coordinator: "
+       << namespace_fanouts.stringify();
+    bool namespace_file_regeneration_queued{};
+    JsonValue namespace_file_tasks;
+    const auto source_task_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!namespace_file_regeneration_queued && std::chrono::steady_clock::now() < source_task_deadline) {
+        namespace_file_tasks = service().handle(
+            "taskQueue/list", object({{"query", suffix}, {"limit", std::int64_t{100}}}));
+        namespace_file_regeneration_queued = std::ranges::any_of(
+            namespace_file_tasks.at("tasks").array(), [&](const auto& task) {
+                return task.at("kind").string() == "regenerate_source_file" &&
+                       task.at("taskName").string().starts_with("Regenerate source file: ") &&
+                       task.at("updatedAtMs").integer() >= rename_requested_unix_ms;
+            });
+        if (!namespace_file_regeneration_queued)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    EXPECT_TRUE(namespace_file_regeneration_queued)
+        << "The namespace key must fan out to a source-file-only regeneration task: " << namespace_file_tasks.stringify();
 
     static_cast<void>(rename_namespace("rpc_namespace_after_" + suffix + "::Nested", "NestedRenamed",
                                        "nested rename after parent refresh"));
@@ -324,6 +359,18 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                                    "rpc_namespace_final_" + suffix,
                                                    "ancestor rename after nested refresh");
     EXPECT_EQ(ancestor_rename.at("entityId").string(), namespace_name);
+    ASSERT_EQ(namespace_rename_latencies.size(), 3U);
+    const auto slowest_namespace_rename =
+        *std::ranges::max_element(namespace_rename_latencies);
+    std::chrono::milliseconds total_namespace_rename_latency{};
+    for (const auto latency : namespace_rename_latencies)
+        total_namespace_rename_latency += latency;
+    const auto sample_count = static_cast<std::chrono::milliseconds::rep>(namespace_rename_latencies.size());
+    const auto average_namespace_rename_latency = total_namespace_rename_latency / sample_count;
+    EXPECT_LT(slowest_namespace_rename, std::chrono::milliseconds{3000})
+        << "Each namespace rename must return within the 3 second RPC limit";
+    EXPECT_LT(average_namespace_rename_latency, std::chrono::milliseconds{1000})
+        << "Namespace rename average exceeded the 1 second RPC target";
 
     const auto final_map = service().handle(
         "source/map", object({{"documentPath", document_path}}));
