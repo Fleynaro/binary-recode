@@ -1733,6 +1733,69 @@ public:
         return total;
     }
 
+    /// Summarizes the latest run for one bounded page of stable non-function task resources.
+    /// @param queue_name Queue lane shared by the requested rows.
+    /// @param task_kind Exact handler kind, preventing similarly keyed work from mixing in the status counts.
+    /// @param resource_identities Stable task resource keys stored in TaskRequest::function_identity.
+    /// @return Current latest-run status totals for only the supplied keys, read in bounded SQL batches.
+    [[nodiscard]] core::Result<TaskChildCounts>
+    task_page_counts(std::string_view queue_name, std::string_view task_kind,
+                     std::span<const std::string> resource_identities) const {
+        constexpr std::size_t maximum_query_identities{400U};
+        constexpr std::size_t maximum_identity_bytes{4096U};
+        if (queue_name.empty() || task_kind.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Task page summary requires a queue and handler kind"));
+        for (const auto& identity : resource_identities)
+            if (identity.empty() || identity.size() > maximum_identity_bytes)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Task page summary contains an invalid resource identity"));
+        TaskChildCounts total;
+        if (resource_identities.empty())
+            return total;
+
+        std::scoped_lock lock{mutex_};
+        for (std::size_t offset{}; offset < resource_identities.size(); offset += maximum_query_identities) {
+            const auto count = std::min(maximum_query_identities, resource_identities.size() - offset);
+            std::string sql{"WITH requested(function_identity) AS (VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count + 2U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?)";
+                values.push_back(resource_identities[offset + index]);
+            }
+            sql += "), ranked AS (SELECT t.status,ROW_NUMBER() OVER(PARTITION BY t.function_identity "
+                   "ORDER BY t.task_id DESC) AS generation_rank FROM runtime_tasks t "
+                   "JOIN requested r ON r.function_identity=t.function_identity "
+                   "WHERE t.queue_name=? AND t.task_kind=?) "
+                   "SELECT status,COUNT(*) FROM ranked WHERE generation_rank=1 GROUP BY status;";
+            values.emplace_back(queue_name);
+            values.emplace_back(task_kind);
+            const auto rows = connection_->query_text_rows(sql, values);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() != 2U)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Task page status query returned an invalid row"));
+                const auto parsed_count = task_queue_detail::parse_u64(row[1], "task page count");
+                if (!parsed_count)
+                    return std::unexpected(parsed_count.error());
+                if (row[0] == "pending") total.pending += *parsed_count;
+                else if (row[0] == "running") total.running += *parsed_count;
+                else if (row[0] == "retry_wait") total.retry_wait += *parsed_count;
+                else if (row[0] == "paused") total.paused += *parsed_count;
+                else if (row[0] == "completed") total.completed += *parsed_count;
+                else if (row[0] == "failed") total.failed += *parsed_count;
+                else if (row[0] == "cancelled") total.cancelled += *parsed_count;
+                else if (row[0] == "superseded") total.superseded += *parsed_count;
+            }
+        }
+        return total;
+    }
+
     /// Applies pause, resume, stop, or restart to one permanent task row.
     /// @param task_id Stable logical identity returned by enqueue.
     /// @param action Requested lifecycle transition.

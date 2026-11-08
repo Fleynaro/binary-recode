@@ -1895,9 +1895,10 @@ private:
         }
 
         const auto target = std::filesystem::path{context_.project_root} / "recode" / safe_relative_path;
-        const bool removed = GeneratedSourceRepository::remove_generated_file(target);
-        if (!removed)
-            return;
+        // A queued file publisher can finish the same old-path cleanup before this synchronous mutation response is
+        // assembled. The path is still removed from the current project layout and must be reported for editor/cache
+        // invalidation even when the file is already absent by the time this cleanup reaches disk.
+        static_cast<void>(GeneratedSourceRepository::remove_generated_file(target));
         ArtifactChangeSet changes;
         changes.removed_files.push_back(safe_relative_path);
         changes.invalidated_files.push_back(safe_relative_path);

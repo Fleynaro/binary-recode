@@ -611,6 +611,11 @@ public:
             return invalid("Materialization byte and map budgets must be positive");
         if (const auto problem = core::validate_generated_source_file(input.file))
             return invalid(*problem);
+        const auto output_identity = source_file_identity(input);
+        if (output_identity.id.empty() || output_identity.id.size() > 4096U ||
+            static_cast<std::uint8_t>(output_identity.kind) >
+                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout))
+            return invalid("Materialization requires a valid tagged source-file identity");
         for (const auto& dependency : input.dependency_files)
             if (const auto problem = core::validate_generated_source_file(dependency))
                 return invalid("Invalid generated-source dependency: " + *problem);
@@ -655,7 +660,7 @@ public:
             std::ranges::none_of(
                 type_files, [&](const auto& binding) { return binding.relative_path == input.file.relative_path; })) {
             core::DataTypeFileBinding selected_binding;
-            selected_binding.id = input.file.id;
+            selected_binding.id = output_identity.id;
             selected_binding.relative_path = input.file.relative_path;
             selected_binding.revision = input.file.revision;
             for (const auto& member : input.file.members)
@@ -746,6 +751,7 @@ public:
 
         core::SourceMaterializedFile output_file;
         output_file.file_id = input.file.id;
+        output_file.source_identity = output_identity;
         output_file.relative_path = input.file.relative_path;
         output_file.file_kind = input.file.kind;
         output_file.generation = input.file_generation;
@@ -867,7 +873,14 @@ public:
         if (output_file.source_map.size() > input.maximum_map_entries)
             return invalid("Generated source map exceeds its configured entry budget");
         output_file.content_digest = content_digest(output_file.content);
-        output_file.included_file_ids = included_file_ids(output_file.content, input, type_files);
+        auto dependencies = source_entity_dependencies(input);
+        output_file.dependencies = std::move(dependencies.dependencies);
+        output_file.dependency_coverage = dependencies.coverage;
+        bool include_coverage_complete{true};
+        output_file.included_source_files = included_source_files(output_file.content, input, type_files,
+                                                                  include_coverage_complete);
+        if (!include_coverage_complete && output_file.dependency_coverage == core::SourceDependencyCoverage::complete)
+            output_file.dependency_coverage = core::SourceDependencyCoverage::partial;
         output.files.push_back(std::move(output_file));
         return output;
     }
@@ -894,6 +907,14 @@ private:
         std::vector<core::SourceMapEntry> map;
         std::vector<std::string> native_refresh_entities;
         std::vector<std::string> diagnostics;
+    };
+
+    /// Holds one deduplicated semantic dependency set and its extraction certainty.
+    struct SourceDependencyCollection final {
+        /// Stable semantic edges contributed by structured declarations and native function snapshots.
+        std::vector<core::SourceEntityDependency> dependencies;
+        /// Certainty used by the persistent source-file index to distinguish empty from incomplete results.
+        core::SourceDependencyCoverage coverage{core::SourceDependencyCoverage::complete};
     };
 
     [[nodiscard]] static core::Result<core::SourceMaterializationOutput> invalid(std::string message) {
@@ -1598,41 +1619,209 @@ private:
         return "sha256:" + core::sha256_digest_hex(source);
     }
 
-    [[nodiscard]] static std::vector<std::string>
-    included_file_ids(std::string_view source, const core::SourceMaterializationInput& input,
-                      std::span<const core::DataTypeFileBinding> type_files) {
-        std::unordered_map<std::string, std::string> ids_by_path;
-        ids_by_path.reserve(type_files.size() + input.dependency_files.size() + 1U);
-        for (const auto& file : type_files)
-            ids_by_path.try_emplace(std::filesystem::path{file.relative_path}.generic_string(), file.id);
-        for (const auto& file : input.dependency_files)
-            ids_by_path.try_emplace(std::filesystem::path{file.relative_path}.generic_string(), file.id);
-        ids_by_path.try_emplace(std::filesystem::path{input.file.relative_path}.generic_string(), input.file.id);
+    /// Resolves the typed owner identity for this materialized output, defaulting old callers to a generated layout.
+    /// @param input Bounded input whose output file and optional explicit owner identity were captured together.
+    /// @return Nonempty stable identity tagged with the authoritative source owner model.
+    [[nodiscard]] static core::SourceFileIdentity
+    source_file_identity(const core::SourceMaterializationInput& input) {
+        if (!input.source_identity.id.empty())
+            return input.source_identity;
+        return {core::SourceFileIdentityKind::generated_layout, input.file.id};
+    }
 
-        std::set<std::string> included_ids;
+    /// Adds one nonempty semantic edge to a set so repeated declaration/type closure uses stay one file relation.
+    /// @param dependencies Deduplicating output set owned by the current bounded materialization.
+    /// @param kind Stable semantic entity category to persist.
+    /// @param entity_id Stable identity of the referenced entity; empty optional references are ignored.
+    static void add_source_dependency(std::set<core::SourceEntityDependency>& dependencies,
+                                      core::SourceDependencyEntityKind kind, std::string_view entity_id) {
+        if (!entity_id.empty())
+            dependencies.emplace(core::SourceEntityDependency{kind, std::string{entity_id}, {}});
+    }
+
+    /// Collects source dependencies from the same bounded typed inputs used to render one physical file.
+    /// @param input Revision-pinned file layout, descriptors, globals, functions, and durable native edge snapshots.
+    /// @return Deduplicated entity keys plus complete/partial/unknown extraction certainty.
+    [[nodiscard]] static SourceDependencyCollection
+    source_entity_dependencies(const core::SourceMaterializationInput& input) {
+        std::set<core::SourceEntityDependency> dependencies;
+        for (const auto& member : input.file.members) {
+            switch (member.entity_kind) {
+            case core::GeneratedSourceEntityKind::data_type:
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, member.entity_id);
+                break;
+            case core::GeneratedSourceEntityKind::global:
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::global_symbol,
+                                      member.entity_id);
+                break;
+            case core::GeneratedSourceEntityKind::function:
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::function, member.entity_id);
+                break;
+            }
+        }
+        for (const auto& type : input.types) {
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, type.id);
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, type.element_type);
+            for (const auto& field : type.fields) {
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::structure_field, field.id);
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, field.type_id);
+            }
+            for (const auto& value : type.enum_values)
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::enum_value, value.id);
+            if (type.function_signature) {
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                      type.function_signature->return_type);
+                for (const auto& parameter : type.function_signature->parameters) {
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::function_parameter,
+                                          parameter.id);
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                          parameter.type_id);
+                }
+            }
+        }
+        for (const auto& global : input.globals) {
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::global_symbol, global.id);
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, global.type_id);
+        }
+        for (const auto& function : input.functions) {
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::function,
+                                  function.key.entity.value());
+            if (function.signature) {
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                      function.signature->return_type.value());
+                for (const auto& parameter : function.signature->parameters) {
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::function_parameter,
+                                          parameter.id);
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                          parameter.type.value());
+                }
+            }
+            for (const auto& variable : function.variables)
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                      variable.type.value());
+        }
+
+        std::unordered_map<std::string, const core::SourceFunctionDependencySnapshot*> function_dependencies;
+        function_dependencies.reserve(input.function_dependencies.size());
+        bool invalid_snapshot{};
+        bool incomplete_snapshot{};
+        for (const auto& snapshot : input.function_dependencies) {
+            if (snapshot.function_id.empty() ||
+                !function_dependencies.emplace(snapshot.function_id, std::addressof(snapshot)).second) {
+                invalid_snapshot = true;
+                continue;
+            }
+            incomplete_snapshot |= snapshot.coverage != core::SourceDependencyCoverage::complete;
+            for (const auto& dependency : snapshot.dependencies)
+                if (!dependency.entity_id.empty())
+                    dependencies.insert(dependency);
+        }
+        for (const auto& function : input.functions)
+            if (!function_dependencies.contains(function.key.entity.value()))
+                incomplete_snapshot = true;
+        if (function_dependencies.size() != input.function_dependencies.size() ||
+            function_dependencies.size() > input.functions.size())
+            invalid_snapshot = true;
+
+        SourceDependencyCollection result;
+        result.dependencies.assign(dependencies.begin(), dependencies.end());
+        if (invalid_snapshot || incomplete_snapshot)
+            result.coverage = result.dependencies.empty() ? core::SourceDependencyCoverage::unknown
+                                                           : core::SourceDependencyCoverage::partial;
+        return result;
+    }
+
+    /// Resolves direct quoted generated includes to tagged owner identities without building a transitive closure.
+    /// @param source Exact bytes rendered for this one physical file.
+    /// @param input Current file, generated dependencies, and explicit owner identity for this composition.
+    /// @param type_files Current type-file bindings whose paths may appear in generated include directives.
+    /// @param complete Receives false when a known generated include has missing or ambiguous ownership.
+    /// @return Sorted unique direct included-file identities, excluding self-includes.
+    [[nodiscard]] static std::vector<core::SourceFileIdentity>
+    included_source_files(std::string_view source, const core::SourceMaterializationInput& input,
+                          std::span<const core::DataTypeFileBinding> type_files, bool& complete) {
+        struct PathOwner final {
+            core::SourceFileIdentity identity;
+            std::uint8_t priority{};
+            bool ambiguous{};
+        };
+        std::map<std::string, PathOwner, std::less<>> owners;
+        const auto priority_for = [](core::SourceFileIdentityKind kind) {
+            return kind == core::SourceFileIdentityKind::data_type_binding ? std::uint8_t{1U} : std::uint8_t{2U};
+        };
+        const auto add_owner = [&owners, &complete, &priority_for](std::string_view path,
+                                                                   core::SourceFileIdentity identity,
+                                                                   std::uint8_t priority) {
+            const auto normalized = std::filesystem::path{std::string{path}}.generic_string();
+            if (normalized.empty() || identity.id.empty()) {
+                complete = false;
+                return;
+            }
+            const auto [found, inserted] = owners.try_emplace(normalized, PathOwner{identity, priority});
+            if (inserted || found->second.identity == identity)
+                return;
+            // A grouped layout is the current physical owner when a legacy type binding mirrors its path.
+            if (priority > found->second.priority) {
+                found->second = PathOwner{std::move(identity), priority};
+                return;
+            }
+            if (priority == found->second.priority)
+                found->second.ambiguous = true;
+        };
+        for (const auto& file : type_files)
+            add_owner(file.relative_path,
+                      {core::SourceFileIdentityKind::data_type_binding, file.id}, std::uint8_t{1U});
+        for (const auto& file : input.dependency_files)
+            add_owner(file.relative_path, {core::SourceFileIdentityKind::generated_layout, file.id},
+                      priority_for(core::SourceFileIdentityKind::generated_layout));
+        const auto own_identity = source_file_identity(input);
+        add_owner(input.file.relative_path, own_identity, std::uint8_t{3U});
+
+        const auto is_managed_generated_path = [](std::string_view path) {
+            return path.starts_with("types/") || path.starts_with("globals/") || path.starts_with("functions/");
+        };
+        std::set<core::SourceFileIdentity> included;
         std::size_t cursor{};
         while (cursor <= source.size()) {
             const auto line_end = source.find('\n', cursor);
-            const auto line =
-                source.substr(cursor, line_end == std::string_view::npos ? std::string_view::npos : line_end - cursor);
-            const auto include = line.find("#include \"");
-            if (include != std::string_view::npos) {
-                const auto path_start = include + std::string_view{"#include \""}.size();
-                const auto path_end = line.find('"', path_start);
-                if (path_end != std::string_view::npos) {
-                    const auto normalized =
-                        std::filesystem::path{std::string{line.substr(path_start, path_end - path_start)}}
-                            .generic_string();
-                    if (const auto found = ids_by_path.find(normalized);
-                        found != ids_by_path.end() && found->second != input.file.id)
-                        included_ids.emplace(found->second);
+            const auto line = source.substr(
+                cursor, line_end == std::string_view::npos ? std::string_view::npos : line_end - cursor);
+            auto directive = line;
+            while (!directive.empty() && (directive.front() == ' ' || directive.front() == '\t'))
+                directive.remove_prefix(1U);
+            constexpr std::string_view include_token{"#include"};
+            if (directive.starts_with(include_token) && directive.size() > include_token.size() &&
+                (directive[include_token.size()] == ' ' || directive[include_token.size()] == '\t')) {
+                directive.remove_prefix(include_token.size());
+                while (!directive.empty() && (directive.front() == ' ' || directive.front() == '\t'))
+                    directive.remove_prefix(1U);
+                if (!directive.empty() && directive.front() == '"') {
+                    directive.remove_prefix(1U);
+                    const auto closing_quote = directive.find('"');
+                    if (closing_quote == std::string_view::npos) {
+                        complete = false;
+                    } else {
+                        const auto normalized = std::filesystem::path{std::string{directive.substr(0U, closing_quote)}}
+                                                    .generic_string();
+                        const auto owner = owners.find(normalized);
+                        if (owner != owners.end()) {
+                            if (owner->second.ambiguous) {
+                                complete = false;
+                            } else if (owner->second.identity != own_identity) {
+                                included.emplace(owner->second.identity);
+                            }
+                        } else if (is_managed_generated_path(normalized)) {
+                            // A generated include without a stable owner cannot safely participate in reverse fan-out.
+                            complete = false;
+                        }
+                    }
                 }
             }
             if (line_end == std::string_view::npos)
                 break;
             cursor = line_end + 1U;
         }
-        return {included_ids.begin(), included_ids.end()};
+        return {included.begin(), included.end()};
     }
 
     [[nodiscard]] static core::Result<FunctionRenderResult>

@@ -13,6 +13,8 @@ export namespace recode::core {
 struct SourceMaterializedFile final {
     /// Stable generated-file identity used by the project layout projection.
     std::string file_id;
+    /// Tagged source owner identity used for reverse dependency lookup and publication fencing.
+    SourceFileIdentity source_identity;
     /// Normalized project-relative output path.
     std::string relative_path;
     /// Header or implementation role validated against the file extension.
@@ -27,8 +29,12 @@ struct SourceMaterializedFile final {
     std::string content_digest;
     /// Readiness of this source and its required native facts.
     SourceMaterializationReadiness readiness{SourceMaterializationReadiness::current};
-    /// Direct file identities included by this generated unit.
-    std::vector<std::string> included_file_ids;
+    /// Certainty that every supported semantic dependency of the rendered bytes was captured.
+    SourceDependencyCoverage dependency_coverage{SourceDependencyCoverage::unknown};
+    /// Deduplicated stable entities used by this physical output, excluding direct file includes.
+    std::vector<SourceEntityDependency> dependencies;
+    /// Deduplicated direct generated-file includes with their authoritative owner tags.
+    std::vector<SourceFileIdentity> included_source_files;
     /// Mappings emitted from the same content generation.
     std::vector<SourceMapEntry> source_map;
 };

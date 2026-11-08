@@ -50,6 +50,8 @@ struct SourceTreeGlobalFile final {
     std::string relative_path;
     /// Complete source text for that header or the default umbrella header.
     std::string source;
+    /// Canonical materializer output for files that need publication during this tree pass.
+    std::optional<core::SourceMaterializedFile> materialized;
 };
 
 /// Reports one function whose source artifact could not be materialized in the current background pass.
@@ -109,7 +111,9 @@ struct SourceTreeContext final {
     /// Progress snapshot returned with the generated file inventory.
     SourceTreeGenerationStatus function_generation;
     /// Renders one type file or a mixed header from its indexed file layout.
-    std::function<std::string(const SourceTreeTypeFile&)> render_type_file;
+    std::function<core::SourceMaterializedFile(const SourceTreeTypeFile&)> render_type_file;
+    /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
+    std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
     std::function<bool(const core::FunctionSnapshot&)> function_artifact_available;
     /// Reports whether the function source and header pair was already published to disk.
@@ -160,7 +164,7 @@ public:
                 }
             }
         } outcome_guard{span, failure_stage};
-        if (!context.render_type_file || !context.function_artifact_available ||
+        if (!context.render_type_file || !context.publish_source_file || !context.function_artifact_available ||
             !context.function_files_materialized || !context.prepare_global_sources)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
@@ -283,17 +287,14 @@ public:
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
-                        auto source_text = context.render_type_file(file);
+                        auto materialized = context.render_type_file(file);
+                        const auto& source_text = materialized.content;
                         metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                          std::chrono::steady_clock::now() - render_started_at)
                                                          .count();
                         metrics.content_bytes += static_cast<std::int64_t>(source_text.size());
                         const auto write_started_at = std::chrono::steady_clock::now();
-                        std::error_code write_error;
-                        GeneratedSourceRepository::write_generated(root / file.binding.relative_path, source_text,
-                                                                   write_error);
-                        if (write_error)
-                            throw std::system_error(write_error, "Unable to publish generated Ghidra type header");
+                        context.publish_source_file(materialized);
                         metrics.write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                         std::chrono::steady_clock::now() - write_started_at)
                                                         .count();
@@ -413,9 +414,10 @@ public:
                                    GeneratedSourceRepository::global_header_relative_path().generic_string())
                 default_global_file_reused = context.global_files_are_current && existed;
             if (!context.global_files_are_current || !existed) {
-                GeneratedSourceRepository::write_generated(global_path, file.source, error);
-                if (error)
-                    throw RpcError{-32001, "Unable to publish generated global source: " + error.message()};
+                if (!file.materialized)
+                    throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
+                                               file.relative_path};
+                context.publish_source_file(*file.materialized);
             }
             files.push_back(object({{"relativePath", file.relative_path},
                                     {"absolutePath", global_path.generic_string()},

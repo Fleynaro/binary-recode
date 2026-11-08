@@ -1554,9 +1554,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_TRUE(std::ranges::any_of(type_changed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
     const auto fanout_tasks = service().handle(
-        "taskQueue/list", object({{"query", "dependency_fanout"}, {"limit", std::int64_t{100}}}));
+        "taskQueue/list", object({{"query", "source_impact_fanout"}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(fanout_tasks.at("tasks").array(), [&](const auto& task) {
-        return task.at("kind").string() == "dependency_fanout" && task.at("functionId").string().empty() &&
+        return task.at("kind").string() == "source_impact_fanout" && task.at("functionId").string().empty() &&
                task.at("updatedAtMs").integer() >= type_mutation_requested_unix_ms;
     })) << "A global edit should queue dependency fan-out work instead of enumerating its function users inline: "
        << fanout_tasks.stringify();
@@ -1639,9 +1639,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto fanout_progress_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     while (!fanout_progress_completed && std::chrono::steady_clock::now() < fanout_progress_deadline) {
         const auto current_fanout_tasks = service().handle(
-            "taskQueue/list", object({{"query", "dependency_fanout"}, {"limit", std::int64_t{100}}}));
+            "taskQueue/list", object({{"query", "source_impact_fanout"}, {"limit", std::int64_t{100}}}));
         for (const auto& task : current_fanout_tasks.at("tasks").array()) {
-            if (task.at("kind").string() != "dependency_fanout" ||
+            if (task.at("kind").string() != "source_impact_fanout" ||
                 task.at("updatedAtMs").integer() < rename_requested_unix_ms ||
                 task.at("status").string() != "completed" || task.at("progressTotal").integer() == 0)
                 continue;
