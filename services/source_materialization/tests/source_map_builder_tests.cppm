@@ -158,6 +158,53 @@ TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath
     EXPECT_EQ((*mapped)[**selected].entity_kind, core::SourceMaterializationEntityKind::name_space);
 }
 
+/// Verifies grouped function wrappers map sanitized namespace tokens back to their canonical nested path.
+TEST(SourceMaterializationSourceMap, MapsGroupedFunctionNamespaceWrappersToCanonicalPrefixes) {
+    constexpr std::string_view source_text =
+        "namespace engine {\n"
+        "} // namespace engine\n"
+        "namespace engine {\n"
+        "namespace Ped_1 {\n"
+        "void damage();\n"
+        "} // namespace Ped_1\n"
+        "} // namespace engine\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.classes.Ped.header",
+        .relative_path = "classes/Ped/Ped.h",
+        .file_generation = 44U,
+    };
+    const core::SourceMaterializationNamespaceMapRequest request{
+        .source = source_text,
+        .current_namespace_path = "engine::Ped",
+        .emitted_namespace_path = "engine::Ped_1",
+        .context = context,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_namespace_declarations(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 3U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& entry) {
+                  return entry.entity_kind == core::SourceMaterializationEntityKind::name_space &&
+                         entry.namespace_path == "engine" && entry.name == "engine";
+              }), 2U);
+    const auto nested = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::name_space &&
+               entry.namespace_path == "engine::Ped";
+    });
+    ASSERT_NE(nested, mapped->end());
+    EXPECT_EQ(nested->name, "Ped_1");
+    EXPECT_EQ(nested->edit_target, "name");
+    const auto nested_declaration = source_text.find("namespace Ped_1");
+    ASSERT_NE(nested_declaration, std::string_view::npos);
+    const auto preceding_newline = source_text.rfind('\n', nested_declaration);
+    ASSERT_NE(preceding_newline, std::string_view::npos);
+    const auto nested_line_start = preceding_newline + 1U;
+    EXPECT_EQ(source_text.substr(nested_line_start + nested->start_column,
+                                 nested->end_column - nested->start_column),
+              "Ped_1");
+}
+
 /// Verifies a caret on a collision-suffixed field type token resolves to the editable field-type facet.
 TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTheCaret) {
     core::DataTypeDescriptor entity;

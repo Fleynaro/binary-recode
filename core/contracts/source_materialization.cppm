@@ -78,6 +78,10 @@ public:
     [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
     map_type_file(const SourceMaterializationTypeFileMapRequest& request) const = 0;
 
+    /// Maps namespace declaration tokens for one canonical function namespace in exact generated-file bytes.
+    [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
+    map_namespace_declarations(const SourceMaterializationNamespaceMapRequest& request) const = 0;
+
     /// Maps one exact function declaration and its typed signature/comment facets.
     [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
     map_function_declaration(const SourceMaterializationFunctionDeclarationMapRequest& request) const = 0;

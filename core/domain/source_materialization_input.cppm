@@ -296,6 +296,18 @@ struct SourceMaterializationTypeFileMapRequest final {
     SourceMaterializationSourceMapContext context;
 };
 
+/// Requests typed ranges for the namespace declarations emitted for one canonical function namespace.
+struct SourceMaterializationNamespaceMapRequest final {
+    /// Exact UTF-8 source bytes for the selected generated file.
+    std::string_view source;
+    /// Current canonical namespace path represented by the function metadata.
+    std::string current_namespace_path;
+    /// Exact sanitized namespace path emitted in the selected generated file.
+    std::string emitted_namespace_path;
+    /// File identity, path, generation, and explicit map budgets.
+    SourceMaterializationSourceMapContext context;
+};
+
 /// Requests typed mappings for one function declaration and its bounded type closure.
 struct SourceMaterializationFunctionDeclarationMapRequest final {
     /// Exact source bytes that contain the declaration.

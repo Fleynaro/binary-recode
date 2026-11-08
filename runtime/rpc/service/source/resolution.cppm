@@ -225,6 +225,8 @@ public:
             JsonValue::Object source_map_params{{"documentPath", path}};
             if (selected_generic_type_header)
                 source_map_params.emplace("typeFileRelativePath", *type_relative_path);
+            if (!selected_function_id.empty())
+                source_map_params.emplace("functionId", selected_function_id);
             const auto source_map = context_.source_map(
                 JsonValue{std::move(source_map_params)},
                 std::pair{static_cast<std::uint32_t>(line), static_cast<std::uint32_t>(character)});

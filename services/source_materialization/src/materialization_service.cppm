@@ -449,6 +449,12 @@ public:
         return SourceMapBuilder::map_type_file(request.source, request.types, request.context);
     }
 
+    /// Maps generated namespace wrappers while preserving the canonical namespace path behind sanitized components.
+    [[nodiscard]] core::Result<std::vector<core::SourceMapEntry>>
+    map_namespace_declarations(const core::SourceMaterializationNamespaceMapRequest& request) const override {
+        return SourceMapBuilder::map_namespace_declarations(request);
+    }
+
     /// Maps one function declaration and its signature/comment facets through the stable core contract.
     [[nodiscard]] core::Result<std::vector<core::SourceMapEntry>>
     map_function_declaration(const core::SourceMaterializationFunctionDeclarationMapRequest& request) const override {

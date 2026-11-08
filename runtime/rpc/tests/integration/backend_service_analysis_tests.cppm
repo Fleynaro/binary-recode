@@ -665,6 +665,105 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(function_header->at("function").at("namespace").string(), renamed_engine + "::Entity")
         << function_header->stringify();
 
+    // Group a namespaced PDB method, then exercise F2's grouped-header path through a successful namespace rename.
+    // The mixed-header publisher must render the current sparse namespace override, not the imported spelling.
+    const auto entity_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
+        return type.at("name").string() == "Entity" && type.at("namespaceName").string() == "engine";
+    });
+    ASSERT_NE(entity_type, type_summaries.array().end()) << type_summaries.stringify();
+    const auto entity_type_id = entity_type->at("id").string();
+    const auto entity_function_id = pdb_only_function->at("id").string();
+    static_cast<void>(decompiler_get_when_ready(pdb_service, entity_function_id));
+    const auto dependency_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    JsonValue entity_dependency_page;
+    JsonValue entity_index_status;
+    const auto entity_function_is_indexed = [&] {
+        return std::ranges::any_of(entity_dependency_page.at("functions").array(), [&](const auto& id) {
+            return id.string() == entity_function_id;
+        });
+    };
+    do {
+        entity_dependency_page = pdb_service.handle(
+            "function/dependents",
+            object({{"entityKind", "dataType"}, {"entityId", entity_type_id}, {"limit", std::int64_t{500}}}));
+        entity_index_status = pdb_service.handle("taskQueue/status", object({}));
+        const auto& work = entity_index_status.at("decompilationWork");
+        if (work.at("ready").boolean() && entity_dependency_page.at("indexedRevision").integer() ==
+                                                work.at("projectRevision").integer() &&
+            entity_function_is_indexed())
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    } while (std::chrono::steady_clock::now() < dependency_deadline);
+    ASSERT_TRUE(entity_index_status.at("decompilationWork").at("ready").boolean() &&
+                entity_dependency_page.at("indexedRevision").integer() ==
+                    entity_index_status.at("decompilationWork").at("projectRevision").integer() &&
+                entity_function_is_indexed())
+        << "The namespaced method did not reach the current type-use index: "
+        << entity_dependency_page.stringify() << " / " << entity_index_status.stringify();
+
+    constexpr std::string_view entity_group_header{"classes/Entity/Entity.h"};
+    const auto grouped_entity = pdb_service.handle(
+        "source/collectStructureMethods",
+        object({{"typeId", entity_type_id}, {"relativePath", std::string{entity_group_header}}}));
+    ASSERT_GT(grouped_entity.at("functionCount").integer(), 0) << grouped_entity.stringify();
+    const auto grouped_entity_layout = pdb_service.handle(
+        "source/file/get", object({{"relativePath", std::string{entity_group_header}}}));
+    ASSERT_TRUE(std::ranges::any_of(grouped_entity_layout.at("members").array(), [&](const auto& member) {
+        return member.at("entityKind").string() == "function" &&
+               member.at("entityId").string() == entity_function_id && member.at("role").string() == "declaration";
+    })) << grouped_entity_layout.stringify();
+    const auto grouped_entity_path = grouped_entity_layout.at("absolutePath").string();
+    const auto grouped_entity_map = pdb_service.handle(
+        "source/map", object({{"documentPath", grouped_entity_path}, {"functionId", entity_function_id}}));
+    const auto current_group_namespace = std::ranges::find_if(
+        grouped_entity_map.at("entries").array(), [&](const auto& entry) {
+            const auto* path = entry.find("namespacePath");
+            return entry.at("entityType").string() == "namespace" && path != nullptr &&
+                   path->string() == renamed_engine && entry.at("editTarget").string() == "name";
+        });
+    ASSERT_NE(current_group_namespace, grouped_entity_map.at("entries").array().end())
+        << grouped_entity_map.stringify();
+    const auto new_group_namespace =
+        "rpc_grouped_namespace_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto group_namespace_rename = pdb_service.handle(
+        "source/renameNamespace",
+        object({{"namespacePath", renamed_engine},
+                {"newName", new_group_namespace},
+                {"documentPath", grouped_entity_path},
+                {"functionId", entity_function_id}}));
+    EXPECT_TRUE(std::ranges::find(group_namespace_rename.at("changedFiles").array(),
+                                  std::string{entity_group_header},
+                                  [](const auto& value) { return value.string(); }) !=
+                group_namespace_rename.at("changedFiles").array().end())
+        << group_namespace_rename.stringify();
+    const auto grouped_entity_text = [&] {
+        std::ifstream input{grouped_entity_path, std::ios::binary};
+        if (!input)
+            throw std::runtime_error("Unable to read the renamed grouped entity header: " + grouped_entity_path);
+        return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    }();
+    EXPECT_NE(grouped_entity_text.find("namespace " + new_group_namespace + " {"), std::string::npos)
+        << grouped_entity_text;
+    const auto renamed_group_namespace_map = pdb_service.handle(
+        "source/map", object({{"documentPath", grouped_entity_path}, {"functionId", entity_function_id}}));
+    const auto renamed_group_namespace_entry = std::ranges::find_if(
+        renamed_group_namespace_map.at("entries").array(), [&](const auto& entry) {
+            const auto* path = entry.find("namespacePath");
+            return entry.at("entityType").string() == "namespace" && path != nullptr &&
+                   path->string() == new_group_namespace;
+        });
+    ASSERT_NE(renamed_group_namespace_entry, renamed_group_namespace_map.at("entries").array().end())
+        << renamed_group_namespace_map.stringify();
+    const auto resolved_renamed_group_namespace = pdb_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", grouped_entity_path},
+                {"functionId", entity_function_id},
+                {"line", renamed_group_namespace_entry->at("range").at("startLine")},
+                {"character", renamed_group_namespace_entry->at("range").at("startCharacter")}}));
+    EXPECT_EQ(resolved_renamed_group_namespace.at("namespacePath").string(), new_group_namespace)
+        << resolved_renamed_group_namespace.stringify();
+
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 

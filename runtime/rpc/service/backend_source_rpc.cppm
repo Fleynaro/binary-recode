@@ -1389,6 +1389,26 @@ private:
         return index;
     }
 
+    /// Resolves snapshot namespace names to the sparse current paths before bounded source materialization.
+    /// The renderer receives only per-file inputs, so it cannot query project rename state on its own.
+    void apply_current_namespace_paths(
+        core::SourceMaterializationInput& input,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        const auto namespace_index = namespace_path_mapping_index(query);
+        if (!namespace_index)
+            throw RpcError{-32001, "Unable to load namespace paths for source materialization: " +
+                                       namespace_index.error().message};
+        const auto apply = [&](std::string& namespace_name) {
+            namespace_name = core::current_namespace_path(**namespace_index, namespace_name);
+        };
+        for (auto& type : input.types)
+            apply(type.namespace_name);
+        for (auto& function : input.functions)
+            apply(function.namespace_name);
+        for (auto& global : input.globals)
+            apply(global.namespace_name);
+    }
+
     /// Reads one durable entity timestamp while keeping project query ownership in BackendService.
     /// @param id Stable canonical entity identity whose last-modified timestamp is requested.
     /// @return Durable timestamp, or zero for legacy/non-projected entities as defined by the backend callback.
@@ -7370,6 +7390,7 @@ public:
                 if (metadata->string_global_addresses.contains(std::pair{global.space, global.address}))
                     input.string_data_addresses.push_back({global.space, global.address});
 
+        apply_current_namespace_paths(input, query);
         const auto& materializer = *context_.materialization_service;
         const auto output = materializer.materialize(input, {});
         if (!output)
@@ -7627,6 +7648,7 @@ public:
             } while (after_path.has_value());
         }
 
+        apply_current_namespace_paths(input, query);
         const auto& materializer = *context_.materialization_service;
         const auto output = materializer.materialize(input, {});
         if (!output)
@@ -10842,10 +10864,101 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param path Filesystem path of the selected artifact or resource.
     /// @param include_high_pcode_source_nodes Whether the response includes source-node mappings for high P-code.
+    /// @param include_namespace_entries Whether to map namespace wrappers for an explicitly selected grouped member.
     [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
-                                                          bool include_high_pcode_source_nodes = false) const {
-        return generated_function_source_map(function, path, generated_function_artifact(function),
-                                             include_high_pcode_source_nodes);
+                                                          bool include_high_pcode_source_nodes = false,
+                                                          bool include_namespace_entries = false) const {
+        auto response = generated_function_source_map(function, path, generated_function_artifact(function),
+                                                      include_high_pcode_source_nodes);
+        if (include_namespace_entries && std::filesystem::path{path}.extension() == ".h")
+            append_grouped_function_namespace_source_map_entries(response, function, path);
+        return response;
+    }
+
+    /// Adds bounded namespace-wrapper mappings for the selected member of one grouped generated header.
+    /// @param response One selected function's existing source-map response.
+    /// @param function Canonical function whose namespace identifies the emitted wrapper prefixes.
+    /// @param path Exact generated header path already validated by the source-map request.
+    void append_grouped_function_namespace_source_map_entries(JsonValue& response,
+                                                               const core::FunctionSnapshot& function,
+                                                               std::string_view path) const {
+        if (function.namespace_name.empty() || !response.is_object())
+            return;
+        auto* response_entries = response.find("entries");
+        if (response_entries == nullptr || !response_entries->is_array())
+            return;
+
+        constexpr std::uintmax_t maximum_document_bytes = 16U * 1024U * 1024U;
+        constexpr std::size_t maximum_document_lines = 250000U;
+        const auto source = read_bounded_generated_source(path, maximum_document_bytes);
+        if (!source)
+            return;
+        const auto line_count = source->empty() ? 0U : 1U + static_cast<std::size_t>(std::ranges::count(*source, '\n'));
+        if (line_count > maximum_document_lines)
+            return;
+
+        const auto live_query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        const auto namespace_index = namespace_path_mapping_index(live_query);
+        if (!namespace_index)
+            throw RpcError{-32001, "Unable to load namespace source-map paths: " + namespace_index.error().message};
+        const auto current_path = core::current_namespace_path(**namespace_index, function.namespace_name);
+        if (current_path.empty())
+            return;
+        const auto source_text_context = generated_source_text_context(live_query, {}, false, false);
+        const auto emitted_path = source_text_context.source_namespace_name
+                                      ? source_text_context.source_namespace_name(function.namespace_name)
+                                      : source::TypeRendering::source_namespace_name(current_path);
+        if (emitted_path.empty())
+            return;
+
+        auto relative_path = std::filesystem::path{path}.generic_string();
+        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+        const std::filesystem::path candidate{relative_path};
+        if (candidate.is_absolute()) {
+            std::error_code relative_error;
+            relative_path = std::filesystem::relative(candidate, generated_root, relative_error).generic_string();
+            if (relative_error)
+                return;
+        } else if (relative_path.starts_with("recode/")) {
+            relative_path.erase(0U, std::string_view{"recode/"}.size());
+        }
+        if (relative_path.empty() || relative_path.starts_with("../") || relative_path == "..")
+            return;
+
+        auto file_id = function.key.entity.value() + ".source-map";
+        if (live_query) {
+            const auto pinned_query = live_query->pinned_snapshot();
+            if (pinned_query) {
+                const auto selected_file = pinned_query->generated_source_file_by_path(relative_path);
+                if (!selected_file)
+                    throw RpcError{-32001, "Unable to resolve grouped namespace-map file identity: " +
+                                               selected_file.error().message};
+                if (selected_file->has_value())
+                    file_id = selected_file->value().id;
+            }
+        }
+        const core::SourceMaterializationNamespaceMapRequest request{
+            .source = *source,
+            .current_namespace_path = current_path,
+            .emitted_namespace_path = emitted_path,
+            .context = core::SourceMaterializationSourceMapContext{
+                .file_id = std::move(file_id),
+                .relative_path = relative_path,
+                .file_generation = source_version(),
+            },
+        };
+        const auto mapped = context_.materialization_service->map_namespace_declarations(request);
+        if (!mapped)
+            throw RpcError{-32001, "Grouped namespace source mapping failed: " + mapped.error().message};
+        for (const auto& entry : *mapped)
+            response_entries->array().emplace_back(object({
+                {"range", source_range(entry.start_line, entry.start_column, entry.end_line, entry.end_column)},
+                {"entityType", "namespace"},
+                {"entityId", entry.entity_id},
+                {"name", entry.name},
+                {"editTarget", entry.edit_target},
+                {"namespacePath", entry.namespace_path},
+            }));
     }
 
     /// Creates a function source map from an artifact already pinned by the caller.
@@ -11753,8 +11866,10 @@ public:
                                                            source_override);
                 },
             .function_entries =
-                [this](const auto& function, std::string_view document_path, bool include_pcode) {
-                    return generated_function_source_map(function, document_path, include_pcode);
+                [this, include_namespace_entries = selected_function_id != nullptr](
+                    const auto& function, std::string_view document_path, bool include_pcode) {
+                    return generated_function_source_map(function, document_path, include_pcode,
+                                                         include_namespace_entries);
                 }};
         auto response = source::SourceMappingService::map(
             path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
@@ -12469,8 +12584,9 @@ public:
                        {"sourceVersion", static_cast<std::int64_t>(source_version())}});
     }
 
-    /// Persists one namespace rename as a sparse path override and republishes only the selected type header.
-    /// @param params JSON-RPC parameters: `namespacePath`, `newName`, and the selected generated `documentPath`.
+    /// Persists one namespace rename as a sparse path override and republishes only the selected generated header.
+    /// @param params JSON-RPC parameters: `namespacePath`, `newName`, and `documentPath`; grouped headers may also
+    /// provide the selected `functionId` whose namespace wrapper is being edited.
     /// @return Mutation metadata for the namespace and the one header regenerated synchronously.
     [[nodiscard]] JsonValue rename_namespace(const JsonValue& params) {
         telemetry::Span span{"rpc.source.rename_namespace", telemetry::current_operation_id(),
@@ -12479,6 +12595,11 @@ public:
         const auto namespace_path = required_string(params, "namespacePath");
         const auto new_name = required_string(params, "newName");
         const auto document_path = required_string(params, "documentPath");
+        const auto* selected_function_id = params.find("functionId");
+        if (selected_function_id != nullptr &&
+            (!selected_function_id->is_string() || selected_function_id->string().empty() ||
+             selected_function_id->string().size() > 512U))
+            throw RpcError{-32602, "functionId must be a nonempty stable function identity"};
         if (namespace_path.size() > 4096U || new_name.size() > 4096U)
             throw RpcError{-32602, "Namespace path and newName must contain at most 4096 bytes"};
         const auto is_identifier_start = [](unsigned char character) {
@@ -12500,20 +12621,45 @@ public:
         if (!query)
             throw RpcError{-32001, "The project query is unavailable while renaming a namespace"};
 
-        const auto relative_path = GeneratedSourceRepository::type_header_relative_path(
+        const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
             document_path, context_.project_state.descriptor.rootPath);
-        if (!relative_path)
-            throw RpcError{-32602, "Namespace rename requires a generated type header"};
-        // Migrated and imported type headers are indexed as DataTypeFileBinding rows and may not have the newer
-        // generated_source_files layout yet. source/map uses this same type-file index, so validate ownership here
-        // through that index instead of rejecting a header that F2 has already resolved successfully.
+        if (!relative_path || !relative_path->ends_with(".h"))
+            throw RpcError{-32602, "Namespace rename requires a generated header"};
+
+        // Imported type headers may only have a legacy DataTypeFileBinding row, while Group Methods produces a
+        // mixed generated-source layout (type and function declarations) under classes/.../*.h. Accept either
+        // indexed owner, but only let the grouped-header path through when the caller identifies a declaration
+        // member in that exact file.
         const auto file_result = query->data_type_file_by_path(*relative_path);
         if (!file_result)
             throw RpcError{-32001, "Unable to resolve the generated type header: " + file_result.error().message};
-        if (!file_result->has_value() || file_result->value().relative_path != *relative_path)
+        std::optional<std::string> publish_file_id;
+        if (file_result->has_value() && file_result->value().relative_path == *relative_path) {
+            publish_file_id = file_result->value().id;
+        } else if (selected_function_id != nullptr) {
+            const auto layout_result = query->generated_source_file_by_path(*relative_path);
+            if (!layout_result)
+                throw RpcError{-32001, "Unable to resolve the grouped generated header: " +
+                                           layout_result.error().message};
+            if (layout_result->has_value()) {
+                const auto& layout = layout_result->value();
+                const core::GeneratedSourceFileMember selected_member{
+                    core::GeneratedSourceEntityKind::function, selected_function_id->string(),
+                    core::GeneratedSourceEntityRole::declaration};
+                if (layout.kind == core::GeneratedSourceFileKind::header &&
+                    std::ranges::find(layout.members, selected_member) != layout.members.end())
+                    publish_file_id = layout.id;
+            }
+            if (!publish_file_id)
+                throw RpcError{-32602, "The selected function does not own the grouped generated header"};
+        } else {
             throw RpcError{-32602, "The selected path is not an indexed generated type header"};
+        }
 
-        const auto selected_map = source_map(object({{"documentPath", document_path}}), query);
+        JsonValue::Object source_map_params{{"documentPath", document_path}};
+        if (selected_function_id != nullptr)
+            source_map_params.emplace("functionId", selected_function_id->string());
+        const auto selected_map = source_map(JsonValue{std::move(source_map_params)}, query);
         const auto mapped_namespace = std::ranges::find_if(selected_map.at("entries").array(),
                                                            [&](const auto& entry) {
             const auto* type = entry.find("entityType");
@@ -12545,7 +12691,7 @@ public:
         if (!committed)
             throw RpcError{-32001, "Namespace rename was not committed: " + committed.error().message};
 
-        const auto published = publish_type_header(file_result->value().id, {});
+        const auto published = publish_type_header(*publish_file_id, {});
         auto result = published.to_json().object();
         result.insert_or_assign("entityId", *original_path);
         result.insert_or_assign("sourceVersion", static_cast<std::int64_t>(source_version()));
