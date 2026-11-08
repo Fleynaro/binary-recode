@@ -759,7 +759,7 @@ public:
             static_cast<void>(id);
             upserts.push_back(std::move(file));
         }
-        const auto updated = facade->mutate_generated_source_files(std::move(upserts), {}, expected_revision);
+        const auto updated = facade->mutate_generated_source_files(std::move(upserts), {}, expected_revision, false);
         if (!updated)
             return std::unexpected(updated.error());
         if (updated->value > expected_revision.value)
@@ -837,7 +837,7 @@ public:
                     if (!layout)
                         return std::unexpected(layout.error());
                     if (layout->has_value()) {
-                        publish_current_generated_source_file(layout->value());
+                        publish_current_generated_source_file(layout->value(), false);
                         span.result("layout_published");
                         return {};
                     }
@@ -865,7 +865,11 @@ public:
             if (stop.stop_requested())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                          "Source-file regeneration was cancelled before rendering"));
-            publish_current_generated_source_file(selected->value());
+            publish_current_generated_source_file(selected->value(), false);
+            // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
+            // Re-mark function members after the file and its dependency snapshot are both current; this also covers
+            // mixed headers, whose renderer does not set the standalone function-file marker itself.
+            mark_function_file_members_materialized(selected->value());
             span.result("generated_layout_published");
             return {};
         } catch (const RpcError& error) {
@@ -1046,7 +1050,7 @@ private:
                                                remove_error.message()};
             }
             const std::vector<core::SourceFileIdentity> moved_file_seed{file.source_identity};
-            const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, true, 20, {}, false, 0U,
+            const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, 20, {}, false, 0U,
                                                                         moved_file_seed);
             if (!queued)
                 throw RpcError{-32001, "Unable to refresh files including the moved source: " + queued.error().message};
@@ -1075,7 +1079,7 @@ private:
                                                    legacy_state.error().message};
                     if (legacy_state->has_value()) {
                         const std::vector<core::SourceFileIdentity> include_seed{legacy_identity};
-                        const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, true, 20, {}, false,
+                        const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, 20, {}, false,
                                                                                   0U, include_seed);
                         if (!queued)
                             throw RpcError{-32001, "Unable to refresh source files including the prior type owner: " +
@@ -1400,7 +1404,8 @@ private:
     /// Routes a durable file task to the existing canonical renderer selected by its current member mix.
     /// @param file Current projected file layout loaded by typed owner identity.
     /// @return Success after the complete current source file and dependency snapshot have been published.
-    void publish_current_generated_source_file(const core::GeneratedSourceFile& file) const {
+    void publish_current_generated_source_file(const core::GeneratedSourceFile& file,
+                                               bool queue_missing_function_artifacts = true) const {
         auto& stripes = source_file_publication_stripes();
         std::scoped_lock path_publication_lock{
             stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()]};
@@ -1412,13 +1417,13 @@ private:
         const bool has_functions = has_kind(core::GeneratedSourceEntityKind::function);
         const bool has_globals = has_kind(core::GeneratedSourceEntityKind::global);
         const bool has_types = has_kind(core::GeneratedSourceEntityKind::data_type);
-        if (file.kind == core::GeneratedSourceFileKind::implementation ||
-            (has_functions && !has_globals && !has_types)) {
-            publish_function_file_layout(file);
+        if (file.kind == core::GeneratedSourceFileKind::implementation) {
+            publish_function_file_layout(file, std::nullopt, {}, nullptr, queue_missing_function_artifacts);
             return;
         }
         if (has_functions || (has_globals && has_types)) {
-            static_cast<void>(publish_mixed_header_file_layout(file));
+            static_cast<void>(publish_mixed_header_file_layout(file, std::nullopt, {}, true, nullptr,
+                                                               queue_missing_function_artifacts));
             return;
         }
         if (has_globals || file.members.empty()) {
@@ -4397,7 +4402,7 @@ public:
                 throw RpcError{-32001, "The dependency index is stale for the current project revision; "
                                        "the data-type location was not changed."};
             if (!allow_partial_dependency_coverage &&
-                dependency_coverage->source_ready_functions > dependency_coverage->complete_functions)
+                dependency_coverage->artifact_ready_functions > dependency_coverage->complete_functions)
                 throw RpcError{-32001, "Published function sources are not fully represented in the current dependency "
                                        "index; the data-type location was not changed."};
             do {
@@ -4657,7 +4662,7 @@ public:
             std::set<std::string, std::less<>> caller_file_ids;
             std::set<std::string, std::less<>> caller_function_ids;
             const bool dependency_index_complete = coverage->indexed_revision == snapshot->current_revision().value &&
-                                                   coverage->source_ready_functions <= coverage->complete_functions;
+                                                   coverage->artifact_ready_functions <= coverage->complete_functions;
             if (dependency_index_complete) {
                 std::optional<std::string> after_function_id;
                 do {
@@ -5025,7 +5030,7 @@ public:
                 throw RpcError{-32001, "Unable to verify global-use coverage: " + dependency_coverage.error().message};
             const bool dependency_index_complete =
                 dependency_coverage->indexed_revision == snapshot->current_revision().value &&
-                dependency_coverage->source_ready_functions <= dependency_coverage->complete_functions;
+                dependency_coverage->artifact_ready_functions <= dependency_coverage->complete_functions;
             if (dependency_coverage->indexed_revision != snapshot->current_revision().value)
                 throw RpcError{-32001, "Global-use indexing is stale for the current project revision; "
                                        "no file locations were changed."};
@@ -6429,7 +6434,7 @@ public:
             if (pending_function_page.empty())
                 return;
             const auto queued = context_.project_state.facade->enqueue_decompilation_refresh({}, pending_function_page,
-                                                                                             false, true, 20);
+                                                                                             false, 20);
             if (!queued)
                 throw RpcError{-32001,
                                "Missing generated function files could not be queued: " + queued.error().message};
@@ -8207,7 +8212,8 @@ public:
     publish_mixed_header_file_layout(const core::GeneratedSourceFile& file,
                                      std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
                                      std::string_view replacement_text = {}, bool write_file = true,
-                                     core::SourceMaterializedFile* materialized_output = nullptr) const {
+                                     core::SourceMaterializedFile* materialized_output = nullptr,
+                                     bool queue_missing_function_artifacts = true) const {
         if (file.kind != core::GeneratedSourceFileKind::header)
             throw RpcError{-32602, "Mixed generated entity layouts are supported only in headers."};
         if (!context_.project_state.facade)
@@ -8324,7 +8330,8 @@ public:
             }
             for (const auto& variable : function.variables)
                 enqueue_type(variable.type.value());
-            const auto artifact = generated_function_artifact(function);
+            const auto artifact = generated_function_artifact(function, nullptr, nullptr, query, nullptr,
+                                                              queue_missing_function_artifacts);
             if (!artifact)
                 throw RpcError{-32001,
                                "A function assigned to the generated header has no decompilation-index artifact."};
@@ -10162,7 +10169,7 @@ public:
                     throw RpcError{-32001, "Analyze the project before generating function source."};
                 const std::vector<std::string> function_ids{function_id};
                 const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-                    {}, function_ids, existing_artifact_needs_upgrade, true, 0);
+                    {}, function_ids, existing_artifact_needs_upgrade, 0);
                 if (!queued)
                     throw RpcError{-32001, "Function source could not be queued for " + function_id + ": " +
                                                queued.error().message};
@@ -11004,7 +11011,8 @@ public:
         std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
         std::string_view replacement_text = {},
         const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>* replacement_sources =
-            nullptr) const {
+            nullptr,
+        bool queue_missing_function_artifacts = true) const {
         if (file.kind != core::GeneratedSourceFileKind::implementation)
             throw RpcError{-32602, "Grouped function definitions require a generated .cpp file."};
         std::vector<std::string> function_ids;
@@ -11122,7 +11130,8 @@ public:
                      resolved_function_namespace(*function->second)});
                 continue;
             }
-            const auto artifact = generated_function_artifact(*function->second);
+            const auto artifact = generated_function_artifact(*function->second, nullptr, nullptr, query, nullptr,
+                                                              queue_missing_function_artifacts);
             if (!artifact || artifact->source.empty())
                 throw RpcError{
                     -32001, "A function assigned to the generated implementation has no decompilation-index artifact."};
@@ -11218,7 +11227,8 @@ public:
                                       std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
                                       std::string_view replacement_text = {},
                                       const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>*
-                                          replacement_sources = nullptr) const {
+                                          replacement_sources = nullptr,
+                                      bool queue_missing_function_artifacts = true) const {
         if (file.kind != core::GeneratedSourceFileKind::header &&
             file.kind != core::GeneratedSourceFileKind::implementation)
             throw RpcError{-32602, "Function members require a generated .h or .cpp file."};
@@ -11229,7 +11239,9 @@ public:
             (file.group_by_namespace || std::ranges::any_of(file.members, [](const auto& member) {
                  return member.entity_kind != core::GeneratedSourceEntityKind::function;
              }))) {
-            static_cast<void>(publish_mixed_header_file_layout(file, replacement_member, replacement_text));
+            static_cast<void>(publish_mixed_header_file_layout(file, replacement_member, replacement_text, true,
+                                                               nullptr, queue_missing_function_artifacts));
+            mark_function_file_members_materialized(file);
             return;
         }
         const bool single_function_replacement =
@@ -11238,7 +11250,8 @@ public:
             !replacement_text.empty() && replacement_sources == nullptr;
         if (file.kind == core::GeneratedSourceFileKind::implementation && !single_function_replacement) {
             publish_grouped_function_implementation_file(file, replacement_member, replacement_text,
-                                                         replacement_sources);
+                                                         replacement_sources, queue_missing_function_artifacts);
+            mark_function_file_members_materialized(file);
             return;
         }
         for (const auto& member : file.members)
@@ -11286,7 +11299,9 @@ public:
             const auto body_start = line_end == std::string::npos ? current.size() : line_end + 1U;
             auto close_start = current.find(marker_end, body_start);
             if (close_start == std::string::npos)
-                throw RpcError{-32001, "The generated function file contains an unclosed function marker."};
+                throw RpcError{-32001, "The generated function file contains an unclosed function marker in " +
+                                           target.string() + " for " + id + " (" +
+                                           std::to_string(current.size()) + " bytes)."};
             auto body_end = close_start;
             if (body_end > body_start && current[body_end - 1U] == '\n')
                 --body_end;
@@ -11362,6 +11377,15 @@ public:
         if (error)
             throw RpcError{-32001, "Unable to publish the generated function file: " + error.message()};
         publish_raw_source_file(file, rendered);
+        mark_function_file_members_materialized(file);
+    }
+
+    /// Records a bounded recent marker after one complete function-owned file was published.
+    /// Source-tree inventory still checks that both assigned role paths exist before reporting a function complete.
+    void mark_function_file_members_materialized(const core::GeneratedSourceFile& file) const {
+        for (const auto& member : file.members)
+            if (member.entity_kind == core::GeneratedSourceEntityKind::function)
+                context_.source_state.materialized_function_ids.insert(member.entity_id);
     }
 
     /// Produces the readonly declaration header corresponding to one generated function implementation.
@@ -13359,7 +13383,7 @@ public:
         }
         context_.invalidate_function_source_artifacts(entity_id);
         const auto queued =
-            context_.project_state.facade->enqueue_decompilation_refresh({}, {entity_id}, false, true, 0);
+            context_.project_state.facade->enqueue_decompilation_refresh({}, {entity_id}, false, 0, {}, true);
         if (!queued) {
             span.fail(queued.error(), "enqueue_selected_function");
             throw RpcError{-32001, "Selected function source could not be queued: " + queued.error().message};
@@ -13378,7 +13402,7 @@ public:
     /// Persists one namespace rename as a sparse path override and republishes only the selected generated header.
     /// @param params JSON-RPC parameters: `namespacePath`, `newName`, and `documentPath`; grouped headers may also
     /// provide the selected `functionId` whose namespace wrapper is being edited.
-    /// @return Mutation metadata for the namespace and the one header regenerated synchronously.
+    /// @return Mutation metadata for the namespace and the selected header invalidated for shared source refresh.
     [[nodiscard]] JsonValue rename_namespace(const JsonValue& params) {
         telemetry::Span span{"rpc.source.rename_namespace", telemetry::current_operation_id(),
                              telemetry::SpanKind::server, "rpc"};
@@ -13425,8 +13449,11 @@ public:
         if (!file_result)
             throw RpcError{-32001, "Unable to resolve the generated type header: " + file_result.error().message};
         std::optional<std::string> publish_file_id;
+        std::optional<core::SourceFileIdentity> source_file_seed;
         if (file_result->has_value() && file_result->value().relative_path == *relative_path) {
             publish_file_id = file_result->value().id;
+            source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding,
+                                                        file_result->value().id};
         } else if (selected_function_id != nullptr) {
             const auto layout_result = query->generated_source_file_by_path(*relative_path);
             if (!layout_result)
@@ -13438,8 +13465,11 @@ public:
                     core::GeneratedSourceEntityKind::function, selected_function_id->string(),
                     core::GeneratedSourceEntityRole::declaration};
                 if (layout.kind == core::GeneratedSourceFileKind::header &&
-                    std::ranges::find(layout.members, selected_member) != layout.members.end())
+                    std::ranges::find(layout.members, selected_member) != layout.members.end()) {
                     publish_file_id = layout.id;
+                    source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout,
+                                                                layout.id};
+                }
             }
             if (!publish_file_id)
                 throw RpcError{-32602, "The selected function does not own the grouped generated header"};
@@ -13478,18 +13508,20 @@ public:
                            {"sourceVersion", static_cast<std::int64_t>(source_version())}});
 
         const auto committed = context_.project_state.facade->rename_namespace_path(
-            *original_path, namespace_path, new_path, query->current_revision());
+            *original_path, namespace_path, new_path, query->current_revision(), std::move(source_file_seed));
         if (!committed)
             throw RpcError{-32001, "Namespace rename was not committed: " + committed.error().message};
 
-        const auto published = publish_type_header(*publish_file_id, {});
-        auto result = published.to_json().object();
-        result.insert_or_assign("entityId", *original_path);
-        result.insert_or_assign("sourceVersion", static_cast<std::int64_t>(source_version()));
+        auto result = object({{"entityId", *original_path},
+                              {"changedFiles", JsonValue::Array{}},
+                              {"removedFiles", JsonValue::Array{}},
+                              {"invalidatedFiles", JsonValue::Array{*relative_path}},
+                              {"sourceVersion", static_cast<std::int64_t>(source_version())}})
+                          .object();
         span.attribute("recode.source.namespace.original_path", *original_path);
         span.attribute("recode.source.namespace.new_path", new_path);
         span.attribute("recode.source.namespace.selected_file", *relative_path);
-        span.result("renamed");
+        span.result("source_refresh_queued");
         return JsonValue{std::move(result)};
     }
 
@@ -13580,7 +13612,7 @@ public:
                         const std::vector<decompilation_index::DependencyKey> keys{
                             {decompilation_index::DependencyEntityKind::global_symbol, std::string{symbol_id}, {}}};
                         const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-                            keys, {}, false, true, 0,
+                            keys, {}, false, 0,
                             [this](std::span<const std::string> function_ids) {
                                 // Overlays change source presentation without changing native input fingerprints. Evict
                                 // only the indexed users so the durable publisher cannot reuse their old cached text.

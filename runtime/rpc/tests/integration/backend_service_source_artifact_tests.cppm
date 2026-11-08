@@ -109,11 +109,39 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     const auto generated_source = build_directory / (generated_stem + ".cpp");
     const auto canonical_source = function_directory / (generated_stem + ".cpp");
     ASSERT_TRUE(std::filesystem::exists(canonical_source)) << canonical_source.string();
+    const auto canonical_layout = service().handle(
+        "source/file/get", object({{"relativePath", canonical_source.lexically_relative(project_root_ / "recode")
+                                                        .generic_string()}}));
+    {
+        std::ifstream canonical_file{canonical_source, std::ios::binary};
+        ASSERT_TRUE(canonical_file) << canonical_source.string();
+        const std::string canonical_text{std::istreambuf_iterator<char>{canonical_file},
+                                         std::istreambuf_iterator<char>{}};
+        const auto marker = "// <recode-function id=\"" + function_id + "\">";
+        const auto marker_position = canonical_text.find(marker);
+        ASSERT_NE(marker_position, std::string::npos) << canonical_text;
+        ASSERT_NE(canonical_text.find("// </recode-function>", marker_position + marker.size()),
+                  std::string::npos)
+            << "The regenerated implementation file is missing its closing function marker. "
+            << "layout=" << canonical_layout.stringify() << "\nsource=" << canonical_text;
+    }
 
     JsonValue selection;
     {
         telemetry::SpanCaptureScope captured_spans;
-        selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+        try {
+            selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+        } catch (const std::exception& error) {
+            std::ifstream canonical_file{canonical_source, std::ios::binary};
+            const std::string current_source{std::istreambuf_iterator<char>{canonical_file},
+                                             std::istreambuf_iterator<char>{}};
+            const auto file_tasks = service().handle(
+                "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                          {"query", canonical_layout.at("fileId")}, {"limit", std::int64_t{20}}}));
+            FAIL() << "Runtime-patch source selection failed: " << error.what() << "\ncurrent source="
+                   << current_source << "\nsource-file tasks=" << file_tasks.stringify();
+            return;
+        }
         const auto source_tree_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
             return span.name == "source.tree";
         });
@@ -321,6 +349,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
                                                          {"ownerTypeId", function->at("id").string()},
                                                          {"newTypeId", "type.rpc.rooted"}})));
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(wait_for_function_source_files(function_id));
 
     // Parameter edits publish their own file pair; the test only needs that target plus canonical type headers.
     const auto source_tree = service().handle("source/tree", object({}));
@@ -395,6 +424,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     EXPECT_TRUE(typed.at("changedFiles").array().empty());
     ASSERT_EQ(typed.at("invalidatedFiles").array().size(), 2U) << typed.stringify();
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto function_source_relative =
         std::ranges::find_if(typed.at("invalidatedFiles").array(), [](const auto& path) {
             return std::filesystem::path(path.string()).extension() == ".cpp";

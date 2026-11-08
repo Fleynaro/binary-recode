@@ -317,16 +317,106 @@ protected:
         return backend.handle("source/tree", object({{"backgroundGeneration", true}}));
     }
 
-    /// Waits until the durable publisher has written one function's invalidated source pair.
+    /// Waits for the latest entity-impact coordinator to finish its function and unique-file phases.
+    /// @param timeout Maximum time to wait for the coordinator and its child source-file tasks.
+    /// @return The terminal coordinator row.
+    /// @throws std::runtime_error if no coordinator exists, it fails, or the wait expires.
+    [[nodiscard]] static JsonValue wait_for_latest_source_refresh(
+        BackendService& backend, std::chrono::seconds timeout = std::chrono::seconds{180},
+        std::int64_t minimum_task_id_exclusive = 0) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = backend.handle(
+                "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                          {"limit", std::int64_t{100}}}));
+            const JsonValue* latest = nullptr;
+            for (const auto& task : last_page.at("tasks").array()) {
+                if (task.at("taskName").string() != "Refresh changed source dependencies")
+                    continue;
+                if (task.at("taskId").integer() <= minimum_task_id_exclusive)
+                    continue;
+                if (latest == nullptr || task.at("taskId").integer() > latest->at("taskId").integer())
+                    latest = &task;
+            }
+            if (latest != nullptr) {
+                const auto status = latest->at("status").string();
+                if (status == "completed")
+                    return *latest;
+                if (status == "failed" || status == "cancelled" || status == "superseded")
+                    throw std::runtime_error("Source-refresh coordinator ended as " + status + ": " +
+                                             latest->stringify());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for the source-refresh coordinator: " + last_page.stringify());
+    }
+
+    /// Waits for the active fixture backend's latest entity-impact coordinator.
+    [[nodiscard]] static JsonValue wait_for_latest_source_refresh(
+        std::chrono::seconds timeout = std::chrono::seconds{180}) {
+        return wait_for_latest_source_refresh(service(), timeout);
+    }
+
+    /// Waits until one durable source-file task for the exact indexed identity finishes.
+    /// @param backend Backend whose source-file task is being observed.
+    /// @param source_file_id Stable typed owner identity used by the one-file regeneration task.
+    /// @param minimum_updated_at_ms Ignore a prior terminal run when a later mutation reused its global task row.
+    /// @param timeout Maximum time to wait for the selected source file task.
+    /// @return The completed task row.
+    [[nodiscard]] static JsonValue wait_for_source_file_regeneration(
+        BackendService& backend, std::string_view source_file_id, std::int64_t minimum_updated_at_ms = 0,
+        std::chrono::seconds timeout = std::chrono::seconds{60}) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        const auto task_name = "Regenerate source file: " + std::string{source_file_id};
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = backend.handle(
+                "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                          {"query", std::string{source_file_id}}, {"limit", std::int64_t{100}}}));
+            const auto task = std::ranges::find_if(last_page.at("tasks").array(), [&](const auto& row) {
+                return row.at("taskName").string() == task_name &&
+                       row.at("updatedAtMs").integer() >= minimum_updated_at_ms;
+            });
+            if (task != last_page.at("tasks").array().end()) {
+                const auto status = task->at("status").string();
+                if (status == "completed")
+                    return *task;
+                if (status == "failed" || status == "cancelled" || status == "superseded")
+                    throw std::runtime_error("Source-file regeneration ended as " + status + ": " +
+                                             task->stringify());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for source-file regeneration of " + task_name + ": " +
+                                 last_page.stringify());
+    }
+
+    /// Waits until the impact coordinator has completed its function-artifact phase and regenerated the owning files.
     /// @param function_id Stable identity of the function whose source output must become current.
     /// @return A source-tree snapshot reporting the selected function source as materialized.
     /// @throws std::runtime_error If the function is absent or queue publication does not finish in time.
-    [[nodiscard]] static JsonValue wait_for_function_source_files(std::string_view function_id) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+    [[nodiscard]] static JsonValue wait_for_function_source_files(
+        std::string_view function_id, std::chrono::seconds timeout = std::chrono::seconds{180}) {
+        return wait_for_function_source_files(service(), function_id, timeout);
+    }
+
+    /// Waits for one selected function's source outputs using the supplied backend instance.
+    /// @param backend Backend whose selected function files should be regenerated.
+    /// @param function_id Stable function identity whose source output must become current.
+    /// @param timeout Maximum time allowed for function and file tasks to finish.
+    /// @return A source-tree snapshot reporting the selected function files as materialized.
+    [[nodiscard]] static JsonValue wait_for_function_source_files(
+        BackendService& backend, std::string_view function_id,
+        std::chrono::seconds timeout = std::chrono::seconds{180}) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         JsonValue last_task_page;
         JsonValue last_tree;
+        JsonValue last_file_task_page;
+        JsonValue last_matching_coordinator{nullptr};
+        JsonValue last_coordinator_page;
         while (std::chrono::steady_clock::now() < deadline) {
-            last_task_page = service().handle(
+            last_task_page = backend.handle(
                 "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
             const JsonValue* latest_task = nullptr;
             for (const auto& task : last_task_page.at("tasks").array()) {
@@ -345,8 +435,35 @@ protected:
                 if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")
                     throw std::runtime_error("Latest source task ended as " + task_status + ": " +
                                              latest_task->stringify());
+
             }
-            last_tree = service().handle("source/tree", object({}));
+            // The unified coordinator may reuse already current function artifacts and never create a new function
+            // task row, so coordinator progress must be observed independently of function-task history.
+            last_coordinator_page = backend.handle(
+                "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                          {"limit", std::int64_t{100}}}));
+            const JsonValue* matching_coordinator = nullptr;
+            for (const auto& task : last_coordinator_page.at("tasks").array()) {
+                if (task.at("taskName").string() != "Refresh changed source dependencies")
+                    continue;
+                if (matching_coordinator == nullptr ||
+                    task.at("taskId").integer() > matching_coordinator->at("taskId").integer())
+                    matching_coordinator = &task;
+            }
+            if (matching_coordinator != nullptr) {
+                last_matching_coordinator = *matching_coordinator;
+                const auto coordinator_status = matching_coordinator->at("status").string();
+                if (coordinator_status == "pending" || coordinator_status == "running" ||
+                    coordinator_status == "retry_wait") {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    continue;
+                }
+                if (coordinator_status == "failed" || coordinator_status == "cancelled" ||
+                    coordinator_status == "superseded")
+                    throw std::runtime_error("Source-refresh coordinator did not materialize its files: " +
+                                             matching_coordinator->stringify());
+            }
+            last_tree = backend.handle("source/tree", object({}));
             const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
                 return file.at("kind").string() == "function-source" &&
                        file.at("entityId").string() == function_id;
@@ -354,12 +471,69 @@ protected:
             if (source_file == last_tree.at("files").array().end())
                 throw std::runtime_error("Generated source inventory does not contain function " +
                                          std::string{function_id});
-            if (source_file->at("materialized").boolean())
+            const auto header_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-header" &&
+                       file.at("entityId").string() == function_id;
+            });
+            bool regeneration_tasks_complete = true;
+            for (const auto* file : {std::addressof(*source_file),
+                                     header_file == last_tree.at("files").array().end()
+                                         ? nullptr
+                                         : std::addressof(*header_file)}) {
+                if (file == nullptr)
+                    continue;
+                const auto layout = backend.handle(
+                    "source/file/get", object({{"relativePath", file->at("relativePath").string()}}));
+                const auto file_id = layout.at("fileId").string();
+                last_file_task_page = backend.handle(
+                    "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                              {"query", file_id}, {"limit", std::int64_t{20}}}));
+                const auto task_name = "Regenerate source file: " + file_id;
+                const auto file_task = std::ranges::find_if(last_file_task_page.at("tasks").array(),
+                                                             [&](const auto& task) {
+                                                                 return task.at("taskName").string() == task_name;
+                                                             });
+                if (file_task == last_file_task_page.at("tasks").array().end()) {
+                    if (!file->at("materialized").boolean())
+                        throw std::runtime_error("Source-refresh coordinator completed without admitting file " +
+                                                 task_name + ": " + last_file_task_page.stringify() +
+                                                 "; coordinator=" + last_matching_coordinator.stringify() +
+                                                 "; coordinator-page=" + last_coordinator_page.stringify() +
+                                                 "; function-page=" + last_task_page.stringify());
+                    continue;
+                }
+                const auto file_status = file_task->at("status").string();
+                if (file_status == "failed" || file_status == "cancelled" || file_status == "superseded")
+                {
+                    std::string generated_source_check;
+                    try {
+                        const auto generated =
+                            backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+                        generated_source_check = "source-bytes=" +
+                                                 std::to_string(generated.at("source").string().size());
+                    } catch (const std::exception& error) {
+                        generated_source_check = "source-error=" + std::string{error.what()};
+                    }
+                    throw std::runtime_error("Source-file regeneration ended as " + file_status + ": " +
+                                             file_task->stringify() + "; coordinator=" +
+                                             last_matching_coordinator.stringify() + "; function-page=" +
+                                             last_task_page.stringify() + "; generated-source=" +
+                                             generated_source_check);
+                }
+                if (file_status == "pending" || file_status == "running" || file_status == "retry_wait")
+                    regeneration_tasks_complete = false;
+            }
+            if (source_file->at("materialized").boolean() &&
+                (header_file == last_tree.at("files").array().end() || header_file->at("materialized").boolean()) &&
+                regeneration_tasks_complete)
                 return last_tree;
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
-        const auto source_status = service().handle("source/tree/status", object({}));
-        const auto queue_status = service().handle("taskQueue/status", object({}));
+        const auto source_status = backend.handle("source/tree/status", object({}));
+        const auto queue_status = backend.handle("taskQueue/status", object({}));
+        const auto coordinator_page = backend.handle(
+            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                      {"limit", std::int64_t{100}}}));
         JsonValue file_status{nullptr};
         if (last_tree.is_object() && last_tree.find("files") != nullptr && last_tree.at("files").is_array()) {
             const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
@@ -387,6 +561,8 @@ protected:
         throw std::runtime_error("Timed out waiting for durable source publication for " +
                                  std::string{function_id} + "; source status=" + source_status.stringify() +
                                  "; queue status=" + queue_status.stringify() + "; files=" + file_status.stringify() +
+                                 "; source-refresh coordinators=" + coordinator_page.stringify() +
+                                 "; source-file tasks=" + last_file_task_page.stringify() +
                                  "; function tasks=" +
                                  last_task_page.stringify());
     }
@@ -431,7 +607,7 @@ protected:
     /// Waits for a new execution run of a permanent function task to publish its source after a mutation.
     /// @param function_id Stable function identity whose generated source should reflect the mutation.
     /// @param previous_run_id Latest run identity captured before the mutation RPC.
-    /// @return The stable task row whose newer execution run completed after the mutation was requested.
+    /// @return The stable task row whose newer function run completed after regenerated files became current.
     /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
     [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
                                                                        std::int64_t previous_run_id) {
@@ -460,8 +636,10 @@ protected:
                 if (run != run_history.end()) {
                     const auto status = run->at("status").string();
                     const auto task_status = latest->at("status").string();
-                    if (status == "completed" && task_status == "completed")
+                    if (status == "completed" && task_status == "completed") {
+                        static_cast<void>(wait_for_function_source_files(function_id));
                         return *latest;
+                    }
                     if (status == "failed" || status == "cancelled" || status == "superseded")
                         throw std::runtime_error("Dependent source run ended as " + status + ": " + run->stringify());
                     if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")

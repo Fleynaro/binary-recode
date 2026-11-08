@@ -471,6 +471,25 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
 }
 
+TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactWithoutDecompilationInput) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.decompilations.clear();
+    input.function_artifacts = {
+        {"function.main", "void update(void)\n{\n    return;\n}\n", std::nullopt},
+    };
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_EQ(output->readiness, core::SourceMaterializationReadiness::current);
+    EXPECT_NE(output->files.front().content.find("void update(void);"), std::string::npos)
+        << output->files.front().content;
+    ASSERT_EQ(output->files.front().source_map.size(), 1U);
+    EXPECT_EQ(output->files.front().source_map.front().entity_id, "function.main");
+}
+
 TEST(SourceMaterializationService, AdaptsRecoveredCStringReturnToTheCanonicalWritableBytePointer) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
@@ -809,9 +828,13 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     const auto type_marker = file.content.find("// <recode-type id=\"type.player\">");
     const auto global_marker = file.content.find("// <recode-global id=\"global.counter\">");
     const auto function_marker = file.content.find("// <recode-function id=\"function.main\">");
+    constexpr std::string_view function_marker_end{"// </recode-function>"};
     ASSERT_NE(type_marker, std::string::npos);
     ASSERT_NE(global_marker, std::string::npos);
     ASSERT_NE(function_marker, std::string::npos);
+    const auto function_marker_end_position = file.content.find(function_marker_end, function_marker);
+    ASSERT_NE(function_marker_end_position, std::string::npos) << file.content;
+    EXPECT_LT(function_marker, function_marker_end_position);
     EXPECT_LT(type_marker, global_marker);
     EXPECT_LT(global_marker, function_marker);
     EXPECT_EQ(file.content.find("namespace game {\nnamespace game {"), std::string::npos);

@@ -272,6 +272,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshOnlyQueuesDurableWork
     const auto function_id = function_id_for_export("update_entity_pointer");
     recode::observability::telemetry::SpanCaptureScope captured_refresh;
     const auto started = std::chrono::steady_clock::now();
+    const auto request_started_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::system_clock::now().time_since_epoch())
+                                             .count();
     const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     const auto elapsed = std::chrono::steady_clock::now() - started;
 
@@ -285,9 +288,13 @@ TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshOnlyQueuesDurableWork
               }),
               0U);
 
-    const auto queued_task = function_source_task(function_id);
-    EXPECT_EQ(queued_task.at("functionId").string(), function_id);
-    EXPECT_EQ(queued_task.at("queue").string(), "decompilation");
+    const auto queued_tasks = service().handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(queued_tasks.at("tasks").array(), [&](const auto& task) {
+        return task.at("taskName").string() == "Refresh changed source dependencies" &&
+               task.at("updatedAtMs").integer() >= request_started_unix_ms &&
+               task.at("queue").string() == "decompilation";
+    })) << "The global source-refresh coordinator must be durable before returning: " << queued_tasks.stringify();
 }
 
 /// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
@@ -618,8 +625,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const auto typed_source =
         decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(typed_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << typed_source;
-    // The mutation response must publish the changed declaration to disk immediately, even while project-wide
-    // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
+    // The coordinator publishes the changed declaration after its decompilation phase; inspect the file only after
+    // the one owning source-file task has completed.
+    static_cast<void>(wait_for_function_source_files(function_id));
     std::ifstream published_source_file{source_path, std::ios::binary};
     ASSERT_TRUE(published_source_file.is_open()) << source_path;
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
@@ -1313,6 +1321,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFil
 
     static_cast<void>(set_location("definition", moved_source));
     static_cast<void>(set_location("declaration", moved_header));
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto moved_source_path = project_root_ / "recode" / moved_source;
     const auto moved_header_path = project_root_ / "recode" / moved_header;
     ASSERT_TRUE(std::filesystem::is_regular_file(moved_source_path));
@@ -1331,6 +1340,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFil
     EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_source));
 
     const auto declaration_removed = set_location("declaration", "");
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto definition_only_metadata = service().handle("function/get", object({{"functionId", function_id}}));
     EXPECT_TRUE(definition_only_metadata.at("sourceFiles").at("declarationPath").string().empty());
     EXPECT_FALSE(std::filesystem::exists(moved_header_path));
@@ -1554,9 +1564,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_TRUE(std::ranges::any_of(type_changed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
     const auto fanout_tasks = service().handle(
-        "taskQueue/list", object({{"query", "source_impact_fanout"}, {"limit", std::int64_t{100}}}));
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(fanout_tasks.at("tasks").array(), [&](const auto& task) {
-        return task.at("kind").string() == "source_impact_fanout" && task.at("functionId").string().empty() &&
+        return task.at("kind").string() == "source_refresh" && task.at("functionId").string().empty() &&
                task.at("updatedAtMs").integer() >= type_mutation_requested_unix_ms;
     })) << "A global edit should queue dependency fan-out work instead of enumerating its function users inline: "
        << fanout_tasks.stringify();
@@ -1639,9 +1649,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto fanout_progress_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     while (!fanout_progress_completed && std::chrono::steady_clock::now() < fanout_progress_deadline) {
         const auto current_fanout_tasks = service().handle(
-            "taskQueue/list", object({{"query", "source_impact_fanout"}, {"limit", std::int64_t{100}}}));
+            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
         for (const auto& task : current_fanout_tasks.at("tasks").array()) {
-            if (task.at("kind").string() != "source_impact_fanout" ||
+            if (task.at("kind").string() != "source_refresh" ||
                 task.at("updatedAtMs").integer() < rename_requested_unix_ms ||
                 task.at("status").string() != "completed" || task.at("progressTotal").integer() == 0)
                 continue;

@@ -198,7 +198,7 @@ public:
     /// Admits a bounded, explicitly selected batch of local functions to the durable decompilation queue.
     /// @param params Object with a unique `functionIds` string array containing at most 500 identities and an
     /// optional `forceNativeDecompilation` Boolean for controlled regeneration/profile requests. Set
-    /// `republishGeneratedSource` to restart terminal tasks and reuse current durable artifacts to restore `.cpp`/`.h`.
+    /// `republishGeneratedSource` to run the impact coordinator and restore the selected functions' physical files.
     /// @return Counts for local functions accepted, imported functions skipped, and unknown identities ignored.
     /// @throws RpcError for malformed input, unavailable project queries, or durable queue failures.
     [[nodiscard]] JsonValue enqueue_functions(const JsonValue& params) const {
@@ -257,7 +257,7 @@ public:
             local_functions.push_back(function.identity.value());
         }
         if (const auto queued = facade->enqueue_decompilation_refresh(
-                {}, local_functions, force_native_decompilation, true, 0, {}, republish_generated_source);
+                {}, local_functions, force_native_decompilation, 0, {}, republish_generated_source);
             !queued) {
             span.fail(queued.error(), "enqueue_selected_functions");
             throw RpcError{-32000, queued.error().message};

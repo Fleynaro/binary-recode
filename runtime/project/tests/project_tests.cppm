@@ -53,6 +53,35 @@ void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig&
     config.primary_artifact.sha256 = core::sha256_digest_hex(std::span<const std::uint8_t>{bytes});
 }
 
+/// Registers bounded test-only function source layouts so project-session coordinators can discover physical files.
+[[nodiscard]] core::Result<core::Revision> prepare_test_function_source_layouts(
+    ProjectSession& session, std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {
+    std::vector<core::GeneratedSourceFile> files;
+    files.reserve(functions.size() * 2U);
+    for (const auto& function : functions) {
+        const auto identity = function.key.entity.value();
+        const auto token = core::sha256_digest_hex(identity);
+        core::GeneratedSourceFile header;
+        header.id = "test-function-header:" + token;
+        header.relative_path = "functions/test/" + token + ".h";
+        header.kind = core::GeneratedSourceFileKind::header;
+        header.members.push_back({core::GeneratedSourceEntityKind::function, identity,
+                                  core::GeneratedSourceEntityRole::declaration});
+        files.push_back(std::move(header));
+
+        core::GeneratedSourceFile implementation;
+        implementation.id = "test-function-implementation:" + token;
+        implementation.relative_path = "functions/test/" + token + ".cpp";
+        implementation.kind = core::GeneratedSourceFileKind::implementation;
+        implementation.members.push_back({core::GeneratedSourceEntityKind::function, identity,
+                                          core::GeneratedSourceEntityRole::definition});
+        files.push_back(std::move(implementation));
+    }
+    if (files.empty())
+        return expected_revision;
+    return session.mutate_generated_source_files(std::move(files), {}, expected_revision, false);
+}
+
 /// Waits until the committed-event analysis drain has returned the project to a stable idle state.
 /// @param facade Project exposing its synchronized lifecycle snapshot.
 /// @param workers Runtime pool whose queued and deferred lanes can still contain automatic analysis work.
@@ -1007,7 +1036,6 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
     config.sleigh_specification = specification;
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
-    config.publish_decompilation_source_files = true;
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -1026,8 +1054,6 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
     ASSERT_GT(local_function_count, 1U);
 
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
-    session->set_generated_source_task_publisher(
-        [](const auto&, const auto&, const auto*) { return core::Result<void>{}; });
     const auto enabled = session->enable_decompilation_processing();
     ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
 
@@ -1076,7 +1102,6 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     config.sleigh_specification = specification;
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
-    config.publish_decompilation_source_files = true;
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -1096,27 +1121,37 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     ASSERT_GT(local_function_count, 0U);
     std::atomic_uint32_t project_header_callback_count{};
     std::atomic_bool project_headers_published{};
-    std::atomic_bool function_published_before_headers{};
-    std::atomic_bool function_published_before_initial_backfill{};
-    std::atomic_bool publisher_received_raw_decompilation{};
-    std::atomic_uint32_t function_publication_count{};
+    std::atomic_bool source_file_published_before_headers{};
+    std::atomic_bool source_file_published_before_initial_backfill{};
+    std::atomic_bool source_file_published_before_function_tasks_settled{};
+    std::atomic_uint32_t source_file_publication_count{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
         project_header_callback_count.fetch_add(1U, std::memory_order_relaxed);
         project_headers_published.store(true, std::memory_order_release);
         return core::Result<void>{};
     });
-    session->set_generated_source_task_publisher([&](const auto&, const auto&, const auto* decompilation) {
+    session->set_generated_source_file_task_publisher(
+        [&](const auto&, std::uint64_t, std::string_view, std::stop_token) {
         if (!project_headers_published.load(std::memory_order_acquire))
-            function_published_before_headers.store(true, std::memory_order_release);
-        if (decompilation != nullptr && !decompilation->raw_instructions.empty())
-            publisher_received_raw_decompilation.store(true, std::memory_order_release);
+            source_file_published_before_headers.store(true, std::memory_order_release);
+        const auto function_tasks = session_observer->runtime_task_page(0U, 500U, std::nullopt, std::nullopt,
+                                                                         std::nullopt, "decompile_function");
+        if (!function_tasks || std::ranges::any_of(*function_tasks, [](const auto& task) {
+                return task.status == "pending" || task.status == "running" || task.status == "retry_wait" ||
+                       task.status == "paused";
+            }))
+            source_file_published_before_function_tasks_settled.store(true, std::memory_order_release);
         const auto progress = session_observer->runtime_dependency_backfill_progress();
         if (!progress || !progress->has_value() || !progress->value().enumeration_complete)
-            function_published_before_initial_backfill.store(true, std::memory_order_release);
-        function_publication_count.fetch_add(1U, std::memory_order_release);
+            source_file_published_before_initial_backfill.store(true, std::memory_order_release);
+        source_file_publication_count.fetch_add(1U, std::memory_order_release);
         return core::Result<void>{};
     });
+    session->set_generated_source_function_layout_preparer(
+        [&](std::span<const core::FunctionSnapshot> page, core::Revision revision) {
+            return prepare_test_function_source_layouts(*session_observer, page, revision);
+        });
     const auto task_total = [](const auto& counts) {
         return counts.pending + counts.running + counts.retry_wait + counts.completed + counts.failed +
                counts.cancelled + counts.superseded + counts.paused;
@@ -1150,19 +1185,37 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
     ASSERT_TRUE(parent->has_value());
     EXPECT_EQ(parent->value().task_id, started->task_id);
-    EXPECT_EQ(parent->value().task_kind, "decompile_all_functions");
+    EXPECT_EQ(parent->value().task_kind, "source_refresh");
     EXPECT_TRUE(parent->value().persistent);
     EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
-    EXPECT_FALSE(function_published_before_headers.load(std::memory_order_acquire));
-    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    while (function_publication_count.load(std::memory_order_acquire) == 0U &&
+    EXPECT_FALSE(source_file_published_before_headers.load(std::memory_order_acquire));
+    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+    while (source_file_publication_count.load(std::memory_order_acquire) == 0U &&
            std::chrono::steady_clock::now() < publication_deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
-    EXPECT_GT(function_publication_count.load(std::memory_order_acquire), 0U)
-        << "The stable initial scan must eventually release a decompilation worker";
-    EXPECT_TRUE(publisher_received_raw_decompilation.load(std::memory_order_acquire))
-        << "New source publication must reuse the task's revision-pinned decoded instructions";
-    EXPECT_FALSE(function_published_before_initial_backfill.load(std::memory_order_acquire));
+    EXPECT_GT(source_file_publication_count.load(std::memory_order_acquire), 0U)
+        << "The coordinator must regenerate source files after the artifact phase";
+    EXPECT_FALSE(source_file_published_before_function_tasks_settled.load(std::memory_order_acquire))
+        << "No physical source file may be regenerated while function tasks remain active";
+    EXPECT_FALSE(source_file_published_before_initial_backfill.load(std::memory_order_acquire));
+
+    const auto completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool coordinator_completed{};
+    while (!coordinator_completed && std::chrono::steady_clock::now() < completion_deadline) {
+        const auto current_parent = session->runtime_decompile_all_task();
+        ASSERT_TRUE(current_parent) << (current_parent ? "" : current_parent.error().message);
+        if (current_parent->has_value()) {
+            const auto& record = current_parent->value();
+            if (record.status == "failed")
+                break;
+            coordinator_completed = record.status == "completed" &&
+                                    record.result_key == "all_internal_functions_and_sources_complete";
+        }
+        if (!coordinator_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    EXPECT_TRUE(coordinator_completed)
+        << "The coordinator must complete only after all deduplicated source-file tasks settle";
 
     session->close();
     session.reset();
@@ -1171,7 +1224,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyIncompleteFunctions) {
+TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsComplete) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
     const auto specification =
@@ -1187,7 +1240,6 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
     config.sleigh_specification = specification;
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
-    config.publish_decompilation_source_files = true;
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -1201,24 +1253,34 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
 
     const auto loaded = session->load_primary_binary();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
-    const auto functions = session->query()->functions();
-    const auto target = std::ranges::find_if(functions, [](const auto& function) { return !function.external; });
-    ASSERT_NE(target, functions.end());
-    const auto target_identity = target->key.entity.value();
     std::atomic_bool keep_source_failure{true};
     std::atomic_uint32_t failed_target_publications{};
     std::atomic_uint32_t successful_publications{};
+    std::mutex failed_file_mutex;
+    std::string failed_file_identity;
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
-    session->set_generated_source_task_publisher([&](const auto& function, const auto&, const auto*)
-                                                     -> core::Result<void> {
-        if (function.key.entity.value() == target_identity && keep_source_failure.load(std::memory_order_acquire)) {
+    session->set_generated_source_file_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::stop_token)
+            -> core::Result<void> {
+        bool fail_this_file{};
+        {
+            std::scoped_lock lock{failed_file_mutex};
+            if (failed_file_identity.empty())
+                failed_file_identity = identity.id;
+            fail_this_file = identity.id == failed_file_identity;
+        }
+        if (fail_this_file && keep_source_failure.load(std::memory_order_acquire)) {
             failed_target_publications.fetch_add(1U, std::memory_order_release);
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Intentional source publication failure for queue regression"));
+                                                     "Intentional source-file failure for coordinator retry coverage"));
         }
         successful_publications.fetch_add(1U, std::memory_order_release);
         return core::Result<void>{};
     });
+    session->set_generated_source_function_layout_preparer(
+        [&](std::span<const core::FunctionSnapshot> page, core::Revision revision) {
+            return prepare_test_function_source_layouts(*session, page, revision);
+        });
 
     const auto enabled = session->enable_decompilation_processing();
     ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
@@ -1254,8 +1316,8 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
         return false;
     };
 
-    ASSERT_TRUE(wait_for_parent("scan_complete_with_incomplete_functions"))
-        << "The parent scan must finish successfully after child tasks become terminal";
+    ASSERT_TRUE(wait_for_parent("all_internal_functions_sources_partial"))
+        << "The coordinator must report a partial result when a physical file cannot be regenerated";
     const auto function_task_page = session->runtime_task_page(0, 500U, std::nullopt, std::nullopt, std::nullopt,
                                                                "decompile_function");
     ASSERT_TRUE(function_task_page) << (function_task_page ? "" : function_task_page.error().message);
@@ -1263,10 +1325,12 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
     for (const auto& function_task : *function_task_page)
         EXPECT_FALSE(function_task.parent_task_id.has_value())
             << "Project-wide discovery must enqueue globally shared function work without coordinator ownership";
-    EXPECT_EQ(failed_target_publications.load(std::memory_order_acquire), 5U);
+    EXPECT_EQ(failed_target_publications.load(std::memory_order_acquire), 5U)
+        << "The failed one-file task should exhaust its bounded retry policy";
     const auto incomplete = session->runtime_decompilation_work_summary();
     ASSERT_TRUE(incomplete) << (incomplete ? "" : incomplete.error().message);
-    EXPECT_EQ(incomplete->pending_functions, 1U);
+    EXPECT_EQ(incomplete->pending_functions, 0U)
+        << "A source publication failure must not make the successful native artifact stale";
     const auto indexed_functions = session->runtime_dependency_backfill_progress();
     ASSERT_TRUE(indexed_functions) << (indexed_functions ? "" : indexed_functions.error().message);
     ASSERT_TRUE(indexed_functions->has_value());
@@ -1281,13 +1345,13 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
     const auto retried = session->start_decompile_all_functions();
     ASSERT_TRUE(retried) << (retried ? "" : retried.error().message);
     EXPECT_TRUE(retried->new_run);
-    ASSERT_TRUE(wait_for_parent("all_internal_functions_materialized"))
-        << "A later run must retry and publish the previously incomplete function";
+    ASSERT_TRUE(wait_for_parent("all_internal_functions_and_sources_complete"))
+        << "A later run must retry only the previously failed physical source file";
     const auto complete = session->runtime_decompilation_work_summary();
     ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
     EXPECT_EQ(complete->pending_functions, 0U);
     EXPECT_EQ(successful_publications.load(std::memory_order_acquire), successful_before_retry + 1U)
-        << "The retry must publish only the one function that remained incomplete";
+        << "The retry must not regenerate files that already completed in the first run";
 
     session->close();
     session.reset();

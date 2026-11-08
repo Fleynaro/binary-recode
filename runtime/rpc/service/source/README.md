@@ -70,9 +70,10 @@ when that natural size cannot be determined or differs from the recovered
 extent; anonymous unions remain for recovered field overlaps and union types.
 `GeneratedFunctionArtifactBuilder` turns a completed
 decompilation into generated source and mapping values. Backend
-`decompile_function` tasks keep their queue row running after the native artifact
-and dependency rows are committed to `runtime.sqlite`; the source callback then
-writes the matching function `.cpp` and `.h` files before task completion.
+`decompile_function` tasks persist only the native artifact and dependency rows
+to `runtime.sqlite`. The `source_refresh` coordinator waits for its function
+phase to settle, then admits one `regenerate_source_file` task for each distinct
+physical file; a function task never writes its `.cpp` or `.h` file.
 Queue publication and source-text RPC reads use the builder's `source_text`
 mode: it creates the finalized C/C++ translation-unit text, ABI signature, and
 global context needed by that source without materializing the High-Pcode graph
@@ -102,26 +103,29 @@ O(log M + K) for M project entries and K entries owned by this function instead
 of scanning unrelated functions on every source publication. This adds no
 project-sized temporary index or persistent storage.
 Dependency-index backfill records function fingerprints and a compact materialization summary without queueing decompilation. On-demand source requests use the durable queue and promote a matching pending function task to interactive priority. Project-wide generation is started explicitly through the persistent task-queue coordinator.
-An indexed entity mutation first admits one durable `source_impact_fanout` task
-per changed dependency key. The worker walks reverse-index pages of at most 500
-function IDs and admits `decompile_function` work, then walks Source Impact
-Index pages of at most 500 physical source-file identities and admits
-`regenerate_source_file` work. A changed typed file identity or include path
-uses the same coordinator with an include-only seed, so only direct includers
-are refreshed. After the entity/include walk, the coordinator recovers
-interrupted publications by paging indexed `pending` file rows and queueing the
-same one-file task. Mutations do not enumerate dependents or uncovered project
-functions synchronously. If the dependency registry is not initialized yet,
-the resumable backfill records current function inputs without admitting
-decompilation. Requests with identical task parameters reuse one stable task
-row. Changed project/global inputs create a new execution run under that row;
-an older active run is fenced and releases the task for its newest input when
-it settles. Missing files for an already-current SQLite generation are repaired
-by a durable publication task that can reuse saved native builder input without
-rerunning the decompiler. If a queued task fails to publish either output, the
-queue retries it and does not report it as completed. The old
-`dependency_fanout` kind remains readable for durable queued work. Background recovery keeps up to the configured lane concurrency
-in flight instead of waiting for each function before queuing the next.
+An indexed mutation admits one `source_refresh` coordinator for its bounded
+batch of semantic entity keys, direct include targets, function seeds, and
+explicit file seeds. The coordinator reads function reverse-index pages of at
+most 500 identities and waits for global `decompile_function` artifact tasks.
+It then combines owner files, semantic file dependents, direct includers, and
+explicit file seeds in one SQLite worklist. Each distinct typed file identity
+gets one global `regenerate_source_file` task. Include edges still use their
+dedicated reverse index, but include-only refresh follows the same coordinator
+and file phase without decompiling functions. Mutations do not enumerate
+dependents or uncovered project functions synchronously. If the dependency
+registry is not initialized yet, the resumable backfill records current
+function inputs without admitting decompilation. Requests with identical task
+parameters reuse one stable row. A new project/input generation supersedes an
+older run under that row. A function task completes when its native artifact
+and dependency snapshot are committed; it never writes `.h` or `.cpp` files.
+File tasks render one current physical file and replace its complete semantic
+and direct-include snapshots. The coordinator starts file publication only
+after required function tasks settle. Failed file identities remain in the
+worklist for retry; retries coalesce already completed same-generation file
+tasks and restart only failed ones. Pending publications are recovered from
+the indexed `pending` file rows in bounded pages. Background recovery keeps up
+to the configured lane concurrency in flight instead of waiting for each
+function before queuing the next.
 `SourceMappingService` owns source-map DTO assembly and delegates type-header
 cursor range selection to `SourceMaterializationService` over its typed map
 entries. `SourceResolutionService` owns path validation, function/global
@@ -130,14 +134,15 @@ type entry to its existing RPC shape. `GeneratedSourceTreeService`
 owns staged generated-file publication and stale-path reconciliation. Workspace-open tree requests publish shared headers and
 bounded inventory only; they do not schedule function decompilation. The
 explicit coordinator admits missing or stale internal functions in bounded
-pages, and each function task publishes its `.cpp` and `.h` files before
-completion. The status bar and Task Queue UI expose the coordinator's progress
-and lifecycle.
-When a current SQLite generation already has reusable native builder input, a
-durable publication task reconstructs missing `.cpp` or `.h` outputs from that
-input without repeating native decompilation. Presentation schema upgrades also
-rebuild from retained native input, so updated source rendering takes effect
-without rerunning native decompilation.
+pages. The `source_refresh` coordinator waits for all required function artifact
+tasks, then queues one globally deduplicated `regenerate_source_file` task per
+affected physical file. `decompile_function` itself never publishes generated
+`.h` or `.cpp` files. A durable file-regeneration task may reuse a current native
+artifact to rebuild missing or updated outputs without repeating native
+decompilation. Presentation schema upgrades also rebuild from retained native
+input, so updated source rendering takes effect without rerunning native
+decompilation. The status bar and Task Queue UI expose coordinator progress and
+lifecycle.
 GZF migration publishes the shared type and global headers before its RPC
 completes, creates the stable `types`, `functions`, and `globals` roots, and
 stages the project-local Patch SDK. It does not enable or queue function
@@ -219,18 +224,19 @@ LOAD use.
 
 For Listing and Global Search navigation, `BackendService` handles
 `source/refreshEntity` for a function directly: it resolves one analyzed
-function, queues its durable `decompile_function` task, and returns invalidation
-paths without waiting. Listing and deferred-source opens set `ensureOnly`; the
-backend checks only the selected `.cpp` path and preserves an already published
-file instead of invalidating or duplicating its task. The queue publishes that
-function's `.cpp` and `.h` before task completion. Dependency backfill and direct
-source requests use the `decompile_function` task kind; indexed mutation
-refreshes use the preceding durable fan-out chain to queue dependent functions
-and dependent files. An identical source request joins the stable task; a new input
-revision or event-gated mutation advances its execution run. Non-function refreshes continue through
-`SourceMutationCoordinator`.
+function and queues the `source_refresh` impact coordinator, which refreshes the
+function artifact and its current owner files. Listing and deferred-source opens
+set `ensureOnly`; the backend checks only the selected `.cpp` path and preserves
+an already published file instead of invalidating or duplicating its task.
+Direct `decompile_function` queue requests write only native artifacts and their
+dependency snapshots. The coordinator regenerates the function's `.h` and
+`.cpp` once after the function phase settles. An identical source request joins
+the stable coordinator; a new input revision or event-gated mutation advances
+its execution run. Non-function source edits retain their request/response
+contract through `SourceMutationCoordinator`, while derived dependent refreshes
+use the common impact coordinator.
 
-The project-wide dependency backfill indexes internal functions in bounded keyset pages and records current input identity. It never queues decompilation. The VS Code status bar and Command Palette explicitly start the stable `decompile_all_functions` task when the indexed summary finds missing or stale artifacts. That coordinator admits at most 2,000 `decompile_function` child tasks per page and waits for their completion before advancing. It retains only one page of identities at a time. Failed or cancelled children do not stop later pages; after the full scan, the parent reports any functions that still lack current source. Pause, resume, stop, and restart apply to the same stable task entity; restart selects missing or stale functions and retries their terminal child tasks. A task hash includes its handler kind and canonical explicit parameters, while project revision, fingerprints, cursor, and other mutable execution inputs are stored per run and do not change logical task identity. `source/tree` only publishes and inventories generated files; it does not schedule project-wide function work. Opening an individual function still queues that function through the same durable lane at interactive priority.
+The project-wide dependency backfill indexes internal functions in bounded keyset pages and records current input identity. It never queues decompilation. The VS Code status bar and Command Palette explicitly start the stable `source_refresh(scope=all_functions)` task when the indexed summary finds missing or stale artifacts. That coordinator admits at most 2,000 parentless `decompile_function` tasks per page and waits for their completion before advancing. It retains only one page of identities at a time. After all required function artifacts settle, it stages each current owner file once and regenerates unique `.h`/`.cpp` files in pages of at most 500. Failed or cancelled function work does not block later discovery, but files that require a missing artifact are not published as current. The coordinator reports partial completion, and a retry preserves failed file identities while coalescing completed same-generation file tasks. Pause, resume, stop, and restart apply to the same stable coordinator entity. `source/tree` only publishes and inventories generated files; it does not schedule project-wide function work. Direct function reads still queue artifact work through the same durable lane at interactive priority.
 
 ## Navigation
 

@@ -87,6 +87,11 @@ struct FunctionRpcContext final {
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
+    /// Callback that formats a recoverable generated-source signature for report output.
+    std::function<std::optional<std::string>(
+        const core::FunctionSnapshot&, std::string_view,
+        std::shared_ptr<const core::contracts::IProjectQuery>)>
+        report_signature_from_source;
     /// Callback that refreshes the full model after an instruction-history edit that may change candidate membership.
     std::function<void()> refresh_model;
     /// Callback that replaces one canonical function snapshot without rebuilding unrelated project indexes.
@@ -2141,6 +2146,80 @@ private:
         return delimiter + (needs_padding ? " " : "") + std::string{value} + (needs_padding ? " " : "") + delimiter;
     }
 
+    /// Recovers the emitted declarator spelling when the projected summary has no usable signature.
+    /// @param source Generated function source already built for this report.
+    /// @param function_name Current unqualified function name.
+    /// @return The source declaration through its balanced parameter list, or no value if absent.
+    [[nodiscard]] static std::optional<std::string>
+    report_signature_from_generated_source(std::string_view source, std::string_view function_name) {
+        if (source.empty() || function_name.empty())
+            return std::nullopt;
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) || character == '_';
+        };
+        for (auto name_offset = source.find(function_name); name_offset != std::string_view::npos;
+             name_offset = source.find(function_name, name_offset + 1U)) {
+            const auto name_end = name_offset + function_name.size();
+            if (is_identifier_character(function_name.front()) && name_offset > 0U &&
+                is_identifier_character(source[name_offset - 1U]))
+                continue;
+            if (is_identifier_character(function_name.back()) && name_end < source.size() &&
+                is_identifier_character(source[name_end]))
+                continue;
+            const auto open = source.find_first_not_of(" \t\r\n", name_end);
+            if (open == std::string_view::npos || source[open] != '(')
+                continue;
+
+            const auto line_start = source.rfind('\n', name_offset);
+            const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
+            auto return_prefix = source.substr(declaration_start, name_offset - declaration_start);
+            const auto first = return_prefix.find_first_not_of(" \t\r");
+            if (first == std::string_view::npos)
+                continue;
+            return_prefix.remove_prefix(first);
+            if (return_prefix.starts_with("#") || return_prefix.starts_with("//") ||
+                return_prefix.starts_with("/*") || return_prefix.starts_with("*"))
+                continue;
+            const auto last = return_prefix.find_last_not_of(" \t\r");
+            if (last == std::string_view::npos)
+                continue;
+            return_prefix = return_prefix.substr(0U, last + 1U);
+
+            // A namespace-level definition may spell `namespace::name`; report only the current function name,
+            // matching the existing report formatter while retaining the emitted return type.
+            if (return_prefix.ends_with("::")) {
+                const auto return_type_end = return_prefix.find_last_of(" \t\r");
+                if (return_type_end == std::string_view::npos)
+                    continue;
+                return_prefix = return_prefix.substr(0U, return_type_end);
+                const auto trimmed_end = return_prefix.find_last_not_of(" \t\r");
+                if (trimmed_end == std::string_view::npos)
+                    continue;
+                return_prefix = return_prefix.substr(0U, trimmed_end + 1U);
+            }
+
+            std::size_t depth{};
+            auto close = std::string_view::npos;
+            for (auto cursor = open; cursor < source.size(); ++cursor) {
+                if (source[cursor] == '(')
+                    ++depth;
+                else if (source[cursor] == ')' && depth > 0U && --depth == 0U) {
+                    close = cursor;
+                    break;
+                }
+            }
+            if (close == std::string_view::npos)
+                continue;
+            std::string signature{return_prefix};
+            signature.push_back(' ');
+            signature.append(function_name);
+            signature.append(source.substr(name_end, close + 1U - name_end));
+            return signature;
+        }
+        return std::nullopt;
+    }
+
     /// Builds a fenced code block that remains valid when decompiler output contains backticks.
     /// @param content Decompiled source or low-P-Code text placed inside the fence.
     /// @param language Optional Markdown code-language hint such as `c` or `text`.
@@ -2314,15 +2393,6 @@ private:
         std::string signature = signature_value != nullptr && signature_value->is_string()
                                     ? signature_value->string()
                                     : rendered.name;
-        const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};
-        if (!calling_convention.empty() && calling_convention != "unknown") {
-            const auto argument_list = signature.find('(');
-            const auto function_name_offset = signature.rfind(rendered.name, argument_list);
-            // The final name occurrence before arguments is the function identifier; an earlier one may belong to a
-            // qualified return type such as `engine::Asset*` for the `Asset` constructor.
-            if (function_name_offset != std::string::npos)
-                signature.insert(function_name_offset, calling_convention + " ");
-        }
         const auto* namespace_value = metadata.find("namespace");
         const auto namespace_path = namespace_value != nullptr && namespace_value->is_string()
                                         ? namespace_value->string()
@@ -2362,6 +2432,50 @@ private:
             instruction_view = function_listing_instructions(function, function_index, listing_snapshot);
         }
         const auto& owned_instructions = instruction_view.instructions;
+
+        // The generated-source callback consumes a contiguous view. The indexed report path deliberately stores
+        // pointers so it can merge resident and on-demand rows in address order, so materialize this bounded body
+        // once for the callback rather than reopening the instruction query.
+        std::vector<core::Instruction> generated_source_instructions;
+        generated_source_instructions.reserve(owned_instructions.size());
+        for (const auto* instruction : owned_instructions)
+            generated_source_instructions.push_back(*instruction);
+
+        std::string decompiled_source;
+        try {
+            if (!context_.generated_source)
+                throw std::runtime_error("generated source callback is unavailable");
+            bool cache_hit{};
+            // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep the
+            // bounded owning buffer alive through the callback so source generation does not deserialize that body
+            // from SQLite a second time.
+            decompiled_source = context_.generated_source(function, cache_hit,
+                                                           std::span<const core::Instruction>{generated_source_instructions},
+                                                           listing_snapshot);
+        } catch (const std::exception& error) {
+            // Preserve useful address and P-Code evidence when source generation fails for one function.
+            decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";
+        } catch (...) {
+            decompiled_source = "<decompilation failed: unknown error>";
+        }
+        if (signature.find('(') == std::string::npos && context_.report_signature_from_source) {
+            if (const auto recovered =
+                    context_.report_signature_from_source(function, decompiled_source, listing_snapshot))
+                signature = *recovered;
+        }
+        if (signature.find('(') == std::string::npos) {
+            if (const auto recovered = report_signature_from_generated_source(decompiled_source, rendered.name))
+                signature = *recovered;
+        }
+        const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};
+        if (!calling_convention.empty() && calling_convention != "unknown") {
+            const auto argument_list = signature.find('(');
+            const auto function_name_offset = signature.rfind(rendered.name, argument_list);
+            // The final name occurrence before arguments is the function identifier; an earlier one may belong to a
+            // qualified return type such as `engine::Asset*` for the `Asset` constructor.
+            if (function_name_offset != std::string::npos)
+                signature.insert(function_name_offset, calling_convention + " ");
+        }
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());
@@ -2465,24 +2579,6 @@ private:
             }
         }
         lines.insert(lines.end(), {"", "## Decompiled C", ""});
-        std::string decompiled_source;
-        try {
-            if (!context_.generated_source)
-                throw std::runtime_error("generated source callback is unavailable");
-            bool cache_hit{};
-            // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep the
-            // bounded owning buffer alive through the callback so source generation does not deserialize that body
-            // from SQLite a second time.
-            decompiled_source = context_.generated_source(function, cache_hit,
-                                                           std::span<const core::Instruction>{
-                                                               instruction_view.owned_instructions},
-                                                           listing_snapshot);
-        } catch (const std::exception& error) {
-            // Preserve useful address and P-Code evidence when source generation fails for one function.
-            decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";
-        } catch (...) {
-            decompiled_source = "<decompilation failed: unknown error>";
-        }
         lines.push_back(report_code_fence(decompiled_source, "c"));
         lines.emplace_back("");
 

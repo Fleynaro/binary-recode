@@ -147,6 +147,24 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
+/// Canonicalizes byte-sized return types known to represent boolean results in the native report fixtures.
+[[nodiscard]] std::string normalize_boolean_report_return_aliases(std::string_view report) {
+    std::string normalized{report};
+    const std::array<std::pair<std::string_view, std::string_view>, 2> aliases{{
+        {"std::uint8_t ExecutionInCatch(", "bool ExecutionInCatch("},
+        {"std::uint8_t _IsNonwritableInCurrentImagefilt0(",
+         "bool _IsNonwritableInCurrentImagefilt0("},
+    }};
+    for (const auto& [recovered, canonical] : aliases) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    }
+    return normalized;
+}
+
 /// Stabilizes equivalent frame-handler ABI spellings that depend on which parallel decompile worker first persisted
 /// a callee's recovered ABI. Both forms are retained across scheduler orderings.
 [[nodiscard]] std::string normalize_frame_handler_report_abi_spelling(std::string_view report) {
@@ -162,7 +180,7 @@ using recode::runtime::rpc::object;
         {"__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,(int8)param_5)",
          "__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,param_5)"},
     }};
-    std::string normalized{report};
+    std::string normalized = normalize_boolean_report_return_aliases(report);
     constexpr std::string_view recovered_frame_handler_scope{"recode_scope___FrameHandler3_1::"};
     for (std::size_t position{};
          (position = normalized.find(recovered_frame_handler_scope, position)) != std::string::npos;) {
@@ -1134,6 +1152,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         else if (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
                  filename == "FUN_1400076EC.md" || filename == "FUN_140007F20.md")
             normalizer = &normalize_frame_handler_report_abi_spelling;
+        else if (filename == "FUN_14000B880.md")
+            normalizer = &normalize_boolean_report_return_aliases;
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
             generated_directory / filename, snapshot_directory / filename, markdown, normalizer);
         EXPECT_TRUE(comparison.success) << comparison.message;

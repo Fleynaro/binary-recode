@@ -317,17 +317,46 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                               .count();
     const auto outer_rename = rename_namespace(namespace_name, "rpc_namespace_after_" + suffix, "parent rename");
     EXPECT_EQ(outer_rename.at("entityId").string(), namespace_name);
-    EXPECT_TRUE(std::ranges::find(outer_rename.at("changedFiles").array(), relative_path,
+    EXPECT_TRUE(outer_rename.at("changedFiles").array().empty());
+    EXPECT_TRUE(std::ranges::find(outer_rename.at("invalidatedFiles").array(), relative_path,
                                   [](const auto& value) { return value.string(); }) !=
-                outer_rename.at("changedFiles").array().end());
+                outer_rename.at("invalidatedFiles").array().end());
     const auto namespace_fanouts = service().handle(
-        "taskQueue/list", object({{"query", namespace_name}, {"limit", std::int64_t{100}}}));
-    EXPECT_TRUE(std::ranges::any_of(namespace_fanouts.at("tasks").array(), [&](const auto& task) {
-        return task.at("kind").string() == "source_impact_fanout" &&
-               task.at("taskName").string() == "Refresh source dependents: " + namespace_name &&
-               task.at("updatedAtMs").integer() >= rename_requested_unix_ms;
-    })) << "A namespace rename must schedule the shared function/file dependency coordinator: "
-       << namespace_fanouts.stringify();
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
+    std::int64_t namespace_coordinator_task_id{};
+    for (const auto& task : namespace_fanouts.at("tasks").array())
+        if (task.at("taskName").string() == "Refresh changed source dependencies" &&
+            task.at("updatedAtMs").integer() >= rename_requested_unix_ms)
+            namespace_coordinator_task_id =
+                (std::max)(namespace_coordinator_task_id, task.at("taskId").integer());
+    ASSERT_NE(namespace_coordinator_task_id, 0)
+        << "A namespace rename must schedule the shared function/file dependency coordinator: "
+        << namespace_fanouts.stringify();
+    JsonValue namespace_coordinator_page;
+    bool namespace_coordinator_completed{};
+    const auto coordinator_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    while (!namespace_coordinator_completed && std::chrono::steady_clock::now() < coordinator_deadline) {
+        namespace_coordinator_page = service().handle(
+            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                      {"limit", std::int64_t{100}}}));
+        const auto coordinator = std::ranges::find_if(namespace_coordinator_page.at("tasks").array(),
+                                                       [&](const auto& task) {
+                                                           return task.at("taskId").integer() ==
+                                                                  namespace_coordinator_task_id;
+                                                       });
+        ASSERT_NE(coordinator, namespace_coordinator_page.at("tasks").array().end())
+            << namespace_coordinator_page.stringify();
+        const auto status = coordinator->at("status").string();
+        ASSERT_NE(status, "failed") << coordinator->stringify();
+        ASSERT_NE(status, "cancelled") << coordinator->stringify();
+        ASSERT_NE(status, "superseded") << coordinator->stringify();
+        namespace_coordinator_completed = status == "completed";
+        if (!namespace_coordinator_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(namespace_coordinator_completed)
+        << "The coordinator must finish its function-artifact phase before admitting file tasks: "
+        << namespace_coordinator_page.stringify();
     bool namespace_file_regeneration_queued{};
     JsonValue namespace_file_tasks;
     const auto source_task_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
@@ -345,9 +374,18 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     }
     EXPECT_TRUE(namespace_file_regeneration_queued)
         << "The namespace key must fan out to a source-file-only regeneration task: " << namespace_file_tasks.stringify();
+    const auto namespace_file_layout =
+        service().handle("source/file/get", object({{"relativePath", relative_path}}));
+    static_cast<void>(wait_for_source_file_regeneration(service(), namespace_file_layout.at("fileId").string(),
+                                                        rename_requested_unix_ms));
 
+    const auto nested_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
     static_cast<void>(rename_namespace("rpc_namespace_after_" + suffix + "::Nested", "NestedRenamed",
                                        "nested rename after parent refresh"));
+    static_cast<void>(wait_for_source_file_regeneration(service(), namespace_file_layout.at("fileId").string(),
+                                                        nested_rename_requested_unix_ms));
     const auto nested_map = service().handle(
         "source/map", object({{"documentPath", document_path}}));
     EXPECT_TRUE(std::ranges::any_of(nested_map.at("entries").array(), [&](const auto& entry) {
@@ -359,6 +397,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                                    "rpc_namespace_final_" + suffix,
                                                    "ancestor rename after nested refresh");
     EXPECT_EQ(ancestor_rename.at("entityId").string(), namespace_name);
+    static_cast<void>(wait_for_latest_source_refresh());
     ASSERT_EQ(namespace_rename_latencies.size(), 3U);
     const auto slowest_namespace_rename =
         *std::ranges::max_element(namespace_rename_latencies);
@@ -445,6 +484,56 @@ TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeue
     EXPECT_EQ(std::get<std::string>(repair_outcome->value), "queued")
         << "A source-only file is not a fully materialized function artifact pair";
     static_cast<void>(wait_for_function_source_files(function_id));
+    EXPECT_TRUE(std::filesystem::is_regular_file(header_path));
+}
+
+/// Verifies an explicit refresh re-runs file tasks and rebuilds both outputs from an existing artifact.
+TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshRegeneratesMissingFilesFromArtifact) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id, std::chrono::seconds{30}));
+    const auto initial_tree = service().handle("source/tree", object({}));
+    const auto find_file = [&](std::string_view kind) {
+        return std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == kind && file.at("entityId").string() == function_id;
+        });
+    };
+    const auto source_file = find_file("function-source");
+    const auto header_file = find_file("function-header");
+    ASSERT_NE(source_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
+    ASSERT_NE(header_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
+    const auto source_path = std::filesystem::path{source_file->at("absolutePath").string()};
+    const auto header_path = std::filesystem::path{header_file->at("absolutePath").string()};
+    std::error_code source_error;
+    std::error_code header_error;
+    static_cast<void>(std::filesystem::remove(source_path, source_error));
+    static_cast<void>(std::filesystem::remove(header_path, header_error));
+    ASSERT_FALSE(source_error) << source_error.message();
+    ASSERT_FALSE(header_error) << header_error.message();
+
+    const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    EXPECT_EQ(refreshed.at("entityId").string(), function_id);
+    const auto admitted_tasks = service().handle("taskQueue/list", object({{"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(admitted_tasks.at("tasks").array(), [](const auto& task) {
+        return task.at("kind").string() == "source_refresh" &&
+               task.at("taskName").string() == "Refresh changed source dependencies";
+    })) << "The selected function refresh must be coordinated before source files are regenerated: "
+       << admitted_tasks.stringify();
+    const auto regenerated_tree = wait_for_function_source_files(function_id, std::chrono::seconds{30});
+    const auto regenerated_source = std::ranges::find_if(
+        regenerated_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+        });
+    const auto regenerated_header = std::ranges::find_if(
+        regenerated_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+        });
+    ASSERT_NE(regenerated_source, regenerated_tree.at("files").array().end()) << regenerated_tree.stringify();
+    ASSERT_NE(regenerated_header, regenerated_tree.at("files").array().end()) << regenerated_tree.stringify();
+    EXPECT_TRUE(regenerated_source->at("materialized").boolean()) << regenerated_source->stringify();
+    EXPECT_TRUE(regenerated_header->at("materialized").boolean()) << regenerated_header->stringify();
+    EXPECT_TRUE(std::filesystem::is_regular_file(source_path));
     EXPECT_TRUE(std::filesystem::is_regular_file(header_path));
 }
 
@@ -612,20 +701,43 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     auto selected_function_header_path = std::filesystem::path(selected_function_source_path);
     selected_function_header_path.replace_extension(".h");
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
-    const auto source_output_history = service().handle(
-        "taskQueue/list", object({{"functionIdPrefix", selected_function_id}, {"limit", std::int64_t{500}}}));
+    const auto source_layout = service().handle(
+        "source/file/get", object({{"relativePath", pending_function_source->at("relativePath")}}));
+    const auto header_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-header" &&
+               file.at("entityId").string() == selected_function_id;
+    });
+    ASSERT_NE(header_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
+    const auto header_layout = service().handle(
+        "source/file/get", object({{"relativePath", header_file->at("relativePath")}}));
+    const auto source_file_task_page = service().handle(
+        "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                  {"query", source_layout.at("fileId")}, {"limit", std::int64_t{20}}}));
     const auto completed_source_task = std::ranges::find_if(
-        source_output_history.at("tasks").array(), [](const auto& task) {
-            const auto* result_key = task.find("resultKey");
-            return result_key != nullptr && result_key->is_string() && result_key->string().starts_with("source:");
+        source_file_task_page.at("tasks").array(), [&](const auto& task) {
+            return task.at("taskName").string() ==
+                   "Regenerate source file: " + source_layout.at("fileId").string();
         });
-    ASSERT_NE(completed_source_task, source_output_history.at("tasks").array().end())
-        << "Per-function disk publication must have a durable source-output queue record";
+    ASSERT_NE(completed_source_task, source_file_task_page.at("tasks").array().end())
+        << "The physical source file must have one durable global regeneration task";
     EXPECT_EQ(completed_source_task->at("status").string(), "completed");
-    const auto selected_function_task_count = std::ranges::count_if(
-        source_output_history.at("tasks").array(), [&](const auto& task) {
-            return task.at("functionId").string() == selected_function_id;
+    const auto source_file_task_id = completed_source_task->at("taskId").integer();
+    const auto previous_source_file_runs = service().handle(
+        "taskQueue/runs", object({{"taskId", source_file_task_id}, {"limit", std::int64_t{20}}}));
+    std::int64_t previous_source_file_run_id{};
+    for (const auto& run : previous_source_file_runs.at("runs").array())
+        previous_source_file_run_id = (std::max)(previous_source_file_run_id, run.at("runId").integer());
+    const auto header_file_task_page = service().handle(
+        "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                  {"query", header_layout.at("fileId")}, {"limit", std::int64_t{20}}}));
+    const auto completed_header_task = std::ranges::find_if(
+        header_file_task_page.at("tasks").array(), [&](const auto& task) {
+            return task.at("taskName").string() ==
+                   "Regenerate source file: " + header_layout.at("fileId").string();
         });
+    ASSERT_NE(completed_header_task, header_file_task_page.at("tasks").array().end())
+        << "The physical header must have one durable global regeneration task";
+    EXPECT_EQ(completed_header_task->at("status").string(), "completed");
     // Simulate externally lost editor output while retaining SQLite's current native artifact; repair must use the
     // durable publication task and return before it writes the files.
     std::error_code remove_source_error;
@@ -643,13 +755,22 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     static_cast<void>(wait_for_function_source_files(selected_function_id));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
-    const auto repeated_source_output_history = service().handle(
-        "taskQueue/list", object({{"functionIdPrefix", selected_function_id}, {"limit", std::int64_t{500}}}));
-    EXPECT_GE(std::ranges::count_if(repeated_source_output_history.at("tasks").array(), [&](const auto& task) {
-                  return task.at("functionId").string() == selected_function_id;
-              }),
-              selected_function_task_count)
-        << "Repair work must remain in the durable queue even when native provenance is reusable";
+    const auto repeated_source_file_task_page = service().handle(
+        "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                  {"query", source_layout.at("fileId")}, {"limit", std::int64_t{20}}}));
+    const auto repeated_source_file_task = std::ranges::find_if(
+        repeated_source_file_task_page.at("tasks").array(), [&](const auto& task) {
+            return task.at("taskName").string() ==
+                   "Regenerate source file: " + source_layout.at("fileId").string();
+        });
+    ASSERT_NE(repeated_source_file_task, repeated_source_file_task_page.at("tasks").array().end())
+        << "Repair must reuse the one global task for this physical file";
+    EXPECT_EQ(repeated_source_file_task->at("taskId").integer(), source_file_task_id);
+    const auto repeated_source_file_runs = service().handle(
+        "taskQueue/runs", object({{"taskId", source_file_task_id}, {"limit", std::int64_t{20}}}));
+    EXPECT_TRUE(std::ranges::any_of(repeated_source_file_runs.at("runs").array(), [&](const auto& run) {
+        return run.at("runId").integer() > previous_source_file_run_id && run.at("status").string() == "completed";
+    })) << "Repair work must record a new run of the same global file task";
     {
         telemetry::SpanCaptureScope captured_function_map;
         const auto selected_function_map = source_map_when_ready(
@@ -990,9 +1111,10 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
     const auto function_id = function_id_at_entry("0x140001260");
     std::string phase{"materialize sparse_mode files"};
     try {
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
         JsonValue source_tree;
         try {
-            source_tree = wait_for_generated_source_tree();
+            source_tree = wait_for_function_source_files(function_id);
         } catch (const std::exception& error) {
             FAIL() << "Unable to materialize sparse_mode source files: " << error.what();
             return;
@@ -1098,11 +1220,13 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         // The equal-operation tie-break must still keep the first expression occurrence used by the preceding LEA case.
         phase = "verify equal-operation tie-break for add";
         const auto add_function_id = function_id_at_entry("0x140001070");
-        const auto add_source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", add_function_id}})));
+        const auto add_tree = wait_for_function_source_files(add_function_id);
+        const auto add_source_file = std::ranges::find_if(add_tree.at("files").array(), [&](const auto& candidate) {
             return candidate.at("kind").string() == "function-source" &&
                    candidate.at("entityId").string() == add_function_id;
         });
-        ASSERT_NE(add_source_file, source_tree.at("files").array().end());
+        ASSERT_NE(add_source_file, add_tree.at("files").array().end());
         const auto add_source_path = add_source_file->at("absolutePath").string();
         std::ifstream add_generated_file(add_source_path, std::ios::binary);
         ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;

@@ -161,15 +161,15 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     EXPECT_FALSE(invalidated->has_value());
 }
 
-/// Verifies a generated-source task stays running after SQLite persistence until its output publisher confirms disk writes.
-TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished) {
-    ScopedDependencyIndexDirectory directory{"source-output-completion"};
+/// Verifies function-task completion is atomic with the native artifact and dependency snapshot only.
+TEST(RuntimeDependencyIndex, FunctionArtifactAndTaskCompleteWithoutSourcePublication) {
+    ScopedDependencyIndexDirectory directory{"artifact-only-completion"};
     auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
     ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
     const queue::TaskRequest request{
         "decompilation", "decompile_function", "function:consumer", "function:consumer",
-        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U, 10,
+        R"({"schemaVersion":1,"forceNativeDecompilation":false})", "input:5", 5U, 10,
         std::nullopt};
     const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
     ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
@@ -183,45 +183,24 @@ TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished)
     auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
     artifact.run_id = static_cast<std::uint64_t>(claimed->value().active_run_id);
     dependencies.coverage = decompilation_index::DependencyCoverage::partial;
-    const auto publication = (*index)->publish_before_output_completion(
+    const auto publication = (*index)->publish_and_complete(
         std::move(artifact), std::move(dependencies), claimed->value().lease_owner);
     ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
     ASSERT_EQ(*publication, decompilation_index::ArtifactPublicationStatus::published);
-    const auto during_output = (*queue)->read_task(enqueued->front().task_id);
-    ASSERT_TRUE(during_output) << (during_output ? "" : during_output.error().message);
-    EXPECT_EQ(during_output->status, "running");
-    EXPECT_EQ(during_output->result_key, "");
-    const auto work_during_output = (*index)->decompilation_work_summary();
-    ASSERT_TRUE(work_during_output) << (work_during_output ? "" : work_during_output.error().message);
-    EXPECT_EQ(work_during_output->pending_functions, 1U);
-
-    // The successful guard stands in for the source callback's completed `.cpp` and `.h` writes.
-    const auto authorization = (*index)->authorize_output_publication(
-        static_cast<std::uint64_t>(enqueued->front().task_id),
-        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:consumer",
-        claimed->value().lease_owner);
-    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
-    ASSERT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::published);
-    const auto completion = (*index)->complete_after_output_publication(
-        static_cast<std::uint64_t>(enqueued->front().task_id),
-        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:consumer", "input:5",
-        claimed->value().lease_owner, "source:" + std::to_string(enqueued->front().task_id));
-    ASSERT_TRUE(completion) << (completion ? "" : completion.error().message);
-    ASSERT_EQ(*completion, decompilation_index::ArtifactPublicationStatus::published);
-    const auto after_output = (*queue)->read_task(enqueued->front().task_id);
-    ASSERT_TRUE(after_output) << (after_output ? "" : after_output.error().message);
-    EXPECT_EQ(after_output->status, "completed");
-    EXPECT_EQ(after_output->result_key, "source:" + std::to_string(enqueued->front().task_id));
+    const auto completed_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(completed_task) << (completed_task ? "" : completed_task.error().message);
+    EXPECT_EQ(completed_task->status, "completed");
+    EXPECT_TRUE(completed_task->result_key.starts_with("artifact:function:consumer:"));
     const auto coverage = (*index)->coverage();
     ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
     EXPECT_EQ(coverage->incomplete_functions, 1U);
-    EXPECT_EQ(coverage->source_ready_functions, 1U);
-    const auto work_after_output = (*index)->decompilation_work_summary();
-    ASSERT_TRUE(work_after_output) << (work_after_output ? "" : work_after_output.error().message);
-    EXPECT_EQ(work_after_output->pending_functions, 0U);
-    const auto pending_source_page = (*index)->decompilation_function_page("", 10U, false);
-    ASSERT_TRUE(pending_source_page) << (pending_source_page ? "" : pending_source_page.error().message);
-    EXPECT_TRUE(pending_source_page->functions.empty());
+    EXPECT_EQ(coverage->artifact_ready_functions, 1U);
+    const auto work_after_artifact = (*index)->decompilation_work_summary();
+    ASSERT_TRUE(work_after_artifact) << (work_after_artifact ? "" : work_after_artifact.error().message);
+    EXPECT_EQ(work_after_artifact->pending_functions, 0U);
+    const auto pending_artifacts = (*index)->decompilation_function_page("", 10U, false);
+    ASSERT_TRUE(pending_artifacts) << (pending_artifacts ? "" : pending_artifacts.error().message);
+    EXPECT_TRUE(pending_artifacts->functions.empty());
 }
 
 /// Verifies a no-code result atomically completes its task and does not re-enter resumable dependency backfill.
@@ -343,7 +322,7 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionSupersedesAStaleFingerprint) {
     EXPECT_FALSE(*disposition);
 }
 
-/// Verifies a newer generation queued during source publication prevents the older task from writing files.
+/// Verifies a newer generation queued during native work fences the older artifact publication.
 TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration) {
     ScopedDependencyIndexDirectory directory{"source-output-successor"};
     auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
@@ -351,7 +330,7 @@ TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration)
     ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
     queue::TaskRequest original{
         "decompilation", "decompile_function", "function:consumer", "function:consumer",
-        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U,
+        R"({"schemaVersion":1,"forceNativeDecompilation":false})", "input:5", 5U,
         10, std::nullopt};
     const auto first = (*queue)->enqueue_page(std::span{&original, 1U});
     ASSERT_TRUE(first) << (first ? "" : first.error().message);
@@ -364,11 +343,6 @@ TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration)
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [artifact, dependencies] = make_nested_generation(first->front().task_id);
     artifact.run_id = static_cast<std::uint64_t>(old_claim->value().active_run_id);
-    const auto persisted = (*index)->publish_before_output_completion(
-        std::move(artifact), std::move(dependencies), old_claim->value().lease_owner);
-    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
-    ASSERT_EQ(*persisted, decompilation_index::ArtifactPublicationStatus::published);
-
     auto successor = original;
     successor.input_fingerprint = "input:6";
     successor.requested_revision = 6U;
@@ -376,12 +350,10 @@ TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration)
     ASSERT_TRUE(second) << (second ? "" : second.error().message);
     ASSERT_EQ(second->size(), 1U);
 
-    const auto authorization = (*index)->authorize_output_publication(
-        static_cast<std::uint64_t>(first->front().task_id),
-        static_cast<std::uint64_t>(old_claim->value().active_run_id), "function:consumer",
-        old_claim->value().lease_owner);
-    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
-    EXPECT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto publication = (*index)->publish_and_complete(
+        std::move(artifact), std::move(dependencies), old_claim->value().lease_owner);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    EXPECT_EQ(*publication, decompilation_index::ArtifactPublicationStatus::superseded);
     const auto stale_task = (*queue)->read_task(first->front().task_id);
     ASSERT_TRUE(stale_task) << (stale_task ? "" : stale_task.error().message);
     EXPECT_EQ(stale_task->task_id, second->front().task_id)
@@ -556,7 +528,7 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_FALSE(unknown->complete);
 }
 
-/// Verifies a schema-version-5 sidecar receives current admission and source-generation schema on reopen.
+/// Verifies a schema-version-5 sidecar receives current admission and artifact-readiness schema on reopen.
 TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ScopedDependencyIndexDirectory directory{"backfill-schema-upgrade"};
     const auto database_path = directory.path() / "runtime.sqlite";
@@ -595,7 +567,7 @@ TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
     ASSERT_EQ(schema_version->front().size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "10");
+    EXPECT_EQ(schema_version->front().front(), "12");
 }
 
 /// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
@@ -984,6 +956,47 @@ TEST(RuntimeDependencyIndex, TwoHundredThousandFunctionLookupUsesBoundedPages) {
 }
 
 /// Verifies per-file semantic/include edges, generation replacement, and trigger-maintained coverage counters.
+TEST(RuntimeDependencyIndex, SourceRefreshWorklistDeduplicatesTypedFilesAndPagesByRun) {
+    ScopedDependencyIndexDirectory directory{"source-refresh-worklist"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-refresh-worklist");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    const std::array first_page{
+        core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, "shared"},
+        core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding, "shared"},
+    };
+    ASSERT_TRUE((*opened)->stage_source_refresh_files(17U, 3U, first_page));
+    ASSERT_TRUE((*opened)->stage_source_refresh_files(17U, 3U, first_page));
+    const std::array second_page{
+        core::SourceFileIdentity{core::SourceFileIdentityKind::global_shard, "globals"},
+    };
+    ASSERT_TRUE((*opened)->stage_source_refresh_files(17U, 3U, second_page));
+
+    auto page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->source_files.size(), 1U);
+    ASSERT_TRUE(page->next_cursor.has_value());
+    const auto first = page->source_files.front();
+    page = (*opened)->query_source_refresh_files(17U, 3U, *page->next_cursor, 2U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->source_files.size(), 2U);
+    EXPECT_FALSE(page->next_cursor.has_value());
+
+    std::set<core::SourceFileIdentity> distinct{first};
+    distinct.insert(page->source_files.begin(), page->source_files.end());
+    EXPECT_EQ(distinct.size(), 3U);
+    EXPECT_TRUE(distinct.contains({core::SourceFileIdentityKind::generated_layout, "shared"}));
+    EXPECT_TRUE(distinct.contains({core::SourceFileIdentityKind::data_type_binding, "shared"}));
+
+    ASSERT_TRUE((*opened)->clear_source_refresh_files(17U, 3U));
+    page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    EXPECT_TRUE(page->source_files.empty());
+    auto other_run = (*opened)->query_source_refresh_files(17U, 4U, {}, 1U);
+    ASSERT_TRUE(other_run) << (other_run ? "" : other_run.error().message);
+    EXPECT_TRUE(other_run->source_files.empty());
+}
+
 TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIncrementally) {
     ScopedDependencyIndexDirectory directory{"source-file-index"};
     auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
@@ -1005,6 +1018,19 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     header.included_source_files = {{core::SourceFileIdentityKind::generated_layout, "layout:types"}};
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
 
+    core::SourceMaterializedFile overlapping_type_owner = header;
+    overlapping_type_owner.file_id = "binding:x";
+    overlapping_type_owner.source_identity = {core::SourceFileIdentityKind::data_type_binding, "binding:x"};
+    overlapping_type_owner.content_digest = "sha256:x-binding";
+    overlapping_type_owner.dependencies.clear();
+    overlapping_type_owner.included_source_files.clear();
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(overlapping_type_owner));
+    auto path_owners = (*opened)->source_file_identities_by_path("x.h");
+    ASSERT_TRUE(path_owners) << (path_owners ? "" : path_owners.error().message);
+    ASSERT_EQ(path_owners->size(), 2U);
+    EXPECT_NE(std::ranges::find(*path_owners, header.source_identity), path_owners->end());
+    EXPECT_NE(std::ranges::find(*path_owners, overlapping_type_owner.source_identity), path_owners->end());
+
     const auto entity_page = (*opened)->query_dependent_source_files(
         decompilation_index::SourceFileDependencyKind::entity,
         {decompilation_index::DependencyEntityKind::data_type, "type:used", {}}, {}, {}, 10U);
@@ -1016,6 +1042,19 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
 
     auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(query_connection);
+    const std::array<std::string, 3> path_plan_parameters{"project:source-file-index", "x.h", "257"};
+    const auto path_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT source_kind,source_id FROM source_file_state WHERE project_id=? "
+        "AND relative_path=? ORDER BY source_kind,source_id LIMIT ?;",
+        path_plan_parameters);
+    ASSERT_TRUE(path_plan) << (path_plan ? "" : path_plan.error().message);
+    std::string path_plan_text;
+    for (const auto& row : *path_plan)
+        for (const auto& cell : row)
+            path_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(path_plan_text.find("source_file_state_path_lookup"), std::string::npos);
+    EXPECT_EQ(path_plan_text.find("SCAN source_file_state"), std::string::npos);
+
     const std::array<std::string, 4> entity_plan_parameters{
         "project:source-file-index", "data_type", "type:used", "11"};
     const auto entity_plan = (*query_connection)->query_text_rows(
@@ -1093,6 +1132,12 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     consumer.dependency_coverage = core::SourceDependencyCoverage::complete;
     consumer.included_source_files = {header.source_identity};
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(consumer));
+    std::ranges::sort(*path_owners);
+    const auto path_include_page = (*opened)->query_dependent_source_files(
+        std::span<const core::SourceFileIdentity>{*path_owners}, {}, 10U);
+    ASSERT_TRUE(path_include_page) << (path_include_page ? "" : path_include_page.error().message);
+    EXPECT_EQ(path_include_page->source_files,
+              (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
 
     ASSERT_TRUE((*opened)->mark_source_file_pending(header.source_identity, "x-moved.h", 3U, 10U));
     const auto pending_recovery_page = (*opened)->query_pending_source_files({}, 10U);

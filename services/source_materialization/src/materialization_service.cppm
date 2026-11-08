@@ -1866,6 +1866,13 @@ private:
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                    "Materialization input contains duplicate decompilation identities",
                                                    {}});
+        std::unordered_map<std::string, const core::SourceMaterializationFunctionArtifact*> artifacts_by_id;
+        artifacts_by_id.reserve(input.function_artifacts.size());
+        for (const auto& artifact : input.function_artifacts)
+            if (!artifacts_by_id.emplace(artifact.function_id, std::addressof(artifact)).second)
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Materialization input contains duplicate function artifacts",
+                                                   {}});
 
         std::set<std::string> includes;
         std::string bodies;
@@ -1882,18 +1889,29 @@ private:
                                                    {}});
             const auto function = functions_by_id.find(member.entity_id);
             const auto decompilation = decompilations_by_id.find(member.entity_id);
-            if (function == functions_by_id.end() || decompilation == decompilations_by_id.end() ||
-                decompilation->second->status != core::DecompilationStatus::complete ||
-                decompilation->second->c_source.empty()) {
+            const auto artifact = artifacts_by_id.find(member.entity_id);
+            const bool has_current_artifact = artifact != artifacts_by_id.end() && !artifact->second->source.empty();
+            const bool has_current_decompilation =
+                decompilation != decompilations_by_id.end() &&
+                decompilation->second->status == core::DecompilationStatus::complete &&
+                !decompilation->second->c_source.empty();
+            if (function == functions_by_id.end() || (!has_current_artifact && !has_current_decompilation)) {
                 result.native_refresh_entities.push_back(member.entity_id);
                 continue;
             }
             auto mapped_function = *function->second;
-            const auto signature =
-                mapped_function.signature ? mapped_function.signature : decompilation->second->recovered_signature;
+            const auto signature = has_current_artifact && artifact->second->signature
+                                      ? artifact->second->signature
+                                  : mapped_function.signature
+                                      ? mapped_function.signature
+                                  : has_current_decompilation
+                                      ? decompilation->second->recovered_signature
+                                      : std::nullopt;
             mapped_function.signature = signature;
-            const auto function_header = GeneratedSourceTextBuilder::render_function_header(
-                mapped_function, decompilation->second->c_source, signature, render_context);
+            const auto source = has_current_artifact ? std::string_view{artifact->second->source}
+                                                     : std::string_view{decompilation->second->c_source};
+            const auto function_header =
+                GeneratedSourceTextBuilder::render_function_header(mapped_function, source, signature, render_context);
             append_header_fragment(function_header, member.entity_id, includes, bodies);
             map_functions.push_back(std::move(mapped_function));
         }
@@ -1939,6 +1957,7 @@ private:
         bodies += body;
         if (bodies.back() != '\n')
             bodies.push_back('\n');
+        bodies += "// </recode-function>\n\n";
     }
 
     [[nodiscard]] static core::Result<FunctionRenderResult>

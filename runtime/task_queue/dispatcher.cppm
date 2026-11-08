@@ -276,8 +276,7 @@ private:
                 // A cached dependency-index migration can span many bounded pages. Keep fan-out durable and
                 // retryable while that migration advances instead of terminally dropping a user mutation after five
                 // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
-                const auto maximum_attempts =
-                    record.task_kind == "dependency_fanout" || record.task_kind == "source_impact_fanout" ? 1000U : 5U;
+                const auto maximum_attempts = record.task_kind == "source_refresh" ? 1000U : 5U;
                 auto failure_message = result.error().message;
                 if (!result.error().remediation.empty()) {
                     if (!failure_message.empty())

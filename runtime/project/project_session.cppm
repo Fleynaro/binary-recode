@@ -1188,10 +1188,8 @@ private:
 /// Version of the dependency evidence extracted from each completed function snapshot.
 inline constexpr std::uint32_t dependency_extractor_version{2U};
 
-/// Carries project-owned output behavior that affects the current function task generation.
+/// Carries native artifact behavior that affects the current function task generation.
 struct DurableTaskOptions final {
-    /// Requests generated source/header publication before the queue task is marked complete.
-    bool publish_generated_source{};
     /// Forces the native provider to run even if the same input fingerprint already has a durable artifact.
     bool force_native_decompilation{};
     /// Source overlay generation used to fence stale generated-source publication without changing project revision.
@@ -1200,70 +1198,44 @@ struct DurableTaskOptions final {
     std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
 
-/// Carries one durable, paged fan-out over the reverse dependency index.
-struct DependencyFanoutTask final {
-    /// Semantic entity whose current indexed users should be refreshed.
-    recode::runtime::decompilation_index::DependencyKey key;
-    /// Exclusive keyset cursor from the prior page.
-    std::string cursor;
-    /// Function task options copied from the originating user mutation.
-    DurableTaskOptions options;
-    /// Queue priority inherited by every dependent function refresh.
-    std::int32_t priority{20};
-    /// Forces dependent task runs when a process-local source overlay changes without advancing project revision.
-    bool restart_existing_tasks{};
-    /// Project revision captured when this coordinator generation was admitted.
-    std::uint64_t project_revision{};
-    /// Number of dependent function identities discovered so far.
-    std::uint64_t discovered_functions{};
-    /// Number of discovered functions whose current task generation reached a terminal state.
-    std::uint64_t completed_functions{};
-    /// Number of terminal function generations that failed, were cancelled, or were superseded.
-    std::uint64_t terminal_error_count{};
-    /// Final dependent count, or zero until keyset enumeration reaches its end.
-    std::uint64_t total_functions{};
-    /// Identities retained for the single page currently being admitted or awaited.
-    std::vector<std::string> page_functions;
-    /// Terminal children observed in the current page during the previous bounded poll.
-    std::uint64_t page_terminal_count{};
-    /// Failed/cancelled/superseded children observed in the current page during the previous bounded poll.
-    std::uint64_t page_terminal_errors{};
-    /// Dependency index revision used when the current page was read.
-    std::uint64_t indexed_revision{};
-    /// Whether the current page's shared function tasks are durably admitted.
-    bool page_enqueued{};
-    /// Whether only files directly including one changed typed source-file identity should be refreshed.
-    bool include_file_seed{};
-    /// Changed typed include target captured before a file identity/path mutation.
-    recode::core::SourceFileIdentity include_file_identity;
-    /// Bounded changed include targets coalesced into this coordinator; legacy payloads are upgraded to one seed.
+/// Durable mutation scope for the unified source-refresh coordinator.
+struct SourceRefreshImpactTask final {
+    std::vector<recode::runtime::decompilation_index::DependencyKey> keys;
+    std::vector<std::string> direct_function_seeds;
     std::vector<recode::core::SourceFileIdentity> include_file_seeds;
-    /// Whether all function dependents were paged and completed before file-only dependents are visited.
+    std::vector<recode::core::SourceFileIdentity> source_file_seeds;
+    DurableTaskOptions options;
+    std::int32_t priority{20};
+    bool restart_existing_tasks{};
+    std::uint64_t project_revision{};
+    std::uint64_t worklist_run_id{};
+    std::string function_discovery_cursor;
+    std::string function_work_cursor;
+    std::vector<std::string> page_functions;
+    bool function_seeds_staged{};
+    bool function_discovery_complete{};
     bool functions_complete{};
-    /// Compound exclusive source-file cursor persisted across bounded reverse-index pages.
-    recode::core::SourceFileIdentity source_file_cursor;
-    /// Number of source-file identities found by the file reverse-index walk.
-    std::uint64_t discovered_source_files{};
-    /// Number of file-regeneration runs observed at a terminal state.
-    std::uint64_t completed_source_files{};
-    /// Number of file-regeneration tasks that failed, were cancelled, or were superseded.
-    std::uint64_t source_file_error_count{};
-    /// Whether the coordinator is recovering interrupted file publications after its dependency walk.
-    bool recovering_pending_source_files{};
-    /// Exclusive cursor for bounded recovery pages of pending source-file identities.
-    recode::core::SourceFileIdentity pending_source_file_cursor;
-    /// Whether all dependent and pending-file pages reached a terminal source-coverage decision.
-    bool source_files_complete{};
-    /// Whether terminal file coverage includes pending, partial, unknown, or failed file snapshots.
-    bool source_file_coverage_incomplete{};
-    /// Identities retained for the current bounded file-regeneration page.
+    bool function_page_enqueued{};
+    std::uint64_t discovered_functions{};
+    std::uint64_t completed_functions{};
+    std::uint64_t function_error_count{};
+    bool function_coverage_incomplete{};
+    recode::core::SourceFileIdentity entity_file_cursor;
+    recode::core::SourceFileIdentity include_file_cursor;
+    recode::core::SourceFileIdentity pending_file_cursor;
+    recode::core::SourceFileIdentity file_work_cursor;
     std::vector<recode::core::SourceFileIdentity> page_source_files;
-    /// Whether the current file page's durable regeneration tasks were admitted.
+    bool source_file_seeds_staged{};
+    bool entity_file_discovery_complete{};
+    bool include_file_discovery_complete{};
+    bool pending_file_discovery_started{};
+    bool pending_file_discovery_complete{};
+    bool source_files_complete{};
     bool source_file_page_enqueued{};
-    /// Terminal file tasks observed in this page during the previous bounded poll.
-    std::uint64_t source_file_page_terminal_count{};
-    /// Failed/cancelled/superseded file tasks observed in the current page.
-    std::uint64_t source_file_page_terminal_errors{};
+    std::uint64_t discovered_source_files{};
+    std::uint64_t completed_source_files{};
+    std::uint64_t source_file_error_count{};
+    bool source_file_coverage_incomplete{};
 };
 
 /// Carries one tagged stable owner identity to the source layer for full-file regeneration.
@@ -1275,6 +1247,7 @@ struct RegenerateSourceFileTask final {
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
 struct DecompileAllFunctionsTask final {
     std::uint64_t project_revision{};
+    std::uint64_t worklist_run_id{};
     std::uint64_t completed_functions{};
     std::uint64_t total_functions{};
     std::string cursor;
@@ -1283,6 +1256,13 @@ struct DecompileAllFunctionsTask final {
     std::vector<recode::runtime::decompilation_index::DecompilationFunction> page_functions;
     bool page_enqueued{};
     bool force_all{};
+    bool function_scan_complete{};
+    recode::core::SourceFileIdentity source_file_cursor;
+    std::vector<recode::core::SourceFileIdentity> page_source_files;
+    bool source_file_page_enqueued{};
+    std::uint64_t completed_source_files{};
+    std::uint64_t failed_source_files{};
+    bool source_files_complete{};
     /// Source run watermark frozen before the first function page is admitted.
     std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
@@ -1296,8 +1276,6 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 [[nodiscard]] std::string serialize_task_options(
     DurableTaskOptions options, std::int64_t artifact_source_run_id_exclusive_ceiling = 0) {
     nlohmann::json payload{{"schemaVersion", 1}};
-    if (options.publish_generated_source)
-        payload["publishGeneratedSource"] = true;
     if (options.force_native_decompilation)
         payload["forceNativeDecompilation"] = true;
     if (options.source_overlay_revision > 0U)
@@ -1385,7 +1363,22 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 
 /// Serializes the fixed task parameters that identify one persistent project-wide operation.
 [[nodiscard]] std::string serialize_decompile_all_parameters() {
-    return R"({"scope":"all_internal_functions"})";
+    return R"({"scope":"all_functions"})";
+}
+
+/// Gives each distinct impact generation its own stable task identity while coalescing exact duplicate admissions.
+[[nodiscard]] std::string serialize_source_refresh_impact_parameters(std::string_view generation) {
+    return nlohmann::json{{"generation", generation}, {"scope", "impact"}}.dump();
+}
+
+/// Validates that an impact task's stable identity matches the execution generation stored on its queue row.
+[[nodiscard]] bool source_refresh_impact_parameters_match(std::string_view parameters,
+                                                          std::string_view input_fingerprint) {
+    if (input_fingerprint.empty())
+        return false;
+    const auto json = nlohmann::json::parse(parameters, nullptr, false);
+    return !json.is_discarded() && json.is_object() && json.value("scope", std::string{}) == "impact" &&
+           json.value("generation", std::string{}) == input_fingerprint;
 }
 
 /// Serializes bounded execution state separately from the stable task parameters.
@@ -1393,8 +1386,12 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     nlohmann::json page = nlohmann::json::array();
     for (const auto& function : task.page_functions)
         page.push_back({{"identity", function.function_identity}, {"fingerprint", function.input_fingerprint}});
+    nlohmann::json source_files = nlohmann::json::array();
+    for (const auto& identity : task.page_source_files)
+        source_files.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
     return nlohmann::json{{"schemaVersion", 1},
                           {"projectRevision", task.project_revision},
+                          {"worklistRunId", task.worklist_run_id},
                           {"completedFunctions", task.completed_functions},
                           {"totalFunctions", task.total_functions},
                           {"cursor", task.cursor},
@@ -1403,6 +1400,14 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                           {"pageFunctions", std::move(page)},
                           {"pageEnqueued", task.page_enqueued},
                           {"forceAll", task.force_all},
+                          {"functionScanComplete", task.function_scan_complete},
+                          {"sourceFileCursorKind", static_cast<std::uint8_t>(task.source_file_cursor.kind)},
+                          {"sourceFileCursorId", task.source_file_cursor.id},
+                          {"pageSourceFiles", std::move(source_files)},
+                          {"sourceFilePageEnqueued", task.source_file_page_enqueued},
+                          {"completedSourceFiles", task.completed_source_files},
+                          {"failedSourceFiles", task.failed_source_files},
+                          {"sourceFilesComplete", task.source_files_complete},
                           {"signatureArtifactRunCeiling", task.artifact_source_run_id_exclusive_ceiling}}
         .dump();
 }
@@ -1413,6 +1418,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
         !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
         !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
+        !json.contains("worklistRunId") || !json["worklistRunId"].is_number_unsigned() ||
         !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
         !json.contains("totalFunctions") || !json["totalFunctions"].is_number_unsigned() ||
         !json.contains("cursor") || !json["cursor"].is_string() || !json.contains("pageStart") ||
@@ -1421,12 +1427,27 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         json["pageFunctions"].size() > maximum_decompile_all_page_size || !json.contains("pageEnqueued") ||
         !json["pageEnqueued"].is_boolean() || !json.contains("forceAll") || !json["forceAll"].is_boolean())
         return std::nullopt;
+    for (const auto name : {"functionScanComplete", "sourceFilePageEnqueued", "sourceFilesComplete"})
+        if (!json.contains(name) || !json[name].is_boolean())
+            return std::nullopt;
+    for (const auto name : {"completedSourceFiles", "failedSourceFiles"})
+        if (!json.contains(name) || !json[name].is_number_unsigned())
+            return std::nullopt;
+    if (!json.contains("sourceFileCursorKind") || !json["sourceFileCursorKind"].is_number_unsigned() ||
+        json["sourceFileCursorKind"].get<std::uint64_t>() >
+            static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
+        !json.contains("sourceFileCursorId") || !json["sourceFileCursorId"].is_string() ||
+        json["sourceFileCursorId"].get_ref<const std::string&>().size() > 4096U ||
+        !json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
+        json["pageSourceFiles"].size() > 500U)
+        return std::nullopt;
     if (json.contains("signatureArtifactRunCeiling") &&
         (!json["signatureArtifactRunCeiling"].is_number_integer() ||
          json["signatureArtifactRunCeiling"].get<std::int64_t>() < 0))
         return std::nullopt;
     DecompileAllFunctionsTask task;
     task.project_revision = json["projectRevision"].get<std::uint64_t>();
+    task.worklist_run_id = json["worklistRunId"].get<std::uint64_t>();
     task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
     task.total_functions = json["totalFunctions"].get<std::uint64_t>();
     task.cursor = json["cursor"].get<std::string>();
@@ -1434,6 +1455,25 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     task.page_end = json["pageEnd"].get<std::string>();
     task.page_enqueued = json["pageEnqueued"].get<bool>();
     task.force_all = json["forceAll"].get<bool>();
+    task.function_scan_complete = json["functionScanComplete"].get<bool>();
+    task.source_file_cursor = {static_cast<core::SourceFileIdentityKind>(json["sourceFileCursorKind"].get<std::uint8_t>()),
+                               json["sourceFileCursorId"].get<std::string>()};
+    task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
+    task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
+    task.failed_source_files = json["failedSourceFiles"].get<std::uint64_t>();
+    task.source_files_complete = json["sourceFilesComplete"].get<bool>();
+    for (const auto& source_file : json["pageSourceFiles"]) {
+        if (!source_file.is_object() || !source_file.contains("kind") || !source_file["kind"].is_number_unsigned() ||
+            source_file["kind"].get<std::uint64_t>() >
+                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
+            !source_file.contains("id") || !source_file["id"].is_string() ||
+            source_file["id"].get_ref<const std::string&>().empty() ||
+            source_file["id"].get_ref<const std::string&>().size() > 4096U)
+            return std::nullopt;
+        task.page_source_files.push_back(
+            {static_cast<core::SourceFileIdentityKind>(source_file["kind"].get<std::uint8_t>()),
+             source_file["id"].get<std::string>()});
+    }
     if (json.contains("signatureArtifactRunCeiling"))
         task.artifact_source_run_id_exclusive_ceiling = json["signatureArtifactRunCeiling"].get<std::int64_t>();
     task.page_functions.reserve(json["pageFunctions"].size());
@@ -1447,7 +1487,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     }
     if (task.page_functions.empty() != task.page_end.empty() ||
         (!task.page_functions.empty() && task.page_end != task.page_functions.back().function_identity) ||
-        (task.page_enqueued && task.page_functions.empty()))
+        (task.page_enqueued && task.page_functions.empty()) ||
+        (task.source_file_page_enqueued && task.page_source_files.empty()))
         return std::nullopt;
     return task;
 }
@@ -1461,11 +1502,6 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1)
         return std::nullopt;
     DurableTaskOptions options;
-    if (json.contains("publishGeneratedSource")) {
-        if (!json["publishGeneratedSource"].is_boolean())
-            return std::nullopt;
-        options.publish_generated_source = json["publishGeneratedSource"].get<bool>();
-    }
     if (json.contains("forceNativeDecompilation")) {
         if (!json["forceNativeDecompilation"].is_boolean())
             return std::nullopt;
@@ -1494,398 +1530,235 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     return options;
 }
 
-/// Serializes one dependency fan-out page without adding an RPC JSON dependency to the project runtime.
-/// @param task Semantic key, continuation cursor, and output behavior for one background fan-out page.
-/// @return Versioned length-prefixed payload safe for arbitrary stable entity IDs and facets.
-[[nodiscard]] std::string serialize_dependency_fanout_task(const DependencyFanoutTask& task) {
-    nlohmann::json page = nlohmann::json::array();
-    for (const auto& function_identity : task.page_functions)
-        page.push_back(function_identity);
-    nlohmann::json source_file_page = nlohmann::json::array();
-    for (const auto& identity : task.page_source_files)
-        source_file_page.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
-    nlohmann::json include_file_seeds = nlohmann::json::array();
-    if (!task.include_file_seeds.empty()) {
-        for (const auto& identity : task.include_file_seeds)
-            include_file_seeds.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
-    } else if (task.include_file_seed) {
-        include_file_seeds.push_back(
-            {{"kind", static_cast<std::uint8_t>(task.include_file_identity.kind)}, {"id", task.include_file_identity.id}});
-    }
-    const nlohmann::json state{{"schemaVersion", 6},
-                               {"entityKind", static_cast<std::uint8_t>(task.key.entity_kind)},
-                               {"entityId", task.key.entity_id},
-                               {"facet", task.key.facet},
-                               {"cursor", task.cursor},
-                               {"publishGeneratedSource", task.options.publish_generated_source},
-                               {"forceNativeDecompilation", task.options.force_native_decompilation},
-                               {"sourceOverlayRevision", task.options.source_overlay_revision},
-                               {"priority", task.priority},
-                               {"restartExistingTasks", task.restart_existing_tasks},
-                               {"projectRevision", task.project_revision},
-                               {"discoveredFunctions", task.discovered_functions},
-                               {"completedFunctions", task.completed_functions},
-                               {"terminalErrorCount", task.terminal_error_count},
-                               {"totalFunctions", task.total_functions},
-                               {"pageFunctions", std::move(page)},
-                               {"pageTerminalCount", task.page_terminal_count},
-                               {"pageTerminalErrors", task.page_terminal_errors},
-                               {"indexedRevision", task.indexed_revision},
-                               {"pageEnqueued", task.page_enqueued},
-                               {"includeFileSeed", task.include_file_seed},
-                               {"includeFileKind", static_cast<std::uint8_t>(task.include_file_identity.kind)},
-                               {"includeFileId", task.include_file_identity.id},
-                               {"includeFileSeeds", std::move(include_file_seeds)},
-                               {"functionsComplete", task.functions_complete},
-                               {"sourceFileCursorKind", static_cast<std::uint8_t>(task.source_file_cursor.kind)},
-                               {"sourceFileCursorId", task.source_file_cursor.id},
-                               {"discoveredSourceFiles", task.discovered_source_files},
-                               {"completedSourceFiles", task.completed_source_files},
-                               {"sourceFileErrorCount", task.source_file_error_count},
-                               {"pageSourceFiles", std::move(source_file_page)},
-                               {"sourceFilePageEnqueued", task.source_file_page_enqueued},
-                               {"sourceFilePageTerminalCount", task.source_file_page_terminal_count},
-                               {"sourceFilePageTerminalErrors", task.source_file_page_terminal_errors},
-                               {"recoveringPendingSourceFiles", task.recovering_pending_source_files},
-                               {"pendingSourceFileCursorKind",
-                                static_cast<std::uint8_t>(task.pending_source_file_cursor.kind)},
-                               {"pendingSourceFileCursorId", task.pending_source_file_cursor.id},
-                               {"sourceFilesComplete", task.source_files_complete},
-                               {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
-    return "source-impact-fanout-v6;" + state.dump();
-}
-
-/// Parses the versioned length-prefixed dependency fan-out payload persisted in runtime.sqlite.
-/// @param payload Durable handler input from one claimed task.
-/// @return Parsed key/cursor/options or no value for malformed or unsupported task data.
-[[nodiscard]] std::optional<DependencyFanoutTask> parse_dependency_fanout_task(std::string_view payload) {
-    constexpr std::string_view legacy_prefix{"dependency-fanout-v1;"};
-    constexpr std::string_view restart_prefix{"dependency-fanout-v2;"};
-    constexpr std::string_view current_prefix{"source-impact-fanout-v6;"};
-    constexpr std::string_view previous_current_prefix{"source-impact-fanout-v5;"};
-    constexpr std::string_view previous_source_prefix{"source-impact-fanout-v4;"};
-    constexpr std::string_view previous_json_prefix{"dependency-fanout-v3;"};
-    const bool has_current_payload = payload.starts_with(current_prefix);
-    const bool has_previous_current_payload = payload.starts_with(previous_current_prefix);
-    const bool has_previous_source_payload = payload.starts_with(previous_source_prefix);
-    const bool has_previous_json_payload = payload.starts_with(previous_json_prefix);
-    const bool has_source_payload =
-        has_current_payload || has_previous_current_payload || has_previous_source_payload;
-    if (has_source_payload || has_previous_json_payload) {
-        constexpr std::size_t maximum_page_size{500U};
-        constexpr std::size_t maximum_identity_bytes{4096U};
-        const auto json = nlohmann::json::parse(
-            payload.substr(has_current_payload ? current_prefix.size()
-                             : has_previous_current_payload ? previous_current_prefix.size()
-                             : has_previous_source_payload  ? previous_source_prefix.size()
-                                                            : previous_json_prefix.size()),
-            nullptr, false);
-        if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-            !json["schemaVersion"].is_number_integer() ||
-            json["schemaVersion"].get<int>() != (has_current_payload      ? 6
-                                                 : has_previous_current_payload ? 5
-                                                 : has_previous_source_payload  ? 4
-                                                                                  : 3) ||
-            !json.contains("entityKind") || !json["entityKind"].is_number_unsigned() ||
-            json["entityKind"].get<std::uint64_t>() > static_cast<std::uint8_t>(
-                                                         recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
-            !json.contains("entityId") || !json["entityId"].is_string() ||
-            json["entityId"].get_ref<const std::string&>().empty() ||
-            json["entityId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-            !json.contains("facet") || !json["facet"].is_string() ||
-            json["facet"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-            !json.contains("cursor") || !json["cursor"].is_string() ||
-            json["cursor"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-            !json.contains("publishGeneratedSource") || !json["publishGeneratedSource"].is_boolean() ||
-            !json.contains("forceNativeDecompilation") || !json["forceNativeDecompilation"].is_boolean() ||
-            !json.contains("sourceOverlayRevision") || !json["sourceOverlayRevision"].is_number_unsigned() ||
-            !json.contains("priority") || !json["priority"].is_number_integer() ||
-            json["priority"].get<std::int64_t>() < std::numeric_limits<std::int32_t>::min() ||
-            json["priority"].get<std::int64_t>() > std::numeric_limits<std::int32_t>::max() ||
-            !json.contains("restartExistingTasks") || !json["restartExistingTasks"].is_boolean() ||
-            !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
-            !json.contains("discoveredFunctions") || !json["discoveredFunctions"].is_number_unsigned() ||
-            !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
-            !json.contains("terminalErrorCount") || !json["terminalErrorCount"].is_number_unsigned() ||
-            !json.contains("totalFunctions") || !json["totalFunctions"].is_number_unsigned() ||
-            !json.contains("pageFunctions") || !json["pageFunctions"].is_array() ||
-            json["pageFunctions"].size() > maximum_page_size || !json.contains("pageTerminalCount") ||
-            !json["pageTerminalCount"].is_number_unsigned() || !json.contains("pageTerminalErrors") ||
-            !json["pageTerminalErrors"].is_number_unsigned() || !json.contains("indexedRevision") ||
-            !json["indexedRevision"].is_number_unsigned() || !json.contains("pageEnqueued") ||
-            !json["pageEnqueued"].is_boolean())
-            return std::nullopt;
-        DependencyFanoutTask task;
-        task.key = {static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(
-                        json["entityKind"].get<std::uint8_t>()),
-                    json["entityId"].get<std::string>(), json["facet"].get<std::string>()};
-        task.cursor = json["cursor"].get<std::string>();
-        task.options.publish_generated_source = json["publishGeneratedSource"].get<bool>();
-        task.options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
-        task.options.source_overlay_revision = json["sourceOverlayRevision"].get<std::uint64_t>();
-        task.priority = json["priority"].get<std::int32_t>();
-        task.restart_existing_tasks = json["restartExistingTasks"].get<bool>();
-        task.project_revision = json["projectRevision"].get<std::uint64_t>();
-        task.discovered_functions = json["discoveredFunctions"].get<std::uint64_t>();
-        task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
-        task.terminal_error_count = json["terminalErrorCount"].get<std::uint64_t>();
-        task.total_functions = json["totalFunctions"].get<std::uint64_t>();
-        task.page_terminal_count = json["pageTerminalCount"].get<std::uint64_t>();
-        task.page_terminal_errors = json["pageTerminalErrors"].get<std::uint64_t>();
-        task.indexed_revision = json["indexedRevision"].get<std::uint64_t>();
-        task.page_enqueued = json["pageEnqueued"].get<bool>();
-        if (has_source_payload) {
-            if (!json.contains("includeFileSeed") || !json["includeFileSeed"].is_boolean() ||
-                !json.contains("includeFileKind") || !json["includeFileKind"].is_number_unsigned() ||
-                json["includeFileKind"].get<std::uint64_t>() >
-                    static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-                !json.contains("includeFileId") || !json["includeFileId"].is_string() ||
-                json["includeFileId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-                !json.contains("functionsComplete") || !json["functionsComplete"].is_boolean() ||
-                !json.contains("sourceFileCursorKind") || !json["sourceFileCursorKind"].is_number_unsigned() ||
-                json["sourceFileCursorKind"].get<std::uint64_t>() >
-                    static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-                !json.contains("sourceFileCursorId") || !json["sourceFileCursorId"].is_string() ||
-                json["sourceFileCursorId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-                !json.contains("discoveredSourceFiles") || !json["discoveredSourceFiles"].is_number_unsigned() ||
-                !json.contains("completedSourceFiles") || !json["completedSourceFiles"].is_number_unsigned() ||
-                !json.contains("sourceFileErrorCount") || !json["sourceFileErrorCount"].is_number_unsigned() ||
-                !json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
-                json["pageSourceFiles"].size() > maximum_page_size ||
-                !json.contains("sourceFilePageEnqueued") || !json["sourceFilePageEnqueued"].is_boolean() ||
-                !json.contains("sourceFilePageTerminalCount") ||
-                !json["sourceFilePageTerminalCount"].is_number_unsigned() ||
-                !json.contains("sourceFilePageTerminalErrors") ||
-                !json["sourceFilePageTerminalErrors"].is_number_unsigned())
-                return std::nullopt;
-            task.include_file_seed = json["includeFileSeed"].get<bool>();
-            task.include_file_identity = {static_cast<recode::core::SourceFileIdentityKind>(
-                                              json["includeFileKind"].get<std::uint8_t>()),
-                                          json["includeFileId"].get<std::string>()};
-            if (has_current_payload) {
-                constexpr std::size_t maximum_include_seed_count{128U};
-                if (!json.contains("includeFileSeeds") || !json["includeFileSeeds"].is_array() ||
-                    json["includeFileSeeds"].size() > maximum_include_seed_count)
-                    return std::nullopt;
-                task.include_file_seeds.reserve(json["includeFileSeeds"].size());
-                for (const auto& seed : json["includeFileSeeds"]) {
-                    if (!seed.is_object() || !seed.contains("kind") || !seed["kind"].is_number_unsigned() ||
-                        seed["kind"].get<std::uint64_t>() >
-                            static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-                        !seed.contains("id") || !seed["id"].is_string() ||
-                        seed["id"].get_ref<const std::string&>().empty() ||
-                        seed["id"].get_ref<const std::string&>().size() > maximum_identity_bytes)
-                        return std::nullopt;
-                    task.include_file_seeds.push_back(
-                        {static_cast<recode::core::SourceFileIdentityKind>(seed["kind"].get<std::uint8_t>()),
-                         seed["id"].get<std::string>()});
-                }
-                if (task.include_file_seed != !task.include_file_seeds.empty() ||
-                    (task.include_file_seed && task.include_file_seeds.front() != task.include_file_identity))
-                    return std::nullopt;
-                if (!std::ranges::is_sorted(task.include_file_seeds) ||
-                    std::ranges::adjacent_find(task.include_file_seeds) != task.include_file_seeds.end())
-                    return std::nullopt;
-            } else if (task.include_file_seed) {
-                task.include_file_seeds.push_back(task.include_file_identity);
-            }
-            task.functions_complete = json["functionsComplete"].get<bool>();
-            task.source_file_cursor = {static_cast<recode::core::SourceFileIdentityKind>(
-                                           json["sourceFileCursorKind"].get<std::uint8_t>()),
-                                       json["sourceFileCursorId"].get<std::string>()};
-            task.discovered_source_files = json["discoveredSourceFiles"].get<std::uint64_t>();
-            task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
-            task.source_file_error_count = json["sourceFileErrorCount"].get<std::uint64_t>();
-            task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
-            task.source_file_page_terminal_count = json["sourceFilePageTerminalCount"].get<std::uint64_t>();
-            task.source_file_page_terminal_errors = json["sourceFilePageTerminalErrors"].get<std::uint64_t>();
-            if (has_current_payload || has_previous_current_payload) {
-                if (!json.contains("recoveringPendingSourceFiles") ||
-                    !json["recoveringPendingSourceFiles"].is_boolean() ||
-                    !json.contains("pendingSourceFileCursorKind") ||
-                    !json["pendingSourceFileCursorKind"].is_number_unsigned() ||
-                    json["pendingSourceFileCursorKind"].get<std::uint64_t>() >
-                        static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-                    !json.contains("pendingSourceFileCursorId") || !json["pendingSourceFileCursorId"].is_string() ||
-                    json["pendingSourceFileCursorId"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
-                    !json.contains("sourceFilesComplete") || !json["sourceFilesComplete"].is_boolean() ||
-                    !json.contains("sourceFileCoverageIncomplete") ||
-                    !json["sourceFileCoverageIncomplete"].is_boolean())
-                    return std::nullopt;
-                task.recovering_pending_source_files = json["recoveringPendingSourceFiles"].get<bool>();
-                task.pending_source_file_cursor = {
-                    static_cast<recode::core::SourceFileIdentityKind>(
-                        json["pendingSourceFileCursorKind"].get<std::uint8_t>()),
-                    json["pendingSourceFileCursorId"].get<std::string>()};
-                task.source_files_complete = json["sourceFilesComplete"].get<bool>();
-                task.source_file_coverage_incomplete = json["sourceFileCoverageIncomplete"].get<bool>();
-            }
-            if (task.include_file_seed && task.include_file_identity.id.empty())
-                return std::nullopt;
-            if (task.source_file_page_enqueued && json["pageSourceFiles"].empty())
-                return std::nullopt;
-            if (task.source_file_page_terminal_count > json["pageSourceFiles"].size() ||
-                task.source_file_page_terminal_errors > task.source_file_page_terminal_count ||
-                task.completed_source_files > task.discovered_source_files)
-                return std::nullopt;
-            task.page_source_files.reserve(json["pageSourceFiles"].size());
-            for (const auto& source_file : json["pageSourceFiles"]) {
-                if (!source_file.is_object() || !source_file.contains("kind") ||
-                    !source_file["kind"].is_number_unsigned() ||
-                    source_file["kind"].get<std::uint64_t>() >
-                        static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-                    !source_file.contains("id") || !source_file["id"].is_string() ||
-                    source_file["id"].get_ref<const std::string&>().empty() ||
-                    source_file["id"].get_ref<const std::string&>().size() > maximum_identity_bytes)
-                    return std::nullopt;
-                task.page_source_files.push_back({static_cast<recode::core::SourceFileIdentityKind>(
-                                                      source_file["kind"].get<std::uint8_t>()),
-                                                  source_file["id"].get<std::string>()});
-            }
-        } else {
-            task.functions_complete = false;
-        }
-        task.page_functions.reserve(json["pageFunctions"].size());
-        for (const auto& identity : json["pageFunctions"]) {
-            if (!identity.is_string() || identity.get_ref<const std::string&>().empty() ||
-                identity.get_ref<const std::string&>().size() > maximum_identity_bytes)
-                return std::nullopt;
-            task.page_functions.push_back(identity.get<std::string>());
-        }
-        if ((task.page_enqueued && task.page_functions.empty()) ||
-            task.page_terminal_count > task.page_functions.size() ||
-            task.page_terminal_errors > task.page_terminal_count ||
-            task.completed_functions > task.discovered_functions ||
-            task.discovered_functions > task.total_functions && task.total_functions != 0U)
-            return std::nullopt;
-        return task;
-    }
-    const bool has_restart_flag = payload.starts_with(restart_prefix);
-    if (!has_restart_flag && !payload.starts_with(legacy_prefix))
-        return std::nullopt;
-    std::size_t offset = has_restart_flag ? restart_prefix.size() : legacy_prefix.size();
-    const auto read_number = [&payload, &offset](char delimiter) -> std::optional<std::uint64_t> {
-        const auto end = payload.find(delimiter, offset);
-        if (end == std::string_view::npos)
-            return std::nullopt;
-        std::uint64_t value{};
-        const auto [parsed_end, error] = std::from_chars(payload.data() + offset, payload.data() + end, value);
-        if (error != std::errc{} || parsed_end != payload.data() + end)
-            return std::nullopt;
-        offset = end + 1U;
-        return value;
+/// Serializes one mutation coordinator's bounded state across decompilation and source-file phases.
+[[nodiscard]] std::string serialize_source_refresh_impact_task(const SourceRefreshImpactTask& task) {
+    nlohmann::json keys = nlohmann::json::array();
+    for (const auto& key : task.keys)
+        keys.push_back({{"kind", static_cast<std::uint8_t>(key.entity_kind)}, {"id", key.entity_id},
+                        {"facet", key.facet}});
+    nlohmann::json functions = nlohmann::json::array();
+    for (const auto& identity : task.direct_function_seeds)
+        functions.push_back(identity);
+    const auto serialize_files = [](std::span<const core::SourceFileIdentity> identities) {
+        nlohmann::json result = nlohmann::json::array();
+        for (const auto& identity : identities)
+            result.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
+        return result;
     };
-    const auto read_field = [&payload, &offset, &read_number]() -> std::optional<std::string> {
-        const auto length = read_number(':');
-        if (!length || *length > payload.size() - offset)
-            return std::nullopt;
-        std::string value{payload.substr(offset, static_cast<std::size_t>(*length))};
-        offset += static_cast<std::size_t>(*length);
-        return value;
+    const auto state = nlohmann::json{
+        {"schemaVersion", 1}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
+        {"includeFiles", serialize_files(task.include_file_seeds)},
+        {"sourceFiles", serialize_files(task.source_file_seeds)},
+        {"forceNativeDecompilation", task.options.force_native_decompilation},
+        {"sourceOverlayRevision", task.options.source_overlay_revision}, {"priority", task.priority},
+        {"restartExistingTasks", task.restart_existing_tasks}, {"projectRevision", task.project_revision},
+        {"worklistRunId", task.worklist_run_id},
+        {"functionDiscoveryCursor", task.function_discovery_cursor},
+        {"functionWorkCursor", task.function_work_cursor}, {"pageFunctions", task.page_functions},
+        {"functionSeedsStaged", task.function_seeds_staged},
+        {"functionDiscoveryComplete", task.function_discovery_complete},
+        {"functionsComplete", task.functions_complete}, {"functionPageEnqueued", task.function_page_enqueued},
+        {"discoveredFunctions", task.discovered_functions}, {"completedFunctions", task.completed_functions},
+        {"functionErrorCount", task.function_error_count},
+        {"functionCoverageIncomplete", task.function_coverage_incomplete},
+        {"entityFileCursorKind", static_cast<std::uint8_t>(task.entity_file_cursor.kind)},
+        {"entityFileCursorId", task.entity_file_cursor.id},
+        {"includeFileCursorKind", static_cast<std::uint8_t>(task.include_file_cursor.kind)},
+        {"includeFileCursorId", task.include_file_cursor.id},
+        {"pendingFileCursorKind", static_cast<std::uint8_t>(task.pending_file_cursor.kind)},
+        {"pendingFileCursorId", task.pending_file_cursor.id},
+        {"fileWorkCursorKind", static_cast<std::uint8_t>(task.file_work_cursor.kind)},
+        {"fileWorkCursorId", task.file_work_cursor.id}, {"pageSourceFiles", serialize_files(task.page_source_files)},
+        {"sourceFileSeedsStaged", task.source_file_seeds_staged},
+        {"entityFileDiscoveryComplete", task.entity_file_discovery_complete},
+        {"includeFileDiscoveryComplete", task.include_file_discovery_complete},
+        {"pendingFileDiscoveryStarted", task.pending_file_discovery_started},
+        {"pendingFileDiscoveryComplete", task.pending_file_discovery_complete},
+        {"sourceFilesComplete", task.source_files_complete},
+        {"sourceFilePageEnqueued", task.source_file_page_enqueued},
+        {"discoveredSourceFiles", task.discovered_source_files},
+        {"completedSourceFiles", task.completed_source_files},
+        {"sourceFileErrorCount", task.source_file_error_count},
+        {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
+    return "source-refresh-impact-v1;" + state.dump();
+}
+
+/// Parses a bounded impact-scope coordinator state without accepting unbounded persisted pages or seed lists.
+[[nodiscard]] std::optional<SourceRefreshImpactTask>
+parse_source_refresh_impact_task(std::string_view payload) {
+    constexpr std::string_view prefix{"source-refresh-impact-v1;"};
+    constexpr std::size_t maximum_seeds{256U};
+    constexpr std::size_t maximum_page_size{500U};
+    constexpr std::size_t maximum_identity_bytes{4096U};
+    if (!payload.starts_with(prefix))
+        return std::nullopt;
+    const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1)
+        return std::nullopt;
+    const auto is_u64 = [&json](std::string_view name) {
+        return json.contains(name) && json[std::string{name}].is_number_unsigned();
     };
-    const auto entity_kind = read_number(';');
-    const auto publish_source = read_number(';');
-    const auto force_native = read_number(';');
-    const auto priority = read_number(';');
-    const auto restart_existing_tasks = has_restart_flag ? read_number(';') : std::optional<std::uint64_t>{0U};
-    if (!entity_kind || *entity_kind > static_cast<std::uint8_t>(
-                                         recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
-        !publish_source || *publish_source > 1U || !force_native || *force_native > 1U || !priority ||
-        *priority > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
-        !restart_existing_tasks || *restart_existing_tasks > 1U)
+    const auto is_bool = [&json](std::string_view name) {
+        return json.contains(name) && json[std::string{name}].is_boolean();
+    };
+    const auto is_cursor = [&json](std::string_view name) {
+        return json.contains(name) && json[std::string{name}].is_string() &&
+               json[std::string{name}].get_ref<const std::string&>().size() <= maximum_identity_bytes;
+    };
+    for (const auto name : {"keys", "directFunctions", "includeFiles", "sourceFiles", "pageFunctions", "pageSourceFiles"})
+        if (!json.contains(name) || !json[name].is_array())
+            return std::nullopt;
+    if (json["keys"].size() > maximum_seeds || json["directFunctions"].size() > maximum_page_size ||
+        json["includeFiles"].size() > maximum_seeds || json["sourceFiles"].size() > maximum_seeds ||
+        json["pageFunctions"].size() > maximum_page_size || json["pageSourceFiles"].size() > maximum_page_size ||
+        !json.contains("forceNativeDecompilation") || !json["forceNativeDecompilation"].is_boolean() ||
+        !is_u64("sourceOverlayRevision") || !json.contains("priority") || !json["priority"].is_number_integer() ||
+        json["priority"].get<std::int64_t>() < std::numeric_limits<std::int32_t>::min() ||
+        json["priority"].get<std::int64_t>() > std::numeric_limits<std::int32_t>::max() ||
+        !is_bool("restartExistingTasks") || !is_u64("projectRevision") || !is_u64("worklistRunId") ||
+        !is_cursor("functionDiscoveryCursor") || !is_cursor("functionWorkCursor") ||
+        !is_bool("functionSeedsStaged") || !is_bool("functionDiscoveryComplete") ||
+        !is_bool("functionsComplete") || !is_bool("functionPageEnqueued") ||
+        !is_u64("discoveredFunctions") || !is_u64("completedFunctions") || !is_u64("functionErrorCount") ||
+        !is_bool("functionCoverageIncomplete") ||
+        !is_bool("sourceFileSeedsStaged") || !is_bool("entityFileDiscoveryComplete") ||
+        !is_bool("includeFileDiscoveryComplete") || !is_bool("pendingFileDiscoveryStarted") ||
+        !is_bool("pendingFileDiscoveryComplete") || !is_bool("sourceFilesComplete") ||
+        !is_bool("sourceFilePageEnqueued") || !is_u64("discoveredSourceFiles") ||
+        !is_u64("completedSourceFiles") || !is_u64("sourceFileErrorCount") ||
+        !is_bool("sourceFileCoverageIncomplete"))
         return std::nullopt;
-    auto entity_id = read_field();
-    auto facet = read_field();
-    auto cursor = read_field();
-    if (!entity_id || entity_id->empty() || !facet || !cursor || offset != payload.size())
-        return std::nullopt;
-    return DependencyFanoutTask{
-        .key = {static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(*entity_kind),
-                std::move(*entity_id), std::move(*facet)},
-        .cursor = std::move(*cursor),
-        .options = DurableTaskOptions{.publish_generated_source = *publish_source != 0U,
-                                      .force_native_decompilation = *force_native != 0U},
-        .priority = static_cast<std::int32_t>(*priority),
-        .restart_existing_tasks = *restart_existing_tasks != 0U};
-}
 
-/// Hashes only fan-out generation inputs; cursor and progress are persistent run state rather than new work.
-/// @param task Fan-out source, dependency key, and function-output behavior for the requested generation.
-/// @return Stable SHA-256 fingerprint excluding cursor, counters, and worker-scheduling priority.
-[[nodiscard]] std::string dependency_fanout_generation_fingerprint(const DependencyFanoutTask& task) {
-    const auto options = serialize_task_options(task.options);
-    auto material = std::string{"source-impact-fanout-generation-v1;"} +
-                         std::to_string(static_cast<std::uint8_t>(task.key.entity_kind)) + ";" +
-                         std::to_string(task.key.entity_id.size()) + ":" + task.key.entity_id +
-                         std::to_string(task.key.facet.size()) + ":" + task.key.facet +
-                         std::to_string(options.size()) + ":" + options;
-    material += task.include_file_seed ? ";include-seed;" : ";entity-seed;";
-    if (task.include_file_seed) {
-        if (task.include_file_seeds.size() <= 1U) {
-            const auto& identity = task.include_file_seeds.empty() ? task.include_file_identity
-                                                                   : task.include_file_seeds.front();
-            material += std::to_string(static_cast<std::uint8_t>(identity.kind));
-            material.push_back(';');
-            material += std::to_string(identity.id.size());
-            material.push_back(':');
-            material += identity.id;
-        } else {
-            material += "batch;";
-            material += std::to_string(task.include_file_seeds.size());
-            material.push_back(';');
-            for (const auto& identity : task.include_file_seeds) {
-                material += std::to_string(static_cast<std::uint8_t>(identity.kind));
-                material.push_back(';');
-                material += std::to_string(identity.id.size());
-                material.push_back(':');
-                material += identity.id;
-            }
+    SourceRefreshImpactTask task;
+    task.options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
+    task.options.source_overlay_revision = json["sourceOverlayRevision"].get<std::uint64_t>();
+    task.priority = json["priority"].get<std::int32_t>();
+    task.restart_existing_tasks = json["restartExistingTasks"].get<bool>();
+    task.project_revision = json["projectRevision"].get<std::uint64_t>();
+    task.worklist_run_id = json["worklistRunId"].get<std::uint64_t>();
+    task.function_discovery_cursor = json["functionDiscoveryCursor"].get<std::string>();
+    task.function_work_cursor = json["functionWorkCursor"].get<std::string>();
+    task.function_seeds_staged = json["functionSeedsStaged"].get<bool>();
+    task.function_discovery_complete = json["functionDiscoveryComplete"].get<bool>();
+    task.functions_complete = json["functionsComplete"].get<bool>();
+    task.function_page_enqueued = json["functionPageEnqueued"].get<bool>();
+    task.discovered_functions = json["discoveredFunctions"].get<std::uint64_t>();
+    task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
+    task.function_error_count = json["functionErrorCount"].get<std::uint64_t>();
+    task.function_coverage_incomplete = json["functionCoverageIncomplete"].get<bool>();
+    task.source_file_seeds_staged = json["sourceFileSeedsStaged"].get<bool>();
+    task.entity_file_discovery_complete = json["entityFileDiscoveryComplete"].get<bool>();
+    task.include_file_discovery_complete = json["includeFileDiscoveryComplete"].get<bool>();
+    task.pending_file_discovery_started = json["pendingFileDiscoveryStarted"].get<bool>();
+    task.pending_file_discovery_complete = json["pendingFileDiscoveryComplete"].get<bool>();
+    task.source_files_complete = json["sourceFilesComplete"].get<bool>();
+    task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
+    task.discovered_source_files = json["discoveredSourceFiles"].get<std::uint64_t>();
+    task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
+    task.source_file_error_count = json["sourceFileErrorCount"].get<std::uint64_t>();
+    task.source_file_coverage_incomplete = json["sourceFileCoverageIncomplete"].get<bool>();
+
+    for (const auto& entry : json["keys"]) {
+        if (!entry.is_object() || !entry.contains("kind") || !entry["kind"].is_number_unsigned() ||
+            entry["kind"].get<std::uint64_t>() >
+                static_cast<std::uint8_t>(recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
+            !entry.contains("id") || !entry["id"].is_string() || entry["id"].get_ref<const std::string&>().empty() ||
+            entry["id"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
+            !entry.contains("facet") || !entry["facet"].is_string() ||
+            entry["facet"].get_ref<const std::string&>().size() > maximum_identity_bytes)
+            return std::nullopt;
+        task.keys.push_back({static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(
+                                 entry["kind"].get<std::uint8_t>()),
+                             entry["id"].get<std::string>(), entry["facet"].get<std::string>()});
+    }
+    const auto parse_identity = [](const nlohmann::json& entry) -> std::optional<core::SourceFileIdentity> {
+        if (!entry.is_object() || !entry.contains("kind") || !entry["kind"].is_number_unsigned() ||
+            entry["kind"].get<std::uint64_t>() >
+                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
+            !entry.contains("id") || !entry["id"].is_string() || entry["id"].get_ref<const std::string&>().empty() ||
+            entry["id"].get_ref<const std::string&>().size() > maximum_identity_bytes)
+            return std::nullopt;
+        return core::SourceFileIdentity{static_cast<core::SourceFileIdentityKind>(entry["kind"].get<std::uint8_t>()),
+                                        entry["id"].get<std::string>()};
+    };
+    const auto parse_files = [&parse_identity](const nlohmann::json& array,
+                                                std::vector<core::SourceFileIdentity>& target) {
+        for (const auto& entry : array) {
+            const auto identity = parse_identity(entry);
+            if (!identity)
+                return false;
+            target.push_back(*identity);
         }
+        return true;
+    };
+    if (!parse_files(json["includeFiles"], task.include_file_seeds) ||
+        !parse_files(json["sourceFiles"], task.source_file_seeds) ||
+        !parse_files(json["pageSourceFiles"], task.page_source_files))
+        return std::nullopt;
+    for (const auto& identity : json["directFunctions"]) {
+        if (!identity.is_string() || identity.get_ref<const std::string&>().empty() ||
+            identity.get_ref<const std::string&>().size() > maximum_identity_bytes)
+            return std::nullopt;
+        task.direct_function_seeds.push_back(identity.get<std::string>());
     }
-    return recode::core::sha256_digest_hex(material);
+    for (const auto& identity : json["pageFunctions"]) {
+        if (!identity.is_string() || identity.get_ref<const std::string&>().empty() ||
+            identity.get_ref<const std::string&>().size() > maximum_identity_bytes)
+            return std::nullopt;
+        task.page_functions.push_back(identity.get<std::string>());
+    }
+    const auto read_cursor = [&json](std::string_view kind_key, std::string_view id_key,
+                                     core::SourceFileIdentity& target) {
+        if (!json.contains(kind_key) || !json[std::string{kind_key}].is_number_unsigned() ||
+            json[std::string{kind_key}].get<std::uint64_t>() >
+                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
+            !json.contains(id_key) || !json[std::string{id_key}].is_string() ||
+            json[std::string{id_key}].get_ref<const std::string&>().size() > maximum_identity_bytes)
+            return false;
+        target = {static_cast<core::SourceFileIdentityKind>(json[std::string{kind_key}].get<std::uint8_t>()),
+                  json[std::string{id_key}].get<std::string>()};
+        return true;
+    };
+    if (!read_cursor("entityFileCursorKind", "entityFileCursorId", task.entity_file_cursor) ||
+        !read_cursor("includeFileCursorKind", "includeFileCursorId", task.include_file_cursor) ||
+        !read_cursor("pendingFileCursorKind", "pendingFileCursorId", task.pending_file_cursor) ||
+        !read_cursor("fileWorkCursorKind", "fileWorkCursorId", task.file_work_cursor) ||
+        !std::ranges::is_sorted(task.keys, [](const auto& left, const auto& right) {
+            return std::tie(left.entity_kind, left.entity_id, left.facet) <
+                   std::tie(right.entity_kind, right.entity_id, right.facet);
+        }) || std::ranges::adjacent_find(task.keys, [](const auto& left, const auto& right) {
+            return left.entity_kind == right.entity_kind && left.entity_id == right.entity_id && left.facet == right.facet;
+        }) != task.keys.end() || !std::ranges::is_sorted(task.include_file_seeds) ||
+        std::ranges::adjacent_find(task.include_file_seeds) != task.include_file_seeds.end() ||
+        !std::ranges::is_sorted(task.source_file_seeds) ||
+        std::ranges::adjacent_find(task.source_file_seeds) != task.source_file_seeds.end() ||
+        !std::ranges::is_sorted(task.direct_function_seeds) ||
+        std::ranges::adjacent_find(task.direct_function_seeds) != task.direct_function_seeds.end() ||
+        (task.function_page_enqueued && task.page_functions.empty()) ||
+        (task.source_file_page_enqueued && task.page_source_files.empty()) ||
+        task.completed_functions > task.discovered_functions || task.completed_source_files > task.discovered_source_files)
+        return std::nullopt;
+    return task;
 }
 
-/// Derives a compact stable queue key for every continuation of one dependency fan-out chain.
-/// @param key Semantic dependency whose indexed function users are being visited.
-/// @return Stable digest-based task key that stays bounded regardless of entity ID length.
-[[nodiscard]] std::string dependency_fanout_deduplication_key(
-    const recode::runtime::decompilation_index::DependencyKey& key) {
-    std::string material{"dependency-fanout-key-v1;"};
-    material += std::to_string(static_cast<std::uint8_t>(key.entity_kind));
-    material.push_back(';');
-    for (const auto value : {std::string_view{key.entity_id}, std::string_view{key.facet}}) {
-        material += std::to_string(value.size());
-        material.push_back(':');
-        material.append(value);
-    }
-    return "source-impact-fanout-" + recode::core::sha256_digest_hex(material);
-}
-
-/// Declares the typed source-file resource-key encoder for earlier include-seed helpers.
-[[nodiscard]] std::string source_file_task_resource_key(const recode::core::SourceFileIdentity& identity);
-
-/// Derives a distinct durable coordinator identity for a typed include-contract change.
-[[nodiscard]] std::string source_file_include_fanout_deduplication_key(
-    const recode::core::SourceFileIdentity& identity) {
-    return "source-impact-include-fanout-" + source_file_task_resource_key(identity);
-}
-
-/// Derives a stable coordinator identity for one bounded set of include-contract changes.
-/// @param identities Sorted distinct typed targets covered by this coordinator.
-/// @return Existing single-target identity for one seed, or a digest keyed by the complete seed set.
-[[nodiscard]] std::string source_file_include_fanout_deduplication_key(
-    std::span<const recode::core::SourceFileIdentity> identities) {
-    if (identities.size() == 1U)
-        return source_file_include_fanout_deduplication_key(identities.front());
-    std::string material{"source-impact-include-fanout-batch-v1;"};
-    for (const auto& identity : identities) {
-        material += std::to_string(static_cast<std::uint8_t>(identity.kind));
-        material.push_back(';');
-        material += std::to_string(identity.id.size());
-        material.push_back(':');
-        material += identity.id;
-    }
-    return "source-impact-include-fanout-batch-" + recode::core::sha256_digest_hex(material);
+/// Hashes the canonical mutation seed set so all reverse lookups for one batch share one coordinator row.
+[[nodiscard]] std::string source_refresh_impact_generation_fingerprint(const SourceRefreshImpactTask& task) {
+    const auto serialized = serialize_source_refresh_impact_task(task);
+    const auto separator = serialized.find(';');
+    auto json = nlohmann::json::parse(serialized.substr(separator + 1U));
+    for (auto key : {"functionDiscoveryCursor", "functionWorkCursor", "pageFunctions", "functionSeedsStaged",
+                     "functionDiscoveryComplete", "functionsComplete", "functionPageEnqueued", "discoveredFunctions",
+                     "completedFunctions", "functionErrorCount", "functionCoverageIncomplete", "worklistRunId",
+                     "entityFileCursorKind", "entityFileCursorId",
+                     "includeFileCursorKind", "includeFileCursorId", "pendingFileCursorKind", "pendingFileCursorId",
+                     "fileWorkCursorKind", "fileWorkCursorId", "pageSourceFiles", "sourceFileSeedsStaged",
+                     "entityFileDiscoveryComplete", "includeFileDiscoveryComplete", "pendingFileDiscoveryStarted",
+                     "pendingFileDiscoveryComplete", "sourceFilesComplete", "sourceFilePageEnqueued",
+                     "discoveredSourceFiles", "completedSourceFiles", "sourceFileErrorCount",
+                     "sourceFileCoverageIncomplete"})
+        json.erase(key);
+    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v1;" + json.dump());
 }
 
 /// Builds a compact resource key that preserves owner-table identity in all durable file-task lookups.
@@ -1899,12 +1772,16 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     return "source-file-" + recode::core::sha256_digest_hex(material);
 }
 
-/// Fingerprints one file layout against the requested visible project revision.
+/// Fingerprints one file generation against its project and overlay inputs; forced native refreshes may add a run token.
 [[nodiscard]] std::string source_file_regeneration_fingerprint(const recode::core::SourceFileIdentity& identity,
-                                                                std::uint64_t project_revision) {
+                                                                std::uint64_t project_revision,
+                                                                std::uint64_t source_overlay_revision = 0U,
+                                                                std::uint64_t forced_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(identity);
     return recode::core::sha256_digest_hex("source-file-regeneration-v1;" + resource_key + ";" +
-                                           std::to_string(project_revision));
+                                           std::to_string(project_revision) + ";" +
+                                           std::to_string(source_overlay_revision) + ";" +
+                                           std::to_string(forced_generation_id));
 }
 
 /// Serializes one typed source-file identity for durable one-file regeneration.
@@ -1936,11 +1813,14 @@ parse_regenerate_source_file_task(std::string_view payload) {
                                     json["sourceId"].get<std::string>()}};
 }
 
-/// Creates a stable non-function task request whose later revision creates a new run under the same file identity.
+/// Creates one stable file task identity; matching file generations coalesce across coordinators.
 [[nodiscard]] recode::runtime::task_queue::TaskRequest
 make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, std::uint64_t project_revision,
                                          std::int32_t priority,
-                                         std::optional<std::int64_t> gate_batch_id = std::nullopt) {
+                                         std::optional<std::int64_t> gate_batch_id = std::nullopt,
+                                         std::uint64_t source_overlay_revision = 0U,
+                                         bool restart_if_terminal = false,
+                                         std::uint64_t forced_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
     const nlohmann::json parameters{{"sourceKind", static_cast<std::uint8_t>(task.identity.kind)},
                                     {"sourceId", task.identity.id}};
@@ -1949,13 +1829,16 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
             .deduplication_key = resource_key,
             .function_identity = resource_key,
             .payload_json = serialize_regenerate_source_file_task(task),
-            .input_fingerprint = source_file_regeneration_fingerprint(task.identity, project_revision),
+            .input_fingerprint = source_file_regeneration_fingerprint(task.identity, project_revision,
+                                                                     source_overlay_revision,
+                                                                     forced_generation_id),
             .requested_revision = project_revision,
             .priority = priority,
             .gate_batch_id = gate_batch_id,
             .parameters_json = parameters.dump(),
             .persistent = false,
-            .restart_if_terminal = true,
+            .restart_if_terminal = restart_if_terminal,
+            .retry_failed_terminal_only = restart_if_terminal,
             .task_name = "Regenerate source file: " + task.identity.id};
 }
 
@@ -2281,12 +2164,6 @@ private:
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
 namespace listing = recode::runtime::storage::listing;
-
-/// Publishes one queued function's generated source while the task remains running.
-/// The callback must return only after both the `.cpp` and `.h` paths have been published to disk or an error is known.
-using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
-    const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&,
-    const core::Decompilation*)>;
 
 /// Rebuilds one physical generated file from its current indexed membership and publishes its new dependency snapshot.
 using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
@@ -2820,20 +2697,16 @@ public:
         return dependency_index_;
     }
 
-    /// Registers the source-layer callback required by backend decompilation tasks before terminal completion.
-    /// @param publisher Backend source service that builds and writes the function's generated `.cpp` and `.h` files.
-    /// @post Deferred tasks remain paused until `enable_decompilation_processing()` confirms startup inputs are stable.
-    void set_generated_source_task_publisher(GeneratedSourceTaskPublisher publisher) {
-        {
-            std::scoped_lock lock{generated_source_task_publisher_mutex_};
-            generated_source_task_publisher_ = std::move(publisher);
-        }
-    }
-
     /// Registers the source-layer callback used by durable one-file regeneration tasks.
     void set_generated_source_file_task_publisher(GeneratedSourceFileTaskPublisher publisher) {
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
         generated_source_file_task_publisher_ = std::move(publisher);
+    }
+
+    /// Returns whether this project composition supports durable physical-file regeneration.
+    [[nodiscard]] bool source_regeneration_enabled() const {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        return static_cast<bool>(generated_source_file_task_publisher_);
     }
 
     /// Registers bounded generated-file layout preparation for a coordinator page before child tasks are queued.
@@ -2861,12 +2734,12 @@ public:
     /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
     /// @return Success when the activation request is retained, or a lifecycle/output configuration diagnostic.
     [[nodiscard]] core::Result<void> enable_decompilation_processing() {
-        if (config_.publish_decompilation_source_files) {
+        if (source_regeneration_enabled()) {
             std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
-            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
+            if (!generated_project_headers_publisher_)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
-                    "Generated function and project-header publishers must be installed before decompilation starts"));
+                    "Generated project-header publisher must be installed before decompilation starts"));
         }
         {
             std::scoped_lock session_lock{mutex_};
@@ -2897,6 +2770,57 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project dependency index is unavailable"));
         return dependency_index_->query_dependents(key, after_function_identity, limit);
+    }
+
+    /// Returns one bounded source-file page for a semantic dependency key.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_files(const decompilation_index::DependencyKey& key,
+                           const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->query_dependent_source_files(
+            decompilation_index::SourceFileDependencyKind::entity, key, {}, after_source_file, limit);
+    }
+
+    /// Returns source files that directly include one typed generated-file identity.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_includers(const core::SourceFileIdentity& included_file,
+                               const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->query_dependent_source_files(
+            decompilation_index::SourceFileDependencyKind::included_file, {}, included_file, after_source_file,
+            limit);
+    }
+
+    /// Returns source files that include any typed owner currently mapped to the same physical path.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_includers(std::span<const core::SourceFileIdentity> included_files,
+                               const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->query_dependent_source_files(included_files, after_source_file, limit);
+    }
+
+    /// Resolves every typed source owner recorded for one exact relative path through the path index.
+    [[nodiscard]] core::Result<std::vector<core::SourceFileIdentity>>
+    source_file_identities_by_path(std::string_view relative_path) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_identities_by_path(relative_path);
+    }
+
+    /// Resolves source-file display paths for one bounded reverse-index result page with a single set query.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records(std::span<const core::SourceFileIdentity> identities) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_records(identities);
     }
 
     /// Returns aggregate state for the project's durable decompilation queue.
@@ -2931,9 +2855,9 @@ public:
         if (!task_queue_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project runtime task queue is unavailable"));
-        return task_queue_->find_task("decompilation", "decompile_all_functions",
+        return task_queue_->find_task("decompilation", "source_refresh",
                                       project_session_detail::serialize_decompile_all_parameters(),
-                                      "all_internal_functions");
+                                      "all_functions");
     }
 
     /// Starts or reuses the permanent project-wide task after function indexing is ready.
@@ -2963,24 +2887,29 @@ public:
         project_session_detail::DecompileAllFunctionsTask restart;
         restart.project_revision = query->current_revision().value;
         restart.total_functions = summary->pending_functions;
-        const auto restart_payload = project_session_detail::serialize_decompile_all_task(restart);
         const auto existing = runtime_decompile_all_task();
         if (!existing)
             return std::unexpected(existing.error());
         if (summary->pending_functions == 0U && existing->has_value() &&
-            existing->value().status == "completed")
+            existing->value().status == "completed" &&
+            existing->value().result_key != "all_internal_functions_sources_partial")
             return task_queue::EnqueueResult{existing->value().task_id, true, false};
 
         const auto current_task = existing->value_or(task_queue::TaskRecord{});
         const bool terminal = existing->has_value() &&
                               (current_task.status == "completed" || current_task.status == "failed" ||
                                current_task.status == "cancelled" || current_task.status == "superseded");
+        const bool retry_partial_source_refresh =
+            terminal && current_task.result_key == "all_internal_functions_sources_partial";
+        if (retry_partial_source_refresh)
+            restart.worklist_run_id = current_task.current_run_id;
+        const auto restart_payload = project_session_detail::serialize_decompile_all_task(restart);
         const auto revision = query->current_revision().value;
         const task_queue::TaskRequest request{
             .queue_name = "decompilation",
-            .task_kind = "decompile_all_functions",
-            .deduplication_key = "all_internal_functions",
-            .payload_json = initial_payload,
+            .task_kind = "source_refresh",
+            .deduplication_key = "all_functions",
+            .payload_json = retry_partial_source_refresh ? restart_payload : initial_payload,
             .input_fingerprint = std::to_string(revision),
             .requested_revision = revision,
             .priority = 200,
@@ -3101,12 +3030,11 @@ public:
     /// @param force_refresh Whether to enqueue a successor even when a same-fingerprint artifact already exists.
     /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains
     /// available.
-    /// @param publish_generated_source Whether the task must also publish `.cpp` and `.h` files before completion.
-    /// @return Current native artifact, or an error describing queue, worker, output, timeout, cancellation, or
+    /// @return Current native artifact, or an error describing queue, worker, timeout, cancellation, or
     /// revision failure.
     [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope> materialize_durable_artifact(
         std::string_view function_identity, std::chrono::milliseconds timeout = std::chrono::minutes{10},
-        bool force_refresh = false, std::stop_token cancellation = {}, bool publish_generated_source = false) {
+        bool force_refresh = false, std::stop_token cancellation = {}) {
         if (function_identity.empty() || timeout <= std::chrono::milliseconds::zero())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -3126,8 +3054,7 @@ public:
                                                      "Function is unavailable for local decompilation"));
 
         const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
-        const bool publish_source_files = publish_generated_source || config_.publish_decompilation_source_files;
-        if (!force_refresh && !publish_source_files) {
+        if (!force_refresh) {
             if (const auto current = dependency_index_->get_artifact(function_identity, fingerprint); !current)
                 return std::unexpected(current.error());
             else if (current->has_value())
@@ -3156,7 +3083,7 @@ public:
             .deduplication_key = std::string(function_identity),
             .function_identity = std::string(function_identity),
             .payload_json = project_session_detail::serialize_task_options(
-                project_session_detail::DurableTaskOptions{publish_source_files, force_refresh}),
+                project_session_detail::DurableTaskOptions{.force_native_decompilation = force_refresh}),
             .input_fingerprint = fingerprint,
             .requested_revision = query_snapshot->current_revision().value,
             .priority = 0,
@@ -3225,9 +3152,8 @@ public:
             const auto artifact = dependency_index_->get_artifact(function_identity, fingerprint);
             if (!artifact)
                 return std::unexpected(artifact.error());
-            if (artifact->has_value() &&
-                (!publish_source_files || task->status == "completed")) {
-                span.result(publish_source_files ? "files_published" : "artifact_published");
+            if (artifact->has_value()) {
+                span.result("artifact_published");
                 return std::move(artifact->value());
             }
             if (task->status == "completed" || task->status == "superseded") {
@@ -4360,13 +4286,13 @@ private:
                 automatic_analysis_full_refresh_required_)
                 return false;
         }
-        if (config_.publish_decompilation_source_files) {
+        if (source_regeneration_enabled()) {
             std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
-            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
+            if (!generated_project_headers_publisher_)
                 return false;
         }
 
-        if (config_.publish_decompilation_source_files &&
+        if (source_regeneration_enabled() &&
             !generated_project_headers_published_.load(std::memory_order_acquire)) {
             GeneratedProjectHeadersPublisher publisher;
             {
@@ -4421,7 +4347,7 @@ private:
         if (!initial_decompilation_backfill_ready_.load(std::memory_order_acquire) || !dependency_index_ ||
             !projection_ || !task_dispatcher_)
             return false;
-        if (config_.publish_decompilation_source_files &&
+        if (source_regeneration_enabled() &&
             !generated_project_headers_published_.load(std::memory_order_acquire))
             return false;
 
@@ -4764,7 +4690,9 @@ private:
         span.attribute("recode.task.run_id", task.active_run_id);
         constexpr auto page_limit = project_session_detail::maximum_decompile_all_page_size;
         const auto parsed = project_session_detail::parse_decompile_all_task(task.payload_json);
-        if (task.task_kind != "decompile_all_functions" || task.function_identity.size() != 0U || !task.persistent ||
+        if (task.task_kind != "source_refresh" ||
+            task.parameters_json != project_session_detail::serialize_decompile_all_parameters() ||
+            task.function_identity.size() != 0U || !task.persistent ||
             !parsed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Project-wide decompilation received an unsupported task payload"));
@@ -4780,6 +4708,8 @@ private:
                                                      "Project-wide decompilation stopped before its next bounded page"));
 
         auto state = *parsed;
+        if (state.worklist_run_id == 0U)
+            state.worklist_run_id = task.active_run_id;
         const auto backfill = dependency_index_->backfill_progress();
         if (!backfill)
             return std::unexpected(backfill.error());
@@ -4819,7 +4749,11 @@ private:
         if (state.project_revision != current_revision) {
             // A project mutation invalidates the future scan cursor. Restart from the beginning; the indexed
             // status filter skips already-current functions, while force-all intentionally redoes every page.
+            if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id, state.worklist_run_id);
+                !cleared)
+                return std::unexpected(cleared.error());
             state.project_revision = current_revision;
+            state.worklist_run_id = task.active_run_id;
             state.completed_functions = 0U;
             state.total_functions = state.force_all ? work->eligible_functions : work->pending_functions;
             state.cursor.clear();
@@ -4827,6 +4761,13 @@ private:
             state.page_end.clear();
             state.page_functions.clear();
             state.page_enqueued = false;
+            state.function_scan_complete = false;
+            state.source_file_cursor = {};
+            state.page_source_files.clear();
+            state.source_file_page_enqueued = false;
+            state.completed_source_files = 0U;
+            state.failed_source_files = 0U;
+            state.source_files_complete = false;
             state.artifact_source_run_id_exclusive_ceiling = 0;
         }
 
@@ -4835,7 +4776,7 @@ private:
         // their previously serialized watermark until that function row is next requested.
         state.artifact_source_run_id_exclusive_ceiling = 0;
 
-        if (state.page_functions.empty()) {
+        if (!state.function_scan_complete && state.page_functions.empty()) {
             const auto page = dependency_index_->decompilation_function_page(state.cursor, page_limit, state.force_all);
             if (!page)
                 return std::unexpected(page.error());
@@ -4847,6 +4788,8 @@ private:
                 span.attribute("recode.task_queue.remaining_functions",
                                static_cast<std::int64_t>(work->pending_functions));
                 if (work->pending_functions != 0U) {
+                    static_cast<void>(dependency_index_->clear_source_refresh_files(task.task_id,
+                                                                                   state.worklist_run_id));
                     span.result("scan_complete_with_incomplete_functions");
                     // Child decompilations have already reached terminal queue states. Keep their individual failures
                     // visible in task history, but complete the coordinator so the all-functions run does not become
@@ -4854,8 +4797,9 @@ private:
                     // only pending functions on its next run and restarts their terminal child tasks.
                     return task_queue::TaskHandlerResult{"scan_complete_with_incomplete_functions", false};
                 }
-                span.result("complete");
-                return task_queue::TaskHandlerResult{"all_internal_functions_materialized", false};
+                state.function_scan_complete = true;
+                span.result("function_artifacts_complete");
+                return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
             }
             state.page_start = state.cursor;
             state.page_end = page->functions.back().function_identity;
@@ -4863,7 +4807,7 @@ private:
             state.page_enqueued = false;
         }
 
-        if (!state.page_enqueued) {
+        if (!state.function_scan_complete && !state.page_enqueued) {
             GeneratedSourceFunctionLayoutPreparer layout_preparer;
             {
                 std::scoped_lock lock{generated_source_task_publisher_mutex_};
@@ -4955,9 +4899,9 @@ private:
                 const auto task_name = task_names.find(function.function_identity);
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function.function_identity, current_revision,
-                    project_session_detail::DurableTaskOptions{true, state.force_all}, 100, std::nullopt, true,
+                    project_session_detail::DurableTaskOptions{state.force_all}, 100, std::nullopt, true,
                     project_session_detail::serialize_task_options(
-                        project_session_detail::DurableTaskOptions{true, true}),
+                        project_session_detail::DurableTaskOptions{true}),
                     task_name == task_names.end() ? std::string{} : task_name->second));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
@@ -4971,6 +4915,7 @@ private:
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         }
 
+        if (!state.function_scan_complete) {
         std::vector<std::string> page_function_identities;
         page_function_identities.reserve(state.page_functions.size());
         for (const auto& function : state.page_functions)
@@ -4988,6 +4933,11 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Project-wide task lost one or more child function rows"));
 
+        if (const auto staged = stage_function_source_files(task.task_id, state.worklist_run_id,
+                                                            page_function_identities);
+            !staged)
+            return std::unexpected(staged.error());
+
         state.cursor = state.page_end;
         state.completed_functions = std::min<std::uint64_t>(
             state.total_functions, state.completed_functions + children->completed);
@@ -4998,6 +4948,72 @@ private:
         span.attribute("recode.task_queue.completed_functions", static_cast<std::int64_t>(state.completed_functions));
         span.attribute("recode.task_queue.total_functions", static_cast<std::int64_t>(state.total_functions));
         span.result("page_complete");
+        return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+        }
+
+        if (!source_regeneration_enabled()) {
+            if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id,
+                                                                                   state.worklist_run_id);
+                !cleared)
+                return std::unexpected(cleared.error());
+            return task_queue::TaskHandlerResult{"all_internal_function_artifacts_complete", false};
+        }
+        if (state.page_source_files.empty()) {
+            const auto page = dependency_index_->query_source_refresh_files(
+                task.task_id, state.worklist_run_id, state.source_file_cursor, 500U);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->source_files.empty()) {
+                state.source_files_complete = true;
+                if (state.failed_source_files == 0U)
+                    if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id,
+                                                                                           state.worklist_run_id);
+                        !cleared)
+                        return std::unexpected(cleared.error());
+                span.attribute("recode.source_refresh.all_functions.unique_source_files",
+                               static_cast<std::int64_t>(state.completed_source_files));
+                return task_queue::TaskHandlerResult{
+                    state.failed_source_files == 0U ? "all_internal_functions_and_sources_complete"
+                                                    : "all_internal_functions_sources_partial",
+                    false};
+            }
+            state.page_source_files = page->source_files;
+            state.source_file_page_enqueued = false;
+        }
+        std::vector<std::string> resource_keys;
+        resource_keys.reserve(state.page_source_files.size());
+        for (const auto& identity : state.page_source_files)
+            resource_keys.push_back(project_session_detail::source_file_task_resource_key(identity));
+        if (!state.source_file_page_enqueued) {
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(state.page_source_files.size());
+            for (const auto& identity : state.page_source_files)
+                requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
+                    {identity}, state.project_revision, 100, std::nullopt, 0U, true,
+                    state.force_all ? state.worklist_run_id : 0U));
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            state.source_file_page_enqueued = true;
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        }
+        const auto file_counts = task_queue_->task_page_counts("decompilation", "regenerate_source_file", resource_keys);
+        if (!file_counts)
+            return std::unexpected(file_counts.error());
+        if (file_counts->total() != state.page_source_files.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Project-wide refresh lost one or more globally shared source-file tasks"));
+        if (file_counts->active() != 0U)
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        state.failed_source_files += file_counts->failed + file_counts->cancelled + file_counts->superseded;
+        state.completed_source_files += file_counts->completed + file_counts->failed + file_counts->cancelled +
+                                        file_counts->superseded;
+        state.source_file_cursor = state.page_source_files.back();
+        state.page_source_files.clear();
+        state.source_file_page_enqueued = false;
         return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
     }
 
@@ -5014,110 +5030,176 @@ private:
         return task_queue::TaskHandlerResult{"decompile_all_functions_step", true, true};
     }
 
-    /// Persists one reverse-dependency cursor/page step and releases its worker slot with bounded progress.
-    /// @param task Claimed persistent coordinator row whose run owns the cursor state.
-    /// @param state Updated bounded keyset/page state to persist before releasing the worker slot.
-    /// @param progress_completed Terminal child work observed so far, including terminal errors.
-    /// @param progress_total Known total, or zero while reverse-index enumeration is incomplete.
-    /// @param delay Minimum delay before the yielded coordinator becomes claimable again.
-    /// @return A durable yield result or a queue storage/lease diagnostic.
-    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
-    yield_dependency_fanout_task(const task_queue::TaskRecord& task,
-                                 const project_session_detail::DependencyFanoutTask& state,
-                                 std::uint64_t progress_completed, std::uint64_t progress_total,
-                                 std::chrono::milliseconds delay) {
-        const auto yielded = task_queue_->yield_task(
-            task.task_id, task.active_run_id, task.lease_owner,
-            project_session_detail::serialize_dependency_fanout_task(state), progress_completed, progress_total, delay);
-        if (!yielded)
-            return std::unexpected(yielded.error());
-        return task_queue::TaskHandlerResult{"dependency_fanout_step", true, true};
+    /// Stages current owner files for a bounded set of function identities using the indexed member-owner query.
+    [[nodiscard]] core::Result<void> stage_function_source_files(
+        std::uint64_t task_id, std::uint64_t worklist_run_id, std::span<const std::string> function_ids) {
+        if (function_ids.empty())
+            return {};
+        constexpr auto member_limit = core::contracts::maximum_generated_source_member_owner_batch_size;
+        constexpr auto function_limit = member_limit / 2U;
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project query is unavailable while staging function output files"));
+        for (std::size_t offset{}; offset < function_ids.size(); offset += function_limit) {
+            const auto count = std::min(function_limit, function_ids.size() - offset);
+            std::vector<core::GeneratedSourceFileMember> members;
+            members.reserve(count * 2U);
+            for (const auto& function_id : function_ids.subspan(offset, count)) {
+                members.push_back({core::GeneratedSourceEntityKind::function, function_id,
+                                   core::GeneratedSourceEntityRole::definition});
+                members.push_back({core::GeneratedSourceEntityKind::function, function_id,
+                                   core::GeneratedSourceEntityRole::declaration});
+            }
+            const auto owners = query->generated_source_member_owners(members);
+            if (!owners)
+                return std::unexpected(owners.error());
+            std::vector<core::SourceFileIdentity> identities;
+            identities.reserve(owners->size());
+            for (const auto& owner : *owners)
+                identities.push_back({core::SourceFileIdentityKind::generated_layout, owner.file_id});
+            if (const auto staged = dependency_index_->stage_source_refresh_files(task_id, worklist_run_id,
+                                                                                   identities);
+                !staged)
+                return std::unexpected(staged.error());
+        }
+        return {};
     }
 
-    /// Pages file dependents only after function dependents settle, then admits and waits for one file task page.
+    /// Persists impact-coordinator progress and releases its worker slot between bounded pages.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
-    execute_source_file_fanout_step(const task_queue::TaskRecord& task,
-                                    project_session_detail::DependencyFanoutTask& state,
-                                    std::stop_token stop) {
+    yield_source_refresh_impact_task(const task_queue::TaskRecord& task,
+                                     const project_session_detail::SourceRefreshImpactTask& state,
+                                     std::chrono::milliseconds delay) {
+        const auto completed = state.completed_functions + state.completed_source_files;
+        const auto total = state.discovered_functions + state.discovered_source_files;
+        const auto yielded = task_queue_->yield_task(task.task_id, task.active_run_id, task.lease_owner,
+                                                     project_session_detail::serialize_source_refresh_impact_task(state),
+                                                     completed, total, delay);
+        if (!yielded)
+            return std::unexpected(yielded.error());
+        return task_queue::TaskHandlerResult{"source_refresh_step", true, true};
+    }
+
+    /// Runs the shared post-decompilation file phase for an impact scope.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_source_refresh_impact_files(const task_queue::TaskRecord& task,
+                                        project_session_detail::SourceRefreshImpactTask& state,
+                                        std::stop_token stop) {
+        constexpr std::uint32_t page_limit{500U};
+        const auto yield = [&](std::chrono::milliseconds delay) {
+            return yield_source_refresh_impact_task(task, state, delay);
+        };
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                     "Source-file impact fan-out stopped before its next page"));
-        if (state.source_files_complete) {
-            const bool incomplete = state.source_file_coverage_incomplete || state.source_file_error_count != 0U;
-            telemetry::Span span{"task_queue.source_impact_fanout.files", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "task_queue"};
-            span.attribute("recode.task_queue.source_impact_fanout.discovered_source_files",
-                           static_cast<std::int64_t>(state.discovered_source_files));
-            span.attribute("recode.task_queue.source_impact_fanout.completed_source_files",
-                           static_cast<std::int64_t>(state.completed_source_files));
-            span.attribute("recode.task_queue.source_impact_fanout.pending_source_files", std::int64_t{0});
-            span.attribute("recode.task_queue.source_impact_fanout.coverage_incomplete", incomplete);
-            span.result(incomplete ? "partial_coverage" : "complete");
-            return task_queue::TaskHandlerResult{
-                incomplete ? "source_impact_partial_file_coverage" : "source_impact_files_complete", false};
-        }
-        const auto finish_file_scan = [&](bool incomplete) -> core::Result<task_queue::TaskHandlerResult> {
-            state.source_files_complete = true;
-            state.source_file_coverage_incomplete = incomplete;
-            return yield_dependency_fanout_task(task, state,
-                                                state.completed_functions + state.completed_source_files,
-                                                state.total_functions + state.discovered_source_files,
-                                                std::chrono::milliseconds{0});
-        };
-        constexpr std::uint32_t page_limit{500U};
-        const auto page = [&] {
-            if (state.include_file_seed) {
-                const auto legacy_seed = std::array{state.include_file_identity};
-                const auto seeds = state.include_file_seeds.empty()
-                                       ? std::span<const core::SourceFileIdentity>{legacy_seed}
-                                       : std::span<const core::SourceFileIdentity>{state.include_file_seeds};
-                if (seeds.size() == 1U)
-                    return dependency_index_->query_dependent_source_files(
-                        decompilation_index::SourceFileDependencyKind::included_file, state.key, seeds.front(),
-                        state.source_file_cursor, page_limit);
-                return dependency_index_->query_dependent_source_files(seeds, state.source_file_cursor, page_limit);
-            }
-            return dependency_index_->query_dependent_source_files(
-                decompilation_index::SourceFileDependencyKind::entity, state.key, {}, state.source_file_cursor,
-                page_limit);
-        }();
-        if (!page)
-            return std::unexpected(page.error());
+                                                     "Source-refresh file phase stopped before its next page"));
 
-        if (state.page_source_files.empty() && !state.recovering_pending_source_files) {
-            if (!page->source_files.empty()) {
-                state.page_source_files = page->source_files;
-                state.source_file_page_enqueued = false;
-                state.source_file_page_terminal_count = 0U;
-                state.source_file_page_terminal_errors = 0U;
-            } else if (page->pending_source_files != 0U) {
-                // A pending row can outlive a failed or interrupted direct publisher. Walk only those indexed
-                // rows and admit ordinary one-file jobs; never block a mutation on a project-wide file scan.
-                state.recovering_pending_source_files = true;
-                state.pending_source_file_cursor = {};
-                return yield_dependency_fanout_task(task, state,
-                                                    state.completed_functions + state.completed_source_files, 0U,
-                                                    std::chrono::milliseconds{0});
+        if (!state.source_file_seeds_staged) {
+            if (const auto staged = dependency_index_->stage_source_refresh_files(
+                    task.task_id, state.worklist_run_id, state.source_file_seeds);
+                !staged)
+                return std::unexpected(staged.error());
+            state.source_file_seeds_staged = true;
+        }
+
+        if (!state.entity_file_discovery_complete) {
+            if (state.keys.empty()) {
+                state.entity_file_discovery_complete = true;
+            } else {
+                const auto page = dependency_index_->query_dependent_source_files(
+                    state.keys, state.entity_file_cursor, page_limit);
+                if (!page)
+                    return std::unexpected(page.error());
+                state.source_file_coverage_incomplete = state.source_file_coverage_incomplete ||
+                                                        page->incomplete_source_files != 0U;
+                state.pending_file_discovery_started = state.pending_file_discovery_started ||
+                                                       page->pending_source_files != 0U;
+                if (page->source_files.empty()) {
+                    state.entity_file_discovery_complete = true;
+                } else {
+                    if (const auto staged = dependency_index_->stage_source_refresh_files(
+                            task.task_id, state.worklist_run_id, page->source_files);
+                        !staged)
+                        return std::unexpected(staged.error());
+                    state.entity_file_cursor = page->source_files.back();
+                    state.entity_file_discovery_complete = !page->next_cursor.has_value();
+                    return yield(std::chrono::milliseconds{0});
+                }
             }
         }
 
-        if (state.page_source_files.empty() && state.recovering_pending_source_files) {
-            auto pending = dependency_index_->query_pending_source_files(state.pending_source_file_cursor, page_limit);
+        if (!state.include_file_discovery_complete) {
+            if (state.include_file_seeds.empty()) {
+                state.include_file_discovery_complete = true;
+            } else {
+                const auto page = dependency_index_->query_dependent_source_files(
+                    state.include_file_seeds, state.include_file_cursor, page_limit);
+                if (!page)
+                    return std::unexpected(page.error());
+                state.source_file_coverage_incomplete = state.source_file_coverage_incomplete ||
+                                                        page->incomplete_source_files != 0U;
+                state.pending_file_discovery_started = state.pending_file_discovery_started ||
+                                                       page->pending_source_files != 0U;
+                if (page->source_files.empty()) {
+                    state.include_file_discovery_complete = true;
+                } else {
+                    if (const auto staged = dependency_index_->stage_source_refresh_files(
+                            task.task_id, state.worklist_run_id, page->source_files);
+                        !staged)
+                        return std::unexpected(staged.error());
+                    state.include_file_cursor = page->source_files.back();
+                    state.include_file_discovery_complete = !page->next_cursor.has_value();
+                    return yield(std::chrono::milliseconds{0});
+                }
+            }
+        }
+
+        if (state.entity_file_discovery_complete && state.include_file_discovery_complete &&
+            !state.pending_file_discovery_started)
+            state.pending_file_discovery_complete = true;
+        if (state.entity_file_discovery_complete && state.include_file_discovery_complete &&
+            state.pending_file_discovery_started && !state.pending_file_discovery_complete) {
+            const auto pending = dependency_index_->query_pending_source_files(state.pending_file_cursor, page_limit);
             if (!pending)
                 return std::unexpected(pending.error());
             if (pending->source_files.empty()) {
-                const bool incomplete = page->pending_source_files != 0U || page->incomplete_source_files != 0U ||
-                                        state.source_file_error_count != 0U;
-                return finish_file_scan(incomplete);
+                state.pending_file_discovery_complete = true;
+            } else {
+                if (const auto staged = dependency_index_->stage_source_refresh_files(
+                        task.task_id, state.worklist_run_id, pending->source_files);
+                    !staged)
+                    return std::unexpected(staged.error());
+                state.pending_file_cursor = pending->source_files.back();
+                state.pending_file_discovery_complete = !pending->next_cursor.has_value();
+                return yield(std::chrono::milliseconds{0});
             }
-            state.page_source_files = std::move(pending->source_files);
-            state.source_file_page_enqueued = false;
-            state.source_file_page_terminal_count = 0U;
-            state.source_file_page_terminal_errors = 0U;
-        } else if (state.page_source_files.empty()) {
-            const bool incomplete = page->incomplete_source_files != 0U || state.source_file_error_count != 0U;
-            return finish_file_scan(incomplete);
         }
+
+        if (!state.entity_file_discovery_complete || !state.include_file_discovery_complete ||
+            !state.pending_file_discovery_complete)
+            return yield(std::chrono::milliseconds{0});
+
+        if (state.page_source_files.empty()) {
+            const auto page = dependency_index_->query_source_refresh_files(
+                task.task_id, state.worklist_run_id, state.file_work_cursor, page_limit);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->source_files.empty()) {
+                state.source_files_complete = true;
+                const bool incomplete = state.source_file_coverage_incomplete || state.source_file_error_count != 0U ||
+                                        state.function_error_count != 0U || state.function_coverage_incomplete;
+                if (!incomplete)
+                    if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id,
+                                                                                           state.worklist_run_id);
+                        !cleared)
+                        return std::unexpected(cleared.error());
+                return task_queue::TaskHandlerResult{
+                    incomplete ? "source_refresh_partial" : "source_refresh_complete", false};
+            }
+            state.page_source_files = page->source_files;
+            state.source_file_page_enqueued = false;
+        }
+
         std::vector<std::string> resource_keys;
         resource_keys.reserve(state.page_source_files.size());
         for (const auto& identity : state.page_source_files)
@@ -5127,16 +5209,18 @@ private:
             requests.reserve(state.page_source_files.size());
             for (const auto& identity : state.page_source_files)
                 requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
-                    {identity}, state.project_revision, state.priority));
+                    {identity}, state.project_revision, state.priority, std::nullopt,
+                    state.options.source_overlay_revision, true,
+                    (state.restart_existing_tasks || state.options.force_native_decompilation)
+                        ? state.worklist_run_id
+                        : 0U));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
             state.source_file_page_enqueued = true;
             if (task_dispatcher_)
                 task_dispatcher_->wake();
-            return yield_dependency_fanout_task(task, state,
-                                                state.completed_functions + state.completed_source_files, 0U,
-                                                std::chrono::milliseconds{500});
+            return yield(std::chrono::milliseconds{500});
         }
 
         const auto counts = task_queue_->task_page_counts("decompilation", "regenerate_source_file", resource_keys);
@@ -5145,134 +5229,150 @@ private:
         if (counts->total() != state.page_source_files.size())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
-                "Source-impact fan-out lost one or more globally shared file regeneration tasks"));
-        const auto terminal_count = counts->completed + counts->failed + counts->cancelled + counts->superseded;
-        const auto terminal_errors = counts->failed + counts->cancelled + counts->superseded;
-        state.source_file_page_terminal_count = terminal_count;
-        state.source_file_page_terminal_errors = terminal_errors;
+                "Source-refresh coordinator lost one or more globally shared file regeneration tasks"));
         if (counts->active() != 0U)
-            return yield_dependency_fanout_task(task, state,
-                                                state.completed_functions + state.completed_source_files + terminal_count,
-                                                0U, std::chrono::milliseconds{500});
-
-        if (state.recovering_pending_source_files)
-            state.pending_source_file_cursor = state.page_source_files.back();
-        else
-            state.source_file_cursor = state.page_source_files.back();
+            return yield(std::chrono::milliseconds{500});
+        const auto errors = counts->failed + counts->cancelled + counts->superseded;
         state.discovered_source_files += state.page_source_files.size();
-        state.completed_source_files += terminal_count;
-        state.source_file_error_count += terminal_errors;
+        state.completed_source_files += counts->completed + errors;
+        state.source_file_error_count += errors;
+        state.file_work_cursor = state.page_source_files.back();
         state.page_source_files.clear();
         state.source_file_page_enqueued = false;
-        state.source_file_page_terminal_count = 0U;
-        state.source_file_page_terminal_errors = 0U;
-        return yield_dependency_fanout_task(task, state,
-                                            state.completed_functions + state.completed_source_files, 0U,
-                                            std::chrono::milliseconds{0});
+        return yield(std::chrono::milliseconds{0});
     }
 
-    /// Coordinates bounded reverse-dependency pages through the same global function rows as project-wide work.
-    /// @param task Durable fan-out row claimed by the shared decompilation dispatcher.
-    /// @param stop Cooperative dispatcher shutdown signal checked before SQLite or queue work.
-    /// @return A persistent yield until discovery and every admitted function generation reach a terminal state.
+    /// Runs one unified impact scope: discover and finish function artifacts, then regenerate its unique files.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
-    execute_dependency_fanout_task(const task_queue::TaskRecord& task, std::stop_token stop) {
-        telemetry::Span span{"task_queue.source_impact_fanout", telemetry::current_operation_id(),
+    execute_source_refresh_impact_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.source_refresh", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.task.id", task.task_id);
         constexpr std::uint32_t page_limit{500U};
+        constexpr std::size_t layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                     "Dependency fan-out stopped before its next bounded page"));
-        auto parsed = project_session_detail::parse_dependency_fanout_task(task.payload_json);
-        if (!parsed || (task.task_kind != "dependency_fanout" && task.task_kind != "source_impact_fanout") ||
+                                                     "Source-refresh coordinator stopped before its next page"));
+        auto parsed = project_session_detail::parse_source_refresh_impact_task(task.payload_json);
+        if (!parsed || task.task_kind != "source_refresh" ||
+            !project_session_detail::source_refresh_impact_parameters_match(task.parameters_json,
+                                                                            task.input_fingerprint) ||
             task.function_identity.size() != 0U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "Source-impact fan-out queue received an unsupported payload"));
+                                                     "Source-refresh impact task received an unsupported payload"));
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Dependency fan-out providers are unavailable"));
-        if (task.current_run_id != 0 && task.current_run_id != task.active_run_id) {
-            span.result("superseded_before_step");
+                                                     "Source-refresh providers are unavailable"));
+        if (task.current_run_id != 0 && task.current_run_id != task.active_run_id)
             return task_queue::TaskHandlerResult{"superseded", false};
-        }
+
         auto state = std::move(*parsed);
         if (state.project_revision == 0U)
             state.project_revision = task.requested_revision;
+        if (state.worklist_run_id == 0U)
+            state.worklist_run_id = task.active_run_id;
         const auto query = projection_->pinned_snapshot();
         if (!query)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "No immutable project query is available for source-impact fan-out"));
+                                                     "No immutable project query is available for source refresh"));
         const auto current_revision = query->current_revision().value;
         if (current_revision < state.project_revision)
-            return yield_dependency_fanout_task(task, state,
-                                                state.completed_functions + state.completed_source_files,
-                                                state.functions_complete ? 0U : state.total_functions,
-                                                std::chrono::milliseconds{500});
+            return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
         if (current_revision != state.project_revision) {
-            // A newer visible projection invalidates both keyset walks. Stable function/file task identities coalesce
-            // already-admitted work, while the new revision starts a fresh ordered traversal.
+            if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id, state.worklist_run_id);
+                !cleared)
+                return std::unexpected(cleared.error());
             state.project_revision = current_revision;
-            state.cursor.clear();
+            state.worklist_run_id = task.active_run_id;
+            state.function_discovery_cursor.clear();
+            state.function_work_cursor.clear();
+            state.page_functions.clear();
+            state.function_seeds_staged = false;
+            state.function_discovery_complete = state.keys.empty();
+            state.functions_complete = false;
+            state.function_page_enqueued = false;
             state.discovered_functions = 0U;
             state.completed_functions = 0U;
-            state.terminal_error_count = 0U;
-            state.total_functions = 0U;
-            state.indexed_revision = 0U;
-            state.page_functions.clear();
-            state.page_terminal_count = 0U;
-            state.page_terminal_errors = 0U;
-            state.page_enqueued = false;
-            state.functions_complete = state.include_file_seed;
-            state.source_file_cursor = {};
+            state.function_error_count = 0U;
+            state.function_coverage_incomplete = false;
+            state.entity_file_cursor = {};
+            state.include_file_cursor = {};
+            state.pending_file_cursor = {};
+            state.file_work_cursor = {};
+            state.page_source_files.clear();
+            state.source_file_seeds_staged = false;
+            state.entity_file_discovery_complete = state.keys.empty();
+            state.include_file_discovery_complete = state.include_file_seeds.empty();
+            state.pending_file_discovery_started = false;
+            state.pending_file_discovery_complete = false;
+            state.source_files_complete = false;
+            state.source_file_page_enqueued = false;
             state.discovered_source_files = 0U;
             state.completed_source_files = 0U;
             state.source_file_error_count = 0U;
-            state.recovering_pending_source_files = false;
-            state.pending_source_file_cursor = {};
-            state.source_files_complete = false;
             state.source_file_coverage_incomplete = false;
-            state.page_source_files.clear();
-            state.source_file_page_enqueued = false;
-            state.source_file_page_terminal_count = 0U;
-            state.source_file_page_terminal_errors = 0U;
+            return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
         }
-        if (!state.functions_complete) {
+
+        if (!state.keys.empty() && !state.function_discovery_complete) {
             const auto backfill = dependency_index_->backfill_progress();
             if (!backfill)
                 return std::unexpected(backfill.error());
             if (!backfill->has_value() ||
-                backfill->value().extractor_version < project_session_detail::dependency_extractor_version)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "Source-impact fan-out is waiting for the reverse function index migration"));
-            if (state.indexed_revision > current_revision)
+                backfill->value().extractor_version < project_session_detail::dependency_extractor_version ||
+                !backfill->value().enumeration_complete || backfill->value().project_revision != current_revision)
+                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
+        }
+        if (!state.function_seeds_staged) {
+            if (const auto staged = dependency_index_->stage_source_refresh_functions(
+                    task.task_id, state.worklist_run_id, state.direct_function_seeds);
+                !staged)
+                return std::unexpected(staged.error());
+            state.function_seeds_staged = true;
+            state.discovered_functions += state.direct_function_seeds.size();
+            if (state.keys.empty())
+                state.function_discovery_complete = true;
+        }
+        if (!state.function_discovery_complete) {
+            const auto page = dependency_index_->query_dependents(state.keys, state.function_discovery_cursor,
+                                                                   page_limit);
+            if (!page)
+                return std::unexpected(page.error());
+            state.function_coverage_incomplete = state.function_coverage_incomplete ||
+                                                 page->coverage != decompilation_index::DependencyCoverage::complete;
+            if (page->indexed_revision > current_revision)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                         "Function dependency index is newer than the visible project revision"));
+                                                         "Function dependency index is newer than the project view"));
+            if (page->function_identities.empty()) {
+                state.function_discovery_complete = true;
+            } else {
+                if (const auto staged = dependency_index_->stage_source_refresh_functions(
+                        task.task_id, state.worklist_run_id, page->function_identities);
+                    !staged)
+                    return std::unexpected(staged.error());
+                state.function_discovery_cursor = page->function_identities.back();
+                state.function_discovery_complete = !page->next_cursor.has_value();
+                state.discovered_functions += page->function_identities.size();
+                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+            }
+        }
+
+        if (!state.functions_complete) {
             if (state.page_functions.empty()) {
-                const auto page = dependency_index_->query_dependents(state.key, state.cursor, page_limit);
+                const auto page = dependency_index_->query_source_refresh_functions(
+                    task.task_id, state.worklist_run_id, state.function_work_cursor, page_limit);
                 if (!page)
                     return std::unexpected(page.error());
-                if (page->indexed_revision > current_revision)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::conflict,
-                        "Function dependency index is newer than the visible project revision"));
-                state.indexed_revision = page->indexed_revision;
-                if (page->function_identities.empty()) {
-                    state.total_functions = state.discovered_functions;
+                if (page->first.empty()) {
                     state.functions_complete = true;
-                    return yield_dependency_fanout_task(task, state, state.completed_functions,
-                                                        state.total_functions, std::chrono::milliseconds{0});
+                } else {
+                    state.page_functions = std::move(page->first);
+                    state.function_page_enqueued = false;
                 }
-                state.page_functions = page->function_identities;
-                state.page_terminal_count = 0U;
-                state.page_terminal_errors = 0U;
-                state.page_enqueued = false;
             }
-
-            if (!state.page_enqueued) {
-                if (state.options.publish_generated_source || config_.publish_decompilation_source_files) {
+            if (!state.functions_complete && !state.function_page_enqueued) {
+                if (source_regeneration_enabled()) {
                     GeneratedSourceFunctionInvalidator invalidator;
                     {
                         std::scoped_lock lock{generated_source_task_publisher_mutex_};
@@ -5283,72 +5383,134 @@ private:
                 }
                 if (const auto marked = dependency_index_->mark_functions_pending(state.page_functions); !marked)
                     return std::unexpected(marked.error());
-                std::vector<task_queue::TaskRequest> requests;
-                requests.reserve(state.page_functions.size());
+                GeneratedSourceFunctionLayoutPreparer layout_preparer;
+                {
+                    std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                    layout_preparer = generated_source_function_layout_preparer_;
+                }
+                if (layout_preparer) {
+                    auto latest_query = projection_->pinned_snapshot();
+                    if (!latest_query)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project query is unavailable before impact function layout preparation"));
+                    if (latest_query->current_revision().value != state.project_revision)
+                        return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+                    for (std::size_t offset{}; offset < state.page_functions.size(); offset += layout_batch_size) {
+                        const auto count = std::min(layout_batch_size, state.page_functions.size() - offset);
+                        const auto ids = std::span<const std::string>{state.page_functions}.subspan(offset, count);
+                        const auto functions = latest_query->function_snapshots_by_identity(ids);
+                        if (!functions)
+                            return std::unexpected(functions.error());
+                        if (functions->size() != ids.size())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::conflict,
+                                "An impact function changed during bounded source layout preparation"));
+                        const auto prepared = layout_preparer(*functions, latest_query->current_revision());
+                        if (!prepared) {
+                            if (prepared.error().code == core::DiagnosticCode::conflict)
+                                return yield_source_refresh_impact_task(task, state,
+                                                                       std::chrono::milliseconds{100});
+                            return std::unexpected(prepared.error());
+                        }
+                        latest_query = projection_->pinned_snapshot();
+                        if (!latest_query)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_unavailable,
+                                "Project query is unavailable after impact function layout preparation"));
+                        if (prepared->value != state.project_revision ||
+                            latest_query->current_revision().value != prepared->value) {
+                            state.project_revision = latest_query->current_revision().value;
+                            if (const auto cleared = dependency_index_->clear_source_refresh_files(
+                                    task.task_id, state.worklist_run_id);
+                                !cleared)
+                                return std::unexpected(cleared.error());
+                            state.function_discovery_cursor.clear();
+                            state.function_work_cursor.clear();
+                            state.page_functions.clear();
+                            state.function_seeds_staged = false;
+                            state.function_discovery_complete = state.keys.empty();
+                            state.functions_complete = false;
+                            state.function_page_enqueued = false;
+                            state.discovered_functions = 0U;
+                            state.completed_functions = 0U;
+                            state.function_error_count = 0U;
+                            state.function_coverage_incomplete = false;
+                            state.entity_file_cursor = {};
+                            state.include_file_cursor = {};
+                            state.pending_file_cursor = {};
+                            state.file_work_cursor = {};
+                            state.page_source_files.clear();
+                            state.source_file_seeds_staged = false;
+                            state.entity_file_discovery_complete = state.keys.empty();
+                            state.include_file_discovery_complete = state.include_file_seeds.empty();
+                            state.pending_file_discovery_started = false;
+                            state.pending_file_discovery_complete = false;
+                            state.source_files_complete = false;
+                            state.source_file_page_enqueued = false;
+                            state.discovered_source_files = 0U;
+                            state.completed_source_files = 0U;
+                            state.source_file_error_count = 0U;
+                            state.source_file_coverage_incomplete = false;
+                            return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+                        }
+                    }
+                }
                 const auto function_query = projection_->pinned_snapshot();
                 const auto task_names = function_query
-                                            ? project_session_detail::decompile_function_task_names(*function_query,
-                                                                                                    state.page_functions)
+                                            ? project_session_detail::decompile_function_task_names(
+                                                  *function_query, state.page_functions)
                                             : std::unordered_map<std::string, std::string>{};
-                for (const auto& function_identity : state.page_functions)
+                std::vector<task_queue::TaskRequest> requests;
+                requests.reserve(state.page_functions.size());
+                for (const auto& function_identity : state.page_functions) {
+                    const auto name = task_names.find(function_identity);
                     requests.push_back(project_session_detail::make_decompile_function_task_request(
                         function_identity, state.project_revision, state.options, state.priority, std::nullopt,
                         state.restart_existing_tasks, {},
-                        task_names.contains(function_identity) ? task_names.at(function_identity) : std::string{}));
+                        name == task_names.end() ? std::string{} : name->second));
+                }
                 const auto enqueued = task_queue_->enqueue_page(requests);
                 if (!enqueued)
                     return std::unexpected(enqueued.error());
-                state.page_enqueued = true;
+                state.function_page_enqueued = true;
                 if (task_dispatcher_)
                     task_dispatcher_->wake();
-                span.attribute("recode.task_queue.source_impact_fanout.function_page_size",
-                               static_cast<std::int64_t>(state.page_functions.size()));
-                span.attribute("recode.task_queue.source_impact_fanout.indexed_revision",
-                               static_cast<std::int64_t>(state.indexed_revision));
-                span.result("function_page_admitted");
-                return yield_dependency_fanout_task(task, state, state.completed_functions, 0U,
-                                                    std::chrono::milliseconds{500});
+                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
             }
-
-            const auto counts = task_queue_->function_page_counts("decompilation", state.page_functions);
-            if (!counts)
-                return std::unexpected(counts.error());
-            if (counts->total() != state.page_functions.size())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "Source-impact fan-out lost one or more globally shared function task rows"));
-            const auto terminal_count = counts->completed + counts->failed + counts->cancelled + counts->superseded;
-            const auto terminal_errors = counts->failed + counts->cancelled + counts->superseded;
-            state.page_terminal_count = terminal_count;
-            state.page_terminal_errors = terminal_errors;
-            const auto progress_completed = state.completed_functions + terminal_count;
-            span.attribute("recode.task_queue.source_impact_fanout.function_page_terminal_count",
-                           static_cast<std::int64_t>(terminal_count));
-            span.attribute("recode.task_queue.source_impact_fanout.function_page_terminal_errors",
-                           static_cast<std::int64_t>(terminal_errors));
-            if (counts->active() != 0U)
-                return yield_dependency_fanout_task(task, state, progress_completed, 0U,
-                                                    std::chrono::milliseconds{500});
-
-            state.cursor = state.page_functions.back();
-            state.discovered_functions += state.page_functions.size();
-            state.completed_functions += terminal_count;
-            state.terminal_error_count += terminal_errors;
-            state.page_functions.clear();
-            state.page_terminal_count = 0U;
-            state.page_terminal_errors = 0U;
-            state.page_enqueued = false;
-            span.attribute("recode.task_queue.source_impact_fanout.discovered_functions",
-                           static_cast<std::int64_t>(state.discovered_functions));
-            span.attribute("recode.task_queue.source_impact_fanout.completed_functions",
-                           static_cast<std::int64_t>(state.completed_functions));
-            span.attribute("recode.task_queue.source_impact_fanout.function_terminal_error_count",
-                           static_cast<std::int64_t>(state.terminal_error_count));
-            span.result("function_page_complete");
-            return yield_dependency_fanout_task(task, state, state.completed_functions, 0U,
-                                                std::chrono::milliseconds{0});
+            if (!state.functions_complete && state.function_page_enqueued) {
+                const auto counts = task_queue_->function_page_counts("decompilation", state.page_functions);
+                if (!counts)
+                    return std::unexpected(counts.error());
+                if (counts->total() != state.page_functions.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Source-refresh coordinator lost one or more globally shared function tasks"));
+                if (counts->active() != 0U)
+                    return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
+                const auto errors = counts->failed + counts->cancelled + counts->superseded;
+                state.completed_functions += counts->completed + errors;
+                state.function_error_count += errors;
+                if (const auto staged = stage_function_source_files(task.task_id, state.worklist_run_id,
+                                                                    state.page_functions);
+                    !staged)
+                    return std::unexpected(staged.error());
+                state.function_work_cursor = state.page_functions.back();
+                state.page_functions.clear();
+                state.function_page_enqueued = false;
+                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+            }
         }
-        return execute_source_file_fanout_step(task, state, stop);
+        span.attribute("recode.source_refresh.impact.discovered_functions",
+                       static_cast<std::int64_t>(state.discovered_functions));
+        span.attribute("recode.source_refresh.impact.completed_functions",
+                       static_cast<std::int64_t>(state.completed_functions));
+        span.attribute("recode.source_refresh.impact.function_errors",
+                       static_cast<std::int64_t>(state.function_error_count));
+        const auto result = execute_source_refresh_impact_files(task, state, stop);
+        if (!result)
+            return std::unexpected(result.error());
+        return *result;
     }
 
     /// Runs one bounded source-file regeneration through the source layer while retaining durable retry behavior.
@@ -5395,10 +5557,15 @@ private:
     /// @return Compact task result, including whether artifact/file publication already recorded terminal queue state.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
-        if (task.task_kind == "decompile_all_functions")
-            return execute_decompile_all_task(task, stop);
-        if (task.task_kind == "dependency_fanout" || task.task_kind == "source_impact_fanout")
-            return execute_dependency_fanout_task(task, stop);
+        if (task.task_kind == "source_refresh") {
+            if (task.parameters_json == project_session_detail::serialize_decompile_all_parameters())
+                return execute_decompile_all_task(task, stop);
+            if (project_session_detail::source_refresh_impact_parameters_match(task.parameters_json,
+                                                                                task.input_fingerprint))
+                return execute_source_refresh_impact_task(task, stop);
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Source-refresh coordinator has an unknown scope"));
+        }
         if (task.task_kind == "regenerate_source_file")
             return execute_source_file_regeneration_task(task, stop);
         telemetry::Span span{"task_queue.decompile_function", telemetry::current_operation_id(),
@@ -5414,8 +5581,6 @@ private:
         if (task.task_kind != "decompile_function" || task.function_identity.empty() || !task_options)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "The decompilation queue received an unsupported task payload"));
-        const bool publish_source_files =
-            task_options->publish_generated_source || config_.publish_decompilation_source_files;
         if (!decompiler_ || !decoder_ || !dependency_index_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Decompiler runtime providers are unavailable",
@@ -5433,78 +5598,6 @@ private:
                 return std::unexpected(removed.error());
             span.result("obsolete_function");
             return task_queue::TaskHandlerResult{"obsolete:function_unavailable", false};
-        }
-
-        const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact,
-                                                     const core::Decompilation* native_decompilation)
-            -> core::Result<task_queue::TaskHandlerResult> {
-            if (stop.stop_requested())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                         "Source publication stopped before writing generated files"));
-            GeneratedSourceTaskPublisher publisher;
-            {
-                std::scoped_lock lock{generated_source_task_publisher_mutex_};
-                publisher = generated_source_task_publisher_;
-            }
-            if (!publisher)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "Generated-source task publisher is not registered for this project",
-                    "Open the project through the backend source service before dispatching source-output tasks."));
-            const auto output_started_at = std::chrono::steady_clock::now();
-            const auto output = publisher(selected->value(), artifact, native_decompilation);
-            span.attribute("recode.task.source_output_publish_elapsed_us",
-                           std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - output_started_at)
-                               .count());
-            if (!output)
-                return std::unexpected(output.error());
-            if (stop.stop_requested())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                         "Source publication stopped before queue completion"));
-            // The queue row already carries function_identity; keep the result key bounded independently of that ID.
-            const auto result_key = "source:" + std::to_string(task.task_id);
-            const auto completion_started_at = std::chrono::steady_clock::now();
-            const auto completed = dependency_index_->complete_after_output_publication(
-                static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
-                task.function_identity, artifact.input_fingerprint, task.lease_owner, result_key);
-            span.attribute("recode.task.source_completion_elapsed_us",
-                           std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - completion_started_at)
-                               .count());
-            if (!completed)
-                return std::unexpected(completed.error());
-            const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
-                                     ? std::string_view{"source_published"}
-                                     : std::string_view{"superseded"};
-            span.attribute("recode.source.task_output_published", *completed ==
-                                                                         decompilation_index::ArtifactPublicationStatus::published);
-            span.result(outcome);
-            return task_queue::TaskHandlerResult{std::string(outcome), true};
-        };
-
-        if (publish_source_files && !task_options->force_native_decompilation) {
-            const auto existing = dependency_index_->get_artifact(
-                task.function_identity,
-                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value()));
-            if (!existing)
-                return std::unexpected(existing.error());
-            if (existing->has_value()) {
-                const auto authorization = dependency_index_->authorize_output_publication(
-                    static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
-                    task.function_identity, task.lease_owner);
-                if (!authorization)
-                    return std::unexpected(authorization.error());
-                if (*authorization == decompilation_index::ArtifactPublicationStatus::superseded) {
-                    span.result("superseded");
-                    return task_queue::TaskHandlerResult{"superseded", true};
-                }
-                auto published = publish_source_and_complete(existing->value(), nullptr);
-                // An older durable envelope may not contain enough builder provenance to create editor files. In
-                // that case this same leased task upgrades the artifact with a fresh native result before retrying.
-                if (published || published.error().code != core::DiagnosticCode::unsupported)
-                    return published;
-            }
         }
 
         core::contracts::DecompileRequest request;
@@ -5668,29 +5761,6 @@ private:
                            .count());
         if (!snapshot)
             return std::unexpected(snapshot.error());
-        if (publish_source_files) {
-            const auto artifact_publish_started_at = std::chrono::steady_clock::now();
-            const auto publication = dependency_index_->publish_before_output_completion(
-                snapshot->artifact, snapshot->dependencies, task.lease_owner);
-            span.attribute("recode.task.artifact_publish_elapsed_us",
-                           std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - artifact_publish_started_at)
-                               .count());
-            if (!publication)
-                return std::unexpected(publication.error());
-            if (*publication == decompilation_index::ArtifactPublicationStatus::superseded) {
-                span.result("superseded");
-                return task_queue::TaskHandlerResult{"superseded", true};
-            }
-            auto published = publish_source_and_complete(snapshot->artifact, std::addressof(*native_result));
-            if (!published)
-                return std::unexpected(published.error());
-            span.attribute("recode.dependency.count",
-                           static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
-            span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
-            return published;
-        }
-
         const auto artifact_publish_started_at = std::chrono::steady_clock::now();
         const auto publication = dependency_index_->publish_and_complete(
             snapshot->artifact, snapshot->dependencies, task.lease_owner);
@@ -5789,7 +5859,8 @@ public:
     /// functions, and symbols without appending one replacement snapshot per affected entity.
     [[nodiscard]] core::Result<core::Revision>
     rename_namespace_path(std::string original_path, std::string current_path, std::string new_path,
-                          std::optional<core::Revision> expected = std::nullopt) {
+                          std::optional<core::Revision> expected = std::nullopt,
+                          std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -5809,8 +5880,11 @@ public:
         if (current_dependency_path != event.aggregate_id)
             namespace_dependencies.push_back(
                 {decompilation_index::DependencyEntityKind::namespace_path, current_dependency_path, {}});
+        std::vector<core::SourceFileIdentity> source_file_seeds;
+        if (source_file_seed)
+            source_file_seeds.push_back(std::move(*source_file_seed));
         const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision),
-                                      std::move(namespace_dependencies));
+                                      std::move(namespace_dependencies), {}, {}, std::move(source_file_seeds));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -5972,9 +6046,11 @@ public:
     /// @param files Complete target file snapshots ordered so removed ownership is cleared before reassignment.
     /// @param removals Existing file identities whose membership has already been moved elsewhere.
     /// @param expected Expected current project revision for optimistic concurrency.
+    /// @param refresh_includers Whether a changed include identity/path should queue direct includers.
     [[nodiscard]] core::Result<core::Revision>
     mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
-                                  std::optional<core::Revision> expected = std::nullopt) {
+                                  std::optional<core::Revision> expected = std::nullopt,
+                                  bool refresh_includers = true) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -6164,15 +6240,17 @@ public:
                         "' requires including its current owner file"));
         }
         std::vector<core::SourceFileIdentity> include_file_seeds;
-        include_file_seeds.reserve(files.size() + removals.size());
-        for (const auto& file : files) {
-            const auto previous = previous_files.find(file.id);
-            if (previous == previous_files.end() || !previous->second ||
-                previous->second->relative_path != file.relative_path)
-                include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, file.id});
+        if (refresh_includers) {
+            include_file_seeds.reserve(files.size() + removals.size());
+            for (const auto& file : files) {
+                const auto previous = previous_files.find(file.id);
+                if (previous == previous_files.end() || !previous->second ||
+                    previous->second->relative_path != file.relative_path)
+                    include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, file.id});
+            }
+            for (const auto& id : removals)
+                include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, id});
         }
-        for (const auto& id : removals)
-            include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, id});
         std::ranges::sort(include_file_seeds);
         include_file_seeds.erase(std::unique(include_file_seeds.begin(), include_file_seeds.end()),
                                  include_file_seeds.end());
@@ -7238,165 +7316,142 @@ private:
             span.fail(error, "enqueue_refresh_page");
             return std::unexpected(error);
         };
-        const auto enqueue_function_page = [&](std::span<const std::string> function_ids) -> core::Result<void> {
-            if (function_ids.empty())
-                return {};
-            if (const auto gated = ensure_gate(); !gated)
-                return std::unexpected(gated.error());
-            if (const auto marked = dependency_index_->mark_functions_pending(function_ids); !marked)
-                return std::unexpected(marked.error());
-            std::vector<task_queue::TaskRequest> requests;
-            requests.reserve(function_ids.size());
-            const auto function_query = projection_->pinned_snapshot();
-            const auto task_names = function_query
-                                        ? project_session_detail::decompile_function_task_names(*function_query,
-                                                                                                function_ids)
-                                        : std::unordered_map<std::string, std::string>{};
-            for (const auto& function_id : function_ids) {
-                if (function_id.empty())
-                    continue;
-                const auto task_name = task_names.find(function_id);
-                requests.push_back(project_session_detail::make_decompile_function_task_request(
-                    function_id, target_revision, task_options, priority, **gate_batch_id,
-                    restart_existing_tasks, {}, task_name == task_names.end() ? std::string{} : task_name->second));
-            }
-            if (requests.empty())
-                return {};
-            const auto enqueued = task_queue_->enqueue_page(requests);
-            if (!enqueued)
-                return std::unexpected(enqueued.error());
-            if (on_functions_queued)
-                on_functions_queued(function_ids);
+        constexpr std::size_t maximum_seed_count{256U};
+        constexpr std::size_t maximum_direct_function_seed_count{500U};
+        if (refresh_keys.size() > maximum_seed_count || include_file_seeds.size() > maximum_seed_count ||
+            source_file_regeneration_seeds.size() > maximum_seed_count ||
+            direct_refresh_functions.size() > maximum_direct_function_seed_count)
+            return abort_preappend(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "One source-refresh mutation exceeds its bounded seed limits"));
+        project_session_detail::SourceRefreshImpactTask impact;
+        impact.options = task_options;
+        impact.priority = priority;
+        impact.restart_existing_tasks = restart_existing_tasks;
+        impact.project_revision = target_revision;
+        impact.keys = refresh_keys;
+        std::ranges::sort(impact.keys, [](const auto& left, const auto& right) {
+            return std::tie(left.entity_kind, left.entity_id, left.facet) <
+                   std::tie(right.entity_kind, right.entity_id, right.facet);
+        });
+        impact.keys.erase(std::unique(impact.keys.begin(), impact.keys.end(), [](const auto& left, const auto& right) {
+                              return left.entity_kind == right.entity_kind && left.entity_id == right.entity_id &&
+                                     left.facet == right.facet;
+                          }),
+                          impact.keys.end());
+        if (std::ranges::any_of(impact.keys, [](const auto& key) { return key.entity_id.empty(); }))
+            return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Mutation dependency key has no stable entity identity"));
+        impact.direct_function_seeds = direct_refresh_functions;
+        std::ranges::sort(impact.direct_function_seeds);
+        impact.direct_function_seeds.erase(
+            std::unique(impact.direct_function_seeds.begin(), impact.direct_function_seeds.end()),
+            impact.direct_function_seeds.end());
+        if (std::ranges::any_of(impact.direct_function_seeds, [](const auto& identity) { return identity.empty(); }))
+            return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Direct function refresh seed has no stable identity"));
+        auto normalize_files = [&](const std::vector<core::SourceFileIdentity>& input,
+                                   std::vector<core::SourceFileIdentity>& output,
+                                   std::string_view description) -> core::Result<void> {
+            output = input;
+            std::ranges::sort(output);
+            output.erase(std::unique(output.begin(), output.end()), output.end());
+            if (output.size() > maximum_seed_count ||
+                std::ranges::any_of(output, [](const auto& identity) {
+                    return identity.id.empty() || identity.id.size() > 4096U ||
+                           static_cast<std::uint8_t>(identity.kind) >
+                               static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout);
+                }))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         std::string{description} + " has an invalid or oversized seed set"));
             return {};
         };
+        if (const auto normalized = normalize_files(include_file_seeds, impact.include_file_seeds,
+                                                    "Include-impact seeds"); !normalized)
+            return abort_preappend(normalized.error());
+        if (const auto normalized = normalize_files(source_file_regeneration_seeds, impact.source_file_seeds,
+                                                    "Source-file regeneration seeds"); !normalized)
+            return abort_preappend(normalized.error());
 
-        std::uint64_t function_count{};
-        std::uint64_t fanout_task_count{};
-        if (!direct_refresh_functions.empty()) {
-            if (const auto queued = enqueue_function_page(direct_refresh_functions); !queued)
-                return abort_preappend(queued.error());
-            function_count += direct_refresh_functions.size();
-        }
-
-        if (indexed_lookup_available) {
-            for (const auto& key : refresh_keys) {
-                if (key.entity_id.empty())
-                    return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Mutation dependency key has no stable entity identity"));
-                if (const auto gated = ensure_gate(); !gated)
-                    return abort_preappend(gated.error());
-                const project_session_detail::DependencyFanoutTask fanout_state{
-                    .key = key,
-                    .cursor = "",
-                    .options = task_options,
-                    .priority = priority,
-                    .restart_existing_tasks = restart_existing_tasks,
-                    .project_revision = target_revision};
-                const task_queue::TaskRequest request{
-                    .queue_name = "decompilation",
-                    .task_kind = "source_impact_fanout",
-                    .deduplication_key =
-                        project_session_detail::dependency_fanout_deduplication_key(key),
-                    .function_identity = "",
-                    .payload_json = project_session_detail::serialize_dependency_fanout_task(fanout_state),
-                    .input_fingerprint =
-                        project_session_detail::dependency_fanout_generation_fingerprint(fanout_state),
-                    .requested_revision = target_revision,
-                    .priority = priority,
-                    .gate_batch_id = **gate_batch_id,
-                    .persistent = true,
-                    .restart_if_terminal = restart_existing_tasks,
-                    .task_name = "Refresh source dependents: " + key.entity_id +
-                                 (key.facet.empty() ? std::string{} : " (" + key.facet + ")"),
-                };
-                const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
-                if (!enqueued)
-                    return abort_preappend(enqueued.error());
-                ++fanout_task_count;
+        const bool has_impact = !impact.keys.empty() || !impact.direct_function_seeds.empty() ||
+                                !impact.include_file_seeds.empty() || !impact.source_file_seeds.empty();
+        const bool direct_decompilation_only = drafts.empty() && impact.keys.empty() &&
+                                               impact.include_file_seeds.empty() &&
+                                               impact.source_file_seeds.empty() &&
+                                               !impact.restart_existing_tasks;
+        if (direct_decompilation_only) {
+            if (impact.direct_function_seeds.empty()) {
+                span.result("no_refresh_work");
+                return {};
             }
-        }
-        constexpr std::size_t maximum_include_seed_identity_count{256U};
-        constexpr std::size_t include_seed_batch_size{128U};
-        std::set<core::SourceFileIdentity> distinct_include_file_seeds;
-        for (const auto& file_identity : include_file_seeds) {
-            if (file_identity.id.empty())
-                return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Include-impact seed has no stable source-file identity"));
-            distinct_include_file_seeds.emplace(file_identity);
-            if (distinct_include_file_seeds.size() > maximum_include_seed_identity_count)
-                return abort_preappend(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "One mutation cannot enqueue more than 256 distinct include-impact seeds"));
-        }
-        std::vector<core::SourceFileIdentity> sorted_include_file_seeds(distinct_include_file_seeds.begin(),
-                                                                        distinct_include_file_seeds.end());
-        for (std::size_t offset{}; offset < sorted_include_file_seeds.size(); offset += include_seed_batch_size) {
             if (const auto gated = ensure_gate(); !gated)
                 return abort_preappend(gated.error());
-            const auto count = std::min(include_seed_batch_size, sorted_include_file_seeds.size() - offset);
-            const auto seeds = std::span<const core::SourceFileIdentity>{sorted_include_file_seeds}.subspan(offset,
-                                                                                                           count);
-            project_session_detail::DependencyFanoutTask fanout_state;
-            fanout_state.key = {decompilation_index::DependencyEntityKind::other, seeds.front().id, "include_file"};
-            fanout_state.options = task_options;
-            fanout_state.priority = priority;
-            fanout_state.restart_existing_tasks = restart_existing_tasks;
-            fanout_state.project_revision = target_revision;
-            fanout_state.include_file_seed = true;
-            fanout_state.include_file_identity = seeds.front();
-            fanout_state.include_file_seeds.assign(seeds.begin(), seeds.end());
-            fanout_state.functions_complete = true;
-            const auto request = task_queue::TaskRequest{
+
+            const auto query_snapshot = projection_->pinned_snapshot();
+            if (!query_snapshot)
+                return abort_preappend(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Project query is unavailable while preparing direct function decompilation"));
+            const auto names = project_session_detail::decompile_function_task_names(
+                *query_snapshot, impact.direct_function_seeds);
+            const auto restart = task_options.force_native_decompilation;
+            const auto restart_payload = project_session_detail::serialize_task_options(task_options);
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(impact.direct_function_seeds.size());
+            for (const auto& function_identity : impact.direct_function_seeds) {
+                const auto name = names.find(function_identity);
+                requests.push_back(project_session_detail::make_decompile_function_task_request(
+                    function_identity, target_revision, task_options, priority, **gate_batch_id, restart,
+                    restart ? restart_payload : std::string{},
+                    name == names.end() ? std::string{} : name->second));
+            }
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return abort_preappend(enqueued.error());
+            if (on_functions_queued)
+                on_functions_queued(impact.direct_function_seeds);
+            span.attribute("recode.mutation.refresh.direct_decompilation_tasks",
+                           static_cast<std::int64_t>(enqueued->size()));
+            span.result("function_decompilation_queued");
+            return {};
+        }
+        std::uint64_t coordinator_count{};
+        if (has_impact) {
+            if (const auto gated = ensure_gate(); !gated)
+                return abort_preappend(gated.error());
+            const auto fingerprint = project_session_detail::source_refresh_impact_generation_fingerprint(impact);
+            const task_queue::TaskRequest request{
                 .queue_name = "decompilation",
-                .task_kind = "source_impact_fanout",
-                .deduplication_key =
-                    project_session_detail::source_file_include_fanout_deduplication_key(seeds),
+                .task_kind = "source_refresh",
+                .deduplication_key = "source-refresh-impact-" + fingerprint,
                 .function_identity = "",
-                .payload_json = project_session_detail::serialize_dependency_fanout_task(fanout_state),
-                .input_fingerprint = project_session_detail::dependency_fanout_generation_fingerprint(fanout_state),
+                .payload_json = project_session_detail::serialize_source_refresh_impact_task(impact),
+                .input_fingerprint = fingerprint,
                 .requested_revision = target_revision,
                 .priority = priority,
                 .gate_batch_id = **gate_batch_id,
+                .parameters_json = project_session_detail::serialize_source_refresh_impact_parameters(fingerprint),
                 .persistent = true,
                 .restart_if_terminal = restart_existing_tasks,
-                .task_name = count == 1U ? "Refresh source includers: " + seeds.front().id
-                                         : "Refresh source includers: " + std::to_string(count) + " files"};
+                .task_name = "Refresh changed source dependencies"};
             const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
             if (!enqueued)
                 return abort_preappend(enqueued.error());
-            ++fanout_task_count;
-        }
-        if (source_file_regeneration_seeds.size() > 256U)
-            return abort_preappend(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "One mutation cannot enqueue more than 256 source-file regeneration tasks"));
-        std::vector<task_queue::TaskRequest> source_file_requests;
-        source_file_requests.reserve(source_file_regeneration_seeds.size());
-        std::set<core::SourceFileIdentity> distinct_source_file_seeds;
-        for (const auto& file_identity : source_file_regeneration_seeds) {
-            if (file_identity.id.empty() || !distinct_source_file_seeds.emplace(file_identity).second)
-                continue;
-            if (const auto gated = ensure_gate(); !gated)
-                return abort_preappend(gated.error());
-            source_file_requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
-                {file_identity}, target_revision, priority, **gate_batch_id));
-        }
-        if (!source_file_requests.empty()) {
-            const auto enqueued = task_queue_->enqueue_page(source_file_requests);
-            if (!enqueued)
-                return abort_preappend(enqueued.error());
+            coordinator_count = 1U;
+            if (on_functions_queued && !impact.direct_function_seeds.empty())
+                on_functions_queued(impact.direct_function_seeds);
         }
         span.attribute("recode.mutation.refresh.function_rows_considered",
-                       static_cast<std::int64_t>(function_count));
-        span.attribute("recode.mutation.refresh.dependency_fanout_tasks",
-                       static_cast<std::int64_t>(fanout_task_count));
+                       static_cast<std::int64_t>(impact.direct_function_seeds.size()));
+        span.attribute("recode.mutation.refresh.source_refresh_coordinators",
+                       static_cast<std::int64_t>(coordinator_count));
         span.attribute("recode.mutation.refresh.dependency_fanout_deferred_to_backfill",
                        needs_dependency_lookup && !indexed_lookup_available);
         span.attribute("recode.mutation.refresh.gate_created", gate_batch_id->has_value());
-        span.attribute("recode.mutation.refresh.publish_source_files", task_options.publish_generated_source);
         span.attribute("recode.mutation.refresh.force_native_decompilation", task_options.force_native_decompilation);
-        span.result(needs_dependency_lookup ? indexed_lookup_available ? "fanout_queued" : "deferred_to_backfill"
-                                            : "direct_only");
+        span.result(needs_dependency_lookup && !indexed_lookup_available ? "queued_waiting_for_index"
+                                                                         : has_impact ? "source_refresh_queued"
+                                                                                      : "no_refresh_work");
         return {};
     }
 
@@ -7405,14 +7460,13 @@ public:
     /// @param refresh_keys Stable semantic dependencies whose indexed users should be regenerated.
     /// @param direct_refresh_functions Function identities that must be queued even without an index edge.
     /// @param force_native_decompilation Whether matching native artifacts should be recomputed.
-    /// @param publish_generated_source Whether workers must publish generated `.cpp` and `.h` files.
     /// @param priority Durable queue priority; smaller values are scheduled before background work.
     /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
     /// @return Success once every affected queue page is durable, or a project/index/queue diagnostic.
     [[nodiscard]] core::Result<void> enqueue_mutation_refresh(
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions,
-        bool force_native_decompilation, bool publish_generated_source, std::int32_t priority,
+        bool force_native_decompilation, std::int32_t priority,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
         const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
@@ -7429,7 +7483,7 @@ public:
         auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
         const auto prepared = prepare_mutation_refresh(
             query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
-            project_session_detail::DurableTaskOptions{publish_generated_source, force_native_decompilation}, priority,
+            project_session_detail::DurableTaskOptions{force_native_decompilation}, priority,
             false, on_functions_queued, restart_existing_tasks, source_overlay_revision, include_file_seeds,
             source_file_regeneration_seeds);
         if (!prepared)
@@ -7970,7 +8024,7 @@ private:
                     core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
                     return prepare_mutation_refresh(
                         current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
-                        project_session_detail::DurableTaskOptions{config_.publish_decompilation_source_files, false},
+                        project_session_detail::DurableTaskOptions{},
                         20, true, {}, false, 0U, include_file_seeds, source_file_regeneration_seeds);
                 };
             hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
@@ -8035,7 +8089,7 @@ private:
                     core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
                     return prepare_mutation_refresh(
                         current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
-                        project_session_detail::DurableTaskOptions{config_.publish_decompilation_source_files, false},
+                        project_session_detail::DurableTaskOptions{},
                         20, true);
                 };
             hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
@@ -8840,8 +8894,6 @@ private:
     decompilation_index::EnumValueNameIndexCache enum_value_name_index_cache_;
     /// Protects replacement of the optional source-layer callback used by file-publishing queue tasks.
     mutable std::mutex generated_source_task_publisher_mutex_;
-    /// Source-layer callback retained only by the active project composition root.
-    GeneratedSourceTaskPublisher generated_source_task_publisher_;
     /// Source-layer callback retained only by the active project composition root for one-file refreshes.
     GeneratedSourceFileTaskPublisher generated_source_file_task_publisher_;
     /// Source-layer callback that registers generated function paths before concurrent task publication begins.

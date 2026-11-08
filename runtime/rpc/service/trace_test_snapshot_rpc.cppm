@@ -1040,7 +1040,7 @@ private:
             // Snapshot RPCs can initiate native work, but they must return control to the backend while the durable
             // worker performs it; callers can retry after the task publishes its artifact.
             const std::vector<std::string> function_ids{function.key.entity.value()};
-            const auto queued = context_.facade->enqueue_decompilation_refresh({}, function_ids, false, false, 0);
+            const auto queued = context_.facade->enqueue_decompilation_refresh({}, function_ids, false, 0);
             if (!queued)
                 return std::unexpected(queued.error());
             return std::unexpected(core::Error::make(

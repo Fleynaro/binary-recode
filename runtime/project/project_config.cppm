@@ -37,8 +37,6 @@ struct ProjectConfig {
     bool automatic_analysis_enabled{true};
     /// Defers backfill admission and recovered-task dispatch until composition and initial analysis are ready.
     bool defer_task_dispatch_until_callbacks_registered{};
-    /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
-    bool publish_decompilation_source_files{};
     /// Reads a signature already stored in project metadata/artifacts without triggering source generation.
     std::function<std::optional<core::FunctionSignature>(
         const core::FunctionSnapshot&, std::shared_ptr<const core::contracts::IProjectQuery>, std::uint64_t)>

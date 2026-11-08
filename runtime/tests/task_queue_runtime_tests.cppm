@@ -136,7 +136,7 @@ TEST(RuntimeTaskQueue, MinimumRunningFunctionRunIdIgnoresCoordinatorAndOtherTask
                                 "function-watermark-a", "{}", "fingerprint-a", 1U, 10, std::nullopt},
         task_queue::TaskRequest{"decompilation", "decompile_function", "function-watermark-b",
                                 "function-watermark-b", "{}", "fingerprint-b", 1U, 10, std::nullopt},
-        task_queue::TaskRequest{"decompilation", "decompile_all_functions", "coordinator-watermark",
+        task_queue::TaskRequest{"decompilation", "source_refresh", "coordinator-watermark",
                                 "", "{}", "fingerprint-coordinator", 1U, 0, std::nullopt},
     };
     const auto enqueued = (*store)->enqueue_page(requests);
@@ -149,7 +149,7 @@ TEST(RuntimeTaskQueue, MinimumRunningFunctionRunIdIgnoresCoordinatorAndOtherTask
     ASSERT_TRUE(second);
     ASSERT_TRUE(first->has_value());
     ASSERT_TRUE(second->has_value());
-    EXPECT_EQ(first->value().task_kind, "decompile_all_functions");
+    EXPECT_EQ(first->value().task_kind, "source_refresh");
     EXPECT_EQ(second->value().task_kind, "decompile_function");
 
     const auto watermark = (*store)->minimum_running_function_run_id(first->value().task_id);
@@ -487,7 +487,7 @@ TEST(RuntimeTaskQueue, GlobalFunctionRequestsJoinOneRunAndRetryOnlyFailedResults
         .task_kind = "decompile_function",
         .deduplication_key = "function-global",
         .function_identity = "function-global",
-        .payload_json = R"({"publishGeneratedSource":true})",
+        .payload_json = "{}",
         .input_fingerprint = "",
         .requested_revision = 12U,
         .priority = 10,
@@ -562,7 +562,7 @@ TEST(RuntimeTaskQueue, LegacyFunctionParentLinkDoesNotControlGlobalWork) {
 
     const task_queue::TaskRequest parent_request{
         .queue_name = "decompilation",
-        .task_kind = "decompile_all_functions",
+        .task_kind = "source_refresh",
         .deduplication_key = "all-functions",
         .payload_json = "{}",
         .input_fingerprint = "project-scan",
@@ -898,7 +898,7 @@ TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
 }
 
 /// Verifies a persistent dependency fan-out coordinator durably advances pages without creating successor runs.
-TEST(RuntimeTaskQueue, PersistentFanoutPagesReuseOneCoordinatorRun) {
+TEST(RuntimeTaskQueue, PersistentSourceRefreshPagesReuseOneCoordinatorRun) {
     ScopedTaskQueueDirectory directory{"persistent-fanout-cursor"};
     const auto database_path = directory.path() / "runtime.sqlite";
     auto store = task_queue::SqliteTaskQueue::open(database_path);
@@ -907,9 +907,9 @@ TEST(RuntimeTaskQueue, PersistentFanoutPagesReuseOneCoordinatorRun) {
 
     task_queue::TaskRequest request{
         .queue_name = "decompilation",
-        .task_kind = "dependency_fanout",
+        .task_kind = "source_refresh",
         .deduplication_key = "dependency-fanout-stable-key",
-        .payload_json = R"({"cursor":"","pageFunctions":[]})",
+        .payload_json = R"({"scope":"impact","cursor":"","pageFunctions":[]})",
         .input_fingerprint = "dependency-generation-v1",
         .requested_revision = 17U,
         .priority = 20,
@@ -966,12 +966,52 @@ TEST(RuntimeTaskQueue, PersistentFanoutPagesReuseOneCoordinatorRun) {
     ASSERT_TRUE(second_claim->has_value());
     EXPECT_EQ(second_claim->value().current_run_id, coordinator_run_id);
     ASSERT_TRUE((*reopened)->complete(inserted->front().task_id, coordinator_run_id, "fanout-worker",
-                                      "dependency_fanout_complete"));
+                                     "source_refresh_complete"));
     const auto history = (*reopened)->runs(inserted->front().task_id);
     ASSERT_TRUE(history) << (history ? "" : history.error().message);
     ASSERT_EQ(history->size(), 1U);
     EXPECT_EQ(history->front().run_id, coordinator_run_id);
     EXPECT_EQ(history->front().status, "completed");
+}
+
+/// Distinct impact generations must not overwrite the durable seeds of another coordinator request in the same scope.
+TEST(RuntimeTaskQueue, ImpactRefreshIdentityIncludesMutationGeneration) {
+    ScopedTaskQueueDirectory directory{"impact-refresh-generation-identity"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const auto make_request = [](std::string generation_id, std::string seed, std::uint64_t revision) {
+        const auto parameters_json = "{\"generation\":\"" + generation_id + "\",\"scope\":\"impact\"}";
+        return task_queue::TaskRequest{
+            .queue_name = "decompilation",
+            .task_kind = "source_refresh",
+            .deduplication_key = "source-refresh-impact-" + generation_id,
+            .payload_json = "seed=" + seed,
+            .input_fingerprint = generation_id,
+            .requested_revision = revision,
+            .priority = 20,
+            .parameters_json = parameters_json,
+            .persistent = true,
+            .task_name = "Refresh changed source dependencies"};
+    };
+    const auto first_request = make_request("generation-a", "type-a", 10U);
+    const auto second_request = make_request("generation-b", "include-b", 11U);
+    const auto first = (*store)->enqueue_page(std::span{&first_request, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto second = (*store)->enqueue_page(std::span{&second_request, 1U});
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_NE(first->front().task_id, second->front().task_id)
+        << "Separate impact seed batches need distinct global coordinator identities";
+
+    const auto retained_first = (*store)->read_task(first->front().task_id);
+    const auto retained_second = (*store)->read_task(second->front().task_id);
+    ASSERT_TRUE(retained_first) << (retained_first ? "" : retained_first.error().message);
+    ASSERT_TRUE(retained_second) << (retained_second ? "" : retained_second.error().message);
+    EXPECT_EQ(retained_first->payload_json, "seed=type-a");
+    EXPECT_EQ(retained_second->payload_json, "seed=include-b");
+    EXPECT_EQ(retained_first->input_fingerprint, "generation-a");
+    EXPECT_EQ(retained_second->input_fingerprint, "generation-b");
 }
 
 /// Verifies a targeted requeue detaches a generic child from a terminal coordinator while global function work stays parentless.
@@ -983,7 +1023,7 @@ TEST(RuntimeTaskQueue, TargetedRequeueDetachesGenericChildFromTerminalParent) {
 
     const task_queue::TaskRequest parent_request{
         .queue_name = "decompilation",
-        .task_kind = "decompile_all_functions",
+        .task_kind = "source_refresh",
         .deduplication_key = "all-internal-functions",
         .payload_json = "{}",
         .requested_revision = 1U,
@@ -1189,7 +1229,7 @@ TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
                                 10, std::nullopt},
         task_queue::TaskRequest{"decompilation", "decompile_function", "function-B", "function-B", "{}", "b", 1U,
                                 10, std::nullopt},
-        task_queue::TaskRequest{"decompilation", "decompile_all_functions", "function-A2", "function-A2", "{}", "a2", 1U,
+        task_queue::TaskRequest{"decompilation", "source_refresh", "function-A2", "function-A2", "{}", "a2", 1U,
                                 10, std::nullopt},
     };
     const auto inserted = (*store)->enqueue_page(requests);
@@ -1214,10 +1254,10 @@ TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
     EXPECT_EQ(filtered->back().function_identity, "function-A");
 
     const auto kind_filtered = (*store)->list("decompilation", 0, 10U, std::nullopt, std::nullopt, std::nullopt,
-                                               "decompile_all_functions");
+                                               "source_refresh");
     ASSERT_TRUE(kind_filtered) << (kind_filtered ? "" : kind_filtered.error().message);
     ASSERT_EQ(kind_filtered->size(), 1U);
-    EXPECT_EQ(kind_filtered->front().task_kind, "decompile_all_functions");
+    EXPECT_EQ(kind_filtered->front().task_kind, "source_refresh");
 }
 
 /// Verifies one task-history page uses a single lean SELECT instead of one follow-up row query per task.
@@ -1317,7 +1357,7 @@ TEST(RuntimeTaskQueue, DISABLED_TaskNameSearchPlanningScaleDiagnostic) {
         "SELECT 1 UNION ALL SELECT task_number+1 FROM sequence WHERE task_number<200000) "
         "INSERT INTO runtime_tasks(queue_name,task_kind,deduplication_key,function_identity,payload_json,"
         "input_fingerprint,requested_revision,status,priority,created_at_ms,updated_at_ms,task_name) "
-        "SELECT 'decompilation',CASE WHEN task_number%2=0 THEN 'decompile_function' ELSE 'dependency_fanout' END,"
+        "SELECT 'decompilation',CASE WHEN task_number%2=0 THEN 'decompile_function' ELSE 'source_refresh' END,"
         "'planning-scale:'||task_number,'fn.planning-scale.'||task_number,'{}','',1,'pending',100,1,1,"
         "'' FROM sequence;"
         "COMMIT;");

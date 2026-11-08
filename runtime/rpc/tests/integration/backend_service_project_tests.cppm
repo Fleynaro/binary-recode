@@ -573,6 +573,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
                                            {"newName", "NamespaceRenamed"},
                                            {"documentPath", document_path}}));
     EXPECT_EQ(renamed.at("entityId").string(), std::string{namespace_path});
+    static_cast<void>(wait_for_latest_source_refresh(migration_service));
 
     const auto refreshed_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
     EXPECT_TRUE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {
@@ -730,12 +731,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(counts.at("memory_bytes").integer(), 0);
 
     const auto expect_no_function_decompilation_tasks = [&] {
-        for (const auto task_kind : {"decompile_function", "decompile_all_functions"}) {
-            const auto tasks = migration_service.handle(
-                "taskQueue/list", object({{"taskKind", std::string{task_kind}}, {"limit", std::int64_t{10}}}));
-            EXPECT_TRUE(tasks.at("tasks").array().empty())
-                << "Migration and indexing must not automatically queue " << task_kind << ": " << tasks.stringify();
-        }
+        const auto tasks = migration_service.handle(
+            "taskQueue/list", object({{"taskKind", "decompile_function"}, {"limit", std::int64_t{10}}}));
+        EXPECT_TRUE(tasks.at("tasks").array().empty())
+            << "Migration and indexing must not automatically decompile functions: " << tasks.stringify();
     };
     expect_no_function_decompilation_tasks();
 
@@ -2151,7 +2150,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
         << "Every scheduled local GZF function must either materialize successfully or surface as a test failure: "
         << completed_migration_queue.stringify();
-    // Source publication must retain the startup-selected body-backed function without enumerating the project.
+    // The source inventory exposes the startup-selected body-backed function without publishing it during analysis.
     const auto initial_migrated_source_tree = checked_migration_rpc(
         "migrated project source-tree publication", "source/tree", object({}));
     const auto generated_functions_root =
@@ -2178,12 +2177,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                    file.at("entityId").string() == filler_function_id;
         });
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
-    EXPECT_TRUE(std::filesystem::is_regular_file(filler_source_file->at("absolutePath").string()))
+    EXPECT_FALSE(filler_source_file->at("materialized").boolean())
+        << "A function artifact does not publish its source file by itself";
+    EXPECT_FALSE(std::filesystem::exists(filler_source_file->at("absolutePath").string()))
         << filler_source_file->at("relativePath").string();
     const auto filler_header = std::filesystem::path{filler_source_file->at("absolutePath").string()};
     auto filler_header_path = filler_header;
     filler_header_path.replace_extension(".h");
-    EXPECT_TRUE(std::filesystem::is_regular_file(filler_header_path)) << filler_header_path.string();
+    EXPECT_FALSE(std::filesystem::exists(filler_header_path)) << filler_header_path.string();
     for (const auto address : {"14000B400", "14000B420"}) {
         const auto numeric_address = std::stoull(address, nullptr, 16);
         const auto function_id = function_id_for_address("0x" + std::string{address});
@@ -2207,8 +2208,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(one_byte_function, workspace.at("functions").array().end())
         << "The saved one-byte RET function must remain part of the imported project model";
     const auto one_byte_function_id = one_byte_function->at("id").string();
-    // `decompiler/get` now represents pending work as `{status:"queued", source:""}` rather than throwing.
-    // Use the shared queue-aware helper so this assertion waits for the task that publishes the .cpp/.h pair.
+    // Decompilation returns a durable native artifact; the matching source-file coordinator runs separately.
     const auto one_byte_decompilation = decompiler_get_when_ready(migration_service, one_byte_function_id);
     ASSERT_TRUE(one_byte_decompilation.at("source").is_string()) << one_byte_decompilation.stringify();
     EXPECT_FALSE(one_byte_decompilation.at("source").string().empty()) << one_byte_decompilation.stringify();
@@ -2239,12 +2239,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto one_byte_header_path = generated_root /
                                      source::GeneratedSourceRepository::function_source_relative_path(
                                          one_byte_source_function, ".h");
-    EXPECT_TRUE(std::filesystem::is_regular_file(one_byte_source_path))
-        << "Function=" << one_byte_function->stringify()
-        << "; task history=" << one_byte_task_history.stringify()
-        << "; generation=" << one_byte_source_tree.at("generation").stringify()
-        << "; source path=" << one_byte_source_path.string();
-    EXPECT_TRUE(std::filesystem::is_regular_file(one_byte_header_path)) << one_byte_header_path.string();
+    EXPECT_FALSE(std::filesystem::exists(one_byte_source_path))
+        << "Decompilation must not publish its source file: " << one_byte_task_history.stringify();
+    EXPECT_FALSE(std::filesystem::exists(one_byte_header_path)) << one_byte_header_path.string();
     EXPECT_TRUE(one_byte_source_tree.at("files").array().empty())
         << "The large type catalog must keep the project-wide source inventory deferred even after one function is "
            "materialized";
@@ -2669,6 +2666,12 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
         "search/global", object({{"query", ""}, {"filter", "functions"}, {"limit", std::int64_t{30}},
                                   {"requestId", "task-queue-function-name-candidates"}}));
     ASSERT_FALSE(function_candidates.at("results").array().empty()) << function_candidates.stringify();
+    const auto source_refresh_tasks_before = service().handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                  {"limit", std::int64_t{100}}}));
+    const auto file_regeneration_tasks_before = service().handle(
+        "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                  {"limit", std::int64_t{100}}}));
     std::string named_function_id;
     std::string named_function_name;
     for (const auto& candidate : function_candidates.at("results").array()) {
@@ -2687,8 +2690,23 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
         "taskQueue/list", object({{"query", named_function_name}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(searched_by_task_name.at("tasks").array(), [&](const auto& task) {
         return task.at("functionId").string() == named_function_id &&
+               task.at("kind").string() == "decompile_function" &&
                task.at("taskName").string().find(named_function_name) != std::string::npos;
     })) << searched_by_task_name.stringify();
+    const auto source_refresh_tasks_after = service().handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                  {"limit", std::int64_t{100}}}));
+    const auto file_regeneration_tasks_after = service().handle(
+        "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                  {"limit", std::int64_t{100}}}));
+    EXPECT_EQ(source_refresh_tasks_after.at("tasks").array().size(),
+              source_refresh_tasks_before.at("tasks").array().size())
+        << "An explicit function decompilation request must not create a coordinator: "
+        << source_refresh_tasks_after.stringify();
+    EXPECT_EQ(file_regeneration_tasks_after.at("tasks").array().size(),
+              file_regeneration_tasks_before.at("tasks").array().size())
+        << "An explicit function decompilation request must not schedule source-file regeneration: "
+        << file_regeneration_tasks_after.stringify();
 
     expect_rpc_error([&] {
         return service().handle("taskQueue/list", object({{"taskKind", std::string(129U, 'x')}}));

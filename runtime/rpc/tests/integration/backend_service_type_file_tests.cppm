@@ -299,8 +299,22 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMate
                                     {"alignment", std::int64_t{8}},
                                     {"elementTypeId", "type.uint32"},
                                     {"fileId", "type-file.rpc.layout.source-backed"}});
+    const auto prior_refreshes = service().handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                  {"limit", std::int64_t{100}}}));
+    std::int64_t prior_refresh_task_id{};
+    for (const auto& task : prior_refreshes.at("tasks").array())
+        if (task.at("taskId").integer() > prior_refresh_task_id)
+            prior_refresh_task_id = task.at("taskId").integer();
     static_cast<void>(service().handle(
         "type/create", object({{"type", descriptor}, {"relativePath", std::string{relative_path}}})));
+
+    // Wait for the coordinator admitted by this type/file mutation, not an older completed task from fixture setup.
+    static_cast<void>(wait_for_latest_source_refresh(service(), std::chrono::seconds{30}, prior_refresh_task_id));
+    const auto source_layout = service().handle(
+        "source/file/get", object({{"relativePath", std::string{relative_path}}}));
+    static_cast<void>(wait_for_source_file_regeneration(service(), source_layout.at("fileId").string(), 0,
+                                                        std::chrono::seconds{10}));
 
     // Type creation now schedules durable owner-file regeneration. Wait for it before editing the fixture file so
     // the background publisher cannot race the manual declaration marker below.
@@ -308,7 +322,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMate
     JsonValue file_task_page;
     bool file_task_completed{};
     while (!file_task_completed && std::chrono::steady_clock::now() < file_task_deadline) {
-        file_task_page = service().handle("taskQueue/list", object({{"limit", std::int64_t{100}}}));
+        file_task_page = service().handle(
+            "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
+                                      {"query", "type-file.rpc.layout.source-backed"},
+                                      {"limit", std::int64_t{20}}}));
         std::size_t matching_file_task_count{};
         bool file_tasks_terminal{true};
         for (const auto& task : file_task_page.at("tasks").array()) {

@@ -157,13 +157,6 @@ public:
         return session_->dependency_index();
     }
 
-    /// Registers the backend-owned source publisher required by opted-in durable tasks.
-    /// @param publisher Callback that writes both generated function files before the queue task becomes complete.
-    /// @post Deferred tasks remain paused until decompilation processing is explicitly activated after startup analysis.
-    void set_generated_source_task_publisher(project::GeneratedSourceTaskPublisher publisher) {
-        session_->set_generated_source_task_publisher(std::move(publisher));
-    }
-
     /// Registers source-layer file regeneration for typed file-only fan-out work.
     void set_generated_source_file_task_publisher(project::GeneratedSourceFileTaskPublisher publisher) {
         session_->set_generated_source_file_task_publisher(std::move(publisher));
@@ -203,6 +196,39 @@ public:
     dependent_functions(const decompilation_index::DependencyKey& key, std::string_view after_function_identity,
                         std::uint32_t limit) const {
         return session_->dependent_functions(key, after_function_identity, limit);
+    }
+
+    /// Queries a bounded set of source files whose indexed contents use a semantic entity.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_files(const decompilation_index::DependencyKey& key,
+                           const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        return session_->dependent_source_files(key, after_source_file, limit);
+    }
+
+    /// Queries a bounded set of source files that directly include the selected generated file.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_includers(const core::SourceFileIdentity& included_file,
+                               const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        return session_->dependent_source_includers(included_file, after_source_file, limit);
+    }
+
+    /// Queries source files that include one or more typed owners of an exact physical path.
+    [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
+    dependent_source_includers(std::span<const core::SourceFileIdentity> included_files,
+                               const core::SourceFileIdentity& after_source_file, std::uint32_t limit) const {
+        return session_->dependent_source_includers(included_files, after_source_file, limit);
+    }
+
+    /// Resolves all typed owners of one project-relative source path through the persistent index.
+    [[nodiscard]] core::Result<std::vector<core::SourceFileIdentity>>
+    source_file_identities_by_path(std::string_view relative_path) const {
+        return session_->source_file_identities_by_path(relative_path);
+    }
+
+    /// Resolves paths for one bounded source-file page through a set-oriented index query.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records(std::span<const core::SourceFileIdentity> identities) const {
+        return session_->source_file_records(identities);
     }
 
     /// Reads compact queue counts for status panels without loading individual task records.
@@ -256,7 +282,6 @@ public:
     /// @param refresh_keys Stable semantic dependencies whose indexed users need regenerated artifacts.
     /// @param direct_refresh_functions Function identities that need work even without a reverse edge.
     /// @param force_native_decompilation Whether matching durable native artifacts must be recomputed.
-    /// @param publish_generated_source Whether workers must publish the matching function `.cpp` and `.h` files.
     /// @param priority Queue scheduling priority; smaller values run before background tasks.
     /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
     /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
@@ -264,13 +289,15 @@ public:
     [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
-        bool publish_generated_source, std::int32_t priority = 0,
+        std::int32_t priority = 0,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
-        const std::vector<core::SourceFileIdentity>& include_file_seeds = {}) const {
+        const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
+        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {}) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
-                                                  publish_generated_source, priority, on_functions_queued,
-                                                  restart_existing_tasks, source_overlay_revision, include_file_seeds);
+                                                  priority, on_functions_queued,
+                                                  restart_existing_tasks, source_overlay_revision, include_file_seeds,
+                                                  source_file_regeneration_seeds);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
@@ -315,16 +342,13 @@ public:
     /// @param timeout Maximum caller wait; queued work remains durable if this caller stops waiting.
     /// @param force_refresh Whether to enqueue a successor when a current artifact is present but lacks supported input.
     /// @param cancellation Caller-owned signal that ends this wait without cancelling durable queued work.
-    /// @param publish_generated_source Whether this queue task must also publish the matching `.cpp` and `.h` files.
-    /// @return Current native artifact or a queue/worker/output/timeout/cancellation/revision diagnostic.
+    /// @return Current native artifact or a queue/worker/timeout/cancellation/revision diagnostic.
     [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
     materialize_durable_artifact(std::string_view function_identity,
                                  std::chrono::milliseconds timeout = std::chrono::minutes{10},
                                  bool force_refresh = false,
-                                 std::stop_token cancellation = {},
-                                 bool publish_generated_source = false) const {
-        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh, cancellation,
-                                                      publish_generated_source);
+                                 std::stop_token cancellation = {}) const {
+        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh, cancellation);
     }
 
     /// Persists one RPC-ready function presentation beside the exact durable native artifact generation.
@@ -394,9 +418,11 @@ public:
     /// Renames one namespace path and all descendant namespace paths in the canonical project view.
     [[nodiscard]] core::Result<core::Revision> rename_namespace_path(std::string original_path,
                                                                      std::string current_path, std::string new_path,
-                                                                     std::optional<core::Revision> expected = std::nullopt) {
+                                                                     std::optional<core::Revision> expected = std::nullopt,
+                                                                     std::optional<core::SourceFileIdentity>
+                                                                         source_file_seed = std::nullopt) {
         return session_->rename_namespace_path(std::move(original_path), std::move(current_path),
-                                               std::move(new_path), expected);
+                                               std::move(new_path), expected, std::move(source_file_seed));
     }
 
     /// Commits one complete data-type descriptor and returns its revision.
@@ -428,8 +454,10 @@ public:
     /// Commits related generated-source memberships and per-file layout settings in one synchronous event batch.
     [[nodiscard]] core::Result<core::Revision>
     mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
-                                  std::optional<core::Revision> expected = std::nullopt) {
-        return session_->mutate_generated_source_files(std::move(files), std::move(removals), expected);
+                                  std::optional<core::Revision> expected = std::nullopt,
+                                  bool refresh_includers = true) {
+        return session_->mutate_generated_source_files(std::move(files), std::move(removals), expected,
+                                                       refresh_includers);
     }
 
     /// Commits one generated-source layout and its file-local member sequence.

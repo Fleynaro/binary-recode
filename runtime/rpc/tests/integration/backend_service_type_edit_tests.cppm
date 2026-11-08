@@ -502,6 +502,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                          {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(second_parameter_2_type.at("entityId").string(), parameter_2_id);
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(wait_for_function_source_files(function_id));
     EXPECT_EQ(canonical_parameter_type(1U), "type.uint32");
     const auto second_typed_source = read_source();
     EXPECT_NE(second_typed_source.find("uint32_t param_2"), std::string::npos) << second_typed_source;
@@ -540,6 +541,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                          {"newTypeId", "type.rpc.damage.ped.pointer"}}));
     EXPECT_EQ(assigned.at("entityId").string(), parameter_id);
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto typed_source = read_source();
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
     EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
@@ -736,6 +738,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     EXPECT_EQ(assigned.at("entityId").string(), function_id);
 
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto decompiled_source = read_source();
     for (const auto field_name : {"flags->enabled", "flags->mode", "flags->retry_count", "flags->payload_class"})
         EXPECT_NE(decompiled_source.find(field_name), std::string::npos) << decompiled_source;

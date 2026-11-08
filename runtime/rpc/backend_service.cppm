@@ -780,6 +780,17 @@ public:
                        std::shared_ptr<const core::contracts::IProjectQuery> query) {
                     return source_rpc_.original_namespace_path_for(path, std::move(query));
                 }}.dependents(params);
+        if (method == "source/dependents")
+            return DecompilationIndexRpcService{
+                project_state_.facade,
+                [this](std::string_view path,
+                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
+                    return source_rpc_.current_namespace_path_for(path, std::move(query));
+                },
+                [this](std::string_view path,
+                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
+                    return source_rpc_.original_namespace_path_for(path, std::move(query));
+                }}.source_dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
         if (method == "taskQueue/startDecompileAll")
@@ -1090,7 +1101,10 @@ private:
             // Editing one function needs only that function's canonical source and header. Publishing the complete
             // tree here scanned unrelated types and functions before the targeted materialization below.
             failure_stage = "function_source_materialization";
-            static_cast<void>(source_rpc_.refresh_source_entity(object({{"entityId", function_id}})));
+            // Reuse a materialized canonical pair. If it is missing, ensureOnly queues the selected function and its
+            // owning files through the shared source-refresh coordinator without racing an unnecessary rewrite.
+            static_cast<void>(source_rpc_.refresh_source_entity(
+                object({{"entityId", function_id}, {"ensureOnly", true}})));
             failure_stage = "function_metadata";
             const auto live_project_query = project_state_.facade->query();
             const auto project_query = live_project_query ? live_project_query->pinned_snapshot() : nullptr;
@@ -1145,7 +1159,7 @@ private:
                 throw RpcError{-32001, "Unable to read the canonical generated function header."};
 
             failure_stage = "isolate_function_members";
-            const auto extract_member = [&](std::string_view text) {
+            const auto extract_member = [&](std::string_view text, const std::filesystem::path& member_path) {
                 const auto marker = "// <recode-function id=\"" + function_id + "\">";
                 const auto marker_position = text.find(marker);
                 if (marker_position == std::string_view::npos) {
@@ -1162,15 +1176,21 @@ private:
                     throw RpcError{-32001, "The generated function member marker is incomplete."};
                 const auto body_start = line_end + 1U;
                 const auto close_position = text.find("// </recode-function>", body_start);
-                if (close_position == std::string_view::npos)
-                    throw RpcError{-32001, "The generated function member block is not closed."};
+                if (close_position == std::string_view::npos) {
+                    const auto tail_start = text.size() > 160U ? text.size() - 160U : 0U;
+                    throw RpcError{-32001,
+                                   "The generated function member block is not closed in " + member_path.string() +
+                                       " (opening offset " + std::to_string(marker_position) + ", bytes " +
+                                       std::to_string(text.size()) + ", tail: " +
+                                       std::string{text.substr(tail_start)} + ")"};
+                }
                 auto body_end = close_position;
                 if (body_end > body_start && text[body_end - 1U] == '\n')
                     --body_end;
                 return std::string{text.substr(body_start, body_end - body_start)};
             };
-            const auto selected_source_body = extract_member(canonical_source);
-            const auto selected_header_body = extract_member(canonical_header);
+            const auto selected_source_body = extract_member(canonical_source, source_path);
+            const auto selected_header_body = extract_member(canonical_header, header_path);
             const auto includes_from = [](std::string_view text, bool include_pragma_once,
                                           std::string_view excluded_include = {}) {
                 std::set<std::string, std::less<>> seen;
@@ -2455,7 +2475,6 @@ private:
                                              !project_state_.descriptor.fixtureProfile.empty());
         // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
         config.defer_task_dispatch_until_callbacks_registered = true;
-        config.publish_decompilation_source_files = true;
         // Signature recovery is a single exact artifact read used only by direct-tail ABI forwarding. Disallowing
         // source reconstruction keeps queue preparation bounded and prevents nested decompilation work.
         config.recover_existing_function_signature =
@@ -2516,11 +2535,7 @@ private:
         // A first-time migration descriptor is opened before its canonical entity events and listing chunks commit.
         if (!defer_model_refresh)
             refresh_model();
-        // Durable decompilation must publish both function files and shared headers before a task completes.
-        project_state_.facade->set_generated_source_task_publisher(
-            [this](const auto& function, const auto& artifact, const auto* native_decompilation) {
-                return source_rpc_.publish_queued_function_source(function, artifact, native_decompilation);
-            });
+        // Decompile tasks own artifacts; source bytes are published by one-file regeneration tasks.
         project_state_.facade->set_generated_source_file_task_publisher(
             [this](const auto& identity, auto revision, std::string_view fingerprint, std::stop_token stop) {
                 return source_rpc_.regenerate_source_file(identity, revision, fingerprint, stop);
@@ -3690,6 +3705,21 @@ private:
             .recover_signature =
                 [this, project_query](const core::FunctionSnapshot& function, std::string_view source) {
                     return source_rpc_.function_signature_for_source(function, source, project_query);
+                },
+            .report_signature_from_source =
+                [this, project_query](
+                    const core::FunctionSnapshot& function, std::string_view source,
+                    std::shared_ptr<const core::contracts::IProjectQuery> report_query)
+                    -> std::optional<std::string> {
+                    const auto query = report_query ? std::move(report_query) : project_query;
+                    const auto signature = source_rpc_.function_signature_for_source(function, source, query);
+                    if (!signature)
+                        return std::nullopt;
+                    const auto type_query = query ? query->pinned_snapshot() : nullptr;
+                    const auto name = function.name.empty()
+                                          ? core::make_function_identifier(function.key.entry.offset)
+                                          : function.name;
+                    return function_signature_text(name, *signature, type_query);
                 },
             .refresh_model = [this] { refresh_model(); },
             .refresh_function_snapshot =

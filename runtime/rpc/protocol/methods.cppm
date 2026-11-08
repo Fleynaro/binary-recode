@@ -31,6 +31,7 @@ struct MethodMetadata final {
         MethodMetadata{"events/list"},
         MethodMetadata{"function/dependencies"},
         MethodMetadata{"function/dependents"},
+        MethodMetadata{"source/dependents"},
         MethodMetadata{"function/get"},
         MethodMetadata{"function/prototype/search"},
         MethodMetadata{"function/prototype/set", true, true},

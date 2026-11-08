@@ -74,6 +74,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"events/list"},
         std::string_view{"function/dependencies"},
         std::string_view{"function/dependents"},
+        std::string_view{"source/dependents"},
         std::string_view{"function/get"},
         std::string_view{"function/prototype/search"},
         std::string_view{"function/prototype/set"},
