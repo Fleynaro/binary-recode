@@ -1236,6 +1236,8 @@ struct DependencyFanoutTask final {
     bool include_file_seed{};
     /// Changed typed include target captured before a file identity/path mutation.
     recode::core::SourceFileIdentity include_file_identity;
+    /// Bounded changed include targets coalesced into this coordinator; legacy payloads are upgraded to one seed.
+    std::vector<recode::core::SourceFileIdentity> include_file_seeds;
     /// Whether all function dependents were paged and completed before file-only dependents are visited.
     bool functions_complete{};
     /// Compound exclusive source-file cursor persisted across bounded reverse-index pages.
@@ -1502,7 +1504,15 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     nlohmann::json source_file_page = nlohmann::json::array();
     for (const auto& identity : task.page_source_files)
         source_file_page.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
-    const nlohmann::json state{{"schemaVersion", 5},
+    nlohmann::json include_file_seeds = nlohmann::json::array();
+    if (!task.include_file_seeds.empty()) {
+        for (const auto& identity : task.include_file_seeds)
+            include_file_seeds.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
+    } else if (task.include_file_seed) {
+        include_file_seeds.push_back(
+            {{"kind", static_cast<std::uint8_t>(task.include_file_identity.kind)}, {"id", task.include_file_identity.id}});
+    }
+    const nlohmann::json state{{"schemaVersion", 6},
                                {"entityKind", static_cast<std::uint8_t>(task.key.entity_kind)},
                                {"entityId", task.key.entity_id},
                                {"facet", task.key.facet},
@@ -1525,6 +1535,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                                {"includeFileSeed", task.include_file_seed},
                                {"includeFileKind", static_cast<std::uint8_t>(task.include_file_identity.kind)},
                                {"includeFileId", task.include_file_identity.id},
+                               {"includeFileSeeds", std::move(include_file_seeds)},
                                {"functionsComplete", task.functions_complete},
                                {"sourceFileCursorKind", static_cast<std::uint8_t>(task.source_file_cursor.kind)},
                                {"sourceFileCursorId", task.source_file_cursor.id},
@@ -1541,7 +1552,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                                {"pendingSourceFileCursorId", task.pending_source_file_cursor.id},
                                {"sourceFilesComplete", task.source_files_complete},
                                {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
-    return "source-impact-fanout-v5;" + state.dump();
+    return "source-impact-fanout-v6;" + state.dump();
 }
 
 /// Parses the versioned length-prefixed dependency fan-out payload persisted in runtime.sqlite.
@@ -1550,24 +1561,31 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 [[nodiscard]] std::optional<DependencyFanoutTask> parse_dependency_fanout_task(std::string_view payload) {
     constexpr std::string_view legacy_prefix{"dependency-fanout-v1;"};
     constexpr std::string_view restart_prefix{"dependency-fanout-v2;"};
-    constexpr std::string_view current_prefix{"source-impact-fanout-v5;"};
+    constexpr std::string_view current_prefix{"source-impact-fanout-v6;"};
+    constexpr std::string_view previous_current_prefix{"source-impact-fanout-v5;"};
     constexpr std::string_view previous_source_prefix{"source-impact-fanout-v4;"};
     constexpr std::string_view previous_json_prefix{"dependency-fanout-v3;"};
     const bool has_current_payload = payload.starts_with(current_prefix);
+    const bool has_previous_current_payload = payload.starts_with(previous_current_prefix);
     const bool has_previous_source_payload = payload.starts_with(previous_source_prefix);
     const bool has_previous_json_payload = payload.starts_with(previous_json_prefix);
-    const bool has_source_payload = has_current_payload || has_previous_source_payload;
+    const bool has_source_payload =
+        has_current_payload || has_previous_current_payload || has_previous_source_payload;
     if (has_source_payload || has_previous_json_payload) {
         constexpr std::size_t maximum_page_size{500U};
         constexpr std::size_t maximum_identity_bytes{4096U};
         const auto json = nlohmann::json::parse(
             payload.substr(has_current_payload ? current_prefix.size()
-                                               : has_previous_source_payload ? previous_source_prefix.size()
-                                                                             : previous_json_prefix.size()),
+                             : has_previous_current_payload ? previous_current_prefix.size()
+                             : has_previous_source_payload  ? previous_source_prefix.size()
+                                                            : previous_json_prefix.size()),
             nullptr, false);
         if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
             !json["schemaVersion"].is_number_integer() ||
-            json["schemaVersion"].get<int>() != (has_current_payload ? 5 : has_previous_source_payload ? 4 : 3) ||
+            json["schemaVersion"].get<int>() != (has_current_payload      ? 6
+                                                 : has_previous_current_payload ? 5
+                                                 : has_previous_source_payload  ? 4
+                                                                                  : 3) ||
             !json.contains("entityKind") || !json["entityKind"].is_number_unsigned() ||
             json["entityKind"].get<std::uint64_t>() > static_cast<std::uint8_t>(
                                                          recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
@@ -1644,6 +1662,33 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
             task.include_file_identity = {static_cast<recode::core::SourceFileIdentityKind>(
                                               json["includeFileKind"].get<std::uint8_t>()),
                                           json["includeFileId"].get<std::string>()};
+            if (has_current_payload) {
+                constexpr std::size_t maximum_include_seed_count{128U};
+                if (!json.contains("includeFileSeeds") || !json["includeFileSeeds"].is_array() ||
+                    json["includeFileSeeds"].size() > maximum_include_seed_count)
+                    return std::nullopt;
+                task.include_file_seeds.reserve(json["includeFileSeeds"].size());
+                for (const auto& seed : json["includeFileSeeds"]) {
+                    if (!seed.is_object() || !seed.contains("kind") || !seed["kind"].is_number_unsigned() ||
+                        seed["kind"].get<std::uint64_t>() >
+                            static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
+                        !seed.contains("id") || !seed["id"].is_string() ||
+                        seed["id"].get_ref<const std::string&>().empty() ||
+                        seed["id"].get_ref<const std::string&>().size() > maximum_identity_bytes)
+                        return std::nullopt;
+                    task.include_file_seeds.push_back(
+                        {static_cast<recode::core::SourceFileIdentityKind>(seed["kind"].get<std::uint8_t>()),
+                         seed["id"].get<std::string>()});
+                }
+                if (task.include_file_seed != !task.include_file_seeds.empty() ||
+                    (task.include_file_seed && task.include_file_seeds.front() != task.include_file_identity))
+                    return std::nullopt;
+                if (!std::ranges::is_sorted(task.include_file_seeds) ||
+                    std::ranges::adjacent_find(task.include_file_seeds) != task.include_file_seeds.end())
+                    return std::nullopt;
+            } else if (task.include_file_seed) {
+                task.include_file_seeds.push_back(task.include_file_identity);
+            }
             task.functions_complete = json["functionsComplete"].get<bool>();
             task.source_file_cursor = {static_cast<recode::core::SourceFileIdentityKind>(
                                            json["sourceFileCursorKind"].get<std::uint8_t>()),
@@ -1654,7 +1699,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
             task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
             task.source_file_page_terminal_count = json["sourceFilePageTerminalCount"].get<std::uint64_t>();
             task.source_file_page_terminal_errors = json["sourceFilePageTerminalErrors"].get<std::uint64_t>();
-            if (has_current_payload) {
+            if (has_current_payload || has_previous_current_payload) {
                 if (!json.contains("recoveringPendingSourceFiles") ||
                     !json["recoveringPendingSourceFiles"].is_boolean() ||
                     !json.contains("pendingSourceFileCursorKind") ||
@@ -1776,11 +1821,26 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                          std::to_string(options.size()) + ":" + options;
     material += task.include_file_seed ? ";include-seed;" : ";entity-seed;";
     if (task.include_file_seed) {
-        material += std::to_string(static_cast<std::uint8_t>(task.include_file_identity.kind));
-        material.push_back(';');
-        material += std::to_string(task.include_file_identity.id.size());
-        material.push_back(':');
-        material += task.include_file_identity.id;
+        if (task.include_file_seeds.size() <= 1U) {
+            const auto& identity = task.include_file_seeds.empty() ? task.include_file_identity
+                                                                   : task.include_file_seeds.front();
+            material += std::to_string(static_cast<std::uint8_t>(identity.kind));
+            material.push_back(';');
+            material += std::to_string(identity.id.size());
+            material.push_back(':');
+            material += identity.id;
+        } else {
+            material += "batch;";
+            material += std::to_string(task.include_file_seeds.size());
+            material.push_back(';');
+            for (const auto& identity : task.include_file_seeds) {
+                material += std::to_string(static_cast<std::uint8_t>(identity.kind));
+                material.push_back(';');
+                material += std::to_string(identity.id.size());
+                material.push_back(':');
+                material += identity.id;
+            }
+        }
     }
     return recode::core::sha256_digest_hex(material);
 }
@@ -1808,6 +1868,24 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 [[nodiscard]] std::string source_file_include_fanout_deduplication_key(
     const recode::core::SourceFileIdentity& identity) {
     return "source-impact-include-fanout-" + source_file_task_resource_key(identity);
+}
+
+/// Derives a stable coordinator identity for one bounded set of include-contract changes.
+/// @param identities Sorted distinct typed targets covered by this coordinator.
+/// @return Existing single-target identity for one seed, or a digest keyed by the complete seed set.
+[[nodiscard]] std::string source_file_include_fanout_deduplication_key(
+    std::span<const recode::core::SourceFileIdentity> identities) {
+    if (identities.size() == 1U)
+        return source_file_include_fanout_deduplication_key(identities.front());
+    std::string material{"source-impact-include-fanout-batch-v1;"};
+    for (const auto& identity : identities) {
+        material += std::to_string(static_cast<std::uint8_t>(identity.kind));
+        material.push_back(';');
+        material += std::to_string(identity.id.size());
+        material.push_back(':');
+        material += identity.id;
+    }
+    return "source-impact-include-fanout-batch-" + recode::core::sha256_digest_hex(material);
 }
 
 /// Builds a compact resource key that preserves owner-table identity in all durable file-task lookups.
@@ -4987,10 +5065,22 @@ private:
                                                 std::chrono::milliseconds{0});
         };
         constexpr std::uint32_t page_limit{500U};
-        auto page = dependency_index_->query_dependent_source_files(
-            state.include_file_seed ? decompilation_index::SourceFileDependencyKind::included_file
-                                    : decompilation_index::SourceFileDependencyKind::entity,
-            state.key, state.include_file_identity, state.source_file_cursor, page_limit);
+        const auto page = [&] {
+            if (state.include_file_seed) {
+                const auto legacy_seed = std::array{state.include_file_identity};
+                const auto seeds = state.include_file_seeds.empty()
+                                       ? std::span<const core::SourceFileIdentity>{legacy_seed}
+                                       : std::span<const core::SourceFileIdentity>{state.include_file_seeds};
+                if (seeds.size() == 1U)
+                    return dependency_index_->query_dependent_source_files(
+                        decompilation_index::SourceFileDependencyKind::included_file, state.key, seeds.front(),
+                        state.source_file_cursor, page_limit);
+                return dependency_index_->query_dependent_source_files(seeds, state.source_file_cursor, page_limit);
+            }
+            return dependency_index_->query_dependent_source_files(
+                decompilation_index::SourceFileDependencyKind::entity, state.key, {}, state.source_file_cursor,
+                page_limit);
+        }();
         if (!page)
             return std::unexpected(page.error());
 
@@ -7225,25 +7315,42 @@ private:
                 ++fanout_task_count;
             }
         }
+        constexpr std::size_t maximum_include_seed_identity_count{256U};
+        constexpr std::size_t include_seed_batch_size{128U};
+        std::set<core::SourceFileIdentity> distinct_include_file_seeds;
         for (const auto& file_identity : include_file_seeds) {
             if (file_identity.id.empty())
                 return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Include-impact seed has no stable source-file identity"));
+            distinct_include_file_seeds.emplace(file_identity);
+            if (distinct_include_file_seeds.size() > maximum_include_seed_identity_count)
+                return abort_preappend(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "One mutation cannot enqueue more than 256 distinct include-impact seeds"));
+        }
+        std::vector<core::SourceFileIdentity> sorted_include_file_seeds(distinct_include_file_seeds.begin(),
+                                                                        distinct_include_file_seeds.end());
+        for (std::size_t offset{}; offset < sorted_include_file_seeds.size(); offset += include_seed_batch_size) {
             if (const auto gated = ensure_gate(); !gated)
                 return abort_preappend(gated.error());
+            const auto count = std::min(include_seed_batch_size, sorted_include_file_seeds.size() - offset);
+            const auto seeds = std::span<const core::SourceFileIdentity>{sorted_include_file_seeds}.subspan(offset,
+                                                                                                           count);
             project_session_detail::DependencyFanoutTask fanout_state;
-            fanout_state.key = {decompilation_index::DependencyEntityKind::other, file_identity.id, "include_file"};
+            fanout_state.key = {decompilation_index::DependencyEntityKind::other, seeds.front().id, "include_file"};
             fanout_state.options = task_options;
             fanout_state.priority = priority;
             fanout_state.restart_existing_tasks = restart_existing_tasks;
             fanout_state.project_revision = target_revision;
             fanout_state.include_file_seed = true;
-            fanout_state.include_file_identity = file_identity;
+            fanout_state.include_file_identity = seeds.front();
+            fanout_state.include_file_seeds.assign(seeds.begin(), seeds.end());
             fanout_state.functions_complete = true;
             const auto request = task_queue::TaskRequest{
                 .queue_name = "decompilation",
                 .task_kind = "source_impact_fanout",
-                .deduplication_key = project_session_detail::source_file_include_fanout_deduplication_key(file_identity),
+                .deduplication_key =
+                    project_session_detail::source_file_include_fanout_deduplication_key(seeds),
                 .function_identity = "",
                 .payload_json = project_session_detail::serialize_dependency_fanout_task(fanout_state),
                 .input_fingerprint = project_session_detail::dependency_fanout_generation_fingerprint(fanout_state),
@@ -7252,7 +7359,8 @@ private:
                 .gate_batch_id = **gate_batch_id,
                 .persistent = true,
                 .restart_if_terminal = restart_existing_tasks,
-                .task_name = "Refresh source includers: " + file_identity.id};
+                .task_name = count == 1U ? "Refresh source includers: " + seeds.front().id
+                                         : "Refresh source includers: " + std::to_string(count) + " files"};
             const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
             if (!enqueued)
                 return abort_preappend(enqueued.error());

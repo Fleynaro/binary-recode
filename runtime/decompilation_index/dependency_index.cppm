@@ -1571,6 +1571,33 @@ public:
         return page;
     }
 
+    /// Returns direct includers for a bounded set of changed typed files using one reverse-index query.
+    /// @param included_files Sorted distinct include targets captured by one source-layout mutation.
+    /// @param after Exclusive typed file cursor shared across every target in the set.
+    /// @param limit Maximum returned file identities, bounded at 500.
+    /// @return A deduplicated dependent-file page plus O(1) pending/incomplete coverage counters.
+    [[nodiscard]] core::Result<DependentSourceFilePage>
+    query_dependent_source_files(std::span<const core::SourceFileIdentity> included_files,
+                                 const core::SourceFileIdentity& after, std::uint32_t limit) const {
+        constexpr std::size_t maximum_include_targets{128U};
+        if (included_files.empty() || included_files.size() > maximum_include_targets || limit == 0U || limit > 500U ||
+            std::ranges::any_of(included_files, [](const auto& identity) {
+                return identity.id.empty() || identity.id.size() > 4096U ||
+                       static_cast<std::uint8_t>(identity.kind) >
+                           static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout);
+            }) ||
+            !std::ranges::is_sorted(included_files) ||
+            std::ranges::adjacent_find(included_files) != included_files.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source-file include reverse lookup requires 1..128 sorted distinct typed targets and a limit 1..500"));
+        std::scoped_lock lock{mutex_};
+        auto page = query_source_file_page_locked(included_files, after, limit);
+        if (!page)
+            return std::unexpected(page.error());
+        return page;
+    }
+
     /// Returns one bounded keyset page of file rows left pending by an interrupted publisher.
     [[nodiscard]] core::Result<PendingSourceFilePage>
     query_pending_source_files(const core::SourceFileIdentity& after, std::uint32_t limit) const {
@@ -2634,6 +2661,71 @@ private:
 
     /// Executes one semantic or direct-include reverse page while the caller owns the index mutex.
     [[nodiscard]] core::Result<DependentSourceFilePage>
+    query_source_file_page_locked(std::span<const core::SourceFileIdentity> included_files,
+                                  const core::SourceFileIdentity& after, std::uint32_t limit) const {
+        std::string sql{"WITH "};
+        std::vector<std::string> values;
+        values.reserve(included_files.size() * (after.id.empty() ? 4U : 6U) + 1U);
+        for (std::size_t index{}; index < included_files.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "include_target_" + std::to_string(index) + " AS (SELECT d.source_kind,d.source_id "
+                   "FROM source_file_dependencies AS d INDEXED BY source_file_dependencies_include_reverse "
+                   "WHERE d.project_id=? AND d.edge_kind='included_file' "
+                   "AND d.target_source_kind=? AND d.target_source_id=? ";
+            values.push_back(project_id_);
+            values.emplace_back(source_file_kind_name(included_files[index].kind));
+            values.push_back(included_files[index].id);
+            if (!after.id.empty()) {
+                sql += "AND (d.source_kind,d.source_id)>(?,?) ";
+                values.emplace_back(source_file_kind_name(after.kind));
+                values.push_back(after.id);
+            }
+            sql += "ORDER BY d.source_kind,d.source_id LIMIT ? )";
+            values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+        }
+        sql += ",candidate_files(source_kind,source_id) AS (";
+        for (std::size_t index{}; index < included_files.size(); ++index) {
+            if (index != 0U)
+                sql += " UNION ALL ";
+            sql += "SELECT source_kind,source_id FROM include_target_" + std::to_string(index);
+        }
+        sql += ") SELECT source_kind,source_id FROM candidate_files "
+               "GROUP BY source_kind,source_id ORDER BY source_kind,source_id LIMIT ?;";
+        values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        const auto summary = connection_->query_text_rows(
+            "SELECT pending_files,incomplete_files FROM source_file_index_summary WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!summary)
+            return std::unexpected(summary.error());
+        if (summary->size() != 1U || summary->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-file index summary row is missing or malformed"));
+        const auto pending = dependency_index_detail::parse_u64(summary->front()[0], "pending source-file count");
+        const auto incomplete = dependency_index_detail::parse_u64(summary->front()[1], "incomplete source-file count");
+        if (!pending || !incomplete)
+            return std::unexpected(!pending ? pending.error() : incomplete.error());
+        DependentSourceFilePage page;
+        page.pending_source_files = *pending;
+        page.incomplete_source_files = *incomplete;
+        const auto count = std::min<std::size_t>(rows->size(), limit);
+        page.source_files.reserve(count);
+        for (std::size_t index{}; index < count; ++index) {
+            const auto identity = parse_source_file_identity((*rows)[index]);
+            if (!identity)
+                return std::unexpected(identity.error());
+            page.source_files.push_back(*identity);
+        }
+        if (rows->size() > limit && !page.source_files.empty())
+            page.next_cursor = page.source_files.back();
+        return page;
+    }
+
+    /// Executes one semantic or single-target direct-include reverse page while the caller owns the index mutex.
+    [[nodiscard]] core::Result<DependentSourceFilePage>
     query_source_file_page_locked(SourceFileDependencyKind kind, const DependencyKey& entity,
                                   const core::SourceFileIdentity& included_file,
                                   const core::SourceFileIdentity& after, std::uint32_t limit) const {
@@ -2647,11 +2739,17 @@ private:
         std::vector<std::string> values;
         if (kind == SourceFileDependencyKind::included_file) {
             sql = "SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d "
+                  "INDEXED BY source_file_dependencies_include_reverse "
                   "WHERE d.project_id=? AND ";
             values.push_back(project_id_);
             sql += "d.edge_kind='included_file' AND d.target_source_kind=? AND d.target_source_id=? ";
             values.emplace_back(source_file_kind_name(included_file.kind));
             values.push_back(included_file.id);
+            if (!after.id.empty()) {
+                sql += "AND (d.source_kind,d.source_id)>(?,?) ";
+                values.emplace_back(source_file_kind_name(after.kind));
+                values.push_back(after.id);
+            }
         } else if (memory_region_alias) {
             const auto append_alias_candidate_page = [&](std::string_view entity_kind, std::string_view entity_id) {
                 sql += "SELECT * FROM (SELECT d.source_kind,d.source_id FROM source_file_dependencies AS d INDEXED BY ";
@@ -2697,7 +2795,7 @@ private:
                 values.push_back(entity.facet);
             }
         }
-        if (!memory_region_alias && !after.id.empty()) {
+        if (!memory_region_alias && kind != SourceFileDependencyKind::included_file && !after.id.empty()) {
             sql += "AND (d.source_kind>? OR (d.source_kind=? AND d.source_id>?)) ";
             values.emplace_back(source_file_kind_name(after.kind));
             values.emplace_back(source_file_kind_name(after.kind));
