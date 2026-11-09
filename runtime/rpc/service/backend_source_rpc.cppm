@@ -5623,15 +5623,22 @@ public:
         std::size_t skipped_function_count{};
         std::vector<core::FunctionSnapshot> source_ready_functions;
         source_ready_functions.reserve(matching_functions.size());
+        // The operation already caps selected methods at 9,000. Retain only shared handles here; source bytes are
+        // not copied until the bounded grouped materialization builds its output.
+        std::map<std::string, source::GeneratedArtifactHandle, std::less<>> prepared_function_artifacts;
         mark_stage("filter_native_source_candidates");
         for (const auto& function : matching_functions) {
             // A grouped header must contain compilable declarations. Do not let one not-yet-decompiled candidate
             // abort the whole operation after some of its ownership metadata has already moved.
             const auto artifact = generated_function_artifact(function, nullptr, nullptr, snapshot, nullptr, false);
-            if (artifact && !artifact->source.empty())
+            if (artifact && !artifact->source.empty()) {
                 source_ready_functions.push_back(function);
-            else
+                // Keep the already validated immutable artifact through type relocation. Relocating the type can
+                // invalidate its durable source row before the grouped implementation is published.
+                prepared_function_artifacts.emplace(function.key.entity.value(), artifact);
+            } else {
                 ++skipped_function_count;
+            }
         }
         matching_functions = std::move(source_ready_functions);
         grouping_span.attribute("recode.source.structure_methods.candidate_function_count",
@@ -5898,7 +5905,8 @@ public:
         append_unique(changes.changed_files, header_path);
         append_unique(changes.invalidated_files, header_path);
         if (publish_implementation) {
-            publish_function_file_layout(updated_implementation->value());
+            publish_function_file_layout(updated_implementation->value(), std::nullopt, {},
+                                         &prepared_function_artifacts);
             append_unique(changes.changed_files, implementation_path);
             append_unique(changes.invalidated_files, implementation_path);
         } else if (target_implementation_existed) {

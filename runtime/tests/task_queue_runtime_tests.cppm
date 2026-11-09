@@ -1250,7 +1250,7 @@ TEST(RuntimeTaskQueue, LegacyV4SidecarMigratesTaskHierarchyColumnsInPlace) {
         "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "8");
+    EXPECT_EQ(schema_version->front().front(), "9");
 }
 
 /// Verifies an existing run-history table from before retry deadlines is upgraded in place.

@@ -2100,16 +2100,11 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         throw std::runtime_error("Grouping stayed blocked by index synchronization: " + last_grouping_error + " / " +
                                  service().handle("taskQueue/status", object({})).at("decompilationWork").stringify());
     };
-    const auto type_file_bindings = service().handle("type/file/list", object({}));
-    const auto current_type_binding = std::ranges::find_if(type_file_bindings.array(), [](const auto& file) {
-        return std::ranges::any_of(file.at("typeIds").array(), [](const auto& id) {
-            return id.string() == "type.integration.entity";
-        });
-    });
-    ASSERT_NE(current_type_binding, type_file_bindings.array().end()) << type_file_bindings.stringify();
     telemetry::SpanCaptureScope grouped_telemetry{"source.structure_methods.collect"};
+    // Moving the structure to a fresh header invalidates some durable function source rows. Grouping must reuse
+    // the immutable artifacts validated before ownership changes when it publishes the shared implementation.
     const auto grouped = collect_with_index_retry(
-        object({{"typeId", "type.integration.entity"}, {"relativePath", current_type_binding->at("relativePath")}}));
+        object({{"typeId", "type.integration.entity"}, {"relativePath", "classes/initial/EntityMethods.h"}}));
     const auto grouped_span = std::ranges::find_if(grouped_telemetry.spans(), [](const auto& span) {
         return span.outcome == "ok";
     });

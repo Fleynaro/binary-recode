@@ -212,6 +212,18 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     EXPECT_FALSE(update->constructor);
     EXPECT_FALSE(update->has_this_adjustment);
 
+    const auto damage_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "engine::Ped::damage";
+    });
+    ASSERT_NE(damage_symbol, parsed->symbols.end())
+        << "the Ped member function must retain its qualified PDB name";
+    const auto damage = parsed->member_function_signature(damage_symbol->type_index);
+    ASSERT_TRUE(damage);
+    EXPECT_NE(damage->class_type.find("Ped"), std::string::npos);
+    EXPECT_NE(damage->this_type.find("Ped"), std::string::npos);
+    ASSERT_EQ(damage->parameter_types.size(), 1U);
+    EXPECT_EQ(damage->parameter_types.front(), "int");
+
     const auto kind_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
         return symbol.function && symbol.name == "engine::Player::kind";
     });
