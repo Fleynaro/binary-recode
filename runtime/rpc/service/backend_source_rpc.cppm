@@ -2183,18 +2183,31 @@ private:
         std::unordered_set<std::string> declared_type_ids;
     };
 
-    /// Restores visibility for type IDs whose current descriptor kind suggests a wrapper but whose exact generated
-    /// header contains a real declaration. The scan is file-local, streamed, and capped; it never walks the project.
-    /// One metadata-keyed file summary avoids rescanning a header for repeated layout/click navigation RPCs.
+    /// Restores visibility for materialized type declarations and aligns a requested layout's members with its
+    /// actual generated-source marker order. The scan is file-local, streamed, and capped; it never walks the project.
+    /// One metadata-keyed file summary avoids rescanning a header for repeated type-declaration queries.
     void include_materialized_type_declarations(const std::filesystem::path& header_path,
-                                                std::unordered_map<std::string, bool>& declarations) const {
+                                                std::unordered_map<std::string, bool>& declarations,
+                                                core::GeneratedSourceFile* layout = nullptr) const {
         constexpr std::uintmax_t maximum_header_bytes{16U * 1024U * 1024U};
+        constexpr std::uintmax_t maximum_layout_order_scan_bytes{64U * 1024U * 1024U};
         constexpr std::size_t maximum_cached_declarations{50'000U};
-        if (std::ranges::none_of(declarations, [](const auto& entry) { return !entry.second; }))
+        constexpr std::size_t maximum_layout_order_members{200'000U};
+        const bool layout_order_requested = layout != nullptr && !layout->members.empty();
+        if (layout_order_requested && layout->members.size() > maximum_layout_order_members)
+            throw RpcError{-32001, "Generated source layout exceeds the 200,000-member ordering limit"};
+        const bool needs_type_scan =
+            std::ranges::any_of(declarations, [](const auto& entry) { return !entry.second; });
+        const bool needs_layout_order = layout_order_requested;
+        if (!needs_type_scan && !needs_layout_order)
             return;
         std::error_code error;
         const auto size = std::filesystem::file_size(header_path, error);
-        if (error || size > maximum_header_bytes)
+        if (error)
+            return;
+        if (needs_layout_order && size > maximum_layout_order_scan_bytes)
+            throw RpcError{-32001, "Generated source file exceeds the 64 MiB layout ordering limit"};
+        if (!needs_layout_order && size > maximum_header_bytes)
             return;
         const auto modified = std::filesystem::last_write_time(header_path, error);
         if (error)
@@ -2202,6 +2215,7 @@ private:
         const auto normalized_path = std::filesystem::absolute(header_path, error).lexically_normal().generic_string();
         if (error)
             return;
+        bool declarations_cached{};
         {
             std::scoped_lock lock{materialized_type_declaration_cache_mutex_};
             if (materialized_type_declaration_cache_ && materialized_type_declaration_cache_->path == normalized_path &&
@@ -2210,22 +2224,61 @@ private:
                 for (auto& [type_id, has_declaration] : declarations)
                     if (!has_declaration && materialized_type_declaration_cache_->declared_type_ids.contains(type_id))
                         has_declaration = true;
-                return;
+                declarations_cached = true;
             }
         }
+        const bool needs_type_scan_after_cache =
+            needs_type_scan && !declarations_cached && size <= maximum_header_bytes;
+        const bool needs_order_scan = needs_layout_order;
+        if (!needs_type_scan_after_cache && !needs_order_scan)
+            return;
         std::ifstream input{header_path, std::ios::binary};
         if (!input)
             return;
 
         constexpr std::string_view start_marker{"// <recode-type id=\""};
         constexpr std::string_view end_marker{"// </recode-type>"};
+        constexpr std::string_view global_marker{"// <recode-global id=\""};
+        constexpr std::string_view function_marker{"// <recode-function id=\""};
         std::unordered_set<std::string> declared_type_ids;
-        declared_type_ids.reserve(std::min<std::size_t>(declarations.size(), 4096U));
+        if (needs_type_scan_after_cache)
+            declared_type_ids.reserve(std::min<std::size_t>(declarations.size(), 4096U));
+
+        struct MemberIdentityView final {
+            core::GeneratedSourceEntityKind entity_kind;
+            core::GeneratedSourceEntityRole role;
+            std::string_view entity_id;
+        };
+        const auto member_identity_hash = [](const MemberIdentityView& identity) {
+            auto value = std::hash<std::string_view>{}(identity.entity_id);
+            value ^= static_cast<std::size_t>(identity.entity_kind) + 0x9e3779b9U + (value << 6U) + (value >> 2U);
+            value ^= static_cast<std::size_t>(identity.role) + 0x9e3779b9U + (value << 6U) + (value >> 2U);
+            return value;
+        };
+        const auto member_identity_equal = [](const MemberIdentityView& left, const MemberIdentityView& right) {
+            return left.entity_kind == right.entity_kind && left.role == right.role &&
+                   left.entity_id == right.entity_id;
+        };
+        std::unordered_map<MemberIdentityView, std::size_t, decltype(member_identity_hash),
+                           decltype(member_identity_equal)>
+            member_indices{0U, member_identity_hash, member_identity_equal};
+        std::vector<std::size_t> source_ordinals;
+        if (needs_order_scan) {
+            member_indices.reserve(layout->members.size());
+            for (std::size_t index{}; index < layout->members.size(); ++index) {
+                const auto& member = layout->members[index];
+                member_indices.emplace(
+                    MemberIdentityView{member.entity_kind, member.role, member.entity_id}, index);
+            }
+            source_ordinals.assign(layout->members.size(), std::numeric_limits<std::size_t>::max());
+        }
+        std::size_t source_marker_ordinal{};
+        std::size_t matched_layout_members{};
         bool cacheable = true;
         std::string active_type_id;
         bool has_declaration{};
         const auto commit_active_type = [&] {
-            if (!active_type_id.empty() && has_declaration) {
+            if (needs_type_scan_after_cache && !active_type_id.empty() && has_declaration) {
                 const auto found = declarations.find(active_type_id);
                 if (found != declarations.end()) {
                     found->second = true;
@@ -2238,8 +2291,48 @@ private:
             active_type_id.clear();
             has_declaration = false;
         };
+        const auto record_layout_member_marker = [&](std::string_view line) {
+            if (!needs_order_scan)
+                return;
+            const auto record_marker = [&](std::string_view prefix,
+                                           core::GeneratedSourceEntityKind entity_kind,
+                                           core::GeneratedSourceEntityRole role) {
+                const auto marker = line.find(prefix);
+                if (marker == std::string_view::npos)
+                    return false;
+                const auto id_start = marker + prefix.size();
+                const auto id_end = line.find('"', id_start);
+                if (id_end == std::string_view::npos || id_end - id_start > 4096U)
+                    return true;
+                const MemberIdentityView identity{entity_kind, role, line.substr(id_start, id_end - id_start)};
+                if (const auto member = member_indices.find(identity); member != member_indices.end()) {
+                    auto& source_ordinal = source_ordinals[member->second];
+                    if (source_ordinal == std::numeric_limits<std::size_t>::max()) {
+                        source_ordinal = source_marker_ordinal;
+                        ++matched_layout_members;
+                    }
+                }
+                ++source_marker_ordinal;
+                return true;
+            };
+            if (record_marker(start_marker, core::GeneratedSourceEntityKind::data_type,
+                              core::GeneratedSourceEntityRole::declaration) ||
+                record_marker(global_marker, core::GeneratedSourceEntityKind::global,
+                              core::GeneratedSourceEntityRole::declaration))
+                return;
+            static_cast<void>(record_marker(
+                function_marker, core::GeneratedSourceEntityKind::function,
+                layout->kind == core::GeneratedSourceFileKind::header ? core::GeneratedSourceEntityRole::declaration
+                                                                      : core::GeneratedSourceEntityRole::definition));
+        };
         std::string line;
         while (std::getline(input, line)) {
+            record_layout_member_marker(line);
+            if (needs_order_scan && !needs_type_scan_after_cache &&
+                matched_layout_members == layout->members.size())
+                break;
+            if (!needs_type_scan_after_cache)
+                continue;
             if (const auto marker = line.find(start_marker); marker != std::string::npos) {
                 commit_active_type();
                 const auto id_start = marker + start_marker.size();
@@ -2266,11 +2359,26 @@ private:
             if (!body.starts_with("//") && !body.starts_with("#"))
                 has_declaration = true;
         }
+        if (needs_order_scan && input.bad())
+            throw RpcError{-32001, "Unable to read generated source markers to order the file layout"};
         commit_active_type();
-        if (cacheable) {
+        if (needs_type_scan_after_cache && cacheable) {
             std::scoped_lock lock{materialized_type_declaration_cache_mutex_};
             materialized_type_declaration_cache_ =
                 MaterializedTypeDeclarationCache{normalized_path, size, modified, std::move(declared_type_ids)};
+        }
+        if (needs_order_scan && matched_layout_members != 0U && !input.bad()) {
+            std::vector<std::size_t> ordered_indices(layout->members.size());
+            for (std::size_t index{}; index < ordered_indices.size(); ++index)
+                ordered_indices[index] = index;
+            std::ranges::stable_sort(ordered_indices, [&](std::size_t left, std::size_t right) {
+                return source_ordinals[left] < source_ordinals[right];
+            });
+            std::vector<core::GeneratedSourceFileMember> ordered_members;
+            ordered_members.reserve(layout->members.size());
+            for (const auto index : ordered_indices)
+                ordered_members.push_back(std::move(layout->members[index]));
+            layout->members = std::move(ordered_members);
         }
     }
 
@@ -3996,8 +4104,8 @@ public:
     }
 
     /// Reads one generated file layout through its indexed ID or exact path and hydrates only its members.
-    /// Type/global display labels use bounded batches of indexed primary-key lookups for the selected file members;
-    /// unrelated project entities are never enumerated.
+    /// Type/global/function display labels use bounded batches of indexed primary-key lookups for selected members;
+    /// actual emitted marker order is read from this file alone, and unrelated project entities are never enumerated.
     [[nodiscard]] JsonValue generated_source_file_get(const JsonValue& params) const {
         if (!context_.project_state.facade)
             throw RpcError{-32001, "No project is open"};
@@ -4086,17 +4194,22 @@ public:
         if (const auto merged = merge_legacy_type_file_members(query, *resolved); !merged)
             throw RpcError{-32001,
                            "Unable to merge type members into generated source layout: " + merged.error().message};
+        const auto source_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                                 resolved->relative_path;
+        auto type_has_source_declaration = std::unordered_map<std::string, bool>{};
         const auto& value = *resolved;
         std::unordered_map<std::string, std::string> type_display_names;
-        std::unordered_map<std::string, bool> type_has_source_declaration;
         std::unordered_map<std::string, std::string> global_display_names;
         std::vector<std::string> type_ids;
         std::vector<std::string> global_ids;
+        std::vector<std::string> function_ids;
         for (const auto& member : value.members)
             if (member.entity_kind == core::GeneratedSourceEntityKind::data_type)
                 type_ids.push_back(member.entity_id);
             else if (member.entity_kind == core::GeneratedSourceEntityKind::global)
                 global_ids.push_back(member.entity_id);
+            else if (member.entity_kind == core::GeneratedSourceEntityKind::function)
+                function_ids.push_back(member.entity_id);
         constexpr std::size_t type_name_batch_size{core::contracts::maximum_project_model_type_size_lookup_count};
         for (std::size_t offset{}; offset < type_ids.size(); offset += type_name_batch_size) {
             const auto count = std::min(type_name_batch_size, type_ids.size() - offset);
@@ -4130,9 +4243,31 @@ public:
             if (const auto renamed = context_.source_state.global_renames.find(global_id);
                 renamed != context_.source_state.global_renames.end())
                 global_display_names.insert_or_assign(global_id, renamed->second.second);
-        include_materialized_type_declarations(std::filesystem::path{context_.project_state.descriptor.rootPath} /
-                                                   "recode" / value.relative_path,
-                                               type_has_source_declaration);
+        std::unordered_map<std::string, std::string> function_display_names;
+        if (!function_ids.empty()) {
+            const auto source_text_context = generated_source_text_context(query, {}, false, false);
+            constexpr std::size_t function_name_batch_size{
+                core::contracts::maximum_function_identity_metadata_batch_size};
+            for (std::size_t offset{}; offset < function_ids.size(); offset += function_name_batch_size) {
+                const auto count = std::min(function_name_batch_size, function_ids.size() - offset);
+                const auto selected_function_ids = std::span<const std::string>{function_ids}.subspan(offset, count);
+                const auto names = query->function_metadata_by_identity(selected_function_ids);
+                if (!names)
+                    throw RpcError{-32001, "Unable to read generated function display names: " + names.error().message};
+                for (const auto& name : *names) {
+                    const auto function_id = name.identity.value();
+                    const auto rename = context_.source_state.function_renames.find(function_id);
+                    const auto& effective_name = rename == context_.source_state.function_renames.end()
+                                                     ? name.name
+                                                     : rename->second.second;
+                    function_display_names.insert_or_assign(
+                        function_id,
+                        TypeRendering::source_qualified_function_name(
+                            effective_name, name.namespace_name, source_text_context.source_namespace_name));
+                }
+            }
+        }
+        include_materialized_type_declarations(source_path, type_has_source_declaration, std::addressof(*resolved));
         JsonValue::Array members;
         members.reserve(value.members.size());
         for (std::size_t ordinal = 0U; ordinal < value.members.size(); ++ordinal) {
@@ -4149,6 +4284,10 @@ public:
             if (const auto display_name = global_display_names.find(member.entity_id);
                 member.entity_kind == core::GeneratedSourceEntityKind::global &&
                 display_name != global_display_names.end())
+                serialized.object().emplace("displayName", display_name->second);
+            if (const auto display_name = function_display_names.find(member.entity_id);
+                member.entity_kind == core::GeneratedSourceEntityKind::function &&
+                display_name != function_display_names.end())
                 serialized.object().emplace("displayName", display_name->second);
             if (const auto has_declaration = type_has_source_declaration.find(member.entity_id);
                 member.entity_kind == core::GeneratedSourceEntityKind::data_type &&

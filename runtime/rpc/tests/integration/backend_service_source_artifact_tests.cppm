@@ -33,6 +33,37 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Verifies generated layout members expose the same fully qualified C++ name for declaration and definition files.
+TEST_F(BackendServiceIntegrationTest, GeneratedFunctionLayoutDisplaysItsQualifiedCppName) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"engine::Asset::Asset"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("engine::Asset::Asset");
+    const auto function_metadata = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(function_metadata.at("namespace").string(), "engine::Asset") << function_metadata.stringify();
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
+    for (const auto role : {std::string_view{"function-header"}, std::string_view{"function-source"}}) {
+        const auto file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+            return candidate.at("kind").string() == role && candidate.at("entityId").string() == function_id;
+        });
+        ASSERT_NE(file, source_tree.at("files").array().end()) << source_tree.stringify();
+        const auto layout = service().handle(
+            "source/file/get", object({{"relativePath", file->at("relativePath").string()}}));
+        const auto member = std::ranges::find_if(layout.at("members").array(), [&](const auto& candidate) {
+            return candidate.at("entityKind").string() == "function" &&
+                   candidate.at("entityId").string() == function_id;
+        });
+        ASSERT_NE(member, layout.at("members").array().end()) << layout.stringify();
+        ASSERT_NE(member->find("displayName"), nullptr) << layout.stringify();
+        EXPECT_NE(member->at("displayName").string(), function_id) << layout.stringify();
+        EXPECT_NE(member->at("displayName").string().find("::"), std::string::npos)
+            << layout.stringify() << function_metadata.stringify();
+        EXPECT_TRUE(member->at("displayName").string().ends_with("::Asset"))
+            << layout.stringify() << function_metadata.stringify();
+    }
+}
+
 /// Verifies real caller/callee artifacts keep root-relative includes and emit a compilable unknown-convention header.
 TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknownCallingConvention) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

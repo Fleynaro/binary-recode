@@ -2202,6 +2202,44 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_NE(header_text.find("update_entity_pointer("), std::string::npos);
     EXPECT_NE(implementation_text.find("update_entity_pointer("), std::string::npos);
 
+    const auto function_name = function.at("name").string();
+    const auto layout_function_member = [&](const JsonValue& layout, std::string_view role) {
+        return std::ranges::find_if(layout.at("members").array(), [&](const auto& member) {
+            return member.at("entityKind").string() == "function" && member.at("entityId").string() == function_id &&
+                   member.at("role").string() == role;
+        });
+    };
+    const auto declaration_layout_member = layout_function_member(header_layout, "declaration");
+    ASSERT_NE(declaration_layout_member, header_layout.at("members").array().end()) << header_layout.stringify();
+    const auto definition_layout_member = layout_function_member(implementation_layout, "definition");
+    ASSERT_NE(definition_layout_member, implementation_layout.at("members").array().end())
+        << implementation_layout.stringify();
+    for (const auto* member : {std::addressof(*declaration_layout_member), std::addressof(*definition_layout_member)}) {
+        ASSERT_NE(member->find("displayName"), nullptr) << member->stringify();
+        EXPECT_NE(member->at("displayName").string(), function_id);
+        EXPECT_NE(member->at("displayName").string().find(function_name), std::string::npos);
+    }
+
+    std::vector<std::string> source_function_order;
+    std::istringstream implementation_lines{implementation_text};
+    constexpr std::string_view function_marker{"// <recode-function id=\""};
+    std::string implementation_line;
+    while (std::getline(implementation_lines, implementation_line)) {
+        const auto marker = implementation_line.find(function_marker);
+        if (marker == std::string::npos)
+            continue;
+        const auto id_start = marker + function_marker.size();
+        const auto id_end = implementation_line.find('"', id_start);
+        if (id_end != std::string::npos)
+            source_function_order.emplace_back(implementation_line.substr(id_start, id_end - id_start));
+    }
+    std::vector<std::string> layout_function_order;
+    for (const auto& member : implementation_layout.at("members").array())
+        if (member.at("entityKind").string() == "function" && member.at("role").string() == "definition")
+            layout_function_order.push_back(member.at("entityId").string());
+    EXPECT_EQ(layout_function_order, source_function_order) << implementation_layout.stringify() << "\n"
+                                                            << implementation_text;
+
     const auto selected_type_map = service().handle(
         "source/map", object({{"documentPath", header_layout.at("absolutePath").string()},
                               {"typeFileRelativePath", header_path->string()}}));
