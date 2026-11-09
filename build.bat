@@ -437,6 +437,7 @@ if defined GTEST_FILTER_SPECIFIED if "%GTEST_FILTER_SUPPORTED%"=="0" (
 )
 if defined GTEST_FILTER_SPECIFIED (
     if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
+    if /I "%MODE%"=="rpc" set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_debugger_test|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
     if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
 )
 

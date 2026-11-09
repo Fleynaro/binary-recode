@@ -175,22 +175,31 @@ endif()
 # across a bounded number of independent processes. This keeps the full backend suite from being dominated by one
 # serial 400+ second CTest entry while preserving one execution of every registered test.
 set(RECODE_RUNTIME_RPC_TEST_SHARD_COUNT 4)
+set(RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER "BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints")
 foreach(shard_index RANGE 0 3)
     if(shard_index EQUAL 0)
         set(shard_test_name recode_runtime_rpc_tests)
     else()
         set(shard_test_name recode_runtime_rpc_tests_shard_${shard_index})
     endif()
-    add_test(NAME ${shard_test_name} COMMAND recode_runtime_rpc_tests)
+    add_test(NAME ${shard_test_name} COMMAND "${CMAKE_COMMAND}"
+        "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+        "-DRECODE_RPC_TEST_MODE=shard"
+        "-DRECODE_RPC_TEST_SHARD_EXCLUDED_FILTER=${RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
+    )
     set_tests_properties(${shard_test_name} PROPERTIES
-        ENVIRONMENT "GTEST_TOTAL_SHARDS=${RECODE_RUNTIME_RPC_TEST_SHARD_COUNT};GTEST_SHARD_INDEX=${shard_index};GTEST_FILTER=-BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints"
+        ENVIRONMENT "GTEST_TOTAL_SHARDS=${RECODE_RUNTIME_RPC_TEST_SHARD_COUNT};GTEST_SHARD_INDEX=${shard_index}"
         # Keep a finite 30-minute bound per process in case a native scenario stops progressing.
         TIMEOUT 1800
     )
 endforeach()
 add_test(NAME recode_runtime_rpc_debugger_test
-    COMMAND recode_runtime_rpc_tests
-            --gtest_filter=BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints
+    COMMAND "${CMAKE_COMMAND}"
+            "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+            "-DRECODE_RPC_TEST_MODE=single"
+            "-DRECODE_RPC_TEST_SINGLE_FILTER=BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
 )
 set_tests_properties(recode_runtime_rpc_debugger_test PROPERTIES
     # This native debugger scenario is sensitive to concurrent process/resource pressure; run it after all other tests.
