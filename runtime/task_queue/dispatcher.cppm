@@ -159,6 +159,8 @@ private:
             }
             if (const auto renewed = queue_->heartbeat_session(session_id_); !renewed)
                 record_dispatch_error(renewed.error(), "renew_session_heartbeat");
+            if (const auto renewed = queue_->heartbeat_claim_batches(session_id_, std::chrono::hours{1}); !renewed)
+                record_dispatch_error(renewed.error(), "renew_task_claim_batches");
             if (dispatch_enabled) {
                 const auto released = queue_->release_recovered_batches(session_id_);
                 if (!released)
@@ -211,7 +213,8 @@ private:
             }
             if (!acquire_claim_slot(stop, worker_index))
                 continue;
-            const auto claimed = queue_->claim_next(queue_name_, lease_owner_, std::chrono::hours{1});
+            const auto claimed = queue_->claim_next_batch(queue_name_, session_id_, lease_owner_, worker_index,
+                                                          std::chrono::hours{1});
             if (!claimed) {
                 release_claim_slot(worker_index);
                 record_dispatch_error(claimed.error(), "claim_task");
@@ -224,78 +227,96 @@ private:
                 continue;
             }
 
-            auto record = std::move(**claimed);
-            ++claimed_count;
-            const core::OperationId task_operation_id =
-                record.operation_id.empty() ? telemetry::make_operation_id() : core::OperationId{record.operation_id};
-            const auto task_context = telemetry::extract_context(record.traceparent, "", task_operation_id);
-            telemetry::ContextScope task_context_scope{task_context};
-            telemetry::Span task_span{"task_queue.execute", task_operation_id,
-                                      telemetry::SpanKind::internal, "task_queue"};
-            task_span.attribute("recode.task_queue.name", record.queue_name);
-            task_span.attribute("recode.task.id", record.task_id);
-            task_span.attribute("recode.task.kind", record.task_kind);
-            task_span.attribute("recode.task.attempt", static_cast<std::int64_t>(record.attempt_count));
-            task_span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
-            core::Result<TaskHandlerResult> result = std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "Task handler did not return a result"));
-            try {
-                result = handler_(record, stop);
-            } catch (const std::exception& error) {
-                result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                          "Durable task handler threw an exception", error.what()));
-            } catch (...) {
-                result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                          "Durable task handler threw a non-standard exception"));
-            }
-            if (result) {
-                if (result->queue_state_recorded) {
-                    if (!result->yielded)
-                        ++completed_count;
-                    task_span.result(result->yielded ? "yielded"
-                                                     : result->result_key == "superseded" ? "superseded"
-                                                                                          : "completed_atomically");
-                    continue;
-                }
-                const auto completed = queue_->complete(record.task_id, record.active_run_id, lease_owner_,
-                                                        result->result_key);
-                if (completed) {
-                    ++completed_count;
-                    task_span.result("completed");
-                } else {
+            auto batch = std::move(**claimed);
+            claimed_count += batch.tasks.size();
+            for (auto& record : batch.tasks) {
+                if (stop.stop_requested())
+                    break;
+                const auto started = queue_->start_claimed_batch_task(batch.batch_id, record, lease_owner_);
+                if (!started) {
                     ++failed_count;
-                    task_span.fail(completed.error(), "complete_task");
-                    record_dispatch_error(completed.error(), "complete_task");
+                    record_dispatch_error(started.error(), "start_claimed_batch_task");
+                    break;
                 }
-            } else {
-                const bool retryable = result.error().code != core::DiagnosticCode::invalid_argument &&
-                                       result.error().code != core::DiagnosticCode::unsupported;
-                const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
-                                                               8U);
-                const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);
-                // A cached dependency-index migration can span many bounded pages. Keep fan-out durable and
-                // retryable while that migration advances instead of terminally dropping a user mutation after five
-                // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
-                const auto maximum_attempts = record.task_kind == "source_refresh" ? 1000U : 5U;
-                auto failure_message = result.error().message;
-                if (!result.error().remediation.empty()) {
-                    if (!failure_message.empty())
-                        failure_message += ": ";
-                    failure_message += result.error().remediation;
-                }
-                const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_,
-                                                 failure_message, retryable, maximum_attempts, retry_delay);
-                ++failed_count;
-                if (!failed)
-                    task_span.fail(failed.error(), "record_failure");
-                else
-                    task_span.fail(result.error(), retryable ? "retry_scheduled" : "terminal_failure");
+                if (*started == TaskClaimStart::skipped)
+                    continue;
+                execute_claimed_task(record, stop, worker_index, completed_count, failed_count);
             }
+            if (const auto released = queue_->release_claim_batch(batch.batch_id, lease_owner_); !released)
+                record_dispatch_error(released.error(), "release_task_claim_batch");
         }
         loop_span.attribute("recode.task_queue.claimed_count", static_cast<std::int64_t>(claimed_count));
         loop_span.attribute("recode.task_queue.completed_count", static_cast<std::int64_t>(completed_count));
         loop_span.attribute("recode.task_queue.failed_count", static_cast<std::int64_t>(failed_count));
         loop_span.result("stopped");
+    }
+
+    /// Runs one already-started task and settles its durable result independently from its batch siblings.
+    void execute_claimed_task(const TaskRecord& record, std::stop_token stop, std::size_t worker_index,
+                              std::uint64_t& completed_count, std::uint64_t& failed_count) noexcept {
+        const core::OperationId task_operation_id =
+            record.operation_id.empty() ? telemetry::make_operation_id() : core::OperationId{record.operation_id};
+        const auto task_context = telemetry::extract_context(record.traceparent, "", task_operation_id);
+        telemetry::ContextScope task_context_scope{task_context};
+        telemetry::Span task_span{"task_queue.execute", task_operation_id,
+                                  telemetry::SpanKind::internal, "task_queue"};
+        task_span.attribute("recode.task_queue.name", record.queue_name);
+        task_span.attribute("recode.task.id", record.task_id);
+        task_span.attribute("recode.task.kind", record.task_kind);
+        task_span.attribute("recode.task.attempt", static_cast<std::int64_t>(record.attempt_count));
+        task_span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+        core::Result<TaskHandlerResult> result = std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable, "Task handler did not return a result"));
+        try {
+            result = handler_(record, stop);
+        } catch (const std::exception& error) {
+            result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                      "Durable task handler threw an exception", error.what()));
+        } catch (...) {
+            result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                      "Durable task handler threw a non-standard exception"));
+        }
+        if (result) {
+            if (result->queue_state_recorded) {
+                if (!result->yielded)
+                    ++completed_count;
+                task_span.result(result->yielded ? "yielded"
+                                                 : result->result_key == "superseded" ? "superseded"
+                                                                                      : "completed_atomically");
+                return;
+            }
+            const auto completed = queue_->complete(record.task_id, record.active_run_id, lease_owner_,
+                                                    result->result_key);
+            if (completed) {
+                ++completed_count;
+                task_span.result("completed");
+            } else {
+                ++failed_count;
+                task_span.fail(completed.error(), "complete_task");
+                record_dispatch_error(completed.error(), "complete_task");
+            }
+            return;
+        }
+        const bool retryable = result.error().code != core::DiagnosticCode::invalid_argument &&
+                               result.error().code != core::DiagnosticCode::unsupported;
+        const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
+                                                       8U);
+        const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);
+        // Coordinator pages remain retryable while migration work advances in bounded durable steps.
+        const auto maximum_attempts = record.task_kind == "source_refresh" ? 1000U : 5U;
+        auto failure_message = result.error().message;
+        if (!result.error().remediation.empty()) {
+            if (!failure_message.empty())
+                failure_message += ": ";
+            failure_message += result.error().remediation;
+        }
+        const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_, failure_message,
+                                         retryable, maximum_attempts, retry_delay);
+        ++failed_count;
+        if (!failed)
+            task_span.fail(failed.error(), "record_failure");
+        else
+            task_span.fail(result.error(), retryable ? "retry_scheduled" : "terminal_failure");
     }
 
     /// Waits for this idle slot's turn in the rotating worker order before it attempts a durable claim.

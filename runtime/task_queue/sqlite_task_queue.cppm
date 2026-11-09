@@ -196,7 +196,22 @@ struct TaskRequest final {
     std::string restart_payload_json;
     /// Human-readable display/search title persisted separately from the stable task identity.
     std::string task_name;
+    /// Positive estimate used by bounded worker claim budgets; current tasks default to one work unit.
+    std::uint32_t estimated_work_units{1U};
 };
+
+/// Result of checking whether a reserved batch member may begin handler execution.
+enum class TaskClaimStart : std::uint8_t { started, skipped };
+
+/// Returns the hardcoded work-unit budget for one worker slot and task kind.
+/// Every task kind currently uses one unit except source-file regeneration, which uses ten.
+[[nodiscard]] inline constexpr std::uint32_t task_work_unit_budget(std::string_view task_kind) noexcept {
+    if (task_kind == "decompile_function")
+        return 1U;
+    if (task_kind == "regenerate_source_file")
+        return 10U;
+    return 1U;
+}
 
 /// Returns the durable identity and coalescing outcome of a task submission.
 struct EnqueueResult final {
@@ -272,6 +287,22 @@ struct TaskRecord final {
     std::uint64_t progress_completed{};
     /// Bounded total-work estimate maintained by persistent coordinator tasks.
     std::uint64_t progress_total{};
+    /// Estimated cost stored on the current run and used by weighted worker admission.
+    std::uint32_t estimated_work_units{1U};
+};
+
+/// One same-kind group reserved atomically for a worker slot.
+struct TaskClaimBatch final {
+    /// Durable identity used to heartbeat, start, release, and recover this worker reservation.
+    std::int64_t batch_id{};
+    /// Handler kind shared by every claimed task in this batch.
+    std::string task_kind;
+    /// Work-unit budget applied when selecting the batch.
+    std::uint32_t work_unit_budget{};
+    /// Total estimated work units reserved by this batch; a single oversized task may exceed the budget.
+    std::uint32_t work_units{};
+    /// Bounded task set executed serially by the owning worker slot.
+    std::vector<TaskRecord> tasks;
 };
 
 /// Keeps only bounded fields needed to render one task-history page row.
@@ -391,6 +422,8 @@ struct QueueCounts final {
     std::uint64_t superseded{};
     /// Logical tasks paused by their lifecycle controller.
     std::uint64_t paused{};
+    /// Durable worker reservations, counted independently from the number of running task rows.
+    std::uint64_t active_workers{};
 };
 
 /// Summarizes one bounded parent's children without loading their function task rows.
@@ -583,9 +616,10 @@ public:
         std::vector<EnqueueResult> results;
         results.reserve(requests.size());
         for (const auto& request : requests) {
-            if (request.queue_name.empty() || request.task_kind.empty() || request.deduplication_key.empty())
+            if (request.queue_name.empty() || request.task_kind.empty() || request.deduplication_key.empty() ||
+                request.estimated_work_units == 0U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Task queue, kind, and deduplication key are required"));
+                                                         "Task queue, kind, key, and positive work estimate are required"));
             if (request.requested_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Task revision exceeds SQLite's signed integer range"));
@@ -723,6 +757,14 @@ public:
                                                   created_run->traceparent, std::to_string(*task_id)});
                     if (!linked)
                         return std::unexpected(linked.error());
+                } else if (!is_active && *current_run > 0) {
+                    const auto estimated = connection_->execute_cached(
+                        "UPDATE runtime_task_runs SET estimated_work_units=? WHERE run_id=? "
+                        "AND status IN ('pending','retry_wait','paused');",
+                        std::array<std::string, 2>{std::to_string(request.estimated_work_units),
+                                                   std::to_string(*current_run)});
+                    if (!estimated)
+                        return std::unexpected(estimated.error());
                 }
                 results.push_back(EnqueueResult{*task_id, true, created_run.has_value()});
                 continue;
@@ -850,17 +892,21 @@ public:
         // the cheap readiness probe and the transactional candidate query so legacy children remain globally claimable.
         const auto readiness = connection_->query_text_rows(
             "SELECT q.enabled, q.concurrency_limit, "
+            "(SELECT count(*) FROM runtime_task_claim_batches b WHERE b.queue_name=q.queue_name)+"
             "(SELECT count(*) FROM runtime_tasks running WHERE running.queue_name=q.queue_name "
-            "AND running.status='running'), "
+            "AND running.status='running' AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=running.task_id)), "
             "EXISTS(SELECT 1 FROM runtime_tasks pending WHERE pending.queue_name=q.queue_name "
-            "AND pending.status='pending' AND pending.paused=0 AND "
+            "AND pending.status='pending' AND pending.paused=0 AND NOT EXISTS(SELECT 1 "
+            "FROM runtime_task_claim_batch_members m WHERE m.task_id=pending.task_id) AND "
             "(pending.task_kind='decompile_function' OR pending.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=pending.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(pending.gate_batch_id IS NULL OR EXISTS("
             "SELECT 1 FROM queue_batches b WHERE b.batch_id=pending.gate_batch_id AND b.state='released'))), "
             "EXISTS(SELECT 1 FROM runtime_tasks retry WHERE retry.queue_name=q.queue_name "
-            "AND retry.status='retry_wait' AND retry.paused=0 AND retry.retry_at_ms<=? "
+            "AND retry.status='retry_wait' AND retry.paused=0 AND NOT EXISTS(SELECT 1 "
+            "FROM runtime_task_claim_batch_members m WHERE m.task_id=retry.task_id) AND retry.retry_at_ms<=? "
             "AND (retry.task_kind='decompile_function' OR retry.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=retry.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded')))) "
@@ -907,8 +953,7 @@ public:
         const auto promoted = promote_due_retries_locked(queue_name);
         if (!promoted)
             return std::unexpected(promoted.error());
-        const auto running_after_promotion = connection_->scalar_u64(
-            "SELECT count(*) FROM runtime_tasks WHERE queue_name=? AND status='running';", queue_values);
+        const auto running_after_promotion = active_worker_slots_locked(queue_name);
         const auto concurrency_after_promotion =
             task_queue_detail::parse_u64(limits->front()[0], "queue concurrency");
         if (!running_after_promotion || !concurrency_after_promotion)
@@ -921,7 +966,8 @@ public:
         }
         const auto candidate = connection_->query_text_rows(
             "SELECT task_id FROM runtime_tasks t WHERE t.queue_name=? AND t.status='pending' AND "
-            "t.paused=0 AND (t.task_kind='decompile_function' OR t.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
+            "t.paused=0 AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=t.task_id) AND "
+            "(t.task_kind='decompile_function' OR t.parent_task_id IS NULL OR EXISTS(SELECT 1 FROM runtime_tasks parent "
             "WHERE parent.task_id=t.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches b WHERE b.batch_id=t.gate_batch_id "
@@ -953,7 +999,8 @@ public:
                 .gate_batch_id = std::nullopt,
                 .parameters_json = before_claim->parameters_json,
                 .parent_task_id = before_claim->parent_task_id,
-                .persistent = before_claim->persistent};
+                .persistent = before_claim->persistent,
+                .estimated_work_units = before_claim->estimated_work_units};
             const auto legacy_hash = before_claim->parameters_hash.empty()
                                          ? task_queue_detail::parameters_hash(before_claim->queue_name,
                                                                              before_claim->task_kind,
@@ -1014,6 +1061,482 @@ public:
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return std::optional<TaskRecord>{std::move(*record)};
+    }
+
+    /// Atomically reserves a bounded same-kind task batch for one worker slot.
+    /// Selection follows the existing priority/FIFO order and stops at a kind boundary or work-unit budget.
+    [[nodiscard]] core::Result<std::optional<TaskClaimBatch>>
+    claim_next_batch(std::string_view queue_name, std::string_view session_id, std::string_view lease_owner,
+                     std::size_t worker_slot, std::chrono::milliseconds lease_duration) {
+        if (queue_name.empty() || session_id.empty() || lease_owner.empty() ||
+            lease_duration <= std::chrono::milliseconds::zero())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Queue, session, lease owner, and positive lease duration are required for a task batch"));
+        constexpr std::uint32_t maximum_claim_work_units = 10U;
+        std::scoped_lock lock{mutex_};
+        const auto now_value = task_queue_detail::now_milliseconds();
+        const std::array<std::string, 2> readiness_values{std::to_string(now_value), std::string(queue_name)};
+        const auto readiness = connection_->query_text_rows(
+            "SELECT q.enabled,q.concurrency_limit,"
+            "(SELECT count(*) FROM runtime_task_claim_batches b WHERE b.queue_name=q.queue_name)+"
+            "(SELECT count(*) FROM runtime_tasks running WHERE running.queue_name=q.queue_name "
+            "AND running.status='running' AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=running.task_id)),"
+            "EXISTS(SELECT 1 FROM runtime_tasks pending WHERE pending.queue_name=q.queue_name "
+            "AND pending.status='pending' AND pending.paused=0 AND NOT EXISTS(SELECT 1 "
+            "FROM runtime_task_claim_batch_members m WHERE m.task_id=pending.task_id) AND "
+            "(pending.task_kind='decompile_function' OR pending.parent_task_id IS NULL OR EXISTS("
+            "SELECT 1 FROM runtime_tasks parent WHERE parent.task_id=pending.parent_task_id "
+            "AND parent.paused=0 AND parent.pause_requested=0 "
+            "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
+            "(pending.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches g "
+            "WHERE g.batch_id=pending.gate_batch_id AND g.state='released'))),"
+            "EXISTS(SELECT 1 FROM runtime_tasks retry WHERE retry.queue_name=q.queue_name "
+            "AND retry.status='retry_wait' AND retry.paused=0 AND NOT EXISTS(SELECT 1 "
+            "FROM runtime_task_claim_batch_members m WHERE m.task_id=retry.task_id) AND retry.retry_at_ms<=? AND "
+            "(retry.task_kind='decompile_function' OR retry.parent_task_id IS NULL OR EXISTS("
+            "SELECT 1 FROM runtime_tasks parent WHERE parent.task_id=retry.parent_task_id "
+            "AND parent.paused=0 AND parent.pause_requested=0 "
+            "AND parent.status NOT IN ('cancelled','failed','superseded')))) "
+            "FROM runtime_queues q WHERE q.queue_name=?;",
+            readiness_values);
+        if (!readiness)
+            return std::unexpected(readiness.error());
+        if (readiness->empty())
+            return std::optional<TaskClaimBatch>{};
+        if (readiness->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime task batch readiness row has an invalid shape"));
+        const auto& ready = readiness->front();
+        if (ready[0] != "1")
+            return std::optional<TaskClaimBatch>{};
+        const auto concurrency = task_queue_detail::parse_u64(ready[1], "queue concurrency");
+        const auto active_slots = task_queue_detail::parse_u64(ready[2], "active worker slots");
+        if (!concurrency || !active_slots)
+            return std::unexpected(!concurrency ? concurrency.error() : active_slots.error());
+        const bool has_pending = ready[3] == "1";
+        const bool has_due_retry = ready[4] == "1";
+        if ((!has_pending && !has_due_retry) || (*active_slots >= *concurrency && !has_due_retry))
+            return std::optional<TaskClaimBatch>{};
+
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const std::array<std::string, 1> queue_values{std::string(queue_name)};
+        const auto limits = connection_->query_text_rows(
+            "SELECT concurrency_limit,enabled FROM runtime_queues WHERE queue_name=?;", queue_values);
+        if (!limits)
+            return std::unexpected(limits.error());
+        if (limits->empty() || limits->front().size() != 2U || limits->front()[1] != "1") {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return std::optional<TaskClaimBatch>{};
+        }
+        const auto promoted = promote_due_retries_locked(queue_name);
+        if (!promoted)
+            return std::unexpected(promoted.error());
+        const auto running_slots = active_worker_slots_locked(queue_name);
+        const auto concurrency_after_promotion = task_queue_detail::parse_u64(limits->front()[0], "queue concurrency");
+        if (!running_slots || !concurrency_after_promotion)
+            return std::unexpected(!running_slots ? running_slots.error() : concurrency_after_promotion.error());
+        if (*running_slots >= *concurrency_after_promotion) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return std::optional<TaskClaimBatch>{};
+        }
+
+        // At least one unit is charged per task, so ten candidates are sufficient for every current budget.
+        const auto candidates = connection_->query_text_rows(
+            "SELECT t.task_id,t.task_kind,COALESCE(r.estimated_work_units,1),t.current_run_id "
+            "FROM runtime_tasks t LEFT JOIN runtime_task_runs r ON r.run_id=t.current_run_id "
+            "WHERE t.queue_name=? AND t.status='pending' AND t.paused=0 AND NOT EXISTS("
+            "SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=t.task_id) AND "
+            "(t.task_kind='decompile_function' OR t.parent_task_id IS NULL OR EXISTS("
+            "SELECT 1 FROM runtime_tasks parent WHERE parent.task_id=t.parent_task_id AND parent.paused=0 "
+            "AND parent.pause_requested=0 AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
+            "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches g "
+            "WHERE g.batch_id=t.gate_batch_id AND g.state='released')) "
+            "ORDER BY t.priority ASC,t.task_id ASC LIMIT 10;",
+            queue_values);
+        if (!candidates)
+            return std::unexpected(candidates.error());
+        if (candidates->empty()) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return std::optional<TaskClaimBatch>{};
+        }
+        if (candidates->front().size() != 4U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime task batch candidate row has an invalid shape"));
+        const auto kind = candidates->front()[1];
+        const auto work_unit_budget = task_work_unit_budget(kind);
+        std::vector<std::int64_t> task_ids;
+        std::vector<std::int64_t> current_run_ids;
+        task_ids.reserve(std::min<std::size_t>(work_unit_budget, candidates->size()));
+        current_run_ids.reserve(std::min<std::size_t>(work_unit_budget, candidates->size()));
+        std::uint64_t total_work_units{};
+        for (const auto& row : *candidates) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Runtime task batch candidate row has an invalid shape"));
+            if (row[1] != kind)
+                break;
+            const auto candidate_id = task_queue_detail::parse_i64(row[0], "task identity");
+            const auto work_units = task_queue_detail::parse_u64(row[2], "estimated task work units");
+            const auto current_run_id = task_queue_detail::parse_i64(row[3], "current task run identity");
+            if (!candidate_id || !work_units || !current_run_id || *work_units == 0U ||
+                *work_units > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(!candidate_id ? candidate_id.error()
+                                            : !work_units ? work_units.error()
+                                            : !current_run_id ? current_run_id.error()
+                                                          : core::Error::make(
+                                                                core::DiagnosticCode::projection_failure,
+                                                                "Task work estimate is outside the supported range"));
+            if (!task_ids.empty() && total_work_units + *work_units > work_unit_budget)
+                break;
+            task_ids.push_back(*candidate_id);
+            current_run_ids.push_back(*current_run_id);
+            total_work_units += *work_units;
+            if (total_work_units >= work_unit_budget)
+                break;
+        }
+        if (task_ids.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Task batch selection produced no claimable member"));
+
+        // Old sidecars can still contain pending rows without a run record; link those few rows on demand.
+        for (std::size_t index = 0U; index < task_ids.size(); ++index) {
+            const auto task_id = task_ids[index];
+            if (current_run_ids[index] != 0)
+                continue;
+            const auto task = read_task_locked(task_id);
+            if (!task)
+                return std::unexpected(task.error());
+            const TaskRequest legacy_request{
+                .queue_name = task->queue_name,
+                .task_kind = task->task_kind,
+                .deduplication_key = task->deduplication_key,
+                .function_identity = task->function_identity,
+                .payload_json = task->payload_json,
+                .input_fingerprint = task->input_fingerprint,
+                .requested_revision = task->requested_revision,
+                .priority = 0,
+                .gate_batch_id = std::nullopt,
+                .parameters_json = task->parameters_json,
+                .parent_task_id = task->parent_task_id,
+                .persistent = task->persistent,
+                .estimated_work_units = task->estimated_work_units};
+            const auto legacy_hash = task->parameters_hash.empty()
+                                         ? task_queue_detail::parameters_hash(task->queue_name, task->task_kind,
+                                                                             task->parameters_json,
+                                                                             task->deduplication_key)
+                                         : task->parameters_hash;
+            const auto run = create_run_locked(task_id, legacy_request, legacy_hash);
+            if (!run)
+                return std::unexpected(run.error());
+            const auto linked = connection_->execute_cached(
+                "UPDATE runtime_tasks SET parameters_hash=?,parameters_json=CASE WHEN parameters_json='' THEN ? "
+                "ELSE parameters_json END,current_run_id=?,operation_id=?,traceparent=? WHERE task_id=?;",
+                std::array<std::string, 6>{legacy_hash,
+                                           task->parameters_json.empty() ? task->deduplication_key
+                                                                         : task->parameters_json,
+                                           std::to_string(run->run_id), run->operation_id, run->traceparent,
+                                           std::to_string(task_id)});
+            if (!linked)
+                return std::unexpected(linked.error());
+        }
+
+        const auto now = task_queue_detail::now_milliseconds();
+        const auto lease_expiry = now + lease_duration.count();
+        const auto inserted = connection_->execute_cached(
+            "INSERT INTO runtime_task_claim_batches(queue_name,task_kind,session_id,lease_owner,worker_slot,"
+            "work_unit_budget,work_units,lease_expires_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?);",
+            std::array<std::string, 9>{std::string(queue_name), kind, std::string(session_id), std::string(lease_owner),
+                                       std::to_string(worker_slot), std::to_string(work_unit_budget),
+                                       std::to_string(total_work_units), std::to_string(lease_expiry),
+                                       std::to_string(now)});
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        const auto batch_id_value = connection_->scalar_u64("SELECT last_insert_rowid();");
+        if (!batch_id_value || *batch_id_value == 0U ||
+            *batch_id_value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(batch_id_value ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                       "Task claim batch identity is out of range")
+                                                  : batch_id_value.error());
+        const auto batch_id = static_cast<std::int64_t>(*batch_id_value);
+        std::string member_placeholders;
+        std::vector<std::string> member_values;
+        member_values.reserve(task_ids.size() * 2U);
+        for (const auto task_id : task_ids) {
+            member_placeholders += member_placeholders.empty() ? "(?,?)" : ",(?,?)";
+            member_values.push_back(std::to_string(batch_id));
+            member_values.push_back(std::to_string(task_id));
+        }
+        const auto members = connection_->execute_cached(
+            "INSERT INTO runtime_task_claim_batch_members(batch_id,task_id) VALUES " + member_placeholders + ";",
+            member_values);
+        if (!members)
+            return std::unexpected(members.error());
+        if (*members != static_cast<std::int64_t>(task_ids.size()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task batch membership changed before atomic claim"));
+        std::string placeholders;
+        std::vector<std::string> claim_values{std::string(lease_owner), std::to_string(lease_expiry),
+                                              std::to_string(now)};
+        for (const auto task_id : task_ids) {
+            placeholders += placeholders.empty() ? "?" : ",?";
+            claim_values.push_back(std::to_string(task_id));
+        }
+        const auto claimed = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status='running',lease_owner=?,lease_expires_at_ms=?,"
+            "updated_at_ms=?,active_run_id=current_run_id,"
+            "attempt_count=attempt_count+1 WHERE status='pending' AND paused=0 AND task_id IN (" + placeholders + ");",
+            claim_values);
+        if (!claimed)
+            return std::unexpected(claimed.error());
+        if (*claimed != static_cast<std::int64_t>(task_ids.size()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task batch candidates changed before atomic claim"));
+        const auto run_started = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status='running',attempt_count=attempt_count+1,updated_at_ms=? "
+            "WHERE run_id IN (SELECT t.active_run_id FROM runtime_tasks t JOIN runtime_task_claim_batch_members m "
+            "ON m.task_id=t.task_id WHERE m.batch_id=?);",
+            std::array<std::string, 2>{std::to_string(now), std::to_string(batch_id)});
+        if (!run_started)
+            return std::unexpected(run_started.error());
+        if (*run_started != static_cast<std::int64_t>(task_ids.size()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Task batch did not link every active run"));
+        auto tasks = read_claim_batch_locked(batch_id);
+        if (!tasks)
+            return std::unexpected(tasks.error());
+        for (auto& task : *tasks) {
+            if (task.operation_id.empty()) {
+                task.operation_id = telemetry::make_operation_id().value();
+                if (const auto correlated = connection_->execute_cached(
+                        "UPDATE runtime_tasks SET operation_id=? WHERE task_id=? AND operation_id='';",
+                        std::array<std::string, 2>{task.operation_id, std::to_string(task.task_id)});
+                    !correlated)
+                    return std::unexpected(correlated.error());
+            }
+        }
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return std::optional<TaskClaimBatch>{TaskClaimBatch{batch_id, kind, work_unit_budget,
+                                                             static_cast<std::uint32_t>(total_work_units),
+                                                             std::move(*tasks)}};
+    }
+
+    /// Starts one reserved item immediately before handler execution, correcting a request that changed in the meantime.
+    [[nodiscard]] core::Result<TaskClaimStart> start_claimed_batch_task(std::int64_t batch_id,
+                                                                        const TaskRecord& task,
+                                                                        std::string_view lease_owner) {
+        if (batch_id <= 0 || task.task_id <= 0 || task.active_run_id <= 0 || lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Starting a batch task requires its batch, task, run, and lease"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto ownership = connection_->query_text_rows(
+            "SELECT t.current_run_id,t.active_run_id,t.paused,t.pause_requested,COALESCE(m.started_at_ms,0) "
+            "FROM runtime_tasks t JOIN runtime_task_runs r ON r.run_id=t.active_run_id "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "WHERE t.task_id=? AND m.batch_id=? AND t.status='running' AND t.lease_owner=?;",
+            std::array<std::string, 3>{std::to_string(task.task_id), std::to_string(batch_id),
+                                       std::string(lease_owner)});
+        if (!ownership)
+            return std::unexpected(ownership.error());
+        if (ownership->empty()) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return TaskClaimStart::skipped;
+        }
+        if (ownership->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Task batch start ownership row has an invalid shape"));
+        const auto current_run = task_queue_detail::parse_i64(ownership->front()[0], "current task run identity");
+        const auto active_run = task_queue_detail::parse_i64(ownership->front()[1], "active task run identity");
+        if (!current_run || !active_run)
+            return std::unexpected(!current_run ? current_run.error() : active_run.error());
+        if (*active_run != task.active_run_id) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return TaskClaimStart::skipped;
+        }
+        const auto now = std::to_string(task_queue_detail::now_milliseconds());
+        const auto run_id = task.active_run_id;
+        if (*current_run != run_id || ownership->front()[2] == "1" || ownership->front()[3] == "1") {
+            const bool superseded = *current_run != run_id;
+            const bool pause = !superseded && (ownership->front()[2] == "1" || ownership->front()[3] == "1");
+            const auto settled = connection_->execute_cached(
+                "UPDATE runtime_task_runs SET attempt_count=CASE WHEN (SELECT m.started_at_ms "
+                "FROM runtime_task_claim_batch_members m WHERE m.task_id=runtime_task_runs.task_id) IS NULL "
+                "THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+                "status=?,result_key=?,last_error='',updated_at_ms=?,completed_at_ms=CASE "
+                "WHEN ? IN ('paused','superseded') THEN ? ELSE completed_at_ms END WHERE run_id=?;",
+                std::array<std::string, 6>{superseded ? "superseded" : "paused",
+                                           superseded ? "superseded" : "paused", now,
+                                           superseded ? "superseded" : "paused", now, std::to_string(run_id)});
+            if (!settled)
+                return std::unexpected(settled.error());
+            const auto released = connection_->execute_cached(
+                "UPDATE runtime_tasks SET attempt_count=CASE WHEN (SELECT started_at_ms "
+                "FROM runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id) IS NULL "
+                "THEN MAX(0,attempt_count-1) ELSE attempt_count END,status='pending',paused=?,"
+                "pause_requested=0,active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,"
+                "result_key=?,last_error='',updated_at_ms=? WHERE task_id=? AND status='running' "
+                "AND active_run_id=? AND lease_owner=? AND EXISTS(SELECT 1 FROM runtime_task_claim_batch_members "
+                "WHERE task_id=runtime_tasks.task_id AND batch_id=?);",
+                std::array<std::string, 7>{pause ? "1" : "0", superseded ? "superseded" : "paused", now,
+                                           std::to_string(task.task_id), std::to_string(run_id),
+                                           std::string(lease_owner), std::to_string(batch_id)});
+            if (!released)
+                return std::unexpected(released.error());
+            if (*released != 1)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Skipped batch task lost its active lease"));
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return TaskClaimStart::skipped;
+        }
+        const auto started_run = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? "
+            "WHERE run_id=? AND status='running';",
+            std::array<std::string, 3>{now, now, std::to_string(run_id)});
+        if (!started_run)
+            return std::unexpected(started_run.error());
+        if (*started_run != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task run is no longer startable"));
+        const auto started_member = connection_->execute_cached(
+            "UPDATE runtime_task_claim_batch_members SET started_at_ms=COALESCE(started_at_ms,?) "
+            "WHERE task_id=? AND batch_id=?;",
+            std::array<std::string, 3>{now, std::to_string(task.task_id), std::to_string(batch_id)});
+        if (!started_member)
+            return std::unexpected(started_member.error());
+        if (*started_member != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task batch member disappeared before starting"));
+        const auto started_task = connection_->execute_cached(
+            "UPDATE runtime_tasks SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? "
+            "WHERE task_id=? AND status='running' AND active_run_id=? AND lease_owner=? "
+            "AND EXISTS(SELECT 1 FROM runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id "
+            "AND batch_id=?);",
+            std::array<std::string, 6>{now, now, std::to_string(task.task_id), std::to_string(run_id),
+                                       std::string(lease_owner), std::to_string(batch_id)});
+        if (!started_task)
+            return std::unexpected(started_task.error());
+        if (*started_task != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task batch member lost ownership before starting"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return TaskClaimStart::started;
+    }
+
+    /// Releases a worker reservation and safely returns any unfinished members to the durable queue.
+    [[nodiscard]] core::Result<void> release_claim_batch(std::int64_t batch_id, std::string_view lease_owner) {
+        if (batch_id <= 0 || lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Releasing a task batch requires its identity and owner"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto owner = connection_->query_text_rows(
+            "SELECT batch_id FROM runtime_task_claim_batches WHERE batch_id=? AND lease_owner=?;",
+            std::array<std::string, 2>{std::to_string(batch_id), std::string(lease_owner)});
+        if (!owner)
+            return std::unexpected(owner.error());
+        if (owner->empty()) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return {};
+        }
+        const auto now = std::to_string(task_queue_detail::now_milliseconds());
+        const auto runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET attempt_count=CASE WHEN (SELECT m.started_at_ms "
+            "FROM runtime_task_claim_batch_members m WHERE m.task_id=runtime_task_runs.task_id) IS NULL "
+            "THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+            "status=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "THEN 'superseded' WHEN (SELECT pause_requested=1 OR paused=1 FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id) THEN 'paused' ELSE 'pending' END,"
+            "result_key=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "THEN 'superseded' WHEN (SELECT pause_requested=1 OR paused=1 FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id) THEN 'paused' ELSE result_key END,"
+            "last_error='',updated_at_ms=?,completed_at_ms=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id) OR (SELECT pause_requested=1 OR paused=1 "
+            "FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) THEN ? ELSE NULL END "
+            "WHERE run_id IN (SELECT t.active_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id WHERE m.batch_id=? "
+            "AND t.status='running' AND t.active_run_id>0);",
+            std::array<std::string, 2>{now, std::to_string(batch_id)});
+        if (!runs)
+            return std::unexpected(runs.error());
+        const auto stopped_unstarted_runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET attempt_count=MAX(0,attempt_count-1),updated_at_ms=? "
+            "WHERE run_id IN (SELECT t.current_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id WHERE m.batch_id=? "
+            "AND t.status='cancelled' AND t.active_run_id=0 AND m.started_at_ms IS NULL AND t.current_run_id>0);",
+            std::array<std::string, 2>{now, std::to_string(batch_id)});
+        if (!stopped_unstarted_runs)
+            return std::unexpected(stopped_unstarted_runs.error());
+        const auto tasks = connection_->execute_cached(
+            "UPDATE runtime_tasks AS t SET "
+            "attempt_count=CASE WHEN ((t.status='running' AND t.active_run_id>0) OR "
+            "(t.status='cancelled' AND t.active_run_id=0)) AND "
+            "(SELECT m.started_at_ms FROM runtime_task_claim_batch_members m WHERE m.task_id=t.task_id) IS NULL "
+            "THEN MAX(0,t.attempt_count-1) ELSE t.attempt_count END,"
+            "status=CASE WHEN t.status='running' THEN 'pending' ELSE t.status END,"
+            "paused=CASE WHEN t.status='running' AND t.current_run_id=t.active_run_id "
+            "AND (t.pause_requested=1 OR t.paused=1) THEN 1 ELSE t.paused END,"
+            "pause_requested=CASE WHEN t.status='running' THEN 0 ELSE t.pause_requested END,"
+            "active_run_id=CASE WHEN t.status='running' THEN 0 ELSE t.active_run_id END,"
+            "lease_owner=CASE WHEN t.status='running' THEN NULL ELSE t.lease_owner END,"
+            "lease_expires_at_ms=CASE WHEN t.status='running' THEN NULL ELSE t.lease_expires_at_ms END,"
+            "retry_at_ms=CASE WHEN t.status='running' THEN NULL ELSE t.retry_at_ms END,"
+            "result_key=CASE WHEN t.status='running' AND t.current_run_id<>t.active_run_id "
+            "THEN 'superseded' ELSE t.result_key END,"
+            "completed_at_ms=CASE WHEN t.status='running' THEN NULL ELSE t.completed_at_ms END,"
+            "updated_at_ms=? "
+            "WHERE t.task_id IN (SELECT task_id FROM runtime_task_claim_batch_members WHERE batch_id=?);",
+            std::array<std::string, 2>{now, std::to_string(batch_id)});
+        if (!tasks)
+            return std::unexpected(tasks.error());
+        const auto deleted_members = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batch_members WHERE batch_id=?;",
+            std::array<std::string, 1>{std::to_string(batch_id)});
+        if (!deleted_members)
+            return std::unexpected(deleted_members.error());
+        const auto deleted = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batches WHERE batch_id=? AND lease_owner=?;",
+            std::array<std::string, 2>{std::to_string(batch_id), std::string(lease_owner)});
+        if (!deleted)
+            return std::unexpected(deleted.error());
+        if (*deleted != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task batch reservation changed before release"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return {};
+    }
+
+    /// Renews active batch leases for one live session without touching each member task row.
+    [[nodiscard]] core::Result<void> heartbeat_claim_batches(std::string_view session_id,
+                                                              std::chrono::milliseconds lease_duration) {
+        if (session_id.empty() || lease_duration <= std::chrono::milliseconds::zero())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Batch heartbeat requires a session and positive lease duration"));
+        std::scoped_lock lock{mutex_};
+        const auto expiry = task_queue_detail::now_milliseconds() + lease_duration.count();
+        const auto updated = connection_->execute_cached(
+            "UPDATE runtime_task_claim_batches SET lease_expires_at_ms=? WHERE session_id=?;",
+            std::array<std::string, 2>{std::to_string(expiry), std::string(session_id)});
+        if (!updated)
+            return std::unexpected(updated.error());
+        return {};
     }
 
     /// Marks a claimed task complete after its handler has durably published output.
@@ -1235,6 +1758,13 @@ public:
         auto transaction = task_queue_detail::Transaction::begin(connection_);
         if (!transaction)
             return std::unexpected(transaction.error());
+        const auto batch_running = connection_->scalar_u64(
+            "SELECT count(*) FROM runtime_tasks t JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id "
+            "WHERE t.status='running' AND b.lease_expires_at_ms<=?;",
+            std::array<std::string, 1>{now});
+        if (!batch_running)
+            return std::unexpected(batch_running.error());
         const auto runs = connection_->execute_cached(
             "UPDATE runtime_task_runs SET status=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks "
             "WHERE task_id=runtime_task_runs.task_id) THEN 'superseded' WHEN (SELECT pause_requested FROM "
@@ -1243,21 +1773,82 @@ public:
             "THEN 'superseded' ELSE result_key END,updated_at_ms=?,completed_at_ms=CASE WHEN run_id<>(SELECT "
             "current_run_id FROM runtime_tasks WHERE task_id=runtime_task_runs.task_id) OR (SELECT pause_requested "
             "FROM runtime_tasks WHERE task_id=runtime_task_runs.task_id)=1 THEN ? ELSE NULL END WHERE run_id IN "
-            "(SELECT active_run_id FROM runtime_tasks WHERE status='running' AND lease_expires_at_ms<=? "
-            "AND active_run_id>0);",
+            "(SELECT active_run_id FROM runtime_tasks WHERE status='running' AND NOT EXISTS("
+            "SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=runtime_tasks.task_id) "
+            "AND lease_expires_at_ms<=? AND active_run_id>0);",
             std::array<std::string, 3>{now, now, now});
         if (!runs)
             return std::unexpected(runs.error());
         const auto requeued = connection_->execute_cached(
             "UPDATE runtime_tasks SET status='pending',paused=CASE WHEN pause_requested=1 THEN 1 ELSE paused END,"
             "pause_requested=0,active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,"
-            "updated_at_ms=? WHERE status='running' AND lease_expires_at_ms<=?;",
+            "updated_at_ms=? WHERE status='running' AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=runtime_tasks.task_id) AND lease_expires_at_ms<=?;",
             std::array<std::string, 2>{now, now});
         if (!requeued)
             return std::unexpected(requeued.error());
+        const auto batch_runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id) THEN 'superseded' WHEN (SELECT pause_requested FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id)=1 THEN 'paused' ELSE 'pending' END,"
+            "attempt_count=CASE WHEN (SELECT started_at_ms FROM runtime_task_claim_batch_members "
+            "WHERE task_id=runtime_task_runs.task_id) IS NULL "
+            "THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+            "result_key=CASE WHEN runtime_task_runs.run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "THEN 'superseded' ELSE result_key END,updated_at_ms=?,completed_at_ms=CASE WHEN "
+            "runtime_task_runs.run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "OR (SELECT pause_requested FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id)=1 THEN ? ELSE NULL END "
+            "WHERE run_id IN (SELECT t.active_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id "
+            "WHERE t.status='running' AND b.lease_expires_at_ms<=?);",
+            std::array<std::string, 3>{now, now, now});
+        if (!batch_runs)
+            return std::unexpected(batch_runs.error());
+        const auto stopped_unstarted_runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET attempt_count=MAX(0,attempt_count-1),updated_at_ms=? "
+            "WHERE run_id IN (SELECT t.current_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id WHERE t.status='cancelled' "
+            "AND t.active_run_id=0 AND m.started_at_ms IS NULL AND b.lease_expires_at_ms<=? AND t.current_run_id>0);",
+            std::array<std::string, 2>{now, now});
+        if (!stopped_unstarted_runs)
+            return std::unexpected(stopped_unstarted_runs.error());
+        const auto batch_tasks = connection_->execute_cached(
+            "UPDATE runtime_tasks AS t SET status='pending',paused=CASE WHEN pause_requested=1 "
+            "AND current_run_id=active_run_id THEN 1 ELSE paused END,"
+            "attempt_count=CASE WHEN (SELECT m.started_at_ms FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=t.task_id) IS NULL THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+            "pause_requested=0,active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,"
+            "updated_at_ms=? WHERE status='running' AND task_id IN (SELECT m.task_id "
+            "FROM runtime_task_claim_batch_members m JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id "
+            "WHERE b.lease_expires_at_ms<=?);",
+            std::array<std::string, 2>{now, now});
+        if (!batch_tasks)
+            return std::unexpected(batch_tasks.error());
+        const auto clear_terminal_members = connection_->execute_cached(
+            "UPDATE runtime_tasks SET attempt_count=CASE WHEN status='cancelled' AND "
+            "(SELECT started_at_ms FROM runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id) IS NULL "
+            "THEN MAX(0,attempt_count-1) ELSE attempt_count END WHERE task_id IN "
+            "(SELECT m.task_id FROM runtime_task_claim_batch_members m JOIN runtime_task_claim_batches b "
+            "ON b.batch_id=m.batch_id WHERE b.lease_expires_at_ms<=? AND runtime_tasks.status='cancelled');",
+            std::array<std::string, 1>{now});
+        if (!clear_terminal_members)
+            return std::unexpected(clear_terminal_members.error());
+        const auto delete_members = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batch_members WHERE batch_id IN "
+            "(SELECT batch_id FROM runtime_task_claim_batches WHERE lease_expires_at_ms<=?);",
+            std::array<std::string, 1>{now});
+        if (!delete_members)
+            return std::unexpected(delete_members.error());
+        const auto delete_batches = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batches WHERE lease_expires_at_ms<=?;",
+            std::array<std::string, 1>{now});
+        if (!delete_batches)
+            return std::unexpected(delete_batches.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
-        return static_cast<std::uint64_t>(*requeued);
+        return static_cast<std::uint64_t>(*requeued) + static_cast<std::uint64_t>(*batch_tasks);
     }
 
     /// Returns work leased by a closed or heartbeat-stale project session to the pending queue.
@@ -1281,6 +1872,14 @@ public:
         auto transaction = task_queue_detail::Transaction::begin(connection_);
         if (!transaction)
             return std::unexpected(transaction.error());
+        const auto batch_running = connection_->scalar_u64(
+            "SELECT count(*) FROM runtime_tasks t JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id "
+            "WHERE t.status='running' AND b.session_id<>? AND NOT EXISTS(SELECT 1 FROM queue_sessions s "
+            "WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?);",
+            std::array<std::string, 2>{std::string{recovering_session_id}, cutoff_text});
+        if (!batch_running)
+            return std::unexpected(batch_running.error());
         const auto runs = connection_->execute_cached(
             "UPDATE runtime_task_runs SET status=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks "
             "WHERE task_id=runtime_task_runs.task_id) THEN 'superseded' WHEN (SELECT pause_requested FROM "
@@ -1289,7 +1888,9 @@ public:
             "THEN 'superseded' ELSE result_key END,updated_at_ms=?,completed_at_ms=CASE WHEN run_id<>(SELECT "
             "current_run_id FROM runtime_tasks WHERE task_id=runtime_task_runs.task_id) OR (SELECT pause_requested "
             "FROM runtime_tasks WHERE task_id=runtime_task_runs.task_id)=1 THEN ? ELSE NULL END WHERE run_id IN "
-            "(SELECT active_run_id FROM runtime_tasks stale WHERE stale.status='running' AND stale.lease_owner IS NOT NULL "
+            "(SELECT active_run_id FROM runtime_tasks stale WHERE stale.status='running' AND NOT EXISTS("
+            "SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=stale.task_id) "
+            "AND stale.lease_owner IS NOT NULL "
             "AND stale.lease_owner<>? AND NOT EXISTS(SELECT 1 FROM queue_sessions s WHERE s.session_id=stale.lease_owner "
             "AND s.active=1 AND s.heartbeat_at_ms>=?));",
             std::array<std::string, 4>{now, now, std::string{recovering_session_id}, cutoff_text});
@@ -1298,15 +1899,82 @@ public:
         const auto requeued = connection_->execute_cached(
             "UPDATE runtime_tasks AS stale SET status='pending',paused=CASE WHEN pause_requested=1 THEN 1 ELSE paused END,"
             "pause_requested=0,active_run_id=0,updated_at_ms=?,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL "
-            "WHERE stale.status='running' AND stale.lease_owner IS NOT NULL AND stale.lease_owner<>? "
+            "WHERE stale.status='running' AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=stale.task_id) AND stale.lease_owner IS NOT NULL "
+            "AND stale.lease_owner<>? "
             "AND NOT EXISTS(SELECT 1 FROM queue_sessions s WHERE s.session_id=stale.lease_owner "
             "AND s.active=1 AND s.heartbeat_at_ms>=?);",
             std::array<std::string, 3>{now, std::string{recovering_session_id}, cutoff_text});
         if (!requeued)
             return std::unexpected(requeued.error());
+        const auto batch_runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id) THEN 'superseded' WHEN (SELECT pause_requested FROM runtime_tasks "
+            "WHERE active_run_id=runtime_task_runs.run_id)=1 THEN 'paused' ELSE 'pending' END,"
+            "attempt_count=CASE WHEN (SELECT started_at_ms FROM runtime_task_claim_batch_members "
+            "WHERE task_id=runtime_task_runs.task_id) IS NULL "
+            "THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+            "result_key=CASE WHEN runtime_task_runs.run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "THEN 'superseded' ELSE result_key END,updated_at_ms=?,completed_at_ms=CASE WHEN "
+            "runtime_task_runs.run_id<>(SELECT current_run_id FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) "
+            "OR (SELECT pause_requested FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id)=1 THEN ? ELSE NULL END "
+            "WHERE run_id IN (SELECT t.active_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id WHERE t.status='running' AND b.session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?));",
+            std::array<std::string, 4>{now, now, std::string{recovering_session_id}, cutoff_text});
+        if (!batch_runs)
+            return std::unexpected(batch_runs.error());
+        const auto stopped_unstarted_runs = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET attempt_count=MAX(0,attempt_count-1),updated_at_ms=? "
+            "WHERE run_id IN (SELECT t.current_run_id FROM runtime_tasks t "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id WHERE t.status='cancelled' "
+            "AND t.active_run_id=0 AND m.started_at_ms IS NULL AND t.current_run_id>0 AND b.session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?));",
+            std::array<std::string, 3>{now, std::string{recovering_session_id}, cutoff_text});
+        if (!stopped_unstarted_runs)
+            return std::unexpected(stopped_unstarted_runs.error());
+        const auto batch_tasks = connection_->execute_cached(
+            "UPDATE runtime_tasks AS t SET status='pending',paused=CASE WHEN pause_requested=1 "
+            "AND current_run_id=active_run_id THEN 1 ELSE paused END,"
+            "attempt_count=CASE WHEN (SELECT m.started_at_ms FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=t.task_id) IS NULL THEN MAX(0,attempt_count-1) ELSE attempt_count END,"
+            "pause_requested=0,active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,"
+            "updated_at_ms=? WHERE status='running' AND task_id IN (SELECT m.task_id "
+            "FROM runtime_task_claim_batch_members m JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id "
+            "WHERE b.session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?));",
+            std::array<std::string, 3>{now, std::string{recovering_session_id}, cutoff_text});
+        if (!batch_tasks)
+            return std::unexpected(batch_tasks.error());
+        const auto clear_terminal_members = connection_->execute_cached(
+            "UPDATE runtime_tasks SET attempt_count=CASE WHEN status='cancelled' AND "
+            "(SELECT started_at_ms FROM runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id) IS NULL "
+            "THEN MAX(0,attempt_count-1) ELSE attempt_count END WHERE task_id IN "
+            "(SELECT m.task_id FROM runtime_task_claim_batch_members m JOIN runtime_task_claim_batches b "
+            "ON b.batch_id=m.batch_id WHERE b.session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?));",
+            std::array<std::string, 2>{std::string{recovering_session_id}, cutoff_text});
+        if (!clear_terminal_members)
+            return std::unexpected(clear_terminal_members.error());
+        const auto delete_members = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batch_members WHERE batch_id IN "
+            "(SELECT b.batch_id FROM runtime_task_claim_batches b WHERE b.session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=b.session_id AND s.active=1 AND s.heartbeat_at_ms>=?));",
+            std::array<std::string, 2>{std::string{recovering_session_id}, cutoff_text});
+        if (!delete_members)
+            return std::unexpected(delete_members.error());
+        const auto delete_batches = connection_->execute_cached(
+            "DELETE FROM runtime_task_claim_batches WHERE session_id<>? AND NOT EXISTS("
+            "SELECT 1 FROM queue_sessions s WHERE s.session_id=runtime_task_claim_batches.session_id "
+            "AND s.active=1 AND s.heartbeat_at_ms>=?);",
+            std::array<std::string, 2>{std::string{recovering_session_id}, cutoff_text});
+        if (!delete_batches)
+            return std::unexpected(delete_batches.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
-        return static_cast<std::uint64_t>(*requeued);
+        return static_cast<std::uint64_t>(*requeued) + static_cast<std::uint64_t>(*batch_tasks);
     }
 
     /// Returns aggregate counts for queue visualization without loading task payloads.
@@ -1316,11 +1984,16 @@ public:
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
             "SELECT pending_count,running_count,retry_wait_count,completed_count,failed_count,cancelled_count,"
-            "superseded_count,paused_count FROM runtime_task_queue_counts WHERE queue_name=?;",
+            "superseded_count,paused_count,q.revision,"
+            "(SELECT count(*) FROM runtime_task_claim_batches b WHERE b.queue_name=q.queue_name)+"
+            "(SELECT count(*) FROM runtime_tasks t WHERE t.queue_name=q.queue_name AND t.status='running' "
+            "AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=t.task_id)) "
+            "FROM runtime_task_queue_counts c "
+            "JOIN runtime_queues q ON q.queue_name=c.queue_name WHERE c.queue_name=?;",
             std::array<std::string, 1>{std::string(queue_name)});
         if (!rows)
             return std::unexpected(rows.error());
-        if (rows->size() != 1U || rows->front().size() != 8U)
+        if (rows->size() != 1U || rows->front().size() != 10U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Runtime task queue counts are unavailable"));
         QueueCounts counts;
@@ -1336,18 +2009,12 @@ public:
                 return std::unexpected(value.error());
             *count_fields[index] = *value;
         }
-        const auto revision = connection_->query_text_rows(
-            "SELECT revision FROM runtime_queues WHERE queue_name=?;",
-            std::array<std::string, 1>{std::string(queue_name)});
-        if (!revision)
-            return std::unexpected(revision.error());
-        if (revision->size() != 1U || revision->front().size() != 1U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Runtime queue revision is unavailable"));
-        const auto parsed_revision = task_queue_detail::parse_u64(revision->front().front(), "queue revision");
-        if (!parsed_revision)
-            return std::unexpected(parsed_revision.error());
+        const auto parsed_revision = task_queue_detail::parse_u64(rows->front()[8], "queue revision");
+        const auto active_workers = task_queue_detail::parse_u64(rows->front()[9], "active worker slots");
+        if (!parsed_revision || !active_workers)
+            return std::unexpected(!parsed_revision ? parsed_revision.error() : active_workers.error());
         counts.revision = *parsed_revision;
+        counts.active_workers = *active_workers;
         return counts;
     }
 
@@ -1434,7 +2101,7 @@ public:
         sql += "SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,"
                "t.input_fingerprint,t.requested_revision,"
                "CASE WHEN t.paused=1 AND t.status='pending' THEN 'paused' ELSE t.status END,t.attempt_count,"
-               "COALESCE(t.lease_expires_at_ms,0),t.created_at_ms,t.updated_at_ms,"
+               "COALESCE(active_batch.lease_expires_at_ms,t.lease_expires_at_ms,0),t.created_at_ms,t.updated_at_ms,"
                "COALESCE(t.started_at_ms,0),COALESCE(t.completed_at_ms,0),t.result_key,t.last_error,"
                "t.operation_id,COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),"
                "t.parameters_hash,t.parameters_json,COALESCE(t.parent_task_id,0),t.persistent,t.paused,"
@@ -1442,6 +2109,8 @@ public:
                "COALESCE(latest_run.started_at_ms,0),COALESCE(latest_run.completed_at_ms,0) FROM runtime_tasks t";
         // current_run_id identifies the newest logical run, and run_id is the table primary key, so this adds one
         // indexed lookup per bounded task-page row without scanning or sorting retained run history.
+        sql += " LEFT JOIN runtime_task_claim_batch_members active_member ON active_member.task_id=t.task_id";
+        sql += " LEFT JOIN runtime_task_claim_batches active_batch ON active_batch.batch_id=active_member.batch_id";
         sql += " LEFT JOIN runtime_task_runs latest_run ON latest_run.run_id=t.current_run_id";
         if (search_text && !search_text->empty()) {
             // FTS5 trigram postings narrow long-history searches before SQLite applies filters and keyset paging.
@@ -1929,7 +2598,8 @@ public:
                 .parameters_json = task->parameters_json,
                 .parent_task_id = task->parent_task_id,
                 .persistent = task->persistent,
-                .restart_payload_json = initial->front()[0]};
+                .restart_payload_json = initial->front()[0],
+                .estimated_work_units = task->estimated_work_units};
             if (task->active_run_id > 0) {
                 if (const auto superseded = update_run_locked(task->active_run_id, "superseded", "restarted");
                     !superseded)
@@ -2084,6 +2754,16 @@ public:
     }
 
 private:
+    /// Counts claimed worker slots while allowing a batch to contain several running task rows.
+    [[nodiscard]] core::Result<std::uint64_t> active_worker_slots_locked(std::string_view queue_name) const {
+        return connection_->scalar_u64(
+            "SELECT (SELECT count(*) FROM runtime_task_claim_batches WHERE queue_name=?)+"
+            "(SELECT count(*) FROM runtime_tasks WHERE queue_name=? AND status='running' "
+            "AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m "
+            "WHERE m.task_id=runtime_tasks.task_id));",
+            std::array<std::string, 2>{std::string(queue_name), std::string(queue_name)});
+    }
+
     /// Inserts one execution-history row for a stable task and trims old terminal runs to a fixed per-task window.
     /// @param task_id Stable logical task identity receiving this new run.
     /// @param request Explicit request snapshot; its project inputs are recorded independently from task parameters.
@@ -2101,13 +2781,14 @@ private:
         const auto now = std::to_string(task_queue_detail::now_milliseconds());
         const auto effective_input = task_queue_detail::execution_input_fingerprint(
             request.input_fingerprint, request.payload_json);
-        const std::array<std::string, 10> values{
+        const std::array<std::string, 11> values{
             std::to_string(task_id), request.function_identity, std::string(identity_hash), effective_input,
-            std::to_string(request.requested_revision), std::string(status), now, now, operation_id.value(), traceparent};
+            std::to_string(request.requested_revision), std::string(status), std::to_string(request.estimated_work_units),
+            now, now, operation_id.value(), traceparent};
         const auto inserted = connection_->execute_cached(
             "INSERT INTO runtime_task_runs(task_id,function_identity,parameters_hash,input_fingerprint,"
-            "requested_revision,status,created_at_ms,updated_at_ms,operation_id,traceparent) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?);",
+            "requested_revision,status,estimated_work_units,created_at_ms,updated_at_ms,operation_id,traceparent) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?);",
             values);
         if (!inserted)
             return std::unexpected(inserted.error());
@@ -2168,7 +2849,8 @@ private:
     promote_due_retries_locked(std::optional<std::string_view> queue_name) {
         const auto now = std::to_string(task_queue_detail::now_milliseconds());
         std::vector<std::string> parameters{now, now};
-        std::string filter{"status='retry_wait' AND retry_at_ms<=? AND paused=0"};
+        std::string filter{"status='retry_wait' AND retry_at_ms<=? AND paused=0 AND NOT EXISTS("
+                           "SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=runtime_tasks.task_id)"};
         if (queue_name) {
             filter += " AND queue_name=?";
             parameters.push_back(std::string(*queue_name));
@@ -2206,6 +2888,16 @@ private:
                 "CREATE TABLE IF NOT EXISTS queue_sessions("
                 "session_id TEXT PRIMARY KEY, heartbeat_at_ms INTEGER NOT NULL, active INTEGER NOT NULL "
                 "CHECK(active IN (0,1)));"
+                "CREATE TABLE IF NOT EXISTS runtime_task_claim_batches("
+                "batch_id INTEGER PRIMARY KEY AUTOINCREMENT, queue_name TEXT NOT NULL REFERENCES runtime_queues(queue_name), "
+                "task_kind TEXT NOT NULL, session_id TEXT NOT NULL, lease_owner TEXT NOT NULL, worker_slot INTEGER NOT NULL, "
+                "work_unit_budget INTEGER NOT NULL CHECK(work_unit_budget>0), "
+                "work_units INTEGER NOT NULL CHECK(work_units>0), lease_expires_at_ms INTEGER NOT NULL, "
+                "created_at_ms INTEGER NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS runtime_task_claim_batches_queue_lease "
+                "ON runtime_task_claim_batches(queue_name,lease_expires_at_ms);"
+                "CREATE INDEX IF NOT EXISTS runtime_task_claim_batches_session "
+                "ON runtime_task_claim_batches(session_id,lease_expires_at_ms);"
                 "CREATE TABLE IF NOT EXISTS runtime_tasks("
                 "task_id INTEGER PRIMARY KEY AUTOINCREMENT, queue_name TEXT NOT NULL REFERENCES runtime_queues(queue_name), "
                 "task_kind TEXT NOT NULL, deduplication_key TEXT NOT NULL, function_identity TEXT NOT NULL DEFAULT '', "
@@ -2227,12 +2919,18 @@ private:
                 "pause_requested INTEGER NOT NULL DEFAULT 0 CHECK(pause_requested IN (0,1)), "
                 "progress_completed INTEGER NOT NULL DEFAULT 0 CHECK(progress_completed>=0), "
                 "progress_total INTEGER NOT NULL DEFAULT 0 CHECK(progress_total>=0));"
+                "CREATE TABLE IF NOT EXISTS runtime_task_claim_batch_members("
+                "task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(task_id), "
+                "batch_id INTEGER NOT NULL REFERENCES runtime_task_claim_batches(batch_id), started_at_ms INTEGER);"
+                "CREATE INDEX IF NOT EXISTS runtime_task_claim_batch_members_batch "
+                "ON runtime_task_claim_batch_members(batch_id,task_id);"
                 "CREATE TABLE IF NOT EXISTS runtime_task_runs("
                 "run_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES runtime_tasks(task_id), "
                 "function_identity TEXT NOT NULL DEFAULT '', parameters_hash TEXT NOT NULL DEFAULT '', "
                 "input_fingerprint TEXT NOT NULL DEFAULT '', requested_revision INTEGER NOT NULL, "
                 "status TEXT NOT NULL CHECK(status IN ('pending','running','retry_wait','completed','failed','cancelled',"
                 "'superseded','paused')), attempt_count INTEGER NOT NULL DEFAULT 0, "
+                "estimated_work_units INTEGER NOT NULL DEFAULT 1 CHECK(estimated_work_units>0), "
                 "retry_at_ms INTEGER, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, "
                 "started_at_ms INTEGER, completed_at_ms INTEGER, "
                 "result_key TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '', "
@@ -2335,6 +3033,19 @@ private:
                 !migrated)
                 return std::unexpected(migrated.error());
         }
+        const auto current_run_columns = connection_->query_text_rows("PRAGMA table_info(runtime_task_runs);");
+        if (!current_run_columns)
+            return std::unexpected(current_run_columns.error());
+        const bool has_estimated_work_units = std::ranges::any_of(*current_run_columns, [](const auto& column) {
+            return column.size() > 1U && column[1] == "estimated_work_units";
+        });
+        if (!has_estimated_work_units) {
+            // A constant default adds the per-run estimate without scanning or rewriting historical task rows.
+            if (const auto migrated = connection_->execute(
+                    "ALTER TABLE runtime_task_runs ADD COLUMN estimated_work_units INTEGER NOT NULL DEFAULT 1;");
+                !migrated)
+                return std::unexpected(migrated.error());
+        }
         if (const auto indexes = connection_->execute(
                 "DROP INDEX IF EXISTS runtime_tasks_one_pending_resource;"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_identity_lookup "
@@ -2362,7 +3073,8 @@ private:
                 "function_identity TEXT NOT NULL DEFAULT '', parameters_hash TEXT NOT NULL DEFAULT '', "
                 "input_fingerprint TEXT NOT NULL DEFAULT '', requested_revision INTEGER NOT NULL, "
                 "status TEXT NOT NULL CHECK(status IN ('pending','running','retry_wait','completed','failed','cancelled',"
-                "'superseded','paused')), attempt_count INTEGER NOT NULL DEFAULT 0, retry_at_ms INTEGER, "
+                "'superseded','paused')), attempt_count INTEGER NOT NULL DEFAULT 0, "
+                "estimated_work_units INTEGER NOT NULL DEFAULT 1 CHECK(estimated_work_units>0), retry_at_ms INTEGER, "
                 "created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, started_at_ms INTEGER, completed_at_ms INTEGER, "
                 "result_key TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '', "
                 "traceparent TEXT NOT NULL DEFAULT '');"
@@ -2573,7 +3285,28 @@ private:
             }
             stored_version = 8U;
         }
-        if (stored_version != 8U)
+        if (stored_version == 8U) {
+            // Batch metadata is bounded by worker count. Existing tasks and runs keep the one-unit default.
+            // Queue-only transitions should not rewrite the FTS row unless searchable fields changed.
+            const auto migrated = connection_->execute(
+                "BEGIN IMMEDIATE;"
+                "DROP TRIGGER IF EXISTS runtime_task_search_update;"
+                "CREATE TRIGGER runtime_task_search_update AFTER UPDATE OF queue_name,task_kind,task_name,"
+                "deduplication_key,function_identity,status,result_key,last_error ON runtime_tasks BEGIN "
+                "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id;"
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) VALUES(NEW.task_id,"
+                "CAST(NEW.task_id AS TEXT)||' '||NEW.queue_name||' '||NEW.task_kind||' '||NEW.task_name||' '||"
+                "NEW.deduplication_key||' '||NEW.function_identity||' '||NEW.status||' '||NEW.result_key||' '||"
+                "NEW.last_error); END;"
+                "UPDATE runtime_schema_versions SET version='9' WHERE component='task_queue';"
+                "COMMIT;");
+            if (!migrated) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                return std::unexpected(migrated.error());
+            }
+            stored_version = 9U;
+        }
+        if (stored_version != 9U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Runtime task queue database schema is not supported",
@@ -2586,36 +3319,78 @@ private:
     /// @return Task row, or an error if it is absent or malformed.
     [[nodiscard]] core::Result<TaskRecord> read_task_locked(std::int64_t task_id) const {
         const auto rows = connection_->query_text_rows(
-            "SELECT task_id, queue_name, task_kind, deduplication_key, function_identity, payload_json, "
-            "input_fingerprint, requested_revision, status, attempt_count, COALESCE(lease_owner, ''), "
-            "COALESCE(lease_expires_at_ms, 0), COALESCE(gate_batch_id, 0), created_at_ms, updated_at_ms, "
-            "COALESCE(started_at_ms, 0), COALESCE(completed_at_ms, 0), result_key, last_error, operation_id, traceparent, "
-            "COALESCE(active_run_id,0),COALESCE(current_run_id,0),parameters_hash,parameters_json,"
-            "COALESCE(parent_task_id,0),persistent,paused,pause_requested,progress_completed,progress_total "
-            "FROM runtime_tasks WHERE task_id=?;",
+            "SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,t.payload_json, "
+            "t.input_fingerprint,t.requested_revision,t.status,t.attempt_count,COALESCE(t.lease_owner, ''), "
+            "COALESCE((SELECT b.lease_expires_at_ms FROM runtime_task_claim_batch_members m "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id WHERE m.task_id=t.task_id),"
+            "t.lease_expires_at_ms,0), "
+            "COALESCE(t.gate_batch_id, 0),t.created_at_ms,t.updated_at_ms, "
+            "COALESCE(t.started_at_ms, 0),COALESCE(t.completed_at_ms, 0),t.result_key,t.last_error,t.operation_id,t.traceparent, "
+            "COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),t.parameters_hash,t.parameters_json,"
+            "COALESCE(t.parent_task_id,0),t.persistent,t.paused,t.pause_requested,t.progress_completed,t.progress_total,"
+            "COALESCE((SELECT estimated_work_units FROM runtime_task_runs WHERE run_id=t.current_run_id),1) "
+            "FROM runtime_tasks t WHERE t.task_id=?;",
             std::array<std::string, 1>{std::to_string(task_id)});
         if (!rows)
             return std::unexpected(rows.error());
-        if (rows->size() != 1U || rows->front().size() != 31U)
+        if (rows->size() != 1U || rows->front().size() != 32U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Runtime task does not exist or has an invalid row shape"));
-        const auto row_id = task_queue_detail::parse_i64(rows->front()[0], "task identity");
-        const auto revision = task_queue_detail::parse_u64(rows->front()[7], "requested revision");
-        const auto attempts = task_queue_detail::parse_u64(rows->front()[9], "attempt count");
-        const auto lease_expiry = task_queue_detail::parse_i64(rows->front()[11], "lease expiry");
-        const auto batch_id = task_queue_detail::parse_i64(rows->front()[12], "batch identity");
-        const auto created_at = task_queue_detail::parse_i64(rows->front()[13], "task creation time");
-        const auto updated_at = task_queue_detail::parse_i64(rows->front()[14], "task update time");
-        const auto started_at = task_queue_detail::parse_i64(rows->front()[15], "task start time");
-        const auto completed_at = task_queue_detail::parse_i64(rows->front()[16], "task completion time");
-        const auto active_run = task_queue_detail::parse_i64(rows->front()[21], "active task run identity");
-        const auto current_run = task_queue_detail::parse_i64(rows->front()[22], "current task run identity");
-        const auto parent_task = task_queue_detail::parse_i64(rows->front()[25], "parent task identity");
-        const auto progress_completed = task_queue_detail::parse_u64(rows->front()[29], "completed task progress");
-        const auto progress_total = task_queue_detail::parse_u64(rows->front()[30], "total task progress");
+        return parse_task_record_locked(rows->front());
+    }
+
+    /// Reads every task currently assigned to a bounded claim group in one indexed query.
+    [[nodiscard]] core::Result<std::vector<TaskRecord>> read_claim_batch_locked(std::int64_t batch_id) const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,t.payload_json, "
+            "t.input_fingerprint,t.requested_revision,t.status,t.attempt_count,COALESCE(t.lease_owner, ''), "
+            "COALESCE((SELECT b.lease_expires_at_ms FROM runtime_task_claim_batch_members m "
+            "JOIN runtime_task_claim_batches b ON b.batch_id=m.batch_id WHERE m.task_id=t.task_id),"
+            "t.lease_expires_at_ms,0), "
+            "COALESCE(t.gate_batch_id, 0),t.created_at_ms,t.updated_at_ms, "
+            "COALESCE(t.started_at_ms, 0),COALESCE(t.completed_at_ms, 0),t.result_key,t.last_error,t.operation_id,t.traceparent, "
+            "COALESCE(t.active_run_id,0),COALESCE(t.current_run_id,0),t.parameters_hash,t.parameters_json,"
+            "COALESCE(t.parent_task_id,0),t.persistent,t.paused,t.pause_requested,t.progress_completed,t.progress_total,"
+            "COALESCE((SELECT estimated_work_units FROM runtime_task_runs WHERE run_id=t.current_run_id),1) "
+            "FROM runtime_tasks t JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "WHERE m.batch_id=? ORDER BY t.priority ASC,t.task_id ASC;",
+            std::array<std::string, 1>{std::to_string(batch_id)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::vector<TaskRecord> tasks;
+        tasks.reserve(rows->size());
+        for (const auto& row : *rows) {
+            const auto task = parse_task_record_locked(row);
+            if (!task)
+                return std::unexpected(task.error());
+            tasks.push_back(*task);
+        }
+        return tasks;
+    }
+
+    /// Validates and converts one bounded task query row into its durable runtime record.
+    [[nodiscard]] core::Result<TaskRecord> parse_task_record_locked(const std::vector<std::string>& row) const {
+        if (row.size() != 32U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime task query returned an invalid row shape"));
+        const auto row_id = task_queue_detail::parse_i64(row[0], "task identity");
+        const auto revision = task_queue_detail::parse_u64(row[7], "requested revision");
+        const auto attempts = task_queue_detail::parse_u64(row[9], "attempt count");
+        const auto lease_expiry = task_queue_detail::parse_i64(row[11], "lease expiry");
+        const auto batch_id = task_queue_detail::parse_i64(row[12], "batch identity");
+        const auto created_at = task_queue_detail::parse_i64(row[13], "task creation time");
+        const auto updated_at = task_queue_detail::parse_i64(row[14], "task update time");
+        const auto started_at = task_queue_detail::parse_i64(row[15], "task start time");
+        const auto completed_at = task_queue_detail::parse_i64(row[16], "task completion time");
+        const auto active_run = task_queue_detail::parse_i64(row[21], "active task run identity");
+        const auto current_run = task_queue_detail::parse_i64(row[22], "current task run identity");
+        const auto parent_task = task_queue_detail::parse_i64(row[25], "parent task identity");
+        const auto progress_completed = task_queue_detail::parse_u64(row[29], "completed task progress");
+        const auto progress_total = task_queue_detail::parse_u64(row[30], "total task progress");
+        const auto estimated_work_units = task_queue_detail::parse_u64(row[31], "estimated task work units");
         if (!row_id || !revision || !attempts || !lease_expiry || !batch_id || !created_at || !updated_at ||
             !started_at || !completed_at || !active_run || !current_run || !parent_task || !progress_completed ||
-            !progress_total)
+            !progress_total || !estimated_work_units)
             return std::unexpected(!row_id ? row_id.error() : !revision ? revision.error()
                                             : !attempts ? attempts.error()
                                             : !lease_expiry ? lease_expiry.error()
@@ -2628,47 +3403,26 @@ private:
                                             : !current_run ? current_run.error()
                                             : !parent_task ? parent_task.error()
                                             : !progress_completed ? progress_completed.error()
-                                                                  : progress_total.error());
-        if ((rows->front()[26] != "0" && rows->front()[26] != "1") ||
-            (rows->front()[27] != "0" && rows->front()[27] != "1") ||
-            (rows->front()[28] != "0" && rows->front()[28] != "1"))
+                                            : !progress_total ? progress_total.error()
+                                                              : estimated_work_units.error());
+        if ((row[26] != "0" && row[26] != "1") || (row[27] != "0" && row[27] != "1") ||
+            (row[28] != "0" && row[28] != "1"))
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Runtime task lifecycle flags are malformed"));
-        if (*attempts > std::numeric_limits<std::uint32_t>::max())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Runtime task attempt count exceeds its supported range"));
-        TaskRecord record{*row_id,
-                          rows->front()[1],
-                          rows->front()[2],
-                          rows->front()[3],
-                          rows->front()[4],
-                          rows->front()[5],
-                          rows->front()[6],
-                          *revision,
-                          rows->front()[8],
-                          static_cast<std::uint32_t>(*attempts),
-                          rows->front()[10],
-                          *lease_expiry,
+        if (*attempts > std::numeric_limits<std::uint32_t>::max() || *estimated_work_units == 0U ||
+            *estimated_work_units > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Runtime task attempt count or work estimate exceeds its supported range"));
+        return TaskRecord{*row_id,
+                          row[1], row[2], row[3], row[4], row[5], row[6], *revision, row[8],
+                          static_cast<std::uint32_t>(*attempts), row[10], *lease_expiry,
                           *batch_id == 0 ? std::nullopt : std::optional<std::int64_t>{*batch_id},
-                          *created_at,
-                          *updated_at,
-                          *started_at,
-                          *completed_at,
-                          rows->front()[17],
-                          rows->front()[18],
-                          rows->front()[19],
-                          rows->front()[20],
-                          *active_run,
-                          *current_run,
-                          rows->front()[23],
-                          rows->front()[24],
+                          *created_at, *updated_at, *started_at, *completed_at, row[17], row[18], row[19], row[20],
+                          *active_run, *current_run, row[23], row[24],
                           *parent_task == 0 ? std::nullopt : std::optional<std::int64_t>{*parent_task},
-                          rows->front()[26] == "1",
-                          rows->front()[27] == "1",
-                          rows->front()[28] == "1",
-                          *progress_completed,
-                          *progress_total};
-        return record;
+                          row[26] == "1", row[27] == "1", row[28] == "1", *progress_completed, *progress_total,
+                          static_cast<std::uint32_t>(*estimated_work_units)};
     }
 
     /// Serializes queue operations that require multiple SQL statements on this connection.

@@ -98,7 +98,7 @@ public:
         return object({{"queue", "decompilation"},
                        {"enabled", configuration->enabled},
                        {"concurrencyLimit", static_cast<std::int64_t>(configuration->concurrency_limit)},
-                       {"activeWorkers", bounded_count(counts->running)},
+                       {"activeWorkers", bounded_count(counts->active_workers)},
                        {"queueRevision", bounded_count(counts->revision)},
                        {"backfill", std::move(backfill_status)},
                        {"decompilationWork", object({{"ready", work_ready},
