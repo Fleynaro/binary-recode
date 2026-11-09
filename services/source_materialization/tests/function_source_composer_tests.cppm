@@ -27,9 +27,6 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     request.function_type_header_paths = {"ignored/type.h"};
     request.callee_header_paths = {"functions/game/callee.h", "functions/game/tick.h"};
     request.global_header_paths = {"globals/default.h", "functions/game/callee.h"};
-    request.standard_header_names = {"cstdint"};
-    request.global_type_header_paths = {"types/counter.h"};
-    request.global_reference_declarations = "namespace game {\nextern std::uint32_t counter;\n}\n";
 
     auto result = renderer.compose_function_source(std::move(request));
 
@@ -38,19 +35,16 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     EXPECT_EQ(source.find("#include \"functions/game/tick.h\""), 0U);
     EXPECT_NE(source.find("#include \"functions/game/callee.h\""), std::string::npos);
     EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos);
-    EXPECT_NE(source.find("#include <cstdint>"), std::string::npos);
-    EXPECT_NE(source.find("#include \"types/counter.h\""), std::string::npos);
     EXPECT_EQ(source.find("ignored/type.h"), std::string::npos);
     EXPECT_EQ(source.find("functions/game/callee.h"), source.rfind("functions/game/callee.h"));
     EXPECT_EQ(source.find("functions/game/tick.h"), source.rfind("functions/game/tick.h"));
-    EXPECT_LT(source.find("#include <cstdint>"), source.find("#include \"types/counter.h\""));
     EXPECT_NE(source.find("namespace game {"), std::string::npos);
     EXPECT_NE(source.find("// Function comment: Updates the value without creating another line"),
               std::string::npos);
     EXPECT_NE(source.find("// Parameter comment (value): Input value"), std::string::npos);
     EXPECT_EQ(source.find("// Function comment"), result->source_body_offset);
     EXPECT_EQ(result->function_declaration_search_start, source.find("void tick(int value)"));
-    EXPECT_NE(source.find("extern std::uint32_t counter;"), std::string::npos);
+    EXPECT_EQ(source.find("extern "), std::string::npos);
     EXPECT_NE(source.find("} // namespace game"), std::string::npos);
 }
 

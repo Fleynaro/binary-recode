@@ -482,7 +482,7 @@ TEST(SourceMaterializationTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlo
     EXPECT_NE(header.find("namespace winnt {"), std::string::npos) << header;
     EXPECT_NE(header.find("struct LibraryRecord"), std::string::npos) << header;
     EXPECT_NE(global_header.find("namespace winnt {"), std::string::npos) << global_header;
-    EXPECT_NE(global_header.find("extern winnt::LibraryRecord library_state;"), std::string::npos) << global_header;
+    EXPECT_NE(global_header.find("inline winnt::LibraryRecord library_state{};"), std::string::npos) << global_header;
     EXPECT_EQ(header.find("recode_function_namespace_"), std::string::npos) << header;
     EXPECT_EQ(global_header.find("recode_function_namespace_"), std::string::npos) << global_header;
     EXPECT_EQ(source::TypeRendering::source_namespace_name(""), "");
@@ -735,7 +735,7 @@ TEST(SourceMaterializationTypeRendering, RendersImportedTypeAndGlobalNamesDirect
 
     EXPECT_NE(type_header.find("struct alignas(1) _Mbstatt {"), std::string::npos) << type_header;
     EXPECT_EQ(type_header.find("_Mbstatt_recode_type_"), std::string::npos) << type_header;
-    EXPECT_NE(global_header.find("extern _Mbstatt internal_state;"), std::string::npos) << global_header;
+    EXPECT_NE(global_header.find("inline _Mbstatt internal_state{};"), std::string::npos) << global_header;
     EXPECT_EQ(global_header.find("recode_global_internal_state_"), std::string::npos) << global_header;
 }
 
@@ -1564,7 +1564,7 @@ TEST(SourceMaterializationTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
     EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
     const auto emitted_name = source::TypeRendering::source_global_identifier("global_value", "symbol.global-value");
-    EXPECT_NE(header.find("extern int4 " + emitted_name + ";"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline int4 " + emitted_name + "{};"), std::string::npos) << header;
 }
 
 /// Verifies one back edge is cut per type cycle without duplicating a component into every header.
@@ -1860,12 +1860,12 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     const auto crt_name = source::TypeRendering::source_global_identifier(".CRT$XIA", "global.crt");
     const auto hook_name = source::TypeRendering::source_global_identifier("$hook", "global.hook");
     const auto engine_namespace = header.find("namespace engine {");
-    const auto crt_declaration = header.find("extern int4 " + crt_name + "[];");
+    const auto crt_declaration = header.find("inline int4 " + crt_name + "[1]{};");
     EXPECT_NE(engine_namespace, std::string::npos) << header;
     EXPECT_NE(crt_declaration, std::string::npos) << header;
     EXPECT_LT(engine_namespace, crt_declaration) << header;
-    EXPECT_NE(header.find("extern int4 (__cdecl *" + hook_name + ")(void);"), std::string::npos) << header;
-    EXPECT_EQ(header.find("extern engine::"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline int4 (__cdecl *" + hook_name + ")(void){};"), std::string::npos) << header;
+    EXPECT_EQ(header.find("extern "), std::string::npos) << header;
 }
 
 /// Verifies duplicate imported member names are disambiguated consistently in declarations and layout checks.
@@ -2388,7 +2388,7 @@ TEST(SourceMaterializationTypeRendering, RendersGzfBitfieldsWithoutRedundantUnio
     EXPECT_NE(header.find("sizeof(PacketControlFlags) == 4"), std::string::npos) << header;
 }
 
-/// Verifies selected string addresses suppress both unresolved and misleadingly typed generated extern globals.
+/// Verifies selected string addresses suppress both unresolved and misleadingly typed generated inline globals.
 TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     core::DataTypeDescriptor unknown_string_type;
     unknown_string_type.id = "type.terminated-c-string";
@@ -2433,7 +2433,7 @@ TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     EXPECT_EQ(header.find("s_format_string"), std::string::npos) << header;
     EXPECT_EQ(header.find("s_saved_literal"), std::string::npos) << header;
     const auto emitted_counter = source::TypeRendering::source_global_identifier("counter", "global.counter");
-    EXPECT_NE(header.find("extern uint4 " + emitted_counter + ";"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline uint4 " + emitted_counter + "{};"), std::string::npos) << header;
     EXPECT_TRUE(source::TypeRendering::is_string_type_name("TerminatedCString"));
     EXPECT_TRUE(source::TypeRendering::is_c_string_type_name("TerminatedCString"));
     EXPECT_TRUE(source::TypeRendering::is_string_type_name("unicode"));

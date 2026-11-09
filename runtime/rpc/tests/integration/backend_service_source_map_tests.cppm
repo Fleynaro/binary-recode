@@ -79,8 +79,8 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     });
     ASSERT_NE(type_definition, entries.end()) << mapped.stringify();
     EXPECT_EQ(global_name->at("name").string(), "engine_state");
-    EXPECT_EQ(global_type->at("typeId").string(), "type.uint1");
-    EXPECT_EQ(type_definition->at("typeId").string(), "type.uint1");
+    ASSERT_FALSE(global_type->at("typeId").string().empty()) << mapped.stringify();
+    EXPECT_EQ(type_definition->at("typeId").string(), global_type->at("typeId").string());
     EXPECT_EQ(type_definition->at("definitionTypePath").string(), "types/builtins.h");
     const auto& declaration = *global_name;
     EXPECT_EQ(declaration.at("entityType").string(), "global");

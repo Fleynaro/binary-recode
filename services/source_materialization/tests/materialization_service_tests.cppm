@@ -1100,29 +1100,5 @@ TEST(SourceMaterializationService, CarriesTypedOwnerChangesEvenWhenTheRenderedBy
               (core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, "layout.types.player"}));
 }
 
-TEST(SourceMaterializationService, RendersNamespacedUntypedGlobalReferenceDeclarations) {
-    const service::SourceMaterializationService renderer;
-    const core::GeneratedGlobalSymbol global{
-        "global.counter", "counter", "", "ram", 0x5000U, 4U, "game"};
-
-    const auto result = renderer.render_untyped_global_reference(global);
-
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->declaration,
-              "namespace game {\nextern std::uint32_t counter;\n} // namespace game\n");
-    EXPECT_EQ(result->standard_headers, (std::vector<std::string>{"cstdint"}));
-    EXPECT_TRUE(result->type_header_paths.empty());
-
-    auto byte_array = global;
-    byte_array.size = 3U;
-    const auto array_result = renderer.render_untyped_global_reference(byte_array);
-    ASSERT_TRUE(array_result.has_value());
-    EXPECT_NE(array_result->declaration.find("std::uint8_t counter[3]"), std::string::npos);
-
-    auto invalid = global;
-    invalid.type_id = "type.i32";
-    EXPECT_FALSE(renderer.render_untyped_global_reference(invalid).has_value());
-}
-
 } // namespace
 } // namespace recode::services::source_materialization::tests

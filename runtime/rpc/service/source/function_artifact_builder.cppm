@@ -661,27 +661,6 @@ public:
                                                          mode == GeneratedFunctionArtifactBuildMode::complete);
     }
 
-    /// Renders a bounded function-local declaration for an address-backed global and collects its type header.
-    /// The project global header can be published before an asynchronously discovered label is attached to the
-    /// artifact, so carrying the declaration in this translation unit keeps the source independently compilable.
-    [[nodiscard]] static std::string render_global_reference_declaration(
-        const GeneratedGlobalSymbol& global, const GeneratedFunctionArtifactBuildContext& context,
-        std::set<std::string>& required_type_headers,
-        std::set<std::string>& required_standard_headers) {
-        if (context.materialization_service == nullptr)
-            throw std::runtime_error("Untyped global reference rendering requires the materialization contract");
-        auto source_global = global;
-        if (context.source_namespace_name)
-            source_global.namespace_name = context.source_namespace_name(source_global.namespace_name);
-        const auto rendered = context.materialization_service->render_untyped_global_reference(source_global);
-        if (!rendered)
-            throw std::runtime_error("Unable to render untyped global reference: " + rendered.error().message);
-        for (const auto& path : rendered->type_header_paths)
-            required_type_headers.emplace(std::filesystem::path{path}.generic_string());
-        required_standard_headers.insert(rendered->standard_headers.begin(), rendered->standard_headers.end());
-        return rendered->declaration;
-    }
-
     /// Rebuilds a complete RPC presentation from provenance retained with the durable native artifact.
     /// @param function Current canonical function snapshot selected by the project query.
     /// @param durable_envelope Versioned native artifact object read from the runtime SQLite sidecar.
@@ -1666,28 +1645,13 @@ public:
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         std::set<std::string> global_headers;
-        std::set<std::string> global_type_headers;
-        std::set<std::string> global_standard_headers;
-        std::set<std::string> rendered_global_declarations;
         for (const auto& global : artifact.globals) {
             const auto published_header = context.global_file_path ? context.global_file_path(global) : std::nullopt;
             global_headers.emplace(published_header.value_or("globals/default.h"));
-            if (!global.type_id.empty())
-                continue;
-            // A published project header owns the authoritative declaration, which may carry a recovered aggregate
-            // type even when this call site's address-only reference has no type identity of its own.
-            if (published_header && !published_header->empty())
-                continue;
-            auto declaration =
-                render_global_reference_declaration(global, context, global_type_headers, global_standard_headers);
-            if (rendered_global_declarations.emplace(declaration).second)
-                source_request.global_reference_declarations += declaration;
         }
         if (has_scoped_msvc_global)
             global_headers.emplace("globals/default.h");
         source_request.global_header_paths.assign(global_headers.begin(), global_headers.end());
-        source_request.global_type_header_paths.assign(global_type_headers.begin(), global_type_headers.end());
-        source_request.standard_header_names.assign(global_standard_headers.begin(), global_standard_headers.end());
         source_request.maximum_source_bytes = 64U * 1024U * 1024U;
         source_request.maximum_output_bytes = 72U * 1024U * 1024U;
         source_request.maximum_include_count = 32768U;

@@ -100,12 +100,10 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("EXCLUDE_FROM_ALL TRUE"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("set(RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("__security_cookie"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("__WinRTOutOfMemoryExceptionCallback"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("__acrt_use_tls2_apis"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("toolchain_global"), std::string::npos) << target_text;
-    EXPECT_NE(target_text.find("global_declaration MATCHES"), std::string::npos) << target_text;
+    EXPECT_EQ(target_text.find("RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS"), std::string::npos) << target_text;
+    EXPECT_EQ(target_text.find("materialized-global-storage"), std::string::npos) << target_text;
+    EXPECT_EQ(target_text.find("toolchain_global"), std::string::npos) << target_text;
+    EXPECT_EQ(target_text.find("global_declaration MATCHES"), std::string::npos) << target_text;
 
     std::ifstream preserved_config_input{selection_config_path, std::ios::binary};
     const std::string preserved_config_text{std::istreambuf_iterator<char>{preserved_config_input},

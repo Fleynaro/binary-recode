@@ -2426,7 +2426,7 @@ private:
     }
 
     /// Invalidates cached default.h files when declaration or source dependency-index semantics change.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version = 11;
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 12;
 
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue
@@ -12884,7 +12884,7 @@ public:
                     if (!line.empty() && line.back() == '\r')
                         line.pop_back();
                     if (line == marker) {
-                        // The marker can be followed by generated namespace wrappers before the extern declaration.
+                        // The marker can be followed by generated namespace wrappers before the inline definition.
                         // Stay within this one marker block and skip only those wrappers; the work is bounded by the
                         // selected symbol's namespace depth and never scans the surrounding project inventory.
                         while (std::getline(input, line)) {
