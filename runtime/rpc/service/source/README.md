@@ -14,8 +14,9 @@ grouped function implementation composition to that service. Function markup map
 and RPC wire adaptation. Function prototype, signature-type, parameter-name,
 and comment ranges are built by the service from a bounded batch of signature
 types; runtime only converts those typed entries to the established JSON shape.
-Fallback `extern` declarations for untyped address-backed globals also come
-from the service; runtime supplies the symbol and merges its include list.
+Address-backed globals are defined inline in their assigned generated header;
+function implementations include that header and do not synthesize separate
+global declarations in `.cpp` files.
 Local declaration lookup, local type-token range discovery, balanced array
 declarator handling, local type replacement, identifier rewriting, namespace
 call qualification, and MSVC scoped-name cleanup are also service-owned;

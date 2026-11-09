@@ -102,19 +102,13 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::vector<std::string> callee_header_paths;
     /// Current headers for globals referenced by this function.
     std::vector<std::string> global_header_paths;
-    /// Standard header names required by fallback global declarations.
-    std::vector<std::string> standard_header_names;
-    /// Current type headers needed by fallback global declarations.
-    std::vector<std::string> global_type_header_paths;
-    /// Fallback declarations for address-backed globals that lack a canonical type file.
-    std::string global_reference_declarations;
     /// Maximum native source bytes admitted before composition.
     std::size_t maximum_source_bytes{64U * 1024U * 1024U};
     /// Maximum complete translation-unit bytes returned by composition.
     std::size_t maximum_output_bytes{72U * 1024U * 1024U};
     /// Maximum total include entries across all supplied path/header collections.
     std::size_t maximum_include_count{32768U};
-    /// Maximum combined bytes across include names and fallback declaration text.
+    /// Maximum combined bytes across include names.
     std::size_t maximum_include_text_bytes{8U * 1024U * 1024U};
 };
 

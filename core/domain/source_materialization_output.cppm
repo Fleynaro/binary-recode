@@ -8,16 +8,6 @@ import std;
 
 export namespace recode::core {
 
-/// Returns one compilable function-local declaration for an address-backed global with no canonical type identity.
-struct SourceMaterializationGlobalDeclaration final {
-    /// Namespaced C++ declaration including its `extern` storage specifier.
-    std::string declaration;
-    /// Standard headers required by the declaration, without angle brackets.
-    std::vector<std::string> standard_headers;
-    /// Project-relative generated type headers required by the declaration.
-    std::vector<std::string> type_header_paths;
-};
-
 /// Half-open byte range in an exact generated function-source buffer.
 using SourceMaterializationTextRange = std::pair<std::size_t, std::size_t>;
 
@@ -31,7 +21,7 @@ struct SourceMaterializationFunctionTextRewrite final {
 
 /// Complete function translation unit composed from bounded, runtime-resolved path dependencies.
 struct SourceMaterializationFunctionSource final {
-    /// Final bytes including deduplicated includes, global declarations, namespace wrappers, and function comments.
+    /// Final bytes including deduplicated includes, namespace wrappers, and function comments.
     std::string source;
     /// Byte offset where the standalone function definition begins within `source`.
     std::size_t source_body_offset{};

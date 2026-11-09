@@ -1447,12 +1447,18 @@ public:
                 grouped_namespace = emitted_namespace;
             }
             result += "// <recode-global id=\"" + symbol->id + "\">\n";
-            result += "extern ";
+            result += "inline ";
             const auto override = global_type_overrides.find(symbol->id);
             const auto type_id = override == global_type_overrides.end() ? std::string_view{symbol->type_id}
                                                                          : std::string_view{override->second};
             const auto* type = type_id.empty() ? nullptr : context.find_type(type_id);
-            if (type && type->kind != core::DataTypeKind::void_type && type->kind != core::DataTypeKind::unknown &&
+            if (type && type->kind == core::DataTypeKind::array && type->element_count == 0U &&
+                !type->element_type.empty() && context.source_type_declaration) {
+                // A header definition needs a complete object type; preserve the element type and use the same
+                // single-element extent used by the old storage materializer for unknown-bound globals.
+                result += context.source_type_declaration(type->element_type, emitted_name + "[1]");
+            } else if (type && type->kind != core::DataTypeKind::void_type &&
+                type->kind != core::DataTypeKind::unknown &&
                 context.source_type_declaration) {
                 result += context.source_type_declaration(type_id, emitted_name);
             } else if (symbol->size == 1 || symbol->size == 2 || symbol->size == 4 || symbol->size == 8) {
@@ -1463,7 +1469,7 @@ public:
                 const auto byte_type = has_primitive_file ? "uint1 " : "std::uint8_t ";
                 result += byte_type + emitted_name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
             }
-            result += ";\n";
+            result += "{};\n";
             result += "// </recode-global>\n\n";
         }
         result += transition_global_namespace(open_namespace_components, {});

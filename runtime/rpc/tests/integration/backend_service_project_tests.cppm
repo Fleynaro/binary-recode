@@ -784,6 +784,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         generated_global_header.close();
     }
     EXPECT_GT(generated_global_shard_count, 0U);
+    EXPECT_EQ(generated_global_text.find("extern "), std::string::npos)
+        << "Generated global headers define inline variables and do not retain extern declarations";
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
     EXPECT_EQ(generated_global_text.find("extern uint1 _guard_dispatch_icall;"), std::string::npos)
@@ -828,7 +830,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::string engine_state_declaration;
     std::istringstream global_header_lines{generated_global_text};
     for (std::string line; std::getline(global_header_lines, line);) {
-        if (line.find("extern ") == std::string::npos || line.find("engine_state") == std::string::npos)
+        if (line.find("inline ") == std::string::npos || line.find("engine_state") == std::string::npos)
             continue;
         ++engine_state_declaration_count;
         engine_state_declaration = std::move(line);
@@ -841,7 +843,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::string disable_flags_declaration;
     std::istringstream disable_flags_header_lines{generated_global_text};
     for (std::string line; std::getline(disable_flags_header_lines, line);) {
-        if (line.find("extern ") == std::string::npos || line.find("disableFlags") == std::string::npos)
+        if (line.find("inline ") == std::string::npos || line.find("disableFlags") == std::string::npos)
             continue;
         ++disable_flags_declaration_count;
         disable_flags_declaration = std::move(line);
@@ -860,7 +862,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 11);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 12);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -1118,14 +1120,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             (ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U));
     const auto ctrlc_name_in_declaration = ctrlc_declaration_line.find("ctrlc_action");
     ASSERT_NE(ctrlc_name_in_declaration, std::string::npos) << ctrlc_declaration_line;
-    ctrlc_declaration_line.erase(ctrlc_name_in_declaration, std::string_view{"ctrlc_action"}.size());
-    ASSERT_TRUE(ctrlc_declaration_line.starts_with("extern ")) << ctrlc_declaration_line;
-    ctrlc_declaration_line.erase(0U, std::string_view{"extern "}.size());
-    while (!ctrlc_declaration_line.empty() &&
-           (ctrlc_declaration_line.back() == ';' || ctrlc_declaration_line.back() == ' ' ||
-            ctrlc_declaration_line.back() == '\t'))
-        ctrlc_declaration_line.pop_back();
-    EXPECT_EQ(ctrlc_type_name, ctrlc_declaration_line)
+    ASSERT_TRUE(ctrlc_declaration_line.starts_with("inline ")) << ctrlc_declaration_line;
+    auto ctrlc_type_spelling = ctrlc_declaration_line.substr(0U, ctrlc_name_in_declaration);
+    while (!ctrlc_type_spelling.empty() &&
+           (ctrlc_type_spelling.back() == ' ' || ctrlc_type_spelling.back() == '\t'))
+        ctrlc_type_spelling.pop_back();
+    ctrlc_type_spelling.erase(0U, std::string_view{"inline "}.size());
+    EXPECT_EQ(ctrlc_type_name, ctrlc_type_spelling)
         << "Listing must show the same full type spelling as the generated global declaration";
 
     for (const auto& function : workspace.at("functions").array()) {
@@ -1895,28 +1896,6 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
         return normalized_tokens;
     };
-    const auto without_external_object_declarations = [](std::string_view source) {
-        std::string result;
-        for (std::size_t line_start{}; line_start < source.size();) {
-            const auto line_end = source.find('\n', line_start);
-            const auto line = source.substr(line_start, line_end == std::string_view::npos
-                                                            ? source.size() - line_start
-                                                            : line_end - line_start);
-            const auto first = line.find_first_not_of(" \t\r");
-            const auto declaration = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-            const bool external_object_declaration = declaration.starts_with("extern ") &&
-                                                     declaration.find('(') == std::string_view::npos &&
-                                                     declaration.find(';') != std::string_view::npos;
-            if (!external_object_declaration) {
-                result.append(line);
-                result.push_back('\n');
-            }
-            if (line_end == std::string_view::npos)
-                break;
-            line_start = line_end + 1U;
-        }
-        return result;
-    };
     // The report's fenced C block is the behavioral baseline; report headings independently identify its function.
     const auto extract_report_value = [](std::string_view line) {
         const auto opening = line.find('`');
@@ -1970,27 +1949,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto c_end = report_text.find("\n```", c_begin);
         ASSERT_NE(c_end, std::string::npos) << report_path.string();
         const auto expected_c = std::string_view{report_text}.substr(c_begin, c_end - c_begin);
-        std::string comparable_expected_c;
-        for (std::size_t line_start{}; line_start < expected_c.size();) {
-            const auto line_end = expected_c.find('\n', line_start);
-            const auto line = expected_c.substr(
-                line_start, line_end == std::string_view::npos ? expected_c.size() - line_start
-                                                               : line_end - line_start);
-            const auto first = line.find_first_not_of(" \t\r");
-            const auto declaration = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-            // Report artifacts include global declarations from globals/default.h; decompiler/get returns the
-            // function translation unit only, so compare the body without those file-scope extern declarations.
-            const bool external_object_declaration = declaration.starts_with("extern ") &&
-                                                     declaration.find('(') == std::string_view::npos &&
-                                                     declaration.find(';') != std::string_view::npos;
-            if (!external_object_declaration) {
-                comparable_expected_c.append(line);
-                comparable_expected_c.push_back('\n');
-            }
-            if (line_end == std::string_view::npos)
-                break;
-            line_start = line_end + 1U;
-        }
+        std::string comparable_expected_c{expected_c};
 
         const auto function_id = find_migrated_function_at(expected_name, expected_address,
                                                            "migration-report-sample-search");
@@ -2093,7 +2052,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("engine_state = param_1 * 3"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return param_1 * 3"), std::string::npos) << generated_c;
         } else {
-            EXPECT_EQ(canonical_source_tokens(without_external_object_declarations(generated_c)),
+            EXPECT_EQ(canonical_source_tokens(generated_c),
                       canonical_source_tokens(comparable_expected_c))
                 << report_path.filename().string();
         }
@@ -2543,7 +2502,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         mutated_global_headers.append(std::istreambuf_iterator<char>{header},
                                       std::istreambuf_iterator<char>{});
     }
-    EXPECT_NE(mutated_global_headers.find("extern bool migration_engine_state"), std::string::npos)
+    EXPECT_NE(mutated_global_headers.find("inline bool migration_engine_state{};"), std::string::npos)
         << mutated_global_headers;
 
     const auto reopened_close = reopened_service.handle("project/close", object({}));

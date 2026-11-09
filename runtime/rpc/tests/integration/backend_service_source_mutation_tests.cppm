@@ -1583,7 +1583,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(typed_global_header);
     const std::string typed_global_contents((std::istreambuf_iterator<char>(typed_global_header)),
                                             std::istreambuf_iterator<char>());
-    EXPECT_NE(typed_global_contents.find("extern uint8 " + original_name), std::string::npos)
+    EXPECT_NE(typed_global_contents.find("inline uint8 " + original_name + "{};"), std::string::npos)
         << typed_global_contents;
     typed_global_header.close();
 
@@ -1637,7 +1637,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(renamed_global_header);
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
                                               std::istreambuf_iterator<char>());
-    EXPECT_NE(renamed_global_contents.find("extern uint8 " + cleaned_renamed_global_name), std::string::npos)
+    EXPECT_NE(renamed_global_contents.find("inline uint8 " + cleaned_renamed_global_name + "{};"), std::string::npos)
         << renamed_global_contents;
     const auto renamed_global_marker = "// <recode-global id=\"" + global_id + "\">";
     const auto renamed_global_begin = renamed_global_contents.find(renamed_global_marker);

@@ -217,7 +217,6 @@ foreach(type_header IN LISTS RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES)
 endforeach()
 
 set(RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES)
-set(RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS)
 foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES)
     file(RELATIVE_PATH global_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
     file(TO_CMAKE_PATH "${global_relative_path}" global_relative_path)
@@ -227,7 +226,6 @@ foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES)
             recode_materialized_make_header_translation_unit(
                 "${global_header}" "global" global_header_source)
             list(APPEND RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES "${global_header_source}")
-            list(APPEND RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS "${global_header}")
         endif()
     endif()
 endforeach()
@@ -265,58 +263,10 @@ target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
 target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
-# Selected global headers declare external variables; create private zero-initialized storage for executable linking.
-set(RECODE_MATERIALIZED_GLOBAL_SOURCES)
-set(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT 0)
-# These globals belong to the MSVC runtime in the generated executable. Defining them again from recovered
-# declarations causes duplicate symbols when the CRT libraries are linked.
-set(RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS
-    __security_cookie
-    __WinRTOutOfMemoryExceptionCallback
-    __acrt_use_tls2_apis
-)
-foreach(global_header IN LISTS RECODE_MATERIALIZED_SELECTED_GLOBAL_HEADERS)
-    file(READ "${global_header}" global_header_text)
-    string(REPLACE "\r\n" "\n" global_header_text "${global_header_text}")
-    # Imported API slots stay zero-initialized; recovered bodies route Windows imports through the x64 IAT adapter.
-    string(REGEX MATCHALL "(^|\n)extern[ \t]+[^;\n]+" global_declarations "${global_header_text}")
-    foreach(global_declaration IN LISTS global_declarations)
-        foreach(toolchain_global IN LISTS RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS)
-            if(global_declaration MATCHES "(^|[^A-Za-z0-9_])${toolchain_global}([^A-Za-z0-9_]|$)")
-                string(REPLACE "${global_declaration};" "" global_header_text "${global_header_text}")
-                break()
-            endif()
-        endforeach()
-    endforeach()
-    string(REGEX MATCHALL "(^|\n)extern[ \t]+[^;\n]+" global_declarations "${global_header_text}")
-    list(LENGTH global_declarations global_file_definition_count)
-    math(EXPR RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT
-        "${RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT} + ${global_file_definition_count}")
-    string(REGEX REPLACE "(^|\n)extern[ \t]+([^;\n]+);" "\\1extern \\2{};" global_header_text "${global_header_text}")
-    # A Ghidra zero-length array has unknown extent; use one element because standard C++ forbids zero-sized arrays.
-    string(REGEX REPLACE "\\[\\][ \t]*\\{\\};" "[1]{};" global_header_text "${global_header_text}")
-    string(REPLACE "#pragma once" "" global_header_text "${global_header_text}")
-
-    file(RELATIVE_PATH global_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
-    file(TO_CMAKE_PATH "${global_relative_path}" global_relative_path)
-    string(REGEX REPLACE "\\.h$" ".cpp" global_relative_source "${global_relative_path}")
-    set(global_source "${CMAKE_CURRENT_BINARY_DIR}/materialized-global-storage/${global_relative_source}")
-    get_filename_component(global_source_directory "${global_source}" DIRECTORY)
-    file(MAKE_DIRECTORY "${global_source_directory}")
-    file(WRITE "${global_source}"
-        "// Generated from ${global_relative_path}; declaration-only globals have zero-initialized storage.\n${global_header_text}\n")
-    list(APPEND RECODE_MATERIALIZED_GLOBAL_SOURCES "${global_source}")
-endforeach()
-
-if(RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT GREATER 0)
-    message(STATUS
-        "Materialized ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_COUNT} zero-initialized globals; original data values are absent from generated headers.")
-endif()
-
+# Global headers contain their C++17 inline definitions and are compiled directly as standalone translation units.
 add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
-    ${RECODE_MATERIALIZED_GLOBAL_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
 target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)

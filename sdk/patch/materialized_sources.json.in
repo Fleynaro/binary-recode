@@ -3,6 +3,8 @@
   "includeAllHeaders": true,
   "pathRules": [
     { "path": "classes", "action": "include" },
-    { "path": "functions.cpp", "action": "include" }
+    { "path": "functions.cpp", "action": "include" },
+    { "path": "functions/FUN_140001000/FUN_140001000.cpp", "action": "include" },
+    { "path": "functions/FUN_140001020/FUN_140001020.cpp", "action": "include" }
   ]
 }

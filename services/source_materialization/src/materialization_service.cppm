@@ -181,7 +181,7 @@ public:
         return core::SourceMaterializationFunctionTextRewrite{std::move(source), has_scoped_msvc_global_names};
     }
 
-    /// Composes includes, fallback global declarations, namespace wrappers, and comments around one function body.
+    /// Composes includes, namespace wrappers, and comments around one function body.
     [[nodiscard]] core::Result<core::SourceMaterializationFunctionSource>
     compose_function_source(core::SourceMaterializationFunctionSourceRequest request) const override {
         constexpr std::size_t mib = 1024U * 1024U;
@@ -210,7 +210,7 @@ public:
                                                {}});
 
         std::size_t include_count{};
-        std::size_t include_text_bytes = request.global_reference_declarations.size();
+        std::size_t include_text_bytes{};
         const auto add_collection = [&](std::size_t count, const std::vector<std::string>& paths) {
             if (count > request.maximum_include_count - include_count)
                 return false;
@@ -222,8 +222,7 @@ public:
             }
             return true;
         };
-        if (request.global_reference_declarations.size() > request.maximum_include_text_bytes ||
-            (request.own_header_path.empty() &&
+        if ((request.own_header_path.empty() &&
              !add_collection(request.function_type_header_paths.size(), request.function_type_header_paths)) ||
             (!request.own_header_path.empty() &&
              request.function_type_header_paths.size() > request.maximum_include_count) ||
@@ -245,14 +244,6 @@ public:
         if (!request.own_header_path.empty() && !add_single_include(request.own_header_path))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source own header exceeds its include budget", {}});
-        if (!request.global_reference_declarations.empty()) {
-            if (!add_collection(request.standard_header_names.size(), request.standard_header_names) ||
-                !add_collection(request.global_type_header_paths.size(), request.global_type_header_paths))
-                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                   "Fallback global includes exceed their configured budget",
-                                                   {}});
-        }
-
         std::set<std::string, std::less<>> emitted_include_lines;
         std::string includes;
         const auto append_project_header = [&](std::string_view path_text) -> bool {
@@ -289,22 +280,6 @@ public:
             !append_project_headers(request.global_header_paths))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source project header path is invalid", {}});
-        for (const auto& header : request.standard_header_names) {
-            if (request.global_reference_declarations.empty())
-                break;
-            if (header.empty() || header.find_first_of("<>\"\r\n") != std::string::npos)
-                return std::unexpected(core::Error{
-                    core::DiagnosticCode::invalid_argument, "Function-source standard header name is invalid", {}});
-            const auto directive = "#include <" + header + ">";
-            if (emitted_include_lines.emplace(directive).second)
-                includes += directive + "\n";
-        }
-        if (!request.global_reference_declarations.empty()) {
-            if (!append_project_headers(request.global_type_header_paths))
-                return std::unexpected(core::Error{
-                    core::DiagnosticCode::invalid_argument, "Fallback global type header path is invalid", {}});
-            includes += request.global_reference_declarations;
-        }
         includes.push_back('\n');
 
         constexpr std::size_t maximum_comment_bytes = 8U * mib;
@@ -385,41 +360,6 @@ public:
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function translation unit exceeds its output byte budget",
                                                {}});
-        return result;
-    }
-
-    /// Renders the fallback declaration used when a function-local address-backed global has no canonical type.
-    /// @param global Stable symbol identity, source name/namespace, and recovered storage size.
-    /// @return A namespaced `extern` declaration with its required standard include.
-    [[nodiscard]] core::Result<core::SourceMaterializationGlobalDeclaration>
-    render_untyped_global_reference(const core::GeneratedGlobalSymbol& global) const override {
-        if (global.id.empty() || global.name.empty() || !global.type_id.empty() || global.name.size() > 4096U ||
-            global.namespace_name.size() > 4096U)
-            return std::unexpected(
-                core::Error{core::DiagnosticCode::invalid_argument,
-                            "An untyped global reference requires a bounded identity and source name",
-                            {}});
-
-        const auto qualified_name =
-            TypeRendering::source_global_qualified_name(global.name, global.namespace_name, global.id);
-        const auto separator = qualified_name.rfind("::");
-        const auto rendered_namespace =
-            separator == std::string::npos ? std::string{} : qualified_name.substr(0U, separator);
-        const auto emitted_name =
-            separator == std::string::npos ? qualified_name : qualified_name.substr(separator + 2U);
-        std::string declaration;
-        if (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U)
-            declaration = "std::uint" + std::to_string(global.size * 8U) + "_t " + emitted_name;
-        else
-            declaration = "std::uint8_t " + emitted_name + "[" + std::to_string(std::max(1U, global.size)) + "]";
-
-        core::SourceMaterializationGlobalDeclaration result;
-        if (!rendered_namespace.empty())
-            result.declaration = TypeRendering::open_source_namespace(rendered_namespace);
-        result.declaration += "extern " + declaration + ";\n";
-        if (!rendered_namespace.empty())
-            result.declaration += TypeRendering::close_source_namespace(rendered_namespace);
-        result.standard_headers.emplace_back("cstdint");
         return result;
     }
 

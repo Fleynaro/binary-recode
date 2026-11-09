@@ -28,12 +28,6 @@ public:
     [[nodiscard]] virtual Result<SourceMaterializationOutput>
     materialize(const SourceMaterializationInput& input, std::stop_token stop) const = 0;
 
-    /// Renders one namespaced fallback declaration for an address-backed global with no canonical type identity.
-    /// @param global Bounded symbol facts retained by a decompiled function artifact.
-    /// @return Declaration text and its standard/project header requirements.
-    [[nodiscard]] virtual Result<SourceMaterializationGlobalDeclaration>
-    render_untyped_global_reference(const GeneratedGlobalSymbol& global) const = 0;
-
     /// Applies ordered, bounded source-text edits to one generated function artifact.
     /// @param request Source bytes and already-resolved text operations in semantic precedence order.
     /// @return Updated source and whether normalized scoped globals require their generated header.
