@@ -124,6 +124,72 @@ TEST(RuntimeTaskQueue, EmptyClaimDoesNotAcquireWriterLock) {
     EXPECT_FALSE(empty->has_value());
 }
 
+/// Verifies regeneration uses fifty work units per atomic worker claim and a smaller final claim when needed.
+TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
+    ScopedTaskQueueDirectory directory{"fifty-regeneration-claim"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-fifty-regeneration-claim"));
+    EXPECT_EQ(task_queue::task_work_unit_budget("decompile_function"), 1U);
+    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 50U);
+
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(57U);
+    for (std::size_t index = 0U; index < 57U; ++index) {
+        const auto identity = "source-file:" + std::to_string(index);
+        requests.push_back(task_queue::TaskRequest{
+            .queue_name = "decompilation",
+            .task_kind = "regenerate_source_file",
+            .deduplication_key = identity,
+            .function_identity = identity,
+            .payload_json = "{}",
+            .input_fingerprint = "fingerprint:" + std::to_string(index),
+            .requested_revision = 1U,
+            .priority = 10,
+        });
+    }
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), requests.size());
+
+    const auto first = (*store)->claim_next_batch("decompilation", "session-fifty-regeneration-claim",
+                                                  "owner-fifty-regeneration-claim", 0U,
+                                                  std::chrono::seconds{30});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(first->has_value());
+    EXPECT_EQ(first->value().tasks.size(), 50U);
+    EXPECT_EQ(first->value().candidate_count, 50U);
+    EXPECT_EQ(first->value().work_unit_budget, 50U);
+    EXPECT_EQ(first->value().work_units, 50U);
+    EXPECT_GE(first->value().claim_elapsed_us, 0);
+    EXPECT_GE(first->value().mutex_wait_us, 0);
+    EXPECT_GE(first->value().readiness_query_us, 0);
+    EXPECT_GE(first->value().candidate_query_us, 0);
+    EXPECT_GE(first->value().transaction_elapsed_us, 0);
+
+    for (const auto& task : first->value().tasks) {
+        const auto started = (*store)->start_claimed_batch_task(first->value().batch_id, task,
+                                                                "owner-fifty-regeneration-claim");
+        ASSERT_TRUE(started) << (started ? "" : started.error().message);
+        ASSERT_EQ(*started, task_queue::TaskClaimStart::started);
+        ASSERT_TRUE((*store)->complete(task.task_id, task.active_run_id, "owner-fifty-regeneration-claim",
+                                       "test:regenerated"));
+    }
+    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-fifty-regeneration-claim"));
+
+    const auto final = (*store)->claim_next_batch("decompilation", "session-fifty-regeneration-claim",
+                                                  "owner-fifty-regeneration-claim", 0U,
+                                                  std::chrono::seconds{30});
+    ASSERT_TRUE(final) << (final ? "" : final.error().message);
+    ASSERT_TRUE(final->has_value());
+    EXPECT_EQ(final->value().tasks.size(), 7U);
+    EXPECT_EQ(final->value().candidate_count, 7U);
+    EXPECT_EQ(final->value().work_unit_budget, 50U);
+    EXPECT_EQ(final->value().work_units, 7U);
+    ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-fifty-regeneration-claim"));
+}
+
 /// Captures the oldest active function run so a coordinator can exclude signatures that may publish during its scan.
 TEST(RuntimeTaskQueue, MinimumRunningFunctionRunIdIgnoresCoordinatorAndOtherTaskKinds) {
     ScopedTaskQueueDirectory directory{"function-run-watermark"};

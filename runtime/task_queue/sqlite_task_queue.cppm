@@ -204,12 +204,12 @@ struct TaskRequest final {
 enum class TaskClaimStart : std::uint8_t { started, skipped };
 
 /// Returns the hardcoded work-unit budget for one worker slot and task kind.
-/// Every task kind currently uses one unit except source-file regeneration, which uses ten.
+/// Every task kind currently uses one unit except source-file regeneration, which uses fifty.
 [[nodiscard]] inline constexpr std::uint32_t task_work_unit_budget(std::string_view task_kind) noexcept {
     if (task_kind == "decompile_function")
         return 1U;
     if (task_kind == "regenerate_source_file")
-        return 10U;
+        return 50U;
     return 1U;
 }
 
@@ -303,6 +303,18 @@ struct TaskClaimBatch final {
     std::uint32_t work_units{};
     /// Bounded task set executed serially by the owning worker slot.
     std::vector<TaskRecord> tasks;
+    /// Candidate rows returned by the bounded selector before applying the work-unit budget.
+    std::uint32_t candidate_count{};
+    /// Total time spent in the claim operation, including lock wait and transaction work, in microseconds.
+    std::int64_t claim_elapsed_us{};
+    /// Time waiting for the store mutex before the claim could begin, in microseconds.
+    std::int64_t mutex_wait_us{};
+    /// Time spent on the lane-readiness query, in microseconds.
+    std::int64_t readiness_query_us{};
+    /// Time spent selecting ordered candidates, in microseconds.
+    std::int64_t candidate_query_us{};
+    /// Time from transaction begin through commit, in microseconds.
+    std::int64_t transaction_elapsed_us{};
 };
 
 /// Keeps only bounded fields needed to render one task-history page row.
@@ -1073,10 +1085,17 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Queue, session, lease owner, and positive lease duration are required for a task batch"));
-        constexpr std::uint32_t maximum_claim_work_units = 10U;
+        const auto claim_started = std::chrono::steady_clock::now();
+        constexpr std::uint32_t maximum_claim_work_units = 50U;
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
         std::scoped_lock lock{mutex_};
+        const auto mutex_acquired = std::chrono::steady_clock::now();
+        const auto mutex_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(mutex_acquired -
+                                                                                          mutex_wait_started)
+                                       .count();
         const auto now_value = task_queue_detail::now_milliseconds();
         const std::array<std::string, 2> readiness_values{std::to_string(now_value), std::string(queue_name)};
+        const auto readiness_query_started = std::chrono::steady_clock::now();
         const auto readiness = connection_->query_text_rows(
             "SELECT q.enabled,q.concurrency_limit,"
             "(SELECT count(*) FROM runtime_task_claim_batches b WHERE b.queue_name=q.queue_name)+"
@@ -1101,6 +1120,9 @@ public:
             "AND parent.status NOT IN ('cancelled','failed','superseded')))) "
             "FROM runtime_queues q WHERE q.queue_name=?;",
             readiness_values);
+        const auto readiness_query_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - readiness_query_started)
+                                            .count();
         if (!readiness)
             return std::unexpected(readiness.error());
         if (readiness->empty())
@@ -1120,6 +1142,7 @@ public:
         if ((!has_pending && !has_due_retry) || (*active_slots >= *concurrency && !has_due_retry))
             return std::optional<TaskClaimBatch>{};
 
+        const auto transaction_started = std::chrono::steady_clock::now();
         auto transaction = task_queue_detail::Transaction::begin(connection_);
         if (!transaction)
             return std::unexpected(transaction.error());
@@ -1146,7 +1169,10 @@ public:
             return std::optional<TaskClaimBatch>{};
         }
 
-        // At least one unit is charged per task, so ten candidates are sufficient for every current budget.
+        // At least one unit is charged per task, so fifty candidates are sufficient for every current budget.
+        const auto candidate_query_started = std::chrono::steady_clock::now();
+        const std::array<std::string, 2> candidate_values{std::string(queue_name),
+                                                          std::to_string(maximum_claim_work_units)};
         const auto candidates = connection_->query_text_rows(
             "SELECT t.task_id,t.task_kind,COALESCE(r.estimated_work_units,1),t.current_run_id "
             "FROM runtime_tasks t LEFT JOIN runtime_task_runs r ON r.run_id=t.current_run_id "
@@ -1157,8 +1183,11 @@ public:
             "AND parent.pause_requested=0 AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches g "
             "WHERE g.batch_id=t.gate_batch_id AND g.state='released')) "
-            "ORDER BY t.priority ASC,t.task_id ASC LIMIT 10;",
-            queue_values);
+            "ORDER BY t.priority ASC,t.task_id ASC LIMIT ?;",
+            candidate_values);
+        const auto candidate_query_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - candidate_query_started)
+                                            .count();
         if (!candidates)
             return std::unexpected(candidates.error());
         if (candidates->empty()) {
@@ -1170,6 +1199,7 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Runtime task batch candidate row has an invalid shape"));
         const auto kind = candidates->front()[1];
+        const auto candidate_count = static_cast<std::uint32_t>(candidates->size());
         const auto work_unit_budget = task_work_unit_budget(kind);
         std::vector<std::int64_t> task_ids;
         std::vector<std::int64_t> current_run_ids;
@@ -1323,9 +1353,16 @@ public:
         }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        const auto claim_finished = std::chrono::steady_clock::now();
+        const auto claim_elapsed_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(claim_finished - claim_started).count();
+        const auto transaction_elapsed_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(claim_finished - transaction_started).count();
         return std::optional<TaskClaimBatch>{TaskClaimBatch{batch_id, kind, work_unit_budget,
                                                              static_cast<std::uint32_t>(total_work_units),
-                                                             std::move(*tasks)}};
+                                                             std::move(*tasks), candidate_count, claim_elapsed_us,
+                                                             mutex_wait_us, readiness_query_us, candidate_query_us,
+                                                             transaction_elapsed_us}};
     }
 
     /// Starts one reserved item immediately before handler execution, correcting a request that changed in the meantime.

@@ -229,21 +229,150 @@ private:
 
             auto batch = std::move(**claimed);
             claimed_count += batch.tasks.size();
-            for (auto& record : batch.tasks) {
+            const auto batch_started_at = std::chrono::steady_clock::now();
+            const auto completed_before_batch = completed_count;
+            const auto failed_before_batch = failed_count;
+            std::size_t visited_members{};
+            std::size_t started_members{};
+            std::size_t skipped_members{};
+            std::size_t start_errors{};
+            std::optional<telemetry::Span> batch_span;
+            if (batch.tasks.size() > 1U) {
+                batch_span.emplace("task_queue.batch.execute", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "task_queue");
+                batch_span->attribute("recode.task_queue.name", batch.tasks.front().queue_name);
+                batch_span->attribute("recode.task.kind", batch.task_kind);
+                batch_span->attribute("recode.task_queue.batch_id", batch.batch_id);
+                batch_span->attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+                batch_span->attribute("recode.task_queue.batch_member_count",
+                                      static_cast<std::int64_t>(batch.tasks.size()));
+                batch_span->attribute("recode.task_queue.batch_work_units",
+                                      static_cast<std::int64_t>(batch.work_units));
+                batch_span->attribute("recode.task_queue.batch_work_unit_budget",
+                                      static_cast<std::int64_t>(batch.work_unit_budget));
+                batch_span->attribute("recode.task_queue.claim_candidate_count",
+                                      static_cast<std::int64_t>(batch.candidate_count));
+                batch_span->attribute("recode.task_queue.claim_elapsed_us", batch.claim_elapsed_us);
+                batch_span->attribute("recode.task_queue.claim_mutex_wait_us", batch.mutex_wait_us);
+                batch_span->attribute("recode.task_queue.claim_readiness_query_us", batch.readiness_query_us);
+                batch_span->attribute("recode.task_queue.claim_candidate_query_us", batch.candidate_query_us);
+                batch_span->attribute("recode.task_queue.claim_transaction_us", batch.transaction_elapsed_us);
+                telemetry::log(telemetry::Severity::info, "task_queue", "Claimed durable task batch",
+                               std::array{telemetry::Field{"recode.task_queue.name", batch.tasks.front().queue_name},
+                                          telemetry::Field{"recode.task.kind", batch.task_kind},
+                                          telemetry::Field{"recode.task_queue.batch_id", batch.batch_id},
+                                          telemetry::Field{"recode.task_queue.worker_index",
+                                                           static_cast<std::int64_t>(worker_index)},
+                                          telemetry::Field{"recode.task_queue.batch_member_count",
+                                                           static_cast<std::int64_t>(batch.tasks.size())},
+                                          telemetry::Field{"recode.task_queue.batch_work_units",
+                                                           static_cast<std::int64_t>(batch.work_units)},
+                                          telemetry::Field{"recode.task_queue.batch_work_unit_budget",
+                                                           static_cast<std::int64_t>(batch.work_unit_budget)},
+                                          telemetry::Field{"recode.task_queue.claim_candidate_count",
+                                                           static_cast<std::int64_t>(batch.candidate_count)},
+                                          telemetry::Field{"recode.task_queue.claim_elapsed_us",
+                                                           batch.claim_elapsed_us},
+                                          telemetry::Field{"recode.task_queue.claim_mutex_wait_us",
+                                                           batch.mutex_wait_us},
+                                          telemetry::Field{"recode.task_queue.claim_readiness_query_us",
+                                                           batch.readiness_query_us},
+                                          telemetry::Field{"recode.task_queue.claim_candidate_query_us",
+                                                           batch.candidate_query_us},
+                                          telemetry::Field{"recode.task_queue.claim_transaction_us",
+                                                           batch.transaction_elapsed_us}});
+            }
+            for (std::size_t member_index = 0U; member_index < batch.tasks.size(); ++member_index) {
+                auto& record = batch.tasks[member_index];
                 if (stop.stop_requested())
                     break;
+                ++visited_members;
+                const auto start_transition_started = std::chrono::steady_clock::now();
                 const auto started = queue_->start_claimed_batch_task(batch.batch_id, record, lease_owner_);
+                const auto start_transition_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                     std::chrono::steady_clock::now() - start_transition_started)
+                                                     .count();
                 if (!started) {
                     ++failed_count;
+                    ++start_errors;
+                    if (batch_span)
+                        batch_span->fail(started.error(), "start_claimed_batch_task");
                     record_dispatch_error(started.error(), "start_claimed_batch_task");
                     break;
                 }
-                if (*started == TaskClaimStart::skipped)
+                if (*started == TaskClaimStart::skipped) {
+                    ++skipped_members;
                     continue;
-                execute_claimed_task(record, stop, worker_index, completed_count, failed_count);
+                }
+                ++started_members;
+                execute_claimed_task(record, stop, worker_index, batch, member_index, start_transition_us,
+                                     completed_count, failed_count);
             }
-            if (const auto released = queue_->release_claim_batch(batch.batch_id, lease_owner_); !released)
+            const auto release_started = std::chrono::steady_clock::now();
+            const auto released = queue_->release_claim_batch(batch.batch_id, lease_owner_);
+            const auto release_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - release_started)
+                                                .count();
+            if (!released) {
+                if (batch_span)
+                    batch_span->fail(released.error(), "release_task_claim_batch");
                 record_dispatch_error(released.error(), "release_task_claim_batch");
+            }
+            if (batch_span) {
+                const auto batch_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                  std::chrono::steady_clock::now() - batch_started_at)
+                                                  .count();
+                const auto completed_in_batch = completed_count - completed_before_batch;
+                const auto failed_in_batch = failed_count - failed_before_batch;
+                const auto unvisited_members = batch.tasks.size() - visited_members;
+                batch_span->attribute("recode.task_queue.batch_started_count",
+                                      static_cast<std::int64_t>(started_members));
+                batch_span->attribute("recode.task_queue.batch_skipped_count",
+                                      static_cast<std::int64_t>(skipped_members));
+                batch_span->attribute("recode.task_queue.batch_start_error_count",
+                                      static_cast<std::int64_t>(start_errors));
+                batch_span->attribute("recode.task_queue.batch_unvisited_count",
+                                      static_cast<std::int64_t>(unvisited_members));
+                batch_span->attribute("recode.task_queue.batch_completed_count",
+                                      static_cast<std::int64_t>(completed_in_batch));
+                batch_span->attribute("recode.task_queue.batch_failed_count",
+                                      static_cast<std::int64_t>(failed_in_batch));
+                batch_span->attribute("recode.task_queue.batch_release_succeeded", released.has_value());
+                batch_span->attribute("recode.task_queue.batch_release_us", release_elapsed_us);
+                batch_span->attribute("recode.task_queue.batch_elapsed_us", batch_elapsed_us);
+                if (!released)
+                    batch_span->result("release_failed");
+                else if (!stop.stop_requested() && failed_in_batch == 0U)
+                    batch_span->result("completed");
+                else if (!stop.stop_requested())
+                    batch_span->result("completed_with_failures");
+                else
+                    batch_span->result("interrupted");
+                telemetry::log(telemetry::Severity::info, "task_queue", "Finished durable task batch",
+                               std::array{telemetry::Field{"recode.task_queue.name", batch.tasks.front().queue_name},
+                                          telemetry::Field{"recode.task.kind", batch.task_kind},
+                                          telemetry::Field{"recode.task_queue.batch_id", batch.batch_id},
+                                          telemetry::Field{"recode.task_queue.worker_index",
+                                                           static_cast<std::int64_t>(worker_index)},
+                                          telemetry::Field{"recode.task_queue.batch_member_count",
+                                                           static_cast<std::int64_t>(batch.tasks.size())},
+                                          telemetry::Field{"recode.task_queue.batch_started_count",
+                                                           static_cast<std::int64_t>(started_members)},
+                                          telemetry::Field{"recode.task_queue.batch_skipped_count",
+                                                           static_cast<std::int64_t>(skipped_members)},
+                                          telemetry::Field{"recode.task_queue.batch_start_error_count",
+                                                           static_cast<std::int64_t>(start_errors)},
+                                          telemetry::Field{"recode.task_queue.batch_unvisited_count",
+                                                           static_cast<std::int64_t>(unvisited_members)},
+                                          telemetry::Field{"recode.task_queue.batch_completed_count",
+                                                           static_cast<std::int64_t>(completed_in_batch)},
+                                          telemetry::Field{"recode.task_queue.batch_failed_count",
+                                                           static_cast<std::int64_t>(failed_in_batch)},
+                                          telemetry::Field{"recode.task_queue.batch_release_succeeded",
+                                                           released.has_value()},
+                                          telemetry::Field{"recode.task_queue.batch_release_us", release_elapsed_us},
+                                          telemetry::Field{"recode.task_queue.batch_elapsed_us", batch_elapsed_us}});
+            }
         }
         loop_span.attribute("recode.task_queue.claimed_count", static_cast<std::int64_t>(claimed_count));
         loop_span.attribute("recode.task_queue.completed_count", static_cast<std::int64_t>(completed_count));
@@ -253,6 +382,8 @@ private:
 
     /// Runs one already-started task and settles its durable result independently from its batch siblings.
     void execute_claimed_task(const TaskRecord& record, std::stop_token stop, std::size_t worker_index,
+                              const TaskClaimBatch& batch, std::size_t member_index,
+                              std::int64_t start_transition_us,
                               std::uint64_t& completed_count, std::uint64_t& failed_count) noexcept {
         const core::OperationId task_operation_id =
             record.operation_id.empty() ? telemetry::make_operation_id() : core::OperationId{record.operation_id};
@@ -265,8 +396,25 @@ private:
         task_span.attribute("recode.task.kind", record.task_kind);
         task_span.attribute("recode.task.attempt", static_cast<std::int64_t>(record.attempt_count));
         task_span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+        task_span.attribute("recode.task_queue.batch_id", batch.batch_id);
+        task_span.attribute("recode.task_queue.batch_member_index", static_cast<std::int64_t>(member_index));
+        task_span.attribute("recode.task_queue.batch_member_count", static_cast<std::int64_t>(batch.tasks.size()));
+        task_span.attribute("recode.task_queue.batch_work_units", static_cast<std::int64_t>(batch.work_units));
+        task_span.attribute("recode.task_queue.batch_work_unit_budget",
+                            static_cast<std::int64_t>(batch.work_unit_budget));
+        task_span.attribute("recode.task_queue.member_start_transition_us", start_transition_us);
+        if (member_index == 0U) {
+            task_span.attribute("recode.task_queue.claim_candidate_count",
+                                static_cast<std::int64_t>(batch.candidate_count));
+            task_span.attribute("recode.task_queue.claim_elapsed_us", batch.claim_elapsed_us);
+            task_span.attribute("recode.task_queue.claim_mutex_wait_us", batch.mutex_wait_us);
+            task_span.attribute("recode.task_queue.claim_readiness_query_us", batch.readiness_query_us);
+            task_span.attribute("recode.task_queue.claim_candidate_query_us", batch.candidate_query_us);
+            task_span.attribute("recode.task_queue.claim_transaction_us", batch.transaction_elapsed_us);
+        }
         core::Result<TaskHandlerResult> result = std::unexpected(core::Error::make(
             core::DiagnosticCode::resource_unavailable, "Task handler did not return a result"));
+        const auto handler_started = std::chrono::steady_clock::now();
         try {
             result = handler_(record, stop);
         } catch (const std::exception& error) {
@@ -276,8 +424,14 @@ private:
             result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "Durable task handler threw a non-standard exception"));
         }
+        const auto handler_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - handler_started)
+                                            .count();
+        task_span.attribute("recode.task_queue.handler_elapsed_us", handler_elapsed_us);
         if (result) {
             if (result->queue_state_recorded) {
+                task_span.attribute("recode.task_queue.settlement_owner", "handler");
+                task_span.attribute("recode.task_queue.settlement_elapsed_us", std::int64_t{0});
                 if (!result->yielded)
                     ++completed_count;
                 task_span.result(result->yielded ? "yielded"
@@ -285,8 +439,14 @@ private:
                                                                                       : "completed_atomically");
                 return;
             }
+            task_span.attribute("recode.task_queue.settlement_owner", "dispatcher");
+            const auto settlement_started = std::chrono::steady_clock::now();
             const auto completed = queue_->complete(record.task_id, record.active_run_id, lease_owner_,
                                                     result->result_key);
+            task_span.attribute("recode.task_queue.settlement_elapsed_us",
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - settlement_started)
+                                    .count());
             if (completed) {
                 ++completed_count;
                 task_span.result("completed");
@@ -310,8 +470,14 @@ private:
                 failure_message += ": ";
             failure_message += result.error().remediation;
         }
+        task_span.attribute("recode.task_queue.settlement_owner", "dispatcher");
+        const auto settlement_started = std::chrono::steady_clock::now();
         const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_, failure_message,
                                          retryable, maximum_attempts, retry_delay);
+        task_span.attribute("recode.task_queue.settlement_elapsed_us",
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - settlement_started)
+                                .count());
         ++failed_count;
         if (!failed)
             task_span.fail(failed.error(), "record_failure");
