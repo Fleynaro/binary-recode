@@ -845,6 +845,10 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     ASSERT_NE(type_guard_end, std::string::npos);
     ASSERT_NE(type_member_end, std::string::npos);
     EXPECT_LT(type_guard_end, type_member_end) << file.content;
+    EXPECT_TRUE(std::ranges::any_of(file.dependencies, [](const auto& dependency) {
+        return dependency.entity_kind == core::SourceDependencyEntityKind::memory_region &&
+               dependency.entity_id == "ram:0x5000";
+    })) << "A generated global declaration must be indexed by its address-backed dependency identity";
     ASSERT_EQ(file.source_map.size(), 8U);
     EXPECT_EQ(std::ranges::count_if(file.source_map, [](const auto& entry) {
                   return entry.entity_id == "game" && entry.edit_target == "name";

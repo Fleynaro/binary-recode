@@ -3429,7 +3429,10 @@ private:
             values.emplace_back(source_file_kind_name(after.kind));
             values.push_back(after.id);
         }
-        sql += "GROUP BY d.source_kind,d.source_id ORDER BY d.source_kind,d.source_id LIMIT ?;";
+        if (memory_region_alias)
+            sql += "GROUP BY source_kind,source_id ORDER BY source_kind,source_id LIMIT ?;";
+        else
+            sql += "GROUP BY d.source_kind,d.source_id ORDER BY d.source_kind,d.source_id LIMIT ?;";
         values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
         const auto rows = connection_->query_text_rows(sql, values);
         if (!rows)
