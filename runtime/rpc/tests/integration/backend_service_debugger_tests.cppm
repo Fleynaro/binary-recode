@@ -29,6 +29,71 @@ import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+
+/// Keeps executable alignment fill as one raw Listing byte, without importing a multi-byte analyzer data object.
+TEST_F(BackendServiceIntegrationTest, ExecutableUnknownByteStaysRawWithRuntimeDebugger) {
+#ifndef _WIN32
+    GTEST_SKIP() << "The live debugger RPC integration uses the Windows DbgEng adapter";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto info = service().handle("listing/info", object({{"imageId", image}}));
+    const auto text_segment = std::ranges::find_if(info.at("segments").array(), [](const JsonValue& segment) {
+        return segment.at("segmentName").string() == ".text" &&
+               segment.at("address").string() == "0x140001000";
+    });
+    ASSERT_NE(text_segment, info.at("segments").array().end()) << info.stringify();
+    const auto section_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", text_segment->at("position")},
+                                  {"count", std::int64_t{1}}}));
+    ASSERT_EQ(section_page.at("entries").array().front().at("region").string(), "CODE")
+        << section_page.stringify();
+    const auto position = service().handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", "0x140001030"}}));
+    const auto static_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", position.at("position")},
+                                  {"count", std::int64_t{16}}}));
+    ASSERT_EQ(static_page.at("entries").array().size(), 16U) << static_page.stringify();
+    const auto& static_entry = static_page.at("entries").array().front();
+    EXPECT_EQ(static_entry.at("kind").string(), "padding") << static_entry.stringify();
+    EXPECT_EQ(static_entry.at("byteLength").integer(), 1) << static_entry.stringify();
+    ASSERT_EQ(static_entry.at("bytes").string(), "cc") << static_entry.stringify();
+    EXPECT_EQ(static_entry.at("region").string(), "CODE") << static_entry.stringify();
+    EXPECT_EQ(static_entry.at("value").string(), "??") << static_entry.stringify();
+    EXPECT_EQ(static_entry.find("dataTypeName"), nullptr) << static_entry.stringify();
+    for (const auto& entry : static_page.at("entries").array()) {
+        EXPECT_EQ(entry.at("kind").string(), "padding") << entry.stringify();
+        EXPECT_EQ(entry.at("byteLength").integer(), 1) << entry.stringify();
+        EXPECT_EQ(entry.at("region").string(), "CODE") << entry.stringify();
+        EXPECT_EQ(entry.find("coveredByDataType"), nullptr) << entry.stringify();
+    }
+
+    const auto capabilities = service().handle("debug/capabilities", object({}));
+    if (!capabilities.at("liveAvailable").boolean())
+        GTEST_SKIP() << capabilities.at("liveDiagnostic").string();
+    const auto launched = service().handle(
+        "debug/launch", object({{"program", RECODE_RUNTIME_RPC_FIXTURE_PATH},
+                                 {"operationTimeoutMs", std::int64_t{10'000}}}));
+    const auto session_id = launched.at("session").at("sessionId").string();
+    DebugSessionCleanup cleanup{service()};
+    cleanup.track(session_id);
+
+    const auto runtime_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", position.at("position")},
+                                  {"count", std::int64_t{16}}, {"debugSessionId", session_id}}));
+    ASSERT_EQ(runtime_page.at("entries").array().size(), 16U) << runtime_page.stringify();
+    const auto& runtime_entry = runtime_page.at("entries").array().front();
+    EXPECT_EQ(runtime_entry.at("kind").string(), "padding") << runtime_entry.stringify();
+    EXPECT_EQ(runtime_entry.at("byteLength").integer(), 1) << runtime_entry.stringify();
+    EXPECT_EQ(runtime_entry.at("bytes").string(), "cc") << runtime_entry.stringify();
+    EXPECT_EQ(runtime_entry.find("runtimeOverlay"), nullptr) << runtime_entry.stringify();
+    for (const auto& entry : runtime_page.at("entries").array()) {
+        EXPECT_EQ(entry.at("kind").string(), "padding") << entry.stringify();
+        EXPECT_EQ(entry.at("byteLength").integer(), 1) << entry.stringify();
+    }
+#endif
+}
+
 /// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
 /// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and line stepping advances beyond
 /// the current instruction address, reporting the actual line transition.

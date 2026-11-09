@@ -4574,29 +4574,27 @@ private:
         auto& entries = response.at("entries").array();
         if (!project_query || !type_query)
             return;
-        std::vector<core::Address> requested_addresses;
-        requested_addresses.reserve(entries.size());
+        std::vector<core::Address> candidate_addresses;
+        candidate_addresses.reserve(entries.size());
         for (const auto& entry : entries) {
             const auto* kind = entry.find("kind");
-            const auto* region = entry.find("region");
             const auto* address = entry.find("address");
             if (kind == nullptr || !kind->is_string() || (kind->string() != "data" && kind->string() != "padding") ||
-                region == nullptr || !region->is_string() || region->string() == "CODE" || address == nullptr ||
-                !address->is_string())
+                address == nullptr || !address->is_string())
                 continue;
-            requested_addresses.push_back(parse_address(address->string()));
+            candidate_addresses.push_back(parse_address(address->string()));
         }
-        std::ranges::sort(requested_addresses);
-        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
-                                   requested_addresses.end());
-        if (requested_addresses.empty())
+        std::ranges::sort(candidate_addresses);
+        candidate_addresses.erase(std::unique(candidate_addresses.begin(), candidate_addresses.end()),
+                                  candidate_addresses.end());
+        if (candidate_addresses.empty())
             return;
 
         // Resolve the mapped regions touched by this bounded Listing page with one indexed range query per address
         // space, then reuse those rows while decorating data entries. The page never hydrates the project region set.
         std::map<std::string, std::vector<core::MemoryRegion>, std::less<>> page_memory_regions;
-        for (auto first = requested_addresses.begin(); first != requested_addresses.end();) {
-            auto last = std::find_if(first, requested_addresses.end(), [&](const auto& address) {
+        for (auto first = candidate_addresses.begin(); first != candidate_addresses.end();) {
+            auto last = std::find_if(first, candidate_addresses.end(), [&](const auto& address) {
                 return address.space != first->space;
             });
             const core::AddressRange range{*first, *std::prev(last)};
@@ -4606,6 +4604,53 @@ private:
                 page_memory_regions.emplace(std::string{first->space.name()}, std::move(*regions));
             first = last;
         }
+
+        // Analysis may have added an opaque object over executable fill bytes. Reconcile each candidate's region with
+        // the current pinned project query before resolving data roots; an older in-memory Listing snapshot can label
+        // the same address as RODATA and otherwise turn one byte into a multi-byte `undefined` object.
+        const auto memory_region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
+            const auto scoped_regions = page_memory_regions.find(std::string{address.space.name()});
+            if (scoped_regions == page_memory_regions.end())
+                return nullptr;
+            const core::MemoryRegion* selected{};
+            for (const auto& candidate : scoped_regions->second) {
+                if (!candidate.range.contains(address))
+                    continue;
+                if (candidate.permissions.executable)
+                    return &candidate;
+                if (selected == nullptr || (!selected->permissions.writable && candidate.permissions.writable))
+                    selected = &candidate;
+            }
+            return selected;
+        };
+        const auto region_category = [](const core::MemoryRegion& region) -> std::string_view {
+            return region.permissions.executable ? "CODE" : region.permissions.writable ? "DATA" : "RODATA";
+        };
+        std::vector<core::Address> requested_addresses;
+        requested_addresses.reserve(candidate_addresses.size());
+        for (auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            const auto* address_value = entry.find("address");
+            if (kind == nullptr || !kind->is_string() || (kind->string() != "data" && kind->string() != "padding") ||
+                address_value == nullptr || !address_value->is_string())
+                continue;
+            const auto address = parse_address(address_value->string());
+            if (const auto* region = memory_region_for_address(address); region != nullptr) {
+                entry.object()["region"] = std::string{region_category(*region)};
+                if (region->permissions.executable)
+                    continue;
+            } else if (const auto* initial_region = entry.find("region");
+                       initial_region != nullptr && initial_region->is_string() &&
+                       initial_region->string() == "CODE") {
+                continue;
+            }
+            requested_addresses.push_back(address);
+        }
+        std::ranges::sort(requested_addresses);
+        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
+                                  requested_addresses.end());
+        if (requested_addresses.empty())
+            return;
 
         // The page cap is 512 rows; one indexed batch resolves typed and untyped roots visible on this page.
         const auto root_objects = project_query->data_objects_starting_at(requested_addresses, true);
@@ -4670,8 +4715,12 @@ private:
         };
         std::vector<DataObjectRange> data_object_ranges;
         data_object_ranges.reserve(page_root_data_objects.size() + entries.size());
-        for (const auto& data : page_root_data_objects)
+        for (const auto& data : page_root_data_objects) {
+            const auto* region = memory_region_for_address(data.range.start);
+            if (region != nullptr && region->permissions.executable)
+                continue;
             data_object_ranges.push_back(DataObjectRange{data.range.start, data.range.end});
+        }
 
         // Keep one page's decoded image bytes to 256 KiB and each object read to 64 KiB, even for large arrays.
         std::size_t remaining_image_read_bytes = 256U * 1024U;
