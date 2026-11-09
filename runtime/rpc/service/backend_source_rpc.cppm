@@ -4349,6 +4349,8 @@ public:
         if (!is_global(selected) && !cached_symbol)
             throw RpcError{-32602, "Unknown global identity: " + entity_id};
         std::string name = is_global(selected) ? selected->name : cached_symbol->name;
+        const std::string namespace_name =
+            is_global(selected) ? selected->namespace_name : cached_symbol->namespace_name;
         if (const auto renamed = context_.source_state.global_renames.find(entity_id);
             renamed != context_.source_state.global_renames.end())
             name = renamed->second.second;
@@ -4370,6 +4372,7 @@ public:
             relative_path = owner->relative_path;
         return object({{"id", declaration_id},
                        {"name", std::move(name)},
+                       {"namespaceName", namespace_name},
                        {"typeId", std::move(type_id)},
                        {"relativePath", std::move(relative_path)}});
     }

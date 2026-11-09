@@ -1742,6 +1742,47 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 }
 
+/// Verifies complete-name renames update namespace ownership for all three top-level source entity kinds.
+TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAndTypeNamespaces) {
+    const auto closed = service().handle("project/close", object({}));
+    ASSERT_EQ(closed.at("state").string(), "closed");
+    reopen_after_close();
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    static_cast<void>(service().handle("source/tree", object({})));
+
+    const auto function_id = function_id_for_export("filler_engine_a");
+    const auto function_rename = service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", function_id}, {"newName", "qualified_edit_test::functions::filler_engine_a"}}));
+    EXPECT_EQ(function_rename.at("entityId").string(), function_id);
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(function.at("name").string(), "filler_engine_a");
+    EXPECT_EQ(function.at("namespace").string(), "qualified_edit_test::functions");
+
+    const auto global_id = global_id_for_export("engine_state");
+    const auto global_rename = service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", global_id}, {"newName", "qualified_edit_test::globals::engine_state"}}));
+    EXPECT_EQ(global_rename.at("entityId").string(), global_id);
+    const auto global = service().handle("global/get", object({{"globalId", global_id}}));
+    EXPECT_EQ(global.at("name").string(), "engine_state");
+    EXPECT_EQ(global.at("namespaceName").string(), "qualified_edit_test::globals");
+
+    const auto types = service().handle("types/get", object({}));
+    const auto selected_type = std::ranges::find_if(types.array(), [](const auto& type) {
+        return type.at("kind").string() == "struct";
+    });
+    ASSERT_NE(selected_type, types.array().end()) << "The analyzed fixture must expose a structure type";
+    const auto type_id = selected_type->at("id").string();
+    const auto type_rename = service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", type_id}, {"newName", "qualified_edit_test::types::MovedType"}}));
+    EXPECT_EQ(type_rename.at("entityId").string(), type_id);
+    const auto type = service().handle("type/get", object({{"typeId", type_id}}));
+    EXPECT_EQ(type.at("name").string(), "MovedType");
+    EXPECT_EQ(type.at("namespaceName").string(), "qualified_edit_test::types");
+}
+
 /// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.
 TEST_F(BackendServiceIntegrationTest, FunctionReferencesUseIndexedOwnersInsteadOfWalkingAllFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

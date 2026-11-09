@@ -685,24 +685,55 @@ public:
             throw RpcError{-32602, "Unknown comment target: " + id};
         }
         if (operation == "rename") {
+            telemetry::Span span{"source.symbol.rename", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "source"};
+            span.attribute("recode.symbol.id", id);
             const auto name = required_string(params, "newName");
             if (name.empty() || name.size() > 4096U)
                 throw RpcError{-32602, "newName must contain 1 to 4096 bytes"};
             const bool name_is_cpp_identifier = std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*"));
+            const auto split_qualified_name = [](std::string_view qualified_name)
+                -> std::optional<std::pair<std::string, std::string>> {
+                const auto separator = qualified_name.rfind("::");
+                const auto namespace_name = separator == std::string_view::npos
+                                                ? std::string_view{}
+                                                : qualified_name.substr(0U, separator);
+                const auto leaf_name = separator == std::string_view::npos
+                                           ? qualified_name
+                                           : qualified_name.substr(separator + 2U);
+                static const std::regex valid_namespace{"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*"};
+                if ((separator == 0U) || leaf_name.empty() ||
+                    (!namespace_name.empty() &&
+                     !std::regex_match(namespace_name.begin(), namespace_name.end(), valid_namespace)))
+                    return std::nullopt;
+                return std::pair{std::string{leaf_name}, std::string{namespace_name}};
+            };
             bool found_symbol = false;
             if (context.facade) {
                 const auto query = context.facade->query();
                 if (!query)
                     throw RpcError{-32001, "The project query is unavailable while renaming a symbol"};
                 if (auto type = query->data_type(id)) {
-                    const auto canonical_name = core::events::source_data_type_identifier(name, type->kind);
-                    const auto same_name = query->data_type_by_name(type->namespace_name, canonical_name);
+                    span.attribute("recode.symbol.kind", std::string{"type"});
+                    const auto qualified_name = split_qualified_name(name);
+                    if (!qualified_name)
+                        throw RpcError{-32602, "Type name must be a valid C++ qualified name"};
+                    const auto& [leaf_name, namespace_name] = *qualified_name;
+                    const auto canonical_name = core::events::source_data_type_identifier(leaf_name, type->kind);
+                    const auto same_name = query->data_type_by_name(namespace_name, canonical_name);
                     if (!same_name)
                         throw RpcError{-32001, "Unable to check the type name before rename: " +
                                                    same_name.error().message};
                     if (*same_name && (*same_name)->id != type->id)
                         throw RpcError{-32602, "A data type with that name already exists"};
-                    type->source_name = name;
+                    const bool namespace_changed = type->namespace_name != namespace_name;
+                    span.attribute("recode.symbol.namespace_changed", namespace_changed);
+                    if (namespace_changed) {
+                        type->namespace_name = namespace_name;
+                        // Namespace IDs are ownership identities; clear the old one so commit resolves the new path.
+                        type->namespace_id = {};
+                    }
+                    type->source_name = leaf_name;
                     type->name = canonical_name;
                     const auto revision = upsert_type_with_binding(std::move(*type));
                     if (!revision)
@@ -710,6 +741,7 @@ public:
                     auto result = type_mutation_result(context, id, revision->value, id);
                     result.object().emplace("renamedTo", canonical_name);
                     result.object().emplace("canonicalNameBeforeCommit", canonical_name);
+                    span.result("renamed");
                     return result;
                 }
                 for (auto type : query->data_types()) {
@@ -894,11 +926,15 @@ public:
             if (!known_global_name && resolved_project_global)
                 known_global_name = resolved_project_global->name;
             if (known_global_name) {
+                span.attribute("recode.symbol.kind", std::string{"global"});
                 if (!context.facade)
                     throw RpcError{-32001, "No project is open"};
                 const auto project_query = context.facade->query();
                 if (!project_query)
                     throw RpcError{-32001, "Global rename requires a current project query"};
+                const auto qualified_name = split_qualified_name(name);
+                if (!qualified_name)
+                    throw RpcError{-32602, "Global name must be a valid C++ qualified name"};
                 const core::contracts::CommandRequest request{
                     core::CommandId{"rpc-rename-global-" + id + "-" + std::to_string(context.source_version())},
                     core::ProjectId{context.project_id},
@@ -907,7 +943,8 @@ public:
                     project_query->current_revision(),
                     core::contracts::RenameSymbol{
                         core::EntityId{resolved_project_global ? resolved_project_global->identity : id},
-                        name}};
+                        qualified_name->first,
+                        qualified_name->second}};
                 const auto committed = context.facade->execute(request);
                 if (!committed) {
                     const auto code = committed.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001;
@@ -933,21 +970,27 @@ public:
                 // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
                 auto result = context.publish_global_header(id);
                 context.enqueue_global_symbol_dependents(id);
+                span.result("renamed");
                 return result;
             }
             if (!found_symbol) {
                 for (const auto& function : context.functions) {
                     if (function.key.entity.value() == id) {
+                        span.attribute("recode.symbol.kind", std::string{"function"});
                         found_symbol = true;
                         if (!context.facade)
                             throw RpcError{-32001, "No project is open"};
+                        const auto qualified_name = split_qualified_name(name);
+                        if (!qualified_name)
+                            throw RpcError{-32602, "Function name must be a valid C++ qualified name"};
                         const core::contracts::CommandRequest request{
                             core::CommandId{"rpc-rename-" + id + "-" + std::to_string(context.source_version())},
                             core::ProjectId{context.project_id},
                             core::CorrelationId{"rpc-rename-correlation-" + id},
                             std::nullopt,
                             context.facade->query()->current_revision(),
-                            core::contracts::RenameFunction{function.key, name, "user"}};
+                            core::contracts::RenameFunction{function.key, qualified_name->first, "user",
+                                                            qualified_name->second}};
                         const auto committed = context.facade->execute(request);
                         if (!committed)
                             throw RpcError{-32602, committed.error().message};
@@ -1013,6 +1056,7 @@ public:
             }
             if (!found_symbol)
                 throw RpcError{-32602, "Unknown generated symbol: " + id};
+            span.result("renamed");
         }
         const auto parameter_separator = id.find(".parameter.");
         const auto local_separator = id.find(".local.");

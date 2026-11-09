@@ -8767,6 +8767,11 @@ private:
         if (!current)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Cannot rename an unknown function"));
+        if (command.namespace_name && *command.namespace_name != current->namespace_name) {
+            current->namespace_name = *command.namespace_name;
+            // Namespace IDs denote ownership, so force the event normalizer to resolve the requested current path.
+            current->namespace_id = {};
+        }
         current->source_name = command.name;
         current->name = core::source_symbol_identifier(command.name);
         const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
@@ -8862,6 +8867,12 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument, "Cannot rename an unknown address-backed global symbol"));
         auto symbol = selected_symbols->front();
+        if (command.namespace_name && *command.namespace_name != symbol.namespace_name) {
+            symbol.namespace_name = *command.namespace_name;
+            // Clear the former owner so commit resolves or creates the namespace ID for the new path.
+            symbol.namespace_id = {};
+        }
+        const auto target_namespace = symbol.namespace_name;
         const auto target_space = symbol.address->space.name();
         const auto target_address = std::to_string(symbol.address->offset);
         const auto source_name_base = core::source_symbol_identifier(command.name);
@@ -8873,7 +8884,7 @@ private:
         for (const auto& member : *same_base_members) {
             if (member.symbol_id == command.symbol.value())
                 continue;
-            if (member.namespace_name != symbol.namespace_name)
+            if (member.namespace_name != target_namespace)
                 continue;
             if (member.address_space != target_space || member.address != target_address)
                 return std::unexpected(core::Error::make(
@@ -8881,7 +8892,7 @@ private:
         }
 
         const std::array<core::contracts::ProjectModelSymbolNameOwnerCandidate, 2U> requested_names{{
-            {command.name, symbol.namespace_name}, {source_name_base, symbol.namespace_name}}};
+            {command.name, target_namespace}, {source_name_base, target_namespace}}};
         auto exact_name_owners = query->symbol_name_owners_checked(requested_names);
         if (!exact_name_owners)
             return std::unexpected(exact_name_owners.error());

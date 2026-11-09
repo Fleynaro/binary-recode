@@ -578,6 +578,10 @@ public:
             if (!std::regex_match(namespace_name, namespace_pattern))
                 throw RpcError{-32602, "Type namespaceName must be a sequence of valid C++ identifiers"};
         }
+        if (base && namespace_name != base->namespace_name) {
+            // Namespace IDs describe ownership, so a moved type must be rebound by the commit normalizer.
+            type.namespace_id = {};
+        }
         type.namespace_name = namespace_name;
         type.path = descriptor_string(*source, "path", type.path);
         if (const auto* kind = source->find("kind"); kind != nullptr) {

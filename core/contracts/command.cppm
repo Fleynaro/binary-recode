@@ -85,6 +85,8 @@ struct RenameFunction {
     std::string name;
     /// Source category that owns the function rename.
     std::string source{"user"};
+    /// Optional destination namespace path; a present empty string moves the function to the root namespace.
+    std::optional<std::string> namespace_name;
 };
 
 /// Requests a complete signature replacement.
@@ -109,6 +111,8 @@ struct RenameSymbol {
     EntityId symbol;
     /// New source spelling for the global symbol.
     std::string name;
+    /// Optional destination namespace path; a present empty string moves the symbol to the root namespace.
+    std::optional<std::string> namespace_name;
 };
 
 /// Requests a data object definition.
