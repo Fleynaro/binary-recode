@@ -770,13 +770,13 @@ TEST(RuntimeDependencyIndex, NamespacePathFindsDependentFunctionsAndPhysicalSour
         R"({"ops":[],"values":[]})", R"({"returnType":"void","inferred":true})", 1U};
     decompilation_index::FunctionDependencySnapshot function_dependencies{
         "function:engine::uses_type", "input:1", 1U, decompilation_index::DependencyCoverage::complete,
-        {{{decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, "function_namespace", std::nullopt},
-         {{decompilation_index::DependencyEntityKind::namespace_path, "engine::types", {}},
+        {{{decompilation_index::DependencyEntityKind::namespace_id, "engine", {}}, "function_namespace", std::nullopt},
+         {{decompilation_index::DependencyEntityKind::namespace_id, "engine::types", {}},
           "function_parameter_type_namespace", std::nullopt}}};
     ASSERT_TRUE((*opened)->publish(std::move(artifact), std::move(function_dependencies)));
 
     const auto function_page = (*opened)->query_dependents(
-        {decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, {}, 10U);
+        {decompilation_index::DependencyEntityKind::namespace_id, "engine", {}}, {}, 10U);
     ASSERT_TRUE(function_page) << (function_page ? "" : function_page.error().message);
     EXPECT_EQ(function_page->function_identities, (std::vector<std::string>{"function:engine::uses_type"}));
 
@@ -790,13 +790,13 @@ TEST(RuntimeDependencyIndex, NamespacePathFindsDependentFunctionsAndPhysicalSour
     source_file.content_digest = "sha256:namespace";
     source_file.dependency_coverage = core::SourceDependencyCoverage::complete;
     source_file.dependencies = {
-        {core::SourceDependencyEntityKind::namespace_path, "engine", {}},
-        {core::SourceDependencyEntityKind::namespace_path, "engine::types", {}},
+        {core::SourceDependencyEntityKind::namespace_id, "engine", {}},
+        {core::SourceDependencyEntityKind::namespace_id, "engine::types", {}},
     };
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(source_file));
     const auto source_page = (*opened)->query_dependent_source_files(
         decompilation_index::SourceFileDependencyKind::entity,
-        {decompilation_index::DependencyEntityKind::namespace_path, "engine", {}}, {}, {}, 10U);
+        {decompilation_index::DependencyEntityKind::namespace_id, "engine", {}}, {}, {}, 10U);
     ASSERT_TRUE(source_page) << (source_page ? "" : source_page.error().message);
     EXPECT_EQ(source_page->source_files,
               (std::vector<core::SourceFileIdentity>{source_file.source_identity}));

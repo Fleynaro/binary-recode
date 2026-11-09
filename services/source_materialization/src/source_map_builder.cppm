@@ -1705,6 +1705,12 @@ public:
                                                     core::SourceMaterializationRangeRole::declaration, range, {},
                                                     std::string{component}, "name");
                             entry.namespace_path = current_path;
+                            if (context.namespace_id_by_current_path) {
+                                if (const auto namespace_id = context.namespace_id_by_current_path(current_path)) {
+                                    entry.namespace_id = *namespace_id;
+                                    entry.entity_id = namespace_id->value();
+                                }
+                            }
                             append(std::move(entry));
                         }
                     }
@@ -2011,6 +2017,13 @@ public:
                                                     core::SourceMaterializationRangeRole::declaration, range, {},
                                                     std::string{component}, "name");
                             entry.namespace_path = std::move(current_prefix);
+                            if (request.context.namespace_id_by_current_path) {
+                                if (const auto namespace_id =
+                                        request.context.namespace_id_by_current_path(entry.namespace_path)) {
+                                    entry.namespace_id = *namespace_id;
+                                    entry.entity_id = namespace_id->value();
+                                }
+                            }
                             entries.push_back(std::move(entry));
                         }
                         if (component_end == name_end)
@@ -2521,6 +2534,18 @@ public:
             if (matching_document_line != document_end &&
                 (matching_source_line == source_end || extra_document_lines <= omitted_source_lines)) {
                 document_line = matching_document_line;
+                continue;
+            }
+            // A grouped file may absorb an artifact include into its shared header. Do not let that omitted include
+            // consume the next generated function marker; later source lines still need to align with the member body.
+            if (source_lines[source_line].starts_with("#include") && matching_document_line == document_end) {
+                line_map[source_line++] = static_cast<std::uint32_t>(document_line);
+                continue;
+            }
+            // Function/type/global markers are generated structure, not fallback alignment targets for changed text.
+            // A declaration whose spelling changed during composition must map after its marker, not onto the marker.
+            if (document_lines[document_line].starts_with(entity_marker_start)) {
+                ++document_line;
                 continue;
             }
             if (matching_source_line != source_end) {

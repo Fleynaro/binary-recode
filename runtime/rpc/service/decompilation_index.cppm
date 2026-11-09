@@ -23,16 +23,9 @@ using recode::runtime::rpc::RpcError;
 /// Owns reverse-dependency RPC reads over one project's durable decompilation index.
 class DecompilationIndexRpcService final {
 public:
-    using NamespacePathResolver = std::function<std::string(
-        std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>;
-
     /// Binds one active project facade for the duration of the current serialized RPC request.
     /// @param facade Project facade that owns the decompilation index, or null when no project is open.
-    explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade,
-                                          NamespacePathResolver namespace_path_resolver = {},
-                                          NamespacePathResolver original_namespace_path_resolver = {})
-        : facade_(std::move(facade)), namespace_path_resolver_(std::move(namespace_path_resolver)),
-          original_namespace_path_resolver_(std::move(original_namespace_path_resolver)) {}
+    explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade) : facade_(std::move(facade)) {}
 
     /// Returns one bounded page of functions using an entity and its index coverage state.
     /// @param params JSON-RPC object with entityKind, entityId, and optional facet, cursor, and limit fields.
@@ -42,13 +35,6 @@ public:
         const auto facade = require_facade();
         auto key = dependency_key(params);
         const auto requested_entity_id = key.entity_id;
-        if (key.entity_kind == decompilation_index::DependencyEntityKind::namespace_path &&
-            original_namespace_path_resolver_) {
-            const auto live_query = facade->query();
-            const auto namespace_query = live_query ? live_query->pinned_snapshot() : nullptr;
-            if (namespace_query)
-                key.entity_id = original_namespace_path_resolver_(key.entity_id, namespace_query);
-        }
         const auto cursor = optional_string(params, "afterFunctionId");
         const auto limit = bounded_limit(params, 100U);
         telemetry::Span span{"rpc.function.dependents", telemetry::current_operation_id(),
@@ -79,11 +65,15 @@ public:
                                           ? core::make_function_identifier(function.entry.offset)
                                           : function.name;
                     JsonValue::Object detail{{"name", name}};
-                    if (!function.namespace_name.empty())
-                        detail.emplace("namespaceName", namespace_path_resolver_
-                                                             ? namespace_path_resolver_(function.namespace_name,
-                                                                                        function_query)
-                                                             : function.namespace_name);
+                    if (!function.namespace_id.empty()) {
+                        const auto namespace_path = function_query->namespace_path_by_id_checked(function.namespace_id);
+                        if (!namespace_path) {
+                            span.fail(namespace_path.error(), "resolve_function_namespace");
+                            throw RpcError{-32000, namespace_path.error().message};
+                        }
+                        if (namespace_path->has_value())
+                            detail.emplace("namespaceName", **namespace_path);
+                    }
                     function_details.emplace(function.identity.value(), JsonValue{std::move(detail)});
                 }
                 function_details_status = "loaded";
@@ -156,13 +146,6 @@ public:
             }
         } else {
             auto key = dependency_key(params);
-            if (key.entity_kind == decompilation_index::DependencyEntityKind::namespace_path &&
-                original_namespace_path_resolver_) {
-                const auto live_query = facade->query();
-                const auto namespace_query = live_query ? live_query->pinned_snapshot() : nullptr;
-                if (namespace_query)
-                    key.entity_id = original_namespace_path_resolver_(key.entity_id, namespace_query);
-            }
             span.attribute("recode.dependency.entity_id", key.entity_id);
             const auto found = facade->dependent_source_files(key, after_source_file, limit);
             if (!found)
@@ -208,9 +191,6 @@ private:
         return facade_;
     }
 
-    NamespacePathResolver namespace_path_resolver_;
-    NamespacePathResolver original_namespace_path_resolver_;
-
     /// Parses a required entity kind, stable identity, and optional result facet.
     /// @param params JSON object supplied by the dependency-query caller.
     /// @return Typed key used by the SQLite reverse index.
@@ -253,8 +233,8 @@ private:
             return call_target;
         if (spelling == "other")
             return other;
-        if (spelling == "namespacePath")
-            return namespace_path;
+        if (spelling == "namespaceId")
+            return namespace_id;
         return std::nullopt;
     }
 
@@ -284,8 +264,8 @@ private:
                 return "callTarget";
             case other:
                 return "other";
-            case namespace_path:
-                return "namespacePath";
+            case namespace_id:
+                return "namespaceId";
         }
         return "other";
     }

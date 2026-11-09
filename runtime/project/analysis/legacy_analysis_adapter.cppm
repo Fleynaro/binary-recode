@@ -612,8 +612,8 @@ public:
                 bool changed = existing == signature_types.end();
                 if (existing != signature_types.end()) {
                     type.revision = existing->second.revision;
-                    changed = core::events::encode_data_type(type) !=
-                              core::events::encode_data_type(existing->second);
+                    changed = core::events::encode_data_type(config.id, type) !=
+                              core::events::encode_data_type(config.id, existing->second);
                 }
                 signature_types.insert_or_assign(type_id, type);
                 if (changed)

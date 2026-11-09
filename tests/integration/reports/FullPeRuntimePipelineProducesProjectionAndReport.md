@@ -6,11 +6,11 @@
 - **SQLite projection:** `build/test-reports/project/projection.sqlite`
 - **Sampling seed:** `0x415243485f504531`
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
-- **Load revision:** 100
-- **Analysis revision:** 106
+- **Load revision:** 102
+- **Analysis revision:** 108
 - **Analyzer profile:** full (35 registered)
 - **Entity profile:** complete
-- **SQLite checkpoint:** 106
+- **SQLite checkpoint:** 108
 
 ## Pipeline
 
@@ -72,7 +72,7 @@
 
 ## In-Memory Projection
 
-- Revision: 106
+- Revision: 108
 - Functions: 34
 - Instructions: 550
 - Memory regions: 7
@@ -124,8 +124,8 @@
 
 ### SQLite Event Types
 
-- Total rows: 7
-- Rows shown: 7
+- Total rows: 8
+- Rows shown: 8
 - Sampling: all
 
 | Event type | Rows |
@@ -134,13 +134,14 @@
 | FunctionStateChanged | 34 |
 | ListingChunkPublished | 1 |
 | MemoryStateChanged | 7 |
+| NamespaceCreated | 2 |
 | ProjectCreated | 1 |
 | ProjectInputsChanged | 1 |
 | SymbolStateChanged | 56 |
 
 ### SQLite Event History
 
-- Total rows: 106
+- Total rows: 108
 - Rows shown: 100
 - Sampling: stable-random
 
@@ -155,97 +156,97 @@
 | 7 | MemoryStateChanged | project_memory | .pdata |
 | 8 | MemoryStateChanged | project_memory | .rsrc |
 | 9 | MemoryStateChanged | project_memory | .reloc |
-| 10 | SymbolStateChanged | symbol | _add_Calculator_demangle_fixture_QEAAHHH_Z |
-| 11 | SymbolStateChanged | symbol | _combine_overload_fixture_YAHHH_Z |
-| 12 | SymbolStateChanged | symbol | _combine_overload_fixture_YAMMM_Z |
-| 13 | SymbolStateChanged | symbol | _scale_Calculator_demangle_fixture_SAHH_Z |
-| 14 | SymbolStateChanged | symbol | abort_path_one |
-| 15 | SymbolStateChanged | symbol | abort_path_three |
-| 16 | SymbolStateChanged | symbol | abort_path_two |
-| 17 | SymbolStateChanged | symbol | callback_add |
-| 19 | SymbolStateChanged | symbol | callback_rotate |
-| 20 | SymbolStateChanged | symbol | engine_abort |
-| 21 | SymbolStateChanged | symbol | engine_au |
-| 22 | SymbolStateChanged | symbol | engine_banner |
-| 23 | SymbolStateChanged | symbol | engine_callbacks |
-| 25 | SymbolStateChanged | symbol | engine_difficulty_levels |
-| 26 | SymbolStateChanged | symbol | engine_format |
-| 27 | SymbolStateChanged | symbol | engine_gif |
-| 28 | SymbolStateChanged | symbol | engine_global_ticks |
-| 29 | SymbolStateChanged | symbol | engine_midi |
-| 30 | SymbolStateChanged | symbol | engine_non_ascii |
-| 31 | SymbolStateChanged | symbol | engine_png |
-| 32 | SymbolStateChanged | symbol | engine_pointer_data |
-| 33 | SymbolStateChanged | symbol | engine_selector |
-| 34 | SymbolStateChanged | symbol | engine_short |
-| 35 | SymbolStateChanged | symbol | engine_state |
-| 36 | SymbolStateChanged | symbol | engine_table_sentinel |
-| 37 | SymbolStateChanged | symbol | engine_tick |
-| 38 | SymbolStateChanged | symbol | engine_unterminated |
-| 39 | SymbolStateChanged | symbol | engine_wave |
-| 40 | SymbolStateChanged | symbol | filler_engine_a |
-| 41 | SymbolStateChanged | symbol | filler_engine_b |
-| 42 | SymbolStateChanged | symbol | filler_engine_c |
-| 43 | SymbolStateChanged | symbol | filler_engine_d |
-| 44 | SymbolStateChanged | symbol | fixture_entry |
-| 45 | SymbolStateChanged | symbol | invoke_callback |
-| 46 | SymbolStateChanged | symbol | mutual_alpha |
-| 47 | SymbolStateChanged | symbol | mutual_beta |
-| 48 | SymbolStateChanged | symbol | overloaded_sum |
-| 49 | SymbolStateChanged | symbol | overloaded_sum_float |
-| 50 | SymbolStateChanged | symbol | recursive_score |
-| 51 | SymbolStateChanged | symbol | resource_lookup |
-| 53 | SymbolStateChanged | symbol | snapshot_damage |
-| 54 | SymbolStateChanged | symbol | snapshot_eight_argument_callee |
-| 55 | SymbolStateChanged | symbol | snapshot_eight_argument_caller |
-| 56 | SymbolStateChanged | symbol | sparse_mode |
-| 57 | SymbolStateChanged | symbol | switch_mode |
-| 58 | SymbolStateChanged | symbol | system_calls |
-| 61 | SymbolStateChanged | symbol | update_packet_control_flags |
-| 62 | SymbolStateChanged | symbol | GetTickCount · KERNEL32.dll |
-| 63 | SymbolStateChanged | symbol | ExitProcess · KERNEL32.dll |
-| 64 | SymbolStateChanged | symbol | OutputDebugStringA · KERNEL32.dll |
-| 65 | SymbolStateChanged | symbol | LoadStringW · USER32.dll |
-| 66 | ListingChunkPublished | sleigh |  |
-| 67 | FunctionStateChanged | sleigh | fixture_entry |
-| 68 | FunctionStateChanged | sleigh | _add_Calculator_demangle_fixture_QEAAHHH_Z |
-| 69 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAHHH_Z |
-| 70 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAMMM_Z |
-| 71 | FunctionStateChanged | sleigh | _scale_Calculator_demangle_fixture_SAHH_Z |
-| 72 | FunctionStateChanged | sleigh | abort_path_one |
-| 73 | FunctionStateChanged | sleigh | abort_path_three |
-| 74 | FunctionStateChanged | sleigh | abort_path_two |
-| 75 | FunctionStateChanged | sleigh | callback_add |
-| 76 | FunctionStateChanged | sleigh | callback_mask |
-| 77 | FunctionStateChanged | sleigh | callback_rotate |
-| 78 | FunctionStateChanged | sleigh | engine_abort |
-| 79 | FunctionStateChanged | sleigh | engine_tick |
-| 80 | FunctionStateChanged | sleigh | filler_engine_a |
-| 81 | FunctionStateChanged | sleigh | filler_engine_b |
-| 82 | FunctionStateChanged | sleigh | filler_engine_c |
-| 83 | FunctionStateChanged | sleigh | filler_engine_d |
-| 84 | FunctionStateChanged | sleigh | invoke_callback |
-| 85 | FunctionStateChanged | sleigh | mutual_alpha |
-| 86 | FunctionStateChanged | sleigh | mutual_beta |
-| 88 | FunctionStateChanged | sleigh | overloaded_sum_float |
-| 89 | FunctionStateChanged | sleigh | recursive_score |
-| 90 | FunctionStateChanged | sleigh | resource_lookup |
-| 91 | FunctionStateChanged | sleigh | shutdown_engine |
-| 92 | FunctionStateChanged | sleigh | snapshot_damage |
-| 93 | FunctionStateChanged | sleigh | snapshot_eight_argument_callee |
-| 94 | FunctionStateChanged | sleigh | snapshot_eight_argument_caller |
-| 95 | FunctionStateChanged | sleigh | sparse_mode |
-| 96 | FunctionStateChanged | sleigh | switch_mode |
-| 97 | FunctionStateChanged | sleigh | system_calls |
-| 98 | FunctionStateChanged | sleigh | update_entity |
-| 99 | FunctionStateChanged | sleigh | update_entity_pointer |
-| 100 | FunctionStateChanged | sleigh | update_packet_control_flags |
-| 101 | AnalysisRunStateChanged | runtime.analysis | started |
-| 102 | AnalysisRunStateChanged | runtime.analysis | completed |
+| 10 | NamespaceCreated | user |  |
+| 11 | NamespaceCreated | user |  |
+| 12 | SymbolStateChanged | symbol | _add_Calculator_demangle_fixture_QEAAHHH_Z |
+| 13 | SymbolStateChanged | symbol | _combine_overload_fixture_YAHHH_Z |
+| 14 | SymbolStateChanged | symbol | _combine_overload_fixture_YAMMM_Z |
+| 15 | SymbolStateChanged | symbol | _scale_Calculator_demangle_fixture_SAHH_Z |
+| 16 | SymbolStateChanged | symbol | abort_path_one |
+| 17 | SymbolStateChanged | symbol | abort_path_three |
+| 18 | SymbolStateChanged | symbol | abort_path_two |
+| 19 | SymbolStateChanged | symbol | callback_add |
+| 20 | SymbolStateChanged | symbol | callback_mask |
+| 21 | SymbolStateChanged | symbol | callback_rotate |
+| 22 | SymbolStateChanged | symbol | engine_abort |
+| 23 | SymbolStateChanged | symbol | engine_au |
+| 24 | SymbolStateChanged | symbol | engine_banner |
+| 25 | SymbolStateChanged | symbol | engine_callbacks |
+| 26 | SymbolStateChanged | symbol | engine_config |
+| 27 | SymbolStateChanged | symbol | engine_difficulty_levels |
+| 28 | SymbolStateChanged | symbol | engine_format |
+| 29 | SymbolStateChanged | symbol | engine_gif |
+| 30 | SymbolStateChanged | symbol | engine_global_ticks |
+| 31 | SymbolStateChanged | symbol | engine_midi |
+| 32 | SymbolStateChanged | symbol | engine_non_ascii |
+| 34 | SymbolStateChanged | symbol | engine_pointer_data |
+| 35 | SymbolStateChanged | symbol | engine_selector |
+| 36 | SymbolStateChanged | symbol | engine_short |
+| 37 | SymbolStateChanged | symbol | engine_state |
+| 38 | SymbolStateChanged | symbol | engine_table_sentinel |
+| 39 | SymbolStateChanged | symbol | engine_tick |
+| 40 | SymbolStateChanged | symbol | engine_unterminated |
+| 41 | SymbolStateChanged | symbol | engine_wave |
+| 42 | SymbolStateChanged | symbol | filler_engine_a |
+| 43 | SymbolStateChanged | symbol | filler_engine_b |
+| 44 | SymbolStateChanged | symbol | filler_engine_c |
+| 45 | SymbolStateChanged | symbol | filler_engine_d |
+| 46 | SymbolStateChanged | symbol | fixture_entry |
+| 47 | SymbolStateChanged | symbol | invoke_callback |
+| 48 | SymbolStateChanged | symbol | mutual_alpha |
+| 49 | SymbolStateChanged | symbol | mutual_beta |
+| 50 | SymbolStateChanged | symbol | overloaded_sum |
+| 54 | SymbolStateChanged | symbol | shutdown_engine |
+| 55 | SymbolStateChanged | symbol | snapshot_damage |
+| 56 | SymbolStateChanged | symbol | snapshot_eight_argument_callee |
+| 57 | SymbolStateChanged | symbol | snapshot_eight_argument_caller |
+| 58 | SymbolStateChanged | symbol | sparse_mode |
+| 59 | SymbolStateChanged | symbol | switch_mode |
+| 60 | SymbolStateChanged | symbol | system_calls |
+| 62 | SymbolStateChanged | symbol | update_entity_pointer |
+| 63 | SymbolStateChanged | symbol | update_packet_control_flags |
+| 64 | SymbolStateChanged | symbol | GetTickCount · KERNEL32.dll |
+| 65 | SymbolStateChanged | symbol | ExitProcess · KERNEL32.dll |
+| 66 | SymbolStateChanged | symbol | OutputDebugStringA · KERNEL32.dll |
+| 67 | SymbolStateChanged | symbol | LoadStringW · USER32.dll |
+| 68 | ListingChunkPublished | sleigh |  |
+| 69 | FunctionStateChanged | sleigh | fixture_entry |
+| 70 | FunctionStateChanged | sleigh | _add_Calculator_demangle_fixture_QEAAHHH_Z |
+| 71 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAHHH_Z |
+| 72 | FunctionStateChanged | sleigh | _combine_overload_fixture_YAMMM_Z |
+| 73 | FunctionStateChanged | sleigh | _scale_Calculator_demangle_fixture_SAHH_Z |
+| 74 | FunctionStateChanged | sleigh | abort_path_one |
+| 75 | FunctionStateChanged | sleigh | abort_path_three |
+| 77 | FunctionStateChanged | sleigh | callback_add |
+| 78 | FunctionStateChanged | sleigh | callback_mask |
+| 79 | FunctionStateChanged | sleigh | callback_rotate |
+| 81 | FunctionStateChanged | sleigh | engine_tick |
+| 82 | FunctionStateChanged | sleigh | filler_engine_a |
+| 83 | FunctionStateChanged | sleigh | filler_engine_b |
+| 84 | FunctionStateChanged | sleigh | filler_engine_c |
+| 85 | FunctionStateChanged | sleigh | filler_engine_d |
+| 86 | FunctionStateChanged | sleigh | invoke_callback |
+| 87 | FunctionStateChanged | sleigh | mutual_alpha |
+| 88 | FunctionStateChanged | sleigh | mutual_beta |
+| 89 | FunctionStateChanged | sleigh | overloaded_sum |
+| 90 | FunctionStateChanged | sleigh | overloaded_sum_float |
+| 91 | FunctionStateChanged | sleigh | recursive_score |
+| 92 | FunctionStateChanged | sleigh | resource_lookup |
+| 93 | FunctionStateChanged | sleigh | shutdown_engine |
+| 95 | FunctionStateChanged | sleigh | snapshot_eight_argument_callee |
+| 96 | FunctionStateChanged | sleigh | snapshot_eight_argument_caller |
+| 97 | FunctionStateChanged | sleigh | sparse_mode |
+| 98 | FunctionStateChanged | sleigh | switch_mode |
+| 99 | FunctionStateChanged | sleigh | system_calls |
+| 100 | FunctionStateChanged | sleigh | update_entity |
+| 101 | FunctionStateChanged | sleigh | update_entity_pointer |
+| 102 | FunctionStateChanged | sleigh | update_packet_control_flags |
 | 103 | AnalysisRunStateChanged | runtime.analysis | started |
 | 104 | AnalysisRunStateChanged | runtime.analysis | completed |
 | 105 | AnalysisRunStateChanged | runtime.analysis | started |
 | 106 | AnalysisRunStateChanged | runtime.analysis | completed |
+| 107 | AnalysisRunStateChanged | runtime.analysis | started |
+| 108 | AnalysisRunStateChanged | runtime.analysis | completed |
 
 ### SQLite Memory Regions
 
@@ -394,9 +395,9 @@
 
 | Run | Status | Sequence |
 | --- | --- | --- |
-| analysis-3 | completed | 102 |
-| analysis-5 | completed | 104 |
-| analysis-7 | completed | 106 |
+| analysis-7 | completed | 104 |
+| analysis-9 | completed | 106 |
+| analysis-11 | completed | 108 |
 
 ### SQLite References
 
@@ -489,7 +490,7 @@
 ### `0x140001040` filler_engine_c
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -531,7 +532,7 @@ type.undefined8 filler_engine_c(void)
 ### `0x1400010f0` callback_rotate
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -572,7 +573,7 @@ type.undefined8 callback_rotate(uint4 param_1)
 ### `0x140001100` callback_mask
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -613,7 +614,7 @@ type.undefined8 callback_mask(uint4 param_1)
 ### `0x140001120` overloaded_sum
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -654,7 +655,7 @@ type.undefined8 overloaded_sum(int4 param_1,int4 param_2)
 ### `0x140001180` mutual_alpha
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
@@ -704,7 +705,7 @@ type.undefined8 mutual_alpha(int4 param_1)
 ### `0x140001260` sparse_mode
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
@@ -768,7 +769,7 @@ type.undefined8 sparse_mode(int4 param_1)
 ### `0x140001300` update_entity_pointer
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
@@ -818,7 +819,7 @@ type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 ### `0x140001320` snapshot_damage
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
@@ -869,7 +870,7 @@ type.undefined8 snapshot_damage(int8 param_1,int4 param_2)
 ### `0x140001340` engine_abort
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
@@ -915,7 +916,7 @@ type.undefined8 engine_abort(void)
 ### `0x140001360` abort_path_one
 
 - Status: `complete`
-- Read revision: 106
+- Read revision: 108
 - Signature: `C source: type.undefined8 abort_path_one(void)`
 - Raw instructions: 19
 - Control-flow chars: 169

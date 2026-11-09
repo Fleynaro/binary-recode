@@ -47,6 +47,8 @@ struct ProjectIdTag;
 struct ArtifactIdTag;
 /// Tags the identifier of a projected entity.
 struct EntityIdTag;
+/// Tags a project-owned namespace identity independently of its current C++ path.
+struct NamespaceIdTag;
 /// Tags the identifier of a command request.
 struct CommandIdTag;
 /// Tags the identifier of a persisted event.
@@ -66,6 +68,8 @@ using ProjectId = StrongIdentifier<ProjectIdTag>;
 using ArtifactId = StrongIdentifier<ArtifactIdTag>;
 /// Stable projected entity identifier.
 using EntityId = StrongIdentifier<EntityIdTag>;
+/// Stable identity of a logical namespace; its rendered C++ path may change over time.
+using NamespaceId = StrongIdentifier<NamespaceIdTag>;
 /// Stable command identifier.
 using CommandId = StrongIdentifier<CommandIdTag>;
 /// Stable event identifier.

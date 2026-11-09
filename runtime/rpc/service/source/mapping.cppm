@@ -38,6 +38,8 @@ struct SourceMappingContext final {
     std::function<std::string(std::string_view)> current_namespace_path;
     /// Renders an effective namespace path exactly as generated C++ source does.
     std::function<std::string(std::string_view)> source_namespace_name;
+    /// Resolves a current namespace path to its stable ID for namespace declaration mappings.
+    std::function<std::optional<core::NamespaceId>(std::string_view)> namespace_id_by_current_path;
     /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
     /// Callback that renders the selected type descriptors as a generated file.
@@ -132,6 +134,7 @@ public:
                                 .source_type_name = context.source_type_name,
                                 .source_namespace_name = context.source_namespace_name,
                                 .current_namespace_path = context.current_namespace_path,
+                                .namespace_id_by_current_path = context.namespace_id_by_current_path,
                             },
                     });
                 if (!typed_entries)
@@ -240,6 +243,8 @@ public:
                         mapped.emplace("editTarget", entry.edit_target);
                     if (!entry.namespace_path.empty())
                         mapped.emplace("namespacePath", entry.namespace_path);
+                    if (!entry.namespace_id.empty())
+                        mapped.emplace("namespaceId", entry.namespace_id.value());
                     if (entry.numeric_value && entry.edit_target == "value")
                         mapped.emplace("value", std::to_string(*entry.numeric_value));
                     if (entry.numeric_value && entry.edit_target == "bit-size")

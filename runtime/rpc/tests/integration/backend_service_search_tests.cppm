@@ -690,8 +690,10 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         ASSERT_TRUE(task_completed) << "Decompilation/index task did not complete for " << function_symbol
                                    << "; last state=" << task_state;
 
+        const auto function_metadata = service().handle("function/get", object({{"functionId", function_id}}));
+        ASSERT_TRUE(function_metadata.find("namespaceId") != nullptr) << function_metadata.stringify();
         const auto [namespace_contains_function, namespace_coverage, namespace_display_name] =
-            includes_function("namespacePath", "engine", function_id);
+            includes_function("namespaceId", function_metadata.at("namespaceId").string(), function_id);
         EXPECT_TRUE(namespace_contains_function)
             << "Namespace lookup omitted " << function_symbol << "; coverage=" << namespace_coverage;
         EXPECT_EQ(namespace_display_name, function_symbol)

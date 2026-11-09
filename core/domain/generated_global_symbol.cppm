@@ -3,6 +3,7 @@
 export module recode.core.generated_global_symbol;
 
 import std;
+import recode.core.identifiers;
 
 export namespace recode::core {
 
@@ -22,6 +23,8 @@ struct GeneratedGlobalSymbol final {
     std::uint32_t size{};
     /// Canonical namespace path to open around this declaration.
     std::string namespace_name;
+    /// Stable namespace identity used to resolve the current declaration scope.
+    NamespaceId namespace_id;
 };
 
 } // namespace recode::core

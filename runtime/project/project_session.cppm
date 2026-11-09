@@ -50,7 +50,7 @@ namespace storage = recode::runtime::storage;
 namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
 
-/// Restores SQLite's normal cache budget on every success and early-return path of a migration import.
+/// Restores SQLite's normal cache budget and WAL mode on every success and early-return path of a migration import.
 class BulkProjectionBuildCacheScope final {
 public:
     explicit BulkProjectionBuildCacheScope(storage::SqliteProjectionStore* store) : store_{store} {}
@@ -62,10 +62,10 @@ public:
         if (!active_ || store_ == nullptr)
             return;
         try {
-            const auto restored = store_->finish_bulk_projection_build();
+            const auto restored = store_->finish_bulk_projection_build(true);
             if (!restored)
                 telemetry::log(telemetry::Severity::warning, "storage",
-                               "Unable to release the SQLite bulk-build cache after project migration",
+                               "Unable to restore SQLite runtime settings after project migration",
                                std::array{telemetry::Field{"recode.error.message", restored.error().message}});
         } catch (...) {
             telemetry::log(telemetry::Severity::warning, "storage",
@@ -1666,7 +1666,7 @@ parse_source_refresh_impact_task(std::string_view payload) {
     for (const auto& entry : json["keys"]) {
         if (!entry.is_object() || !entry.contains("kind") || !entry["kind"].is_number_unsigned() ||
             entry["kind"].get<std::uint64_t>() >
-                static_cast<std::uint8_t>(recode::runtime::decompilation_index::DependencyEntityKind::namespace_path) ||
+                static_cast<std::uint8_t>(recode::runtime::decompilation_index::DependencyEntityKind::namespace_id) ||
             !entry.contains("id") || !entry["id"].is_string() || entry["id"].get_ref<const std::string&>().empty() ||
             entry["id"].get_ref<const std::string&>().size() > maximum_identity_bytes ||
             !entry.contains("facet") || !entry["facet"].is_string() ||
@@ -3254,6 +3254,16 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project dependency index is unavailable"));
         return dependency_index_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
+    }
+
+    /// Rebuilds the type/field page index after migration publishes generated type-file bindings.
+    [[nodiscard]] core::Result<void> rebuild_type_search_page_projection() {
+        std::scoped_lock lock{mutex_};
+        if (state_.status == ProjectStatus::closed || !projection_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::project_closed,
+                "Type-search page projection rebuild requires an open project session"));
+        return projection_store_->rebuild_type_search_page_projection();
     }
 
     /// Streams normalized migration rows into the ordinary project event and listing-chunk stores.
@@ -5946,37 +5956,317 @@ public:
         return decoder_->register_storage(name);
     }
 
-    /// Commits one sparse rename that updates the effective namespace path for matching project entities.
-    /// Entity snapshots remain immutable; the SQLite namespace-path projection applies this event to types,
-    /// functions, and symbols without appending one replacement snapshot per affected entity.
-    [[nodiscard]] core::Result<core::Revision>
-    rename_namespace_path(std::string original_path, std::string current_path, std::string new_path,
-                          std::optional<core::Revision> expected = std::nullopt,
-                          std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
+    /// Allocates an opaque namespace identity unique in the current project projection.
+    [[nodiscard]] core::Result<core::NamespaceId> allocate_namespace_id() {
+        constexpr std::size_t maximum_attempts{64U};
+        if (state_.revision.value == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project revision cannot allocate another namespace ID"));
+        for (std::size_t attempt{}; attempt < maximum_attempts; ++attempt) {
+            const auto ordinal = next_operation_++;
+            auto candidate = core::NamespaceId{core::make_identifier(
+                "namespace", state_.revision.value + 1U) + "-" + std::to_string(ordinal)};
+            const auto existing = projection_->namespace_path_by_id_checked(candidate);
+            if (!existing)
+                return std::unexpected(existing.error());
+            if (!existing->has_value())
+                return candidate;
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Could not allocate a unique namespace identity"));
+    }
+
+    /// Creates one namespace with an explicit project-owned identity at an unused current path.
+    [[nodiscard]] core::Result<core::NamespaceId> resolve_or_create_namespace(
+        std::string_view path, std::vector<core::events::EventDraft>& namespace_events,
+        core::NamespaceId preferred_id = {},
+        std::unordered_map<std::string, core::NamespaceId>* pending_namespace_ids = nullptr) {
+        if (path.empty() || path.size() > 4096U || core::namespace_path_prefixes(path).empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace path is malformed or exceeds 4096 bytes"));
+        const auto prefixes = core::namespace_path_prefixes(path);
+        core::NamespaceId target_id;
+        for (std::size_t index{}; index < prefixes.size(); ++index) {
+            const auto& prefix = prefixes[index];
+            const bool target = index + 1U == prefixes.size();
+            if (pending_namespace_ids) {
+                const auto pending = pending_namespace_ids->find(prefix);
+                if (pending != pending_namespace_ids->end()) {
+                    if (target && !preferred_id.empty() && preferred_id != pending->second)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "The requested namespace ID conflicts with a namespace created in this commit"));
+                    if (target)
+                        target_id = pending->second;
+                    continue;
+                }
+            }
+            const auto current = projection_->namespace_id_by_current_path_checked(prefix);
+            if (!current)
+                return std::unexpected(current.error());
+            if (current->has_value()) {
+                if (target && !preferred_id.empty() && preferred_id != **current)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "A different namespace identity already owns this current path"));
+                if (pending_namespace_ids)
+                    pending_namespace_ids->insert_or_assign(prefix, **current);
+                if (target)
+                    target_id = **current;
+                continue;
+            }
+            core::NamespaceId candidate_id = target ? preferred_id : core::NamespaceId{};
+            if (candidate_id.empty()) {
+                auto allocated = allocate_namespace_id();
+                if (!allocated)
+                    return std::unexpected(allocated.error());
+                candidate_id = std::move(*allocated);
+            }
+            const auto existing_identity = projection_->namespace_path_by_id_checked(candidate_id);
+            if (!existing_identity)
+                return std::unexpected(existing_identity.error());
+            if (existing_identity->has_value() && **existing_identity != prefix) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "The requested namespace ID is already assigned to a different namespace path"));
+            }
+            const auto correlation =
+                core::CorrelationId{core::make_identifier("namespace-create", next_operation_++)};
+            namespace_events.push_back(core::events::namespace_created(config_.id, candidate_id, prefix, correlation));
+            if (pending_namespace_ids)
+                pending_namespace_ids->insert_or_assign(prefix, candidate_id);
+            if (target)
+                target_id = candidate_id;
+        }
+        if (target_id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Namespace resolution did not produce a stable identity"));
+        return target_id;
+    }
+
+    /// Resolves names carried by entity snapshots against the current namespace catalog and persists missing nodes.
+    ///
+    /// Namespace IDs are opaque and persisted independently of their current display paths.
+    [[nodiscard]] core::Result<std::optional<std::vector<core::events::EventDraft>>>
+    normalize_event_namespace_ids(std::span<const core::events::EventDraft> drafts) {
+        struct NamespaceField final {
+            std::size_t draft_index{};
+            std::string path;
+            std::string id;
+            std::map<std::string, std::string> fields;
+        };
+        std::vector<NamespaceField> fields;
+        std::vector<std::string> paths;
+        std::vector<core::NamespaceId> identities;
+        std::unordered_set<std::string> unique_paths;
+        std::unordered_set<std::string> unique_ids;
+        fields.reserve(drafts.size());
+        for (std::size_t index{}; index < drafts.size(); ++index) {
+            const auto& draft = drafts[index];
+            if (draft.event_type != "FunctionStateChanged" && draft.event_type != "TypeStateChanged" &&
+                draft.event_type != "SymbolStateChanged")
+                continue;
+            auto decoded = core::events::decode_fields(draft.payload);
+            const auto path = decoded.find("namespace");
+            if (path == decoded.end() || path->second.empty()) {
+                if (decoded.contains("namespace_id"))
+                    decoded.insert_or_assign("namespace_id", std::string{});
+                fields.push_back({index, {}, {}, std::move(decoded)});
+                continue;
+            }
+            const auto id = decoded.find("namespace_id");
+            const std::string id_value = id == decoded.end() ? std::string{} : id->second;
+            if (path->second.size() > 4096U || id_value.size() > 256U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "An entity snapshot contains an out-of-bounds namespace path or identity"));
+            if (unique_paths.insert(path->second).second)
+                paths.push_back(path->second);
+            if (!id_value.empty() && unique_ids.insert(id_value).second)
+                identities.emplace_back(id_value);
+            fields.push_back({index, path->second, id_value, std::move(decoded)});
+        }
+        if (fields.empty())
+            return std::optional<std::vector<core::events::EventDraft>>{};
+
+        std::unordered_map<std::string, core::NamespacePathMapping> mapping_by_id;
+        std::unordered_map<std::string, core::NamespaceId> owner_by_path;
+        constexpr std::size_t namespace_lookup_batch_size{400U};
+        for (std::size_t offset{}; offset < identities.size(); offset += namespace_lookup_batch_size) {
+            const auto count = std::min(namespace_lookup_batch_size, identities.size() - offset);
+            const auto mappings = projection_->namespace_paths_by_identity_checked(
+                std::span<const core::NamespaceId>{identities}.subspan(offset, count));
+            if (!mappings)
+                return std::unexpected(mappings.error());
+            for (const auto& mapping : *mappings)
+                mapping_by_id.insert_or_assign(mapping.namespace_id.value(), mapping);
+        }
+        for (std::size_t offset{}; offset < paths.size(); offset += namespace_lookup_batch_size) {
+            const auto count = std::min(namespace_lookup_batch_size, paths.size() - offset);
+            const auto mappings = projection_->namespace_ids_by_current_paths_checked(
+                std::span<const std::string>{paths}.subspan(offset, count));
+            if (!mappings)
+                return std::unexpected(mappings.error());
+            for (const auto& mapping : *mappings)
+                owner_by_path.insert_or_assign(mapping.current_path, mapping.namespace_id);
+        }
+
+        std::vector<core::events::EventDraft> namespace_events;
+        std::unordered_map<std::string, core::NamespaceId> pending_namespace_ids;
+        std::unordered_map<std::string, core::NamespaceId> selected_by_path;
+        std::optional<std::vector<core::events::EventDraft>> result;
+        const auto mutable_drafts = [&]() -> std::vector<core::events::EventDraft>& {
+            if (!result)
+                result.emplace(drafts.begin(), drafts.end());
+            return *result;
+        };
+        for (auto& item : fields) {
+            if (item.path.empty()) {
+                if (item.fields.contains("namespace_id") && item.fields.at("namespace_id").empty())
+                    continue;
+                item.fields.insert_or_assign("namespace_id", std::string{});
+                mutable_drafts()[item.draft_index].payload = core::events::encode_fields(item.fields);
+                continue;
+            }
+
+            const auto identity = mapping_by_id.find(item.id);
+            const auto owner = owner_by_path.find(item.path);
+            core::NamespaceId selected_id;
+            std::string selected_path = item.path;
+            if (identity != mapping_by_id.end()) {
+                selected_id = identity->second.namespace_id;
+                selected_path = identity->second.current_path;
+            } else if (owner != owner_by_path.end()) {
+                if (!item.id.empty() && item.id != owner->second.value())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The requested namespace ID conflicts with the owner of this current path"));
+                selected_id = owner->second;
+            } else if (const auto pending = pending_namespace_ids.find(item.path);
+                       pending != pending_namespace_ids.end()) {
+                if (!item.id.empty() && item.id != pending->second.value())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The requested namespace ID conflicts with a namespace created in this commit"));
+                selected_id = pending->second;
+            } else {
+                core::NamespaceId preferred_id;
+                if (!item.id.empty())
+                    preferred_id = core::NamespaceId{item.id};
+                auto created = resolve_or_create_namespace(item.path, namespace_events, preferred_id,
+                                                           &pending_namespace_ids);
+                if (!created)
+                    return std::unexpected(created.error());
+                selected_id = *created;
+                for (const auto& [path, id] : pending_namespace_ids)
+                    owner_by_path.insert_or_assign(path, id);
+            }
+
+            if (const auto prior = selected_by_path.find(selected_path);
+                prior != selected_by_path.end() && prior->second != selected_id)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "One commit assigns different namespace IDs to the same current path"));
+            selected_by_path.insert_or_assign(selected_path, selected_id);
+            const auto stored_namespace_id = item.fields.find("namespace_id");
+            const auto stored_namespace_path = item.fields.find("namespace");
+            if (stored_namespace_id == item.fields.end() || stored_namespace_path == item.fields.end() ||
+                stored_namespace_id->second != selected_id.value() || stored_namespace_path->second != selected_path) {
+                item.fields.insert_or_assign("namespace_id", selected_id.value());
+                item.fields.insert_or_assign("namespace", selected_path);
+                mutable_drafts()[item.draft_index].payload = core::events::encode_fields(item.fields);
+            }
+        }
+        if (!namespace_events.empty()) {
+            auto& selected = mutable_drafts();
+            selected.insert(selected.begin(), std::make_move_iterator(namespace_events.begin()),
+                            std::make_move_iterator(namespace_events.end()));
+        }
+        return result;
+    }
+
+    /// Creates one namespace with an explicit project-owned identity at an unused current path.
+    [[nodiscard]] core::Result<core::NamespaceSnapshot> create_namespace(std::string path) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
-        if (original_path.empty() || current_path.empty() || new_path.empty() || original_path.size() > 4096U ||
+        if (path.empty() || path.size() > 4096U || core::namespace_path_prefixes(path).empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace path is malformed or exceeds 4096 bytes"));
+        const auto current_owner = projection_->namespace_id_by_current_path_checked(path);
+        if (!current_owner)
+            return std::unexpected(current_owner.error());
+        if (current_owner->has_value())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A namespace already owns this current path"));
+        std::vector<core::events::EventDraft> events;
+        events.reserve(core::namespace_path_prefixes(path).size());
+        const auto namespace_id = resolve_or_create_namespace(path, events);
+        if (!namespace_id)
+            return std::unexpected(namespace_id.error());
+        const auto separator = path.rfind("::");
+        const auto name = separator == std::string::npos ? path : path.substr(separator + 2U);
+        const auto committed = commit(events, state_.revision);
+        if (!committed)
+            return std::unexpected(committed.error());
+        core::NamespaceId parent_id;
+        const auto prefixes = core::namespace_path_prefixes(path);
+        if (prefixes.size() > 1U) {
+            const auto parent_path = prefixes[prefixes.size() - 2U];
+            const auto resolved_parent = projection_->namespace_id_by_current_path_checked(parent_path);
+            if (resolved_parent && resolved_parent->has_value())
+                parent_id = **resolved_parent;
+        }
+        return core::NamespaceSnapshot{*namespace_id, parent_id, name, committed->committed_revision.value};
+    }
+
+    /// Renames a namespace by stable ID while enforcing exact current-path uniqueness.
+    [[nodiscard]] core::Result<core::Revision> rename_namespace(
+        const core::NamespaceId& namespace_id, std::string current_path, std::string new_path,
+        std::optional<core::Revision> expected = std::nullopt,
+        std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        if (namespace_id.empty() || namespace_id.value().size() > 256U || current_path.empty() || new_path.empty() ||
             current_path.size() > 4096U || new_path.size() > 4096U || current_path == new_path ||
+            core::namespace_path_prefixes(current_path).empty() || core::namespace_path_prefixes(new_path).empty() ||
             core::namespace_path_is_within(new_path, current_path))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Namespace paths are malformed or create a recursive rename"));
-        const auto current_dependency_path = current_path;
+                                                     "Namespace identity or paths are malformed"));
+        const auto indexed_path = projection_->namespace_path_by_id_checked(namespace_id);
+        if (!indexed_path)
+            return std::unexpected(indexed_path.error());
+        if (!indexed_path->has_value() || **indexed_path != current_path)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Namespace path changed before this rename"));
+        const auto target_owner = projection_->namespace_id_by_current_path_checked(new_path);
+        if (!target_owner)
+            return std::unexpected(target_owner.error());
+        if (target_owner->has_value() && **target_owner != namespace_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A different namespace already owns this current path"));
+
         const auto correlation = core::CorrelationId{core::make_identifier("namespace-rename", next_operation_++)};
-        const auto event = core::events::namespace_path_renamed(config_.id, std::move(original_path),
-                                                                std::move(current_path), std::move(new_path), correlation);
-        std::vector<decompilation_index::DependencyKey> namespace_dependencies{
-            {decompilation_index::DependencyEntityKind::namespace_path, event.aggregate_id, {}}};
-        // Function dependency snapshots retain imported namespace paths, while a regenerated source-file snapshot
-        // may record the current mapped spelling. Query both identities so later renames still reach both indexes.
-        if (current_dependency_path != event.aggregate_id)
+        const auto current_namespace_path = current_path;
+        const auto event = core::events::namespace_renamed(config_.id, namespace_id, std::move(current_path),
+                                                           std::move(new_path), correlation);
+        const auto affected_namespace_ids =
+            projection_->namespace_ids_in_current_subtree_checked(current_namespace_path, 4096U);
+        if (!affected_namespace_ids)
+            return std::unexpected(affected_namespace_ids.error());
+        std::vector<decompilation_index::DependencyKey> namespace_dependencies;
+        namespace_dependencies.reserve(affected_namespace_ids->size());
+        for (const auto& affected_namespace_id : *affected_namespace_ids)
             namespace_dependencies.push_back(
-                {decompilation_index::DependencyEntityKind::namespace_path, current_dependency_path, {}});
+                {decompilation_index::DependencyEntityKind::namespace_id, affected_namespace_id.value(), {}});
         std::vector<core::SourceFileIdentity> source_file_seeds;
         if (source_file_seed)
             source_file_seeds.push_back(std::move(*source_file_seed));
         const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision),
-                                      std::move(namespace_dependencies), {}, {}, std::move(source_file_seeds));
+                                      std::move(namespace_dependencies), {}, {}, std::move(source_file_seeds),
+                                      project_session_detail::DurableTaskOptions{
+                                          .force_native_decompilation = true});
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -8082,7 +8372,9 @@ private:
                                                                      std::vector<std::string> direct_refresh_functions = {},
                                                                      std::vector<core::SourceFileIdentity> include_file_seeds = {},
                                                                      std::vector<core::SourceFileIdentity>
-                                                                         source_file_regeneration_seeds = {}) {
+                                                                         source_file_regeneration_seeds = {},
+                                                                     project_session_detail::DurableTaskOptions
+                                                                         task_options = {}) {
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_bus"};
         span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
@@ -8103,7 +8395,19 @@ private:
         hooks.transform_drafts = [this](core::Revision current_revision,
                                         std::span<const core::events::EventDraft> current_drafts) {
             static_cast<void>(current_revision);
-            return normalize_global_symbol_names(current_drafts);
+            auto normalized_namespaces = normalize_event_namespace_ids(current_drafts);
+            if (!normalized_namespaces)
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_namespaces.error())};
+            const auto namespace_drafts = normalized_namespaces->has_value()
+                                              ? std::span<const core::events::EventDraft>{**normalized_namespaces}
+                                              : current_drafts;
+            auto normalized_symbols = normalize_global_symbol_names(namespace_drafts);
+            if (!normalized_symbols)
+                return normalized_symbols;
+            if (normalized_symbols->has_value())
+                return normalized_symbols;
+            return normalized_namespaces;
         };
         if (!refresh_keys.empty() || !direct_refresh_functions.empty() || !include_file_seeds.empty() ||
             !source_file_regeneration_seeds.empty()) {
@@ -8112,12 +8416,13 @@ private:
                 [this, gate_batch_id, refresh_keys = std::move(refresh_keys),
                  direct_refresh_functions = std::move(direct_refresh_functions),
                  include_file_seeds = std::move(include_file_seeds),
-                 source_file_regeneration_seeds = std::move(source_file_regeneration_seeds)](
+                 source_file_regeneration_seeds = std::move(source_file_regeneration_seeds),
+                 task_options](
                     core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
                     return prepare_mutation_refresh(
                         current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
-                        project_session_detail::DurableTaskOptions{},
-                        20, true, {}, false, 0U, include_file_seeds, source_file_regeneration_seeds);
+                        task_options, 20, true, {}, false, task_options.source_overlay_revision, include_file_seeds,
+                        source_file_regeneration_seeds);
                 };
             hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
                 if (!*gate_batch_id)
@@ -8171,7 +8476,19 @@ private:
         hooks.transform_drafts = [this](core::Revision current_revision,
                                         std::span<const core::events::EventDraft> current_drafts) {
             static_cast<void>(current_revision);
-            return normalize_global_symbol_names(current_drafts);
+            auto normalized_namespaces = normalize_event_namespace_ids(current_drafts);
+            if (!normalized_namespaces)
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_namespaces.error())};
+            const auto namespace_drafts = normalized_namespaces->has_value()
+                                              ? std::span<const core::events::EventDraft>{**normalized_namespaces}
+                                              : current_drafts;
+            auto normalized_symbols = normalize_global_symbol_names(namespace_drafts);
+            if (!normalized_symbols)
+                return normalized_symbols;
+            if (normalized_symbols->has_value())
+                return normalized_symbols;
+            return normalized_namespaces;
         };
         if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
             auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();

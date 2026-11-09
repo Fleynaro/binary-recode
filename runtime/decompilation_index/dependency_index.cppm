@@ -50,7 +50,7 @@ namespace core = recode::core;
 [[nodiscard]] constexpr std::string_view entity_kind_name(std::uint8_t kind) noexcept {
     constexpr std::array names{"function", "global_symbol", "data_type", "structure_field", "enum_value",
                                "function_parameter", "function_return", "memory_region", "call_target", "other",
-                               "namespace_path"};
+                               "namespace_id"};
     return kind < names.size() ? names[kind] : "other";
 }
 
@@ -344,7 +344,7 @@ enum class DependencyEntityKind : std::uint8_t {
     memory_region,      ///< A mapped memory region affecting a function result.
     call_target,        ///< A resolved or unresolved call-target identity.
     other,              ///< An extension point for another supported dependency.
-    namespace_path,     ///< A canonical namespace path used by a function's source or identity.
+    namespace_id,       ///< A stable namespace identity used by a function's source or identity.
 };
 
 /// Identifies an ordered semantic step in a decompiler-derived access path.
@@ -1357,7 +1357,7 @@ public:
             std::ranges::any_of(keys, [](const auto& key) {
                 return key.entity_id.empty() || key.entity_id.size() > 4096U || key.facet.size() > 4096U ||
                        static_cast<std::uint8_t>(key.entity_kind) >
-                           static_cast<std::uint8_t>(DependencyEntityKind::namespace_path);
+                           static_cast<std::uint8_t>(DependencyEntityKind::namespace_id);
             }))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
@@ -1778,7 +1778,7 @@ public:
             std::ranges::any_of(entities, [](const auto& key) {
                 return key.entity_id.empty() || key.entity_id.size() > 4096U || key.facet.size() > 4096U ||
                        static_cast<std::uint8_t>(key.entity_kind) >
-                           static_cast<std::uint8_t>(DependencyEntityKind::namespace_path);
+                           static_cast<std::uint8_t>(DependencyEntityKind::namespace_id);
             }) ||
             (!after.id.empty() && (after.id.size() > 4096U ||
                                    static_cast<std::uint8_t>(after.kind) >
@@ -3190,7 +3190,7 @@ private:
 
     /// Parses one persisted entity-kind spelling into the shared source dependency category.
     [[nodiscard]] static core::Result<core::SourceDependencyEntityKind> parse_entity_kind(std::string_view value) {
-        for (std::uint8_t kind{}; kind <= static_cast<std::uint8_t>(DependencyEntityKind::namespace_path); ++kind)
+        for (std::uint8_t kind{}; kind <= static_cast<std::uint8_t>(DependencyEntityKind::namespace_id); ++kind)
             if (value == dependency_index_detail::entity_kind_name(kind))
                 return static_cast<core::SourceDependencyEntityKind>(kind);
         return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,

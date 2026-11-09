@@ -9,6 +9,7 @@ import recode.core.diagnostics;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
 import recode.core.identifiers;
+import recode.core.namespace_identity;
 import recode.core.symbol;
 
 export namespace recode::core::events {
@@ -73,7 +74,8 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
 /// @param fields Decoded key-value payload fields from one type event.
 /// @return True only when declared child counts match all indexed fields and no unsupported key exists.
 [[nodiscard]] inline bool has_supported_type_event_fields_impl(const std::map<std::string, std::string>& fields,
-                                                               bool require_source_name) {
+                                                               bool require_source_name,
+                                                               bool require_namespace_id) {
     const auto unsigned_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
         const auto iterator = fields.find(std::string{key});
         if (iterator == fields.end() || iterator->second.empty())
@@ -92,8 +94,8 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     if (fields.size() < required_fields.size() ||
         !std::ranges::all_of(required_fields, [&](std::string_view field) {
             return fields.contains(std::string{field});
-        }) ||
-        (require_source_name && !fields.contains("source_name")))
+        }) || (require_source_name && !fields.contains("source_name")) ||
+        (require_namespace_id && !fields.contains("namespace_id")))
         return false;
     const auto field_count = unsigned_field("field_count");
     const auto enum_count = unsigned_field("enum_count");
@@ -109,6 +111,8 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
         expected.emplace(field);
     if (require_source_name)
         expected.emplace("source_name");
+    if (require_namespace_id)
+        expected.emplace("namespace_id");
     for (std::uint64_t index = 0; index < *field_count; ++index) {
         const auto prefix = "field." + std::to_string(index) + ".";
         for (const auto field : {"id", "name", "type_id", "offset", "length", "bit_offset", "bit_size",
@@ -147,19 +151,25 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
 
 /// Validates a historical complete type-descriptor event that predates source-name provenance.
 [[nodiscard]] inline bool has_supported_type_event_fields_v2(const std::map<std::string, std::string>& fields) {
-    return has_supported_type_event_fields_impl(fields, false);
+    return has_supported_type_event_fields_impl(fields, false, false);
 }
 
-/// Validates the active complete type-descriptor event including original-name provenance.
+/// Validates the historical type-descriptor schema with original-name provenance but no namespace ID.
 [[nodiscard]] inline bool has_supported_type_event_fields_v3(const std::map<std::string, std::string>& fields) {
-    return has_supported_type_event_fields_impl(fields, true);
+    return has_supported_type_event_fields_impl(fields, true, false);
+}
+
+/// Validates the namespace-ID-bearing type snapshot schema while retaining its legacy path spelling.
+[[nodiscard]] inline bool has_supported_type_event_fields_v4(const std::map<std::string, std::string>& fields) {
+    return has_supported_type_event_fields_impl(fields, true, true);
 }
 
 /// Validates an event version and its exact payload field set, including supported historical type events.
 [[nodiscard]] inline bool has_supported_type_event_schema(std::uint32_t version,
                                                           const std::map<std::string, std::string>& fields) {
     return (version == 2U && has_supported_type_event_fields_v2(fields)) ||
-           (version == type_event_schema_version && has_supported_type_event_fields_v3(fields));
+           (version == 3U && has_supported_type_event_fields_v3(fields)) ||
+           (version == type_event_schema_version && has_supported_type_event_fields_v4(fields));
 }
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
@@ -198,7 +208,7 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
 
 /// Serializes a complete type graph node into the deterministic event field format.
 /// @param type Data type descriptor to validate, persist, or render.
-[[nodiscard]] inline std::string encode_data_type(const DataTypeDescriptor& type) {
+[[nodiscard]] inline std::string encode_data_type(const ProjectId& project, const DataTypeDescriptor& type) {
     std::vector<std::pair<std::string, std::string>> fields;
     const auto add = [&fields](std::string key, std::string value) {
         fields.emplace_back(std::move(key), std::move(value));
@@ -211,6 +221,7 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     add("name", source_data_type_identifier(source_name, type.kind));
     add("source_name", source_name);
     add("namespace", type.namespace_name);
+    add("namespace_id", type.namespace_id.value());
     add("kind", data_type_kind_name(type.kind));
     add("size", std::to_string(type.size));
     add("alignment", std::to_string(type.alignment));
@@ -291,7 +302,7 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
                       std::nullopt,
                       "type",
                       "type-" + type.id + "-" + correlation.value(),
-                      encode_data_type(type)};
+                      encode_data_type(project, type)};
 }
 
 /// Creates a serializable generated-file binding event for an ordered type header.

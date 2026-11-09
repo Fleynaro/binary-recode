@@ -770,27 +770,9 @@ public:
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
         if (method == "function/dependents")
-            return DecompilationIndexRpcService{
-                project_state_.facade,
-                [this](std::string_view path,
-                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
-                    return source_rpc_.current_namespace_path_for(path, std::move(query));
-                },
-                [this](std::string_view path,
-                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
-                    return source_rpc_.original_namespace_path_for(path, std::move(query));
-                }}.dependents(params);
+            return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
         if (method == "source/dependents")
-            return DecompilationIndexRpcService{
-                project_state_.facade,
-                [this](std::string_view path,
-                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
-                    return source_rpc_.current_namespace_path_for(path, std::move(query));
-                },
-                [this](std::string_view path,
-                       std::shared_ptr<const core::contracts::IProjectQuery> query) {
-                    return source_rpc_.original_namespace_path_for(path, std::move(query));
-                }}.source_dependents(params);
+            return DecompilationIndexRpcService{project_state_.facade}.source_dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
         if (method == "taskQueue/startDecompileAll")
@@ -1559,7 +1541,8 @@ private:
             {"id", function.key.entity.value()},
             {"name", function.name.empty() ? core::make_function_identifier(function.key.entry.offset)
                                             : function.name},
-            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_name)},
+            {"namespaceId", function.namespace_id.value()},
+            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_id)},
             {"entry", address_string(function.key.entry)},
             {"end", address_string(function_end(function))},
             {"imageId", query_state_.image_id},
@@ -1620,7 +1603,7 @@ private:
                        signature ? source_rpc_.type_name_for_id(signature->return_type.value(), type_query)
                                  : std::string{"unknown"});
         result.insert_or_assign("namespace",
-                                source_rpc_.current_namespace_path_for(function.namespace_name, type_query));
+                                source_rpc_.current_namespace_path_for(function.namespace_id, type_query));
         if (signature) {
             result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
             result.emplace("module", std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string());
@@ -2038,7 +2021,8 @@ private:
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
-            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_name, project_query)},
+            {"namespaceId", function.namespace_id.value()},
+            {"namespace", source_rpc_.current_namespace_path_for(function.namespace_id, project_query)},
             {"signature",
              function.signature ? function_signature_text(function.name, *function.signature, project_query,
                                                           &type_spelling_cache)
@@ -3374,6 +3358,17 @@ private:
                     message += " (" + headers_published.error().remediation + ")";
                 throw RpcError{-32001, std::move(message)};
             }
+            // Header publication may append current type-file binding events after the streamed entity projection.
+            // Rebuild the derived empty-query page index only after those final current type events are committed.
+            const auto type_search_page_projection =
+                project_state_.facade->rebuild_type_search_page_projection();
+            if (!type_search_page_projection) {
+                outcome.failure_category = "type_search_index_failed";
+                publish_failure(type_search_page_projection.error().message);
+                span.fail(type_search_page_projection.error(), "rebuild_type_search_page_projection");
+                throw RpcError{-32001, "Unable to finalize migrated type search: " +
+                                           type_search_page_projection.error().message};
+            }
             // Imported facts and generated shared headers are now committed, so the durable queue can run.
             if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
                 outcome.failure_category = "decompilation_queue_start_failed";
@@ -3866,6 +3861,11 @@ private:
             .current_namespace_path = [this](std::string_view path,
                                              std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
                 return source_rpc_.current_namespace_path_for(path, std::move(pinned_query));
+            },
+            .current_namespace_path_by_id = [this](
+                const core::NamespaceId& namespace_id,
+                std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                return source_rpc_.current_namespace_path_for(namespace_id, std::move(pinned_query));
             },
             .original_namespace_path = [this](std::string_view path,
                                               std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {

@@ -155,6 +155,8 @@ struct DataTypeDescriptor {
     std::int32_t source_priority{};
     /// Project revision associated with this snapshot.
     std::uint64_t revision{};
+    /// Stable owning namespace identity; empty denotes a legacy path-only snapshot or global scope.
+    NamespaceId namespace_id;
 };
 
 /// Validates type alignment, enum width/range, composite storage, bit ranges, and layout overlap.

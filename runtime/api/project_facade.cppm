@@ -362,6 +362,11 @@ public:
         return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
+    /// Rebuilds the current type/field recent-page projection after migration source files are published.
+    [[nodiscard]] core::Result<void> rebuild_type_search_page_projection() {
+        return session_->rebuild_type_search_page_projection();
+    }
+
     /// Commits a bounded provider stream through the project's immutable-object, event, and projection path.
     /// @param read_entity Pulls normalized provider-neutral entities until it returns an empty optional.
     /// @param format_id Stable source-format identity registered by a migration provider.
@@ -415,14 +420,18 @@ public:
         return session_->register_storage(name);
     }
 
-    /// Renames one namespace path and all descendant namespace paths in the canonical project view.
-    [[nodiscard]] core::Result<core::Revision> rename_namespace_path(std::string original_path,
-                                                                     std::string current_path, std::string new_path,
-                                                                     std::optional<core::Revision> expected = std::nullopt,
-                                                                     std::optional<core::SourceFileIdentity>
-                                                                         source_file_seed = std::nullopt) {
-        return session_->rename_namespace_path(std::move(original_path), std::move(current_path),
-                                               std::move(new_path), expected, std::move(source_file_seed));
+    /// Creates one namespace at an unused current spelling and returns its stable identity.
+    [[nodiscard]] core::Result<core::NamespaceSnapshot> create_namespace(std::string path) {
+        return session_->create_namespace(std::move(path));
+    }
+
+    /// Renames a namespace by stable identity instead of using its current spelling as an entity key.
+    [[nodiscard]] core::Result<core::Revision> rename_namespace(
+        const core::NamespaceId& namespace_id, std::string current_path, std::string new_path,
+        std::optional<core::Revision> expected = std::nullopt,
+        std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
+        return session_->rename_namespace(namespace_id, std::move(current_path), std::move(new_path), expected,
+                                           std::move(source_file_seed));
     }
 
     /// Commits one complete data-type descriptor and returns its revision.

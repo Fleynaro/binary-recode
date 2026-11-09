@@ -6,6 +6,7 @@ import std;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
 import recode.core.identifiers;
+import recode.core.namespace_identity;
 import recode.core.symbol;
 
 export namespace recode::core::events {
@@ -54,11 +55,32 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
     return error == std::errc{} && end == serialized_suffix.data() + serialized_suffix.size();
 }
 
+/// Validates the active symbol snapshot with stable namespace identity alongside its legacy spelling.
+[[nodiscard]] inline bool has_supported_symbol_event_fields_v5(const std::map<std::string, std::string>& fields) {
+    static constexpr std::array<std::string_view, 16> required_fields{
+        "id", "address", "address_space", "external_identity", "name", "namespace", "kind", "primary", "source",
+        "priority", "data_type", "supersedes", "source_name", "source_name_base", "source_name_suffix",
+        "namespace_id"};
+    if (!(fields.size() == required_fields.size() ||
+          (fields.size() == required_fields.size() + 1U && fields.contains("comment"))) ||
+        !std::ranges::all_of(required_fields,
+                             [&](std::string_view field) { return fields.contains(std::string{field}); }) ||
+        fields.at("source_name").empty() || fields.at("source_name_base").empty() ||
+        fields.at("source_name_suffix").empty())
+        return false;
+    std::uint32_t suffix{};
+    const auto& serialized_suffix = fields.at("source_name_suffix");
+    const auto [end, error] =
+        std::from_chars(serialized_suffix.data(), serialized_suffix.data() + serialized_suffix.size(), suffix);
+    return error == std::errc{} && end == serialized_suffix.data() + serialized_suffix.size();
+}
+
 /// Validates supported active and legacy symbol snapshots without accepting fields from unknown versions.
 [[nodiscard]] inline bool has_supported_symbol_event_schema(std::uint32_t version,
                                                              const std::map<std::string, std::string>& fields) {
     return (version == 3U && has_supported_symbol_event_fields_v3(fields)) ||
-           (version == symbol_event_schema_version && has_supported_symbol_event_fields_v4(fields));
+           (version == 4U && has_supported_symbol_event_fields_v4(fields)) ||
+           (version == symbol_event_schema_version && has_supported_symbol_event_fields_v5(fields));
 }
 
 /// Converts a symbol kind to its stable descriptive event token.
@@ -183,7 +205,8 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                      {"supersedes", symbol.supersedes_symbol_id ? symbol.supersedes_symbol_id->value() : ""},
                                      {"source_name", source_name},
                                      {"source_name_base", source_name_base},
-                                     {"source_name_suffix", std::to_string(symbol.source_name_suffix)}})};
+                                     {"source_name_suffix", std::to_string(symbol.source_name_suffix)},
+                                     {"namespace_id", symbol.namespace_id.value()}})};
 }
 
 /// Creates a tombstone that removes one current symbol without erasing its history.

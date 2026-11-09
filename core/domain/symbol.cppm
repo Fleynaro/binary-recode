@@ -95,6 +95,8 @@ struct Symbol {
     std::string source_name_base;
     /// Stable one-based collision suffix; zero means the name has not collided.
     std::uint32_t source_name_suffix{};
+    /// Stable namespace identity; empty denotes a legacy path-only snapshot or global scope.
+    NamespaceId namespace_id;
 };
 
 } // namespace recode::core

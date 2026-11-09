@@ -344,7 +344,7 @@ public:
             std::string_view{"data_types"}, std::string_view{"data_type_files"},
             std::string_view{"data_type_search_documents"}, std::string_view{"data_type_search_fts"},
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
-            std::string_view{"project_namespace_paths"},
+            std::string_view{"project_namespaces"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
             std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
             std::string_view{"instruction_current_by_address"}, std::string_view{"reference_address_spaces"},
@@ -701,10 +701,11 @@ public:
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_types_by_size ON data_types(size DESC);"
-            "CREATE TABLE IF NOT EXISTS project_namespace_paths(project_id TEXT NOT NULL,original_path TEXT NOT NULL,"
-            "current_path TEXT NOT NULL,PRIMARY KEY(project_id,original_path));"
-            "CREATE INDEX IF NOT EXISTS project_namespace_paths_by_current ON "
-            "project_namespace_paths(project_id,current_path,original_path);"
+            "CREATE TABLE IF NOT EXISTS project_namespaces(project_id TEXT NOT NULL,namespace_id TEXT NOT NULL,"
+            "original_path TEXT NOT NULL,current_path TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY(project_id,namespace_id),UNIQUE(project_id,current_path));"
+            "CREATE INDEX IF NOT EXISTS project_namespaces_by_current_path ON "
+            "project_namespaces(project_id,current_path,namespace_id);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
@@ -725,7 +726,8 @@ public:
             "current_generated_source_members(project_id,file_id,ordinal);"
             "CREATE TABLE IF NOT EXISTS data_type_search_documents(project_id TEXT NOT NULL,type_id TEXT NOT NULL,"
             "result_id TEXT NOT NULL,event_id TEXT NOT NULL,category TEXT NOT NULL,name TEXT NOT NULL,"
-            "namespace TEXT NOT NULL,parent_name TEXT NOT NULL,type_path TEXT NOT NULL,field_type_id TEXT NOT NULL,"
+            "namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,parent_name TEXT NOT NULL,type_path TEXT NOT NULL,"
+            "field_type_id TEXT NOT NULL,"
             "search_text TEXT NOT NULL,PRIMARY KEY(project_id,result_id));"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_type ON data_type_search_documents(project_id,type_id);"
             "CREATE TABLE IF NOT EXISTS data_type_search_page_documents(project_id TEXT NOT NULL,type_id TEXT NOT NULL,"
@@ -736,6 +738,8 @@ public:
             "CREATE TABLE IF NOT EXISTS data_type_search_page_state(project_id TEXT PRIMARY KEY,version INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_name ON "
             "data_type_search_documents(project_id,namespace,name,type_id) WHERE category<>'field';"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_id ON "
+            "data_type_search_documents(project_id,namespace_id,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
             "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_name_prefix ON "
@@ -772,10 +776,11 @@ public:
             "CREATE INDEX IF NOT EXISTS function_current_prototypes_identity ON function_current_prototypes(project_id,"
             "signature_id,entity_id);"
             "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
-            "name TEXT NOT NULL,namespace TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
+            "name TEXT NOT NULL,namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "sequence_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,entity_id));"
             "CREATE INDEX IF NOT EXISTS function_current_by_name_namespace ON function_current_by_name(project_id,"
-            "name,namespace,entity_id);"
+            "name,namespace_id,entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_event ON function_current_by_name(project_id,event_id,"
             "entity_id);"
             "CREATE TABLE IF NOT EXISTS current_type_file_members(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
@@ -1787,6 +1792,13 @@ public:
                 symbol_family_revision = std::max(symbol_family_revision, event->global_sequence);
             else if (event->aggregate_kind == "type")
                 type_family_revision = std::max(type_family_revision, event->global_sequence);
+            else if (event->event_type == "NamespaceRenamed" || event->event_type == "NamespaceCreated") {
+                // Namespace names and path ownership are part of cached type and symbol display metadata even
+                // though their stable entity snapshots do not change. Advance both cache watermarks so subsequent
+                // decompilations rebuild their bounded name caches from NamespaceId-resolved current paths.
+                symbol_family_revision = std::max(symbol_family_revision, event->global_sequence);
+                type_family_revision = std::max(type_family_revision, event->global_sequence);
+            }
             object_manifest_changed = object_manifest_changed || event->event_type == "ListingChunkPublished" ||
                                      event->event_type == "ListingChunkUnpublished";
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
@@ -2893,6 +2905,33 @@ public:
         return snapshot;
     }
 
+    /// Rebuilds the bounded type/field recent-page projection after bulk migration source bindings are published.
+    /// @return Success when the page rows and exact category counts match current type events.
+    [[nodiscard]] core::Result<void> rebuild_type_search_page_projection() {
+        telemetry::Span span{"storage.sqlite_projection.type_search_page_rebuild", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        std::scoped_lock writer_lock{writer_mutex_};
+        if (!connection_ || !project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Type-search page rebuild requires an open project store");
+            span.fail(error, "validate_store");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> project_value{project_->value()};
+        if (const auto invalidated = connection_->execute_cached(
+                "DELETE FROM data_type_search_page_state WHERE project_id=?;", project_value);
+            !invalidated) {
+            span.fail(invalidated.error(), "invalidate_page_state");
+            return std::unexpected(invalidated.error());
+        }
+        if (const auto rebuilt = ensure_type_search_page_projection(*project_); !rebuilt) {
+            span.fail(rebuilt.error(), "rebuild_page_projection");
+            return std::unexpected(rebuilt.error());
+        }
+        span.result("rebuilt");
+        return {};
+    }
+
 private:
     /// Bounded, grouped SQLite rows shared by all dirty Listing scopes in one rank-finalization page.
     struct ListingRankScopeBatchInputs final {
@@ -3194,11 +3233,14 @@ private:
         return {};
     }
 
-    /// Restores the caller's prior cache size only once the bounded bulk build has finished or aborted.
+    /// Restores runtime cache and journal settings after the bounded bulk build has finished or aborted.
     /// Caller owns writer_mutex_ or is still constructing this store.
     [[nodiscard]] core::Result<void> finish_bulk_projection_build_locked(bool restore_runtime_journal_mode = false) {
+        const bool restore_runtime_wal =
+            restore_runtime_journal_mode && !database_location_.in_memory &&
+            connection_options_.journal_mode == SqliteJournalMode::wal;
         if (!migration_projection_cache_.active && !migration_secondary_indexes_deferred_ &&
-            !migration_listing_rank_deferred_)
+            !migration_listing_rank_deferred_ && !restore_runtime_wal)
             return {};
         if (!connection_ || !project_)
             return std::unexpected(core::Error::make(
@@ -3248,6 +3290,8 @@ private:
                 "data_type_search_documents(project_id,category);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
                 "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
+                "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_id ON "
+                "data_type_search_documents(project_id,namespace_id,name,type_id) WHERE category<>'field';"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_name_prefix ON "
                 "data_type_search_documents(project_id,name COLLATE NOCASE,category,type_id);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_prefix ON "
@@ -3557,8 +3601,7 @@ private:
         }
         if (const auto restored = migration_projection_cache_.restore(); !restored)
             return restored;
-        if (restore_runtime_journal_mode && !database_location_.in_memory &&
-            connection_options_.journal_mode == SqliteJournalMode::wal) {
+        if (restore_runtime_wal) {
             const auto journal_mode = connection_->query_text_rows("PRAGMA journal_mode=WAL;");
             if (!journal_mode)
                 return std::unexpected(journal_mode.error());
@@ -6194,6 +6237,7 @@ private:
             std::uint64_t end{};
             std::string name;
             std::string name_space;
+            std::string namespace_id;
             std::string status;
             std::string source_service;
             std::string event_id;
@@ -6239,6 +6283,7 @@ private:
             const auto source_name = field("source_name").empty() ? field("name") : field("source_name");
             row.name = core::source_symbol_identifier(source_name);
             row.name_space = field("namespace");
+            row.namespace_id = field("namespace_id");
             row.status = field("status");
             row.source_service = event->source_service;
             row.event_id = event->event_id.value();
@@ -6247,6 +6292,7 @@ private:
             const auto has_signature = field("has_signature");
             row.signature_id = field("signature_id");
             if (row.entity_id.empty() || row.entity_id != event->aggregate_id || row.space.empty() || row.name.empty() ||
+                row.name_space.empty() != row.namespace_id.empty() ||
                 !entry || !end || !range_count || *range_count > fields.size() ||
                 (has_signature == "1" ? row.signature_id.size() != 64U
                                        : has_signature != "0" || !row.signature_id.empty()))
@@ -6344,7 +6390,7 @@ private:
         std::vector<SqliteParameter> ranges;
         functions.reserve(rows.size() * 7U);
         current_events.reserve(rows.size() * 6U);
-        names.reserve(rows.size() * 6U);
+        names.reserve(rows.size() * 7U);
         entries.reserve(rows.size() * 7U);
         prototypes.reserve(rows.size() * 5U);
         for (const auto& row : rows) {
@@ -6358,7 +6404,8 @@ private:
                                      SqliteTextView{row.created_key});
             detail::append_sqlite_parameters(names, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
                                      SqliteTextView{row.name}, SqliteTextView{row.name_space},
-                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key});
+                                     SqliteTextView{row.namespace_id}, SqliteTextView{row.event_id},
+                                     SqliteTextView{row.sequence_key});
             detail::append_sqlite_parameters(entries, SqliteTextView{project_->value()}, SqliteTextView{row.space},
                                      padded_decimal(row.entry), padded_decimal(row.end),
                                      SqliteTextView{row.entity_id}, SqliteTextView{row.event_id},
@@ -6386,9 +6433,10 @@ private:
             !written)
             return written;
         if (const auto written = execute_rows(
-                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,event_id,sequence_key) VALUES ",
+                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,event_id,sequence_key) VALUES ",
                 " ON CONFLICT(project_id,entity_id) DO UPDATE SET name=excluded.name,namespace=excluded.namespace,"
-                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 6U, names);
+                "namespace_id=excluded.namespace_id,"
+                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 7U, names);
             !written)
             return written;
         if (const auto written = execute_rows(
@@ -7078,7 +7126,7 @@ private:
             text.push_back(' ');
             text.append(value.substr(0U, 16384U - text.size()));
         };
-        constexpr std::size_t document_columns{11U};
+        constexpr std::size_t document_columns{12U};
         constexpr std::size_t maximum_documents_per_statement{512U};
         const auto documents_per_statement = std::max<std::size_t>(
             1U, std::min(maximum_documents_per_statement, variable_limit / document_columns));
@@ -7090,11 +7138,11 @@ private:
             const auto row_count = documents.size() / document_columns;
             std::string sql{
                 "INSERT INTO data_type_search_documents(project_id,type_id,result_id,event_id,category,name,namespace,"
-                "parent_name,type_path,field_type_id,search_text) VALUES "};
+                "namespace_id,parent_name,type_path,field_type_id,search_text) VALUES "};
             for (std::size_t row{}; row < row_count; ++row) {
                 if (row != 0U)
                     sql.push_back(',');
-                sql.append("(?,?,?,?,?,?,?,?,?,?,?)");
+                sql.append("(?,?,?,?,?,?,?,?,?,?,?,?)");
             }
             sql.push_back(';');
             const auto inserted = connection_->execute_cached(sql, documents);
@@ -7107,13 +7155,15 @@ private:
         const auto append_document = [&](std::string_view type_id, const core::events::EventEnvelope& event,
                                          std::string_view result_id, std::string_view category,
                                          std::string_view name, std::string_view name_space,
-                                         std::string_view parent_name, std::string_view source_path,
+                                         std::string_view namespace_id, std::string_view parent_name,
+                                         std::string_view source_path,
                                          std::string_view field_type_id, const std::string& search_text)
             -> core::Result<void> {
             detail::append_sqlite_parameters(documents, SqliteTextView{project_->value()}, SqliteTextView{type_id},
                                      SqliteTextView{result_id}, SqliteTextView{event.event_id.value()},
                                      SqliteTextView{category}, SqliteTextView{name}, SqliteTextView{name_space},
-                                     SqliteTextView{parent_name}, SqliteTextView{source_path},
+                                     SqliteTextView{namespace_id}, SqliteTextView{parent_name},
+                                     SqliteTextView{source_path},
                                      SqliteTextView{field_type_id}, search_text);
             if (documents.size() / document_columns >= documents_per_statement)
                 return flush_documents();
@@ -7124,6 +7174,10 @@ private:
             const auto& fields = type.latest_event->fields;
             const auto& type_name = type.name;
             const auto& type_namespace = fields.at("namespace");
+            const auto type_namespace_id = fields.find("namespace_id");
+            if (type_namespace_id == fields.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Type search event has no stable namespace identity"));
             const auto& type_path = fields.at("path");
             const auto& type_comment = fields.at("comment");
             const auto& kind = fields.at("kind");
@@ -7139,7 +7193,8 @@ private:
             append_search_part(type_search_text, type_name + ".h");
             append_search_part(type_search_text, fields.at("field_count"));
             if (const auto inserted = append_document(type.id, event, type.id, search_category(kind), type_name,
-                                                       type_namespace, {}, type_path, {}, type_search_text);
+                                                       type_namespace, type_namespace_id->second, {}, type_path, {},
+                                                       type_search_text);
                 !inserted)
                 return inserted;
 
@@ -7160,7 +7215,7 @@ private:
                                          std::string_view{type_namespace}, std::string_view{type_path}})
                     append_search_part(field_search_text, value);
                 if (const auto inserted = append_document(type.id, event, field_id->second, "field", field_name->second,
-                                                           type_namespace, type_name, type_path,
+                                                           type_namespace, type_namespace_id->second, type_name, type_path,
                                                            field_type_id->second, field_search_text);
                     !inserted)
                     return inserted;
@@ -7466,6 +7521,43 @@ private:
             return {};
         };
         core::Result<void> entity_result{};
+        if (event.event_type == "FunctionStateChanged" || event.event_type == "SymbolStateChanged" ||
+            event.event_type == "TypeStateChanged") {
+            const auto namespace_id = field("namespace_id");
+            const auto namespace_path = field("namespace");
+            if (namespace_id.size() > 256U || namespace_path.size() > 4096U ||
+                namespace_id.empty() != namespace_path.empty())
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Entity snapshot has an invalid stable namespace identity"));
+            if (!namespace_path.empty()) {
+                const auto prefixes = core::namespace_path_prefixes(namespace_path);
+                if (prefixes.empty())
+                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "Entity snapshot contains a malformed namespace path"));
+                for (std::size_t index{}; index < prefixes.size(); ++index) {
+                    const auto& prefix = prefixes[index];
+                    const bool full_path = index + 1U == prefixes.size();
+                    const auto occupant = connection_->query_text_rows_without_span(
+                        "SELECT namespace_id FROM project_namespaces WHERE project_id=? AND current_path=?;",
+                        std::array<std::string, 2U>{project_->value(), prefix});
+                    if (!occupant)
+                        return fail(occupant.error());
+                    if (!occupant->empty()) {
+                        if (occupant->size() != 1U || occupant->front().size() != 1U)
+                            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                          "Namespace path index returned an invalid row"));
+                        if (full_path && occupant->front().front() != namespace_id)
+                            return fail(core::Error::make(
+                                core::DiagnosticCode::conflict,
+                                "A different namespace identity already owns this current path"));
+                        continue;
+                    }
+                    return fail(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Entity snapshot references a namespace path without a preceding NamespaceCreated event"));
+                }
+            }
+        }
         if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             entity_result = persist_analyzer_reference_set(*connection_, event);
         } else if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
@@ -7975,63 +8067,111 @@ private:
                 return std::unexpected(changed.error());
             return {};
         };
-        if (event.event_type == "NamespacePathRenamed") {
-            if (event.schema_version != core::events::namespace_path_event_schema_version ||
-                event.aggregate_kind != "namespace_path" ||
-                !core::events::has_supported_namespace_path_event_fields_v1(fields))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Namespace-path rename schema or payload is unsupported"));
+        if (event.event_type == "NamespaceCreated") {
+            if (event.schema_version != core::events::namespace_created_event_schema_version ||
+                event.aggregate_kind != "namespace" ||
+                !core::events::has_supported_namespace_created_fields_v1(fields) ||
+                event.aggregate_id != fields.at("namespace_id"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Namespace creation schema or identity is unsupported"));
+            const auto& namespace_id = fields.at("namespace_id");
+            const auto& path = fields.at("path");
+            const auto existing_id = connection_->query_text_rows_without_span(
+                "SELECT current_path FROM project_namespaces WHERE project_id=? AND namespace_id=?;",
+                std::array<std::string, 2U>{project_->value(), namespace_id});
+            if (!existing_id)
+                return std::unexpected(existing_id.error());
+            if (!existing_id->empty()) {
+                if (existing_id->size() != 1U || existing_id->front().size() != 1U ||
+                    existing_id->front().front() != path)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                             "Namespace ID is already assigned to another path"));
+                return {};
+            }
+            const auto occupant = connection_->query_text_rows_without_span(
+                "SELECT namespace_id FROM project_namespaces WHERE project_id=? AND current_path=?;",
+                std::array<std::string, 2U>{project_->value(), path});
+            if (!occupant)
+                return std::unexpected(occupant.error());
+            if (!occupant->empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A namespace already owns this current path"));
+            return execute("INSERT INTO project_namespaces(project_id,namespace_id,original_path,current_path,revision) "
+                           "VALUES(?,?,?,?,?);",
+                           {project_->value(), namespace_id, path, path,
+                            sqlite_integer_or_text(event.global_sequence)});
+        }
+        if (event.event_type == "NamespaceRenamed") {
+            if (event.schema_version != core::events::namespace_renamed_event_schema_version ||
+                event.aggregate_kind != "namespace" ||
+                !core::events::has_supported_namespace_renamed_fields_v1(fields) ||
+                event.aggregate_id != fields.at("namespace_id"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Namespace rename schema or identity is unsupported"));
+            const auto& namespace_id = fields.at("namespace_id");
+            const auto& old_path = fields.at("current_path");
+            const auto& new_path = fields.at("new_path");
+            if (core::namespace_path_is_within(new_path, old_path))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "A namespace cannot be renamed into its own descendant"));
+            const auto existing = connection_->query_text_rows_without_span(
+                "SELECT current_path FROM project_namespaces WHERE project_id=? AND namespace_id=?;",
+                std::array<std::string, 2U>{project_->value(), namespace_id});
+            if (!existing)
+                return std::unexpected(existing.error());
+            if (existing->size() != 1U || existing->front().size() != 1U ||
+                existing->front().front() != old_path)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Namespace path changed before the rename was applied"));
 
-            constexpr std::size_t maximum_namespace_path_mappings{4096U};
+            constexpr std::size_t maximum_namespace_subtree_rename{4096U};
+            std::string upper_bound = old_path;
+            upper_bound.append("\xF4\x8F\xBF\xBF");
             const auto rows = connection_->query_text_rows_without_span(
-                "SELECT original_path,current_path FROM project_namespace_paths WHERE project_id=?;",
-                std::array<std::string, 1U>{project_->value()});
+                "SELECT namespace_id,current_path FROM project_namespaces INDEXED BY "
+                "project_namespaces_by_current_path WHERE project_id=? AND current_path>=? AND current_path<? "
+                "ORDER BY current_path;",
+                std::array<std::string, 3U>{project_->value(), old_path, upper_bound});
             if (!rows)
                 return std::unexpected(rows.error());
-            if (rows->size() > maximum_namespace_path_mappings)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "Namespace rename map exceeds its 4096-path bound"));
-
-            const auto& original_path = fields.at("original_path");
-            const auto& current_path = fields.at("current_path");
-            const auto& new_path = fields.at("new_path");
-            if (event.aggregate_id != original_path ||
-                core::namespace_path_is_within(new_path, current_path))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Namespace-path rename aggregate or replacement path is invalid"));
-            std::map<std::string, std::string, std::less<>> updated_paths;
-            std::set<std::string, std::less<>> existing_paths;
+            std::vector<std::pair<std::string, std::string>> renamed_paths;
+            renamed_paths.reserve(rows->size());
             for (const auto& row : *rows) {
                 if (row.size() != 2U || row[0].empty() || row[1].empty())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::projection_failure, "Namespace-path projection contains a malformed row"));
-                const auto& original = row[0];
-                const auto& current = row[1];
-                existing_paths.emplace(original);
-                if (core::namespace_path_is_within(original, original_path) &&
-                    core::namespace_path_is_within(current, current_path)) {
-                    auto renamed_current = new_path;
-                    renamed_current.append(current.substr(current_path.size()));
-                    updated_paths.insert_or_assign(original, std::move(renamed_current));
-                }
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Namespace catalog contains a malformed path row"));
+                if (row[1] != old_path && !core::namespace_path_is_within(row[1], old_path))
+                    continue;
+                auto replacement = new_path;
+                replacement.append(row[1].substr(old_path.size()));
+                renamed_paths.emplace_back(row[0], std::move(replacement));
             }
-            updated_paths.insert_or_assign(original_path, new_path);
-            const auto added_rows = static_cast<std::size_t>(std::ranges::count_if(
-                updated_paths, [&existing_paths](const auto& entry) { return !existing_paths.contains(entry.first); }));
-            if (rows->size() + added_rows > maximum_namespace_path_mappings)
+            if (renamed_paths.size() > maximum_namespace_subtree_rename)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
-                    "Namespace rename would exceed the 4096-path mapping bound"));
+                    "Namespace rename affects more than the bounded 4096 namespace catalog entries"));
+            if (renamed_paths.empty() ||
+                std::ranges::none_of(renamed_paths, [&namespace_id](const auto& row) { return row.first == namespace_id; }))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Namespace catalog is missing the renamed identity"));
 
-            for (const auto& [original, current] : updated_paths) {
-                if (const auto written = execute(
-                        "INSERT INTO project_namespace_paths(project_id,original_path,current_path) VALUES(?,?,?) "
-                        "ON CONFLICT(project_id,original_path) DO UPDATE SET current_path=excluded.current_path;",
-                        {project_->value(), original, current});
-                    !written)
-                    return written;
+            // Move the affected rows to transaction-local names first. The unique current-path index then rejects
+            // collisions with every namespace outside the renamed subtree without a project-wide path scan.
+            const auto temporary_prefix = "__recode_namespace_rename_" + event.event_id.value() + "__";
+            for (std::size_t index{}; index < renamed_paths.size(); ++index) {
+                const auto temporary_path = temporary_prefix + std::to_string(index);
+                const auto moved = execute(
+                    "UPDATE project_namespaces SET current_path=? WHERE project_id=? AND namespace_id=?;",
+                    {temporary_path, project_->value(), renamed_paths[index].first});
+                if (!moved)
+                    return moved;
+            }
+            for (const auto& [id, path] : renamed_paths) {
+                const auto moved = execute(
+                    "UPDATE project_namespaces SET current_path=?,revision=? WHERE project_id=? AND namespace_id=?;",
+                    {path, sqlite_integer_or_text(event.global_sequence), project_->value(), id});
+                if (!moved)
+                    return moved;
             }
             return {};
         }
@@ -8204,6 +8344,7 @@ private:
             };
             const auto type_name = field("name");
             const auto type_namespace = field("namespace");
+            const auto type_namespace_id = field("namespace_id");
             const auto type_path = field("path");
             const auto type_comment = field("comment");
             const auto kind = field("kind");
@@ -8216,15 +8357,18 @@ private:
             const auto created_key = padded_decimal(event.created_at);
             const auto insert_document = [&](std::string_view result_id, std::string_view category,
                                              std::string_view name, std::string_view name_space,
-                                             std::string_view parent_name, std::string_view source_path,
+                                             std::string_view namespace_id, std::string_view parent_name,
+                                             std::string_view source_path,
                                              std::string_view field_type_id, const std::string& search_text)
                 -> core::Result<void> {
                 if (const auto inserted = execute(
                         "INSERT INTO data_type_search_documents(project_id,type_id,result_id,event_id,category,name,"
-                        "namespace,parent_name,type_path,field_type_id,search_text) VALUES(?,?,?,?,?,?,?,?,?,?,?);",
+                        "namespace,namespace_id,parent_name,type_path,field_type_id,search_text) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?);",
                         {project_->value(), entity_id, std::string{result_id}, event.event_id.value(),
                          std::string{category}, std::string{name}, std::string{name_space},
-                         std::string{parent_name}, std::string{source_path}, std::string{field_type_id}, search_text});
+                         std::string{namespace_id}, std::string{parent_name}, std::string{source_path},
+                         std::string{field_type_id}, search_text});
                     !inserted)
                     return inserted;
                 return execute(
@@ -8243,7 +8387,7 @@ private:
             append_search_part(type_search_text, type_name + ".h");
             append_search_part(type_search_text, std::to_string(*field_count));
             if (const auto inserted = insert_document(entity_id, search_category(kind), type_name, type_namespace,
-                                                       {}, type_path, {}, type_search_text);
+                                                       type_namespace_id, {}, type_path, {}, type_search_text);
                 !inserted)
                 return inserted;
 
@@ -8263,7 +8407,8 @@ private:
                                          std::string_view{type_namespace}, std::string_view{type_path}})
                     append_search_part(field_search_text, value);
                 if (const auto inserted = insert_document(field_id, "field", field_name, type_namespace,
-                                                           type_name, type_path, field_type_id, field_search_text);
+                                                           type_namespace_id, type_name, type_path, field_type_id,
+                                                           field_search_text);
                     !inserted)
                     return inserted;
             }
@@ -8282,11 +8427,13 @@ private:
             const auto space = field("space");
             const auto name = field("name");
             const auto name_space = field("namespace");
+            const auto namespace_id = field("namespace_id");
             const auto has_signature = field("has_signature");
             const auto signature_id = field("signature_id");
             const auto entry = parse_offset(field("entry"));
             const auto end = parse_offset(field("end"));
-            if (space.empty() || name.empty() || !entry || !end)
+            if (space.empty() || name.empty() || !entry || !end ||
+                name_space.empty() != namespace_id.empty())
                 return std::unexpected(!entry ? entry.error()
                                              : !end ? end.error()
                                                     : core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -8323,9 +8470,9 @@ private:
                 !removed)
                 return removed;
             if (const auto named = execute(
-                    "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,event_id,sequence_key) "
-                    "VALUES(?,?,?,?,?,?);",
-                    {project_->value(), entity_id, name, name_space, event.event_id.value(),
+                    "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,event_id,sequence_key) "
+                    "VALUES(?,?,?,?,?,?,?);",
+                    {project_->value(), entity_id, name, name_space, namespace_id, event.event_id.value(),
                      padded_decimal(event.global_sequence)});
                 !named)
                 return named;

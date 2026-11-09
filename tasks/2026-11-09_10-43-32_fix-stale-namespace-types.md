@@ -32,6 +32,7 @@ The user attached a screenshot where function signatures and outer methods use `
 - During a combined inspection, PowerShell did not provide the Unix `head` command. Repeated the reads using PowerShell-native commands; this did not affect implementation or validation.
 - CMake/Ninja printed repeated non-fatal "Disagreement of the location" module-BMI diagnostics during dependency updates. The final build exited successfully and linked all requested targets. The underlying diagnostic was not investigated further because it did not prevent the affected targets or tests from completing.
 - `git diff --check` reports only Git's LF-to-CRLF working-copy notice for `source_text_rewriter_tests.cppm`; there are no whitespace errors.
+- Follow-up identity review confirmed a model limitation: namespace overrides are keyed by the imported path string, not by a separate namespace identity. After `engine -> eng`, any newly added descriptor whose canonical `namespace_name` is exactly `engine` will also render as `eng`; the system cannot represent it as a distinct new `engine` namespace. The rename path also has no explicit unique-current-path check, while the reverse index is keyed by current path. Supporting independent reuse safely would require stable namespace identities or collision rejection. This is separate from the stale-body fix and was not changed here.
 
 ## Validation
 
@@ -63,3 +64,4 @@ The user attached a screenshot where function signatures and outer methods use `
 - Fixed both propagation paths: regenerated durable function bodies now use current namespace spellings, and native decompiler type resolution accepts/renders those spellings while retaining canonical type identities.
 - Added and passed focused regression tests for lexical rewriting, provider resolution/rendering, and durable artifact rebuild. The final affected targets compiled successfully.
 - The reported rename flow's trace explains why observing regenerated files did not prove native decompilation had run. A live VS Code migration session was not rerun, and the CMake module-BMI diagnostic remains unexplained; neither prevented focused validation.
+- Namespace rename identity remains path-based. Reusing an original path such as `engine` for a distinct namespace is not supported by the current overlay; stable namespace IDs or explicit collision rejection are follow-up design work.

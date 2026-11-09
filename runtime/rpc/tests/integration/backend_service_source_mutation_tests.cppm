@@ -2242,18 +2242,17 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
                entry.at("editTarget").string() == "prototype";
     })) << grouped_header_map.stringify();
-    // Even a namespace token absent from this global function must pass exact grouped-file ownership validation.
-    // The request is rejected only after the selected mixed header and function membership have been checked.
+    // Path strings are no longer accepted as namespace identities; an unknown stable ID is rejected.
     try {
         static_cast<void>(service().handle(
             "source/renameNamespace",
-            object({{"namespacePath", "rpc_namespace_not_in_grouped_header"},
+            object({{"namespaceId", "namespace_missing_for_test"},
                     {"newName", "rpc_namespace_probe"},
                     {"documentPath", header_layout.at("absolutePath").string()},
                     {"functionId", function_id}})));
         FAIL() << "An unmapped namespace path unexpectedly changed the grouped header";
     } catch (const RpcError& error) {
-        EXPECT_STREQ(error.what(), "The namespace is not mapped in the selected generated header");
+        EXPECT_STREQ(error.what(), "The selected namespace identity is no longer current");
     }
     const auto grouped_parameter_name = std::ranges::find_if(
         grouped_header_map.at("entries").array(), [](const auto& entry) {

@@ -898,19 +898,13 @@ public:
                                                  DependencyCoverage::partial, {}};
         dependencies.dependencies.push_back(FunctionDependency{
             {DependencyEntityKind::function, function_identity, {}}, "function_body", std::nullopt});
-        const auto add_namespace_dependencies = [&](std::string_view namespace_name, std::string relation) {
-            for (const auto& prefix : core::namespace_path_prefixes(namespace_name))
+        const auto add_namespace_dependency = [&](const core::NamespaceId& namespace_id, std::string relation) {
+            if (!namespace_id.empty())
                 dependencies.dependencies.push_back(FunctionDependency{
-                    {DependencyEntityKind::namespace_path, prefix, {}}, relation, std::nullopt});
-        };
-        const auto add_qualified_namespace_dependencies = [&](std::string_view name,
-                                                              std::string_view explicit_namespace,
-                                                              std::string relation) {
-            add_namespace_dependencies(core::namespace_path_for_qualified_name(name, explicit_namespace),
-                                       std::move(relation));
+                    {DependencyEntityKind::namespace_id, namespace_id.value(), {}}, std::move(relation), std::nullopt});
         };
         // A function's own qualified name is part of its generated declaration and implementation.
-        add_qualified_namespace_dependencies(function.name, function.namespace_name, "function_namespace");
+        add_namespace_dependency(function.namespace_id, "function_namespace");
         bool extraction_complete = true;
         telemetry::Span type_scope_span{"decompilation_index.snapshot.type_scope", telemetry::current_operation_id(),
                                         telemetry::SpanKind::internal, "decompilation_index"};
@@ -992,8 +986,7 @@ public:
                     resolved_symbol = true;
                 }
                 if (resolved_symbol && symbol->second) {
-                    add_qualified_namespace_dependencies(symbol->second->name, symbol->second->namespace_name,
-                                                         "global_namespace");
+                    add_namespace_dependency(symbol->second->namespace_id, "global_namespace");
                     if (symbol->second->data_type) {
                         resolved_global_type_ids.push_back(symbol->second->data_type->value());
                         if (!symbol->second->name.empty())
@@ -1089,7 +1082,7 @@ public:
 
         struct ProjectGlobalIdentity final {
             std::string identity;
-            std::string namespace_name;
+            core::NamespaceId namespace_id;
             std::string data_type_identity;
             std::string name;
         };
@@ -1117,7 +1110,7 @@ public:
                 if (!symbol.address || symbol.address->space.name() != "ram")
                     continue;
                 project_global_identities_by_offset[symbol.address->offset].push_back(
-                    ProjectGlobalIdentity{symbol.id.value(), symbol.namespace_name,
+                    ProjectGlobalIdentity{symbol.id.value(), symbol.namespace_id,
                                            symbol.data_type ? symbol.data_type->value() : std::string{}, symbol.name});
             }
         }
@@ -1133,7 +1126,7 @@ public:
             const auto site_identity_prefix =
                 function_identity + ":high-symbol-global:" + std::to_string(varnode.create_index);
             const auto add_global_identity = [&](const std::string& identity, std::string_view name,
-                                                 std::string_view namespace_name) {
+                                                 const core::NamespaceId& namespace_id) {
                 if (!indexed_global_identities.insert(identity).second) {
                     return;
                 }
@@ -1143,13 +1136,14 @@ public:
                 const DependencyAccessSite site{site_identity, identity, {}, {}, varnode.create_index};
                 dependencies.dependencies.push_back(FunctionDependency{
                     {DependencyEntityKind::global_symbol, identity, {}}, "high_symbol_global", site});
-                add_qualified_namespace_dependencies(name, namespace_name, "global_namespace");
+                static_cast<void>(name);
+                add_namespace_dependency(namespace_id, "global_namespace");
             };
             add_global_identity(raw_global_identity, {}, {});
             if (const auto symbols = project_global_identities_by_offset.find(varnode.offset);
                 symbols != project_global_identities_by_offset.end())
                 for (const auto& symbol : symbols->second) {
-                    add_global_identity(symbol.identity, symbol.name, symbol.namespace_name);
+                    add_global_identity(symbol.identity, symbol.name, symbol.namespace_id);
                     if (!symbol.data_type_identity.empty()) {
                         resolved_global_type_ids.push_back(symbol.data_type_identity);
                         if (!symbol.name.empty())
@@ -1187,7 +1181,7 @@ public:
                 // would turn a type-use query into a whole-graph dependency walk.
                 const auto* current = find_function_type(current_type_id);
                 if (current != nullptr)
-                    add_qualified_namespace_dependencies(current->name, current->namespace_name, "type_namespace");
+                    add_namespace_dependency(current->namespace_id, "type_namespace");
                 if (current == nullptr)
                     continue;
                 if ((current->kind == core::DataTypeKind::pointer || current->kind == core::DataTypeKind::array ||
@@ -1336,8 +1330,7 @@ public:
                 for (const auto& candidate : *candidates) {
                     dependencies.dependencies.push_back(FunctionDependency{
                         {DependencyEntityKind::function, candidate.key.entity.value(), {}}, "direct_call", std::nullopt});
-                    add_qualified_namespace_dependencies(candidate.name, candidate.namespace_name,
-                                                         "callee_namespace");
+                    add_namespace_dependency(candidate.namespace_id, "callee_namespace");
                 }
             }
         }
@@ -1377,8 +1370,7 @@ public:
                             dependencies.dependencies.push_back(FunctionDependency{
                                 {DependencyEntityKind::function, callee.identity.value(), "source_callee_target"},
                                 "direct_source_callee", std::nullopt});
-                            add_qualified_namespace_dependencies(callee.name, callee.namespace_name,
-                                                                 "callee_namespace");
+                            add_namespace_dependency(callee.namespace_id, "callee_namespace");
                         }
                     }
                 }

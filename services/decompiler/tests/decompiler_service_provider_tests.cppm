@@ -4098,29 +4098,26 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
-/// Renders current namespace paths for native type names while preserving canonical descriptor identities.
-TEST(DecompilerServiceTypeProvider, ResolvesAndRendersRenamedNamespacePaths) {
+/// Resolves and renders namespace spellings already hydrated from stable namespace identities.
+TEST(DecompilerServiceTypeProvider, ResolvesAndRendersCurrentNamespaceIdentity) {
     auto types = std::make_shared<ProjectTypeSnapshot>();
     core::DataTypeDescriptor ped;
     ped.id = "type.test.engine_ped";
     ped.name = "Ped";
-    ped.namespace_name = "engine";
+    ped.namespace_name = "eng";
     ped.kind = core::DataTypeKind::structure;
     ped.size = 8U;
     ped.alignment = 8U;
     types->by_id.emplace(ped.id, ped);
-    types->id_by_name.emplace("engine::Ped", ped.id);
+    types->id_by_name.emplace("eng::Ped", ped.id);
 
-    const std::array namespace_mappings{core::NamespacePathMapping{"engine", "eng"}};
-    auto namespace_paths = std::make_shared<const core::NamespacePathMappingIndex>(
-        core::index_namespace_path_mappings(namespace_mappings));
-    QueryTypeProvider provider{types, {}, 8U, namespace_paths};
+    QueryTypeProvider provider{types, {}};
 
     const auto projected = provider.type_named("eng::Ped");
 
     ASSERT_TRUE(projected);
     EXPECT_EQ(projected->name, "eng::Ped");
-    EXPECT_EQ(types->by_id.at(ped.id).namespace_name, "engine");
+    EXPECT_EQ(types->by_id.at(ped.id).namespace_name, "eng");
 }
 
 /// Preserves function-definition signatures instead of erasing callback types to integer-sized data.
@@ -4226,6 +4223,7 @@ TEST(DecompilerServiceTypeProvider, PrefetchesNestedSignatureGraphAndRetainsRece
     child.id = "type.prefetch.child";
     child.name = "PrefetchChild";
     child.namespace_name = "PrefetchNamespace";
+    child.namespace_id = core::NamespaceId{"namespace-prefetch"};
     child.kind = core::DataTypeKind::structure;
     child.size = 8U;
     child.alignment = 8U;
@@ -4239,6 +4237,8 @@ TEST(DecompilerServiceTypeProvider, PrefetchesNestedSignatureGraphAndRetainsRece
     root.fields = {{"type.prefetch.root.child", "child", child.id, 0U, 8U},
                    {"type.prefetch.root.scalar", "scalar", scalar.id, 8U, 8U}};
     std::vector<core::events::EventDraft> drafts;
+    drafts.push_back(core::events::namespace_created(
+        project_id, child.namespace_id, child.namespace_name, correlation));
     drafts.push_back(core::events::type_state_changed(project_id, scalar, correlation));
     drafts.push_back(core::events::type_state_changed(project_id, child, correlation));
     drafts.push_back(core::events::type_state_changed(project_id, root, correlation));

@@ -586,8 +586,9 @@ protected:
     /// Returns the newest durable execution run for the permanent function task, or zero before its first enqueue.
     /// @param function_id Stable function identity whose source-generation task is being inspected.
     /// @return Monotonic run identity from the bounded run-history endpoint.
-    [[nodiscard]] static std::int64_t latest_function_source_run_id(std::string_view function_id) {
-        const auto page = service().handle(
+    [[nodiscard]] static std::int64_t latest_function_source_run_id(BackendService& backend,
+                                                                   std::string_view function_id) {
+        const auto page = backend.handle(
             "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
         const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
             return candidate.at("functionId").string() == function_id &&
@@ -595,7 +596,7 @@ protected:
         });
         if (task == page.at("tasks").array().end())
             return 0;
-        const auto runs = service().handle(
+        const auto runs = backend.handle(
             "taskQueue/runs", object({{"taskId", task->at("taskId")}, {"limit", std::int64_t{50}}}));
         std::int64_t latest_run_id{};
         for (const auto& run : runs.at("runs").array())
@@ -604,17 +605,22 @@ protected:
         return latest_run_id;
     }
 
+    [[nodiscard]] static std::int64_t latest_function_source_run_id(std::string_view function_id) {
+        return latest_function_source_run_id(service(), function_id);
+    }
+
     /// Waits for a new execution run of a permanent function task to publish its source after a mutation.
     /// @param function_id Stable function identity whose generated source should reflect the mutation.
     /// @param previous_run_id Latest run identity captured before the mutation RPC.
     /// @return The stable task row whose newer function run completed after regenerated files became current.
     /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
-    [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
+    [[nodiscard]] static JsonValue wait_for_function_source_task_after(BackendService& backend,
+                                                                       std::string_view function_id,
                                                                        std::int64_t previous_run_id) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
         JsonValue last_page;
         while (std::chrono::steady_clock::now() < deadline) {
-            last_page = service().handle(
+            last_page = backend.handle(
                 "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}},
                                           {"limit", std::int64_t{100}}}));
             const JsonValue* latest = nullptr;
@@ -626,7 +632,7 @@ protected:
                     latest = &task;
             }
             if (latest != nullptr) {
-                const auto runs = service().handle(
+                const auto runs = backend.handle(
                     "taskQueue/runs", object({{"taskId", latest->at("taskId")}, {"limit", std::int64_t{20}}}));
                 // taskQueue/list intentionally omits currentRunId; taskQueue/runs is already ordered newest first.
                 const auto& run_history = runs.at("runs").array();
@@ -637,7 +643,7 @@ protected:
                     const auto status = run->at("status").string();
                     const auto task_status = latest->at("status").string();
                     if (status == "completed" && task_status == "completed") {
-                        static_cast<void>(wait_for_function_source_files(function_id));
+                        static_cast<void>(wait_for_function_source_files(backend, function_id));
                         return *latest;
                     }
                     if (status == "failed" || status == "cancelled" || status == "superseded")
@@ -652,6 +658,11 @@ protected:
         throw std::runtime_error("Timed out waiting for a post-mutation source task for " +
                                  std::string{function_id} + " after run " + std::to_string(previous_run_id) +
                                  ": " + last_page.stringify());
+    }
+
+    [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
+                                                                       std::int64_t previous_run_id) {
+        return wait_for_function_source_task_after(service(), function_id, previous_run_id);
     }
 
     /// Waits for the latest durable decompilation task for one function to reach a terminal outcome.

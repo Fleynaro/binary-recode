@@ -4,6 +4,7 @@ export module recode.core.source_map_entry;
 
 import recode.core.source_materialization;
 import recode.core.data_type;
+import recode.core.identifiers;
 import std;
 
 export namespace recode::core {
@@ -26,6 +27,8 @@ struct SourceMaterializationSourceMapContext final {
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Optional resolver from a persisted entity namespace to the current user-edited namespace path.
     std::function<std::string(std::string_view)> current_namespace_path;
+    /// Resolves one current namespace path to its stable identity for declaration mappings.
+    std::function<std::optional<NamespaceId>(std::string_view)> namespace_id_by_current_path;
 };
 
 /// Maps a half-open generated-source range to one entity and optional owning entity.
@@ -54,6 +57,8 @@ struct SourceMapEntry final {
     std::string name;
     /// Current canonical namespace path for namespace declaration mappings.
     std::string namespace_path;
+    /// Stable identity of the namespace declaration selected by this range.
+    NamespaceId namespace_id;
     /// Optional signed numeric value attached to an editable enum literal or positive bit-field size.
     std::optional<std::int64_t> numeric_value;
     /// Zero-based first source line.

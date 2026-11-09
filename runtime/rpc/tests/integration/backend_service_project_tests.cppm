@@ -569,10 +569,10 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
     }
 
     const auto renamed = migration_service.handle(
-        "source/renameNamespace", object({{"namespacePath", std::string{namespace_path}},
+        "source/renameNamespace", object({{"namespaceId", namespace_entry->at("namespaceId").string()},
                                            {"newName", "NamespaceRenamed"},
                                            {"documentPath", document_path}}));
-    EXPECT_EQ(renamed.at("entityId").string(), std::string{namespace_path});
+    EXPECT_EQ(renamed.at("entityId").string(), namespace_entry->at("namespaceId").string());
     static_cast<void>(wait_for_latest_source_refresh(migration_service));
 
     const auto refreshed_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));

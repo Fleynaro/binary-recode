@@ -12,6 +12,30 @@ import std;
 namespace recode::core::tests {
 namespace {
 
+/// Verifies that renaming a namespace changes its presentation while its stable identity remains the same.
+TEST(CoreDomainTest, NamespaceIdentityIsIndependentOfCurrentName) {
+    const NamespaceSnapshot before{NamespaceId{"namespace-old"}, {}, "engine", 3U};
+    const NamespaceSnapshot after{NamespaceId{"namespace-old"}, {}, "eng", 4U};
+
+    EXPECT_EQ(before.id, after.id);
+    EXPECT_NE(before.name, after.name);
+    EXPECT_NE(before, after);
+    static_assert(!std::is_convertible_v<NamespaceId, EntityId>);
+}
+
+/// Verifies reused old spellings resolve by ID and exact current paths stay attached to the new namespace.
+TEST(CoreDomainTest, ReusedNamespacePathDoesNotAliasStableNamespaceIds) {
+    const std::array mappings{
+        NamespacePathMapping{"engine", "eng", NamespaceId{"namespace-renamed-engine"}},
+        NamespacePathMapping{"engine", "engine", NamespaceId{"namespace-new-engine"}},
+    };
+    const auto index = index_namespace_path_mappings(mappings);
+
+    EXPECT_EQ(current_namespace_path(index, NamespaceId{"namespace-renamed-engine"}, "engine"), "eng");
+    EXPECT_EQ(current_namespace_path(index, NamespaceId{"namespace-new-engine"}, "engine"), "engine");
+    EXPECT_EQ(current_namespace_path(index, "engine::Entity"), "engine::Entity");
+}
+
 /// Verifies that address arithmetic preserves space identity and rejects overflow.
 TEST(CoreDomainTest, AddressArithmeticIsCheckedAndSpaceAware) {
     const Address address{AddressSpaceId{"ram"}, 0x1000};

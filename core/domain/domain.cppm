@@ -3,6 +3,7 @@
 export module recode.core.domain;
 
 export import recode.core.identifiers;
+export import recode.core.namespace_identity;
 export import recode.core.fact_state;
 export import recode.core.digest;
 export import recode.core.diagnostics;

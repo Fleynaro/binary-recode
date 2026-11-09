@@ -91,6 +91,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
     FunctionSnapshot function;
     function.key = FunctionKey{EntityId{"function-prototype"}, Address{AddressSpaceId{"ram"}, 0x1400}};
     function.name = "decode_value";
+    function.namespace_id = NamespaceId{"namespace-functions"};
     FunctionSignature signature;
     signature.comment = "Function documentation; input=value\\path";
     signature.return_type = DataTypeId{"type.uint64"};
@@ -134,6 +135,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
     FunctionSnapshot function;
     function.key = FunctionKey{EntityId{"function-cfg"}, Address{ram, 0x1400}};
     function.name = "conditional_flow";
+    function.namespace_id = NamespaceId{"codec-function-namespace"};
     function.external = true;
     function.external_state = FactState::present;
     function.thunk_target = FunctionKey{EntityId{"function-cfg.target"}, Address{ram, 0x1300}};
@@ -181,7 +183,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
         events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto fields = events::decode_fields(event.payload);
     EXPECT_EQ(event.schema_version, events::function_event_schema_version);
-    EXPECT_TRUE(events::has_supported_function_event_fields_v4(fields));
+    EXPECT_TRUE(events::has_supported_function_event_fields_v5(fields));
     EXPECT_EQ(fields.at("external"), "1");
     EXPECT_EQ(fields.at("thunk_target_id"), "function-cfg.target");
     EXPECT_EQ(fields.at("stack_frame_piece_count"), "2");
@@ -229,15 +231,20 @@ TEST(CoreEventTest, FunctionAndTypeNamesAreNormalizedWhileOriginalSpellingsStayI
     FunctionSnapshot function;
     function.key = FunctionKey{EntityId{"function-template-like-name"}, Address{ram, 0x1400U}};
     function.name = "crt_seh_guarded_call<int>";
+    function.namespace_id = NamespaceId{"namespace-functions"};
     const auto function_event = events::function_state_changed(
         ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto function_fields = events::decode_fields(function_event.payload);
-    EXPECT_EQ(function_event.schema_version, 4U);
+    EXPECT_EQ(function_event.schema_version, 5U);
     EXPECT_EQ(function_fields.at("name"), "crt_seh_guarded_call_int");
     EXPECT_EQ(function_fields.at("source_name"), "crt_seh_guarded_call<int>");
-    EXPECT_TRUE(events::has_supported_function_event_fields_v4(function_fields));
+    EXPECT_EQ(function_fields.at("namespace_id"), "namespace-functions");
+    EXPECT_TRUE(events::has_supported_function_event_fields_v5(function_fields));
     EXPECT_TRUE(events::has_supported_function_event_schema(function_event.schema_version, function_fields));
-    auto legacy_function_fields = function_fields;
+    auto legacy_function_v4_fields = function_fields;
+    legacy_function_v4_fields.erase("namespace_id");
+    EXPECT_TRUE(events::has_supported_function_event_schema(4U, legacy_function_v4_fields));
+    auto legacy_function_fields = legacy_function_v4_fields;
     legacy_function_fields.erase("source_name");
     EXPECT_TRUE(events::has_supported_function_event_schema(3U, legacy_function_fields));
 
@@ -245,17 +252,38 @@ TEST(CoreEventTest, FunctionAndTypeNamesAreNormalizedWhileOriginalSpellingsStayI
     type.id = "type.lambda-like-name";
     type.name = "lambda<captured_state>";
     type.kind = DataTypeKind::structure;
+    type.namespace_id = NamespaceId{"namespace-types"};
     const auto type_event = events::type_state_changed(
-        ProjectId{"codec-project"}, type, CorrelationId{"codec-correlation"});
+        ProjectId{"codec-project"}, type, CorrelationId{"codec-correlation-ns"});
     const auto type_fields = events::decode_fields(type_event.payload);
-    EXPECT_EQ(type_event.schema_version, 3U);
+    EXPECT_EQ(type_event.schema_version, 4U);
+    EXPECT_EQ(type_fields.at("namespace_id"), "namespace-types");
     EXPECT_EQ(type_fields.at("name"), "lambda_captured_state");
     EXPECT_EQ(type_fields.at("source_name"), "lambda<captured_state>");
-    EXPECT_TRUE(events::has_supported_type_event_fields_v3(type_fields));
+    EXPECT_TRUE(events::has_supported_type_event_fields_v4(type_fields));
     EXPECT_TRUE(events::has_supported_type_event_schema(type_event.schema_version, type_fields));
-    auto legacy_type_fields = type_fields;
+    auto legacy_type_v3_fields = type_fields;
+    legacy_type_v3_fields.erase("namespace_id");
+    EXPECT_TRUE(events::has_supported_type_event_schema(3U, legacy_type_v3_fields));
+    auto legacy_type_fields = legacy_type_v3_fields;
     legacy_type_fields.erase("source_name");
     EXPECT_TRUE(events::has_supported_type_event_schema(2U, legacy_type_fields));
+
+    Symbol symbol;
+    symbol.id = EntityId{"symbol-namespaced"};
+    symbol.name = "Ped";
+    symbol.namespace_name = "engine";
+    symbol.namespace_id = NamespaceId{"namespace-symbols"};
+    const auto symbol_event = events::symbol_state_changed(
+        ProjectId{"codec-project"}, symbol, CorrelationId{"codec-correlation-symbol"});
+    const auto symbol_fields = events::decode_fields(symbol_event.payload);
+    EXPECT_EQ(symbol_event.schema_version, 5U);
+    EXPECT_EQ(symbol_fields.at("namespace_id"), "namespace-symbols");
+    EXPECT_TRUE(events::has_supported_symbol_event_fields_v5(symbol_fields));
+    EXPECT_TRUE(events::has_supported_symbol_event_schema(symbol_event.schema_version, symbol_fields));
+    auto legacy_symbol_fields = symbol_fields;
+    legacy_symbol_fields.erase("namespace_id");
+    EXPECT_TRUE(events::has_supported_symbol_event_schema(4U, legacy_symbol_fields));
     EXPECT_TRUE(events::validate_active_event_schema("FunctionStateChanged", 3U));
     EXPECT_TRUE(events::validate_active_event_schema("TypeStateChanged", 2U));
 }

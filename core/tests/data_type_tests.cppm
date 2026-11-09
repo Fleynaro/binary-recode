@@ -31,7 +31,7 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
         false,       false,
         false,       ""};
 
-    const auto fields = events::decode_fields(events::encode_data_type(type));
+    const auto fields = events::decode_fields(events::encode_data_type(ProjectId{"test-project"}, type));
     EXPECT_EQ(fields.at("id"), "type.player");
     EXPECT_EQ(fields.at("field.0.id"), "field.health");
     EXPECT_EQ(fields.at("field.0.offset"), "8");

@@ -3736,7 +3736,19 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
 
     constexpr std::size_t symbol_count{130U};
     std::vector<core::events::EventDraft> initial_events;
-    initial_events.reserve(symbol_count + 6U);
+    initial_events.reserve(symbol_count + 10U);
+    const core::NamespaceId indexed_namespace_id{"namespace-indexed"};
+    const core::NamespaceId shared_namespace_id{"namespace-shared"};
+    const core::NamespaceId different_namespace_id{"namespace-different"};
+    const core::NamespaceId runtime_namespace_id{"namespace-runtime"};
+    initial_events.push_back(core::events::namespace_created(
+        project, indexed_namespace_id, "indexed", core::CorrelationId{correlation.value() + "-indexed"}));
+    initial_events.push_back(core::events::namespace_created(
+        project, shared_namespace_id, "shared", core::CorrelationId{correlation.value() + "-shared"}));
+    initial_events.push_back(core::events::namespace_created(
+        project, different_namespace_id, "different", core::CorrelationId{correlation.value() + "-different"}));
+    initial_events.push_back(core::events::namespace_created(
+        project, runtime_namespace_id, "runtime", core::CorrelationId{correlation.value() + "-runtime"}));
     for (std::size_t index = 0U; index < symbol_count; ++index) {
         core::Symbol symbol;
         symbol.id = core::EntityId{"indexed-symbol-" + std::to_string(index)};
@@ -3744,6 +3756,9 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                           ? "shared-name"
                           : "indexed-name-" + std::to_string(index);
         symbol.namespace_name = index == 3U ? "different" : index == 1U || index == 2U ? "shared" : "indexed";
+        symbol.namespace_id = index == 3U ? different_namespace_id
+                              : index == 1U || index == 2U ? shared_namespace_id
+                                                          : indexed_namespace_id;
         if (index == 0U) {
             symbol.kind = core::SymbolKind::external;
             symbol.source = core::SymbolSource::import;
@@ -3765,6 +3780,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                                      core::Address{core::AddressSpaceId{"ram"}, 0x7200U}};
     function.name = "indexed_function";
     function.namespace_name = "runtime";
+    function.namespace_id = runtime_namespace_id;
     function.thunk_target = core::FunctionKey{
         core::EntityId{"indexed-function-thunk-target"}, core::Address{function.key.entry.space, 0x7400U}};
     function.thunk_target_state = core::FactState::present;
@@ -3783,6 +3799,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                                                  function.key.entry};
     overloaded_function.name = function.name;
     overloaded_function.namespace_name = function.namespace_name;
+    overloaded_function.namespace_id = function.namespace_id;
     overloaded_function.body.add(core::AddressRange{
         overloaded_function.key.entry,
         core::Address{overloaded_function.key.entry.space, overloaded_function.key.entry.offset + 1U}});
@@ -4231,6 +4248,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     changed_symbol.id = core::EntityId{"indexed-symbol-0"};
     changed_symbol.name = "updated-indexed-name";
     changed_symbol.namespace_name = "indexed";
+    changed_symbol.namespace_id = indexed_namespace_id;
     changed_symbol.source = core::SymbolSource::analysis;
     auto changed_event = core::events::symbol_state_changed(
         project, changed_symbol, core::CorrelationId{"sqlite-entity-query-pages-update"});
@@ -4308,7 +4326,7 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryReusesCurrentCheckpointAndRepl
         core::Symbol symbol;
         symbol.id = core::EntityId{std::move(id)};
         symbol.name = std::move(name);
-        symbol.namespace_name = "recovery";
+        // This recovery fixture exercises checkpoint behavior; namespace ownership is outside its scope.
         symbol.source = core::SymbolSource::analysis;
         return core::events::symbol_state_changed(project, symbol, correlation);
     };
@@ -4384,7 +4402,6 @@ TEST(RuntimeInfrastructureTest, ProjectionCommitPersistsMixedIdempotentRetryInSe
         core::Symbol symbol;
         symbol.id = core::EntityId{std::move(id)};
         symbol.name = std::move(name);
-        symbol.namespace_name = "idempotent-order";
         symbol.source = core::SymbolSource::analysis;
         return core::events::symbol_state_changed(project, symbol, correlation);
     };
@@ -4428,7 +4445,6 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRejectsDivergentHistoryAtTheSa
         core::Symbol original;
         original.id = core::EntityId{"divergent-symbol"};
         original.name = "Original branch";
-        original.namespace_name = "recovery";
         original.source = core::SymbolSource::analysis;
         const auto draft = core::events::symbol_state_changed(project, original, correlation);
         const auto committed = coordinator.commit(project, std::span{&draft, 1U});
@@ -4441,7 +4457,6 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRejectsDivergentHistoryAtTheSa
     core::Symbol divergent;
     divergent.id = core::EntityId{"divergent-symbol"};
     divergent.name = "Replacement branch";
-    divergent.namespace_name = "recovery";
     divergent.source = core::SymbolSource::analysis;
     const auto divergent_draft = core::events::symbol_state_changed(project, divergent, correlation);
     const auto branch_append = (*divergent_log)->append(project, std::span{&divergent_draft, 1U});
@@ -4490,7 +4505,6 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlit
             core::Symbol symbol;
             symbol.id = core::EntityId{"disposable-symbol-" + std::to_string(index)};
             symbol.name = "Symbol " + std::to_string(index);
-            symbol.namespace_name = "recovery";
             symbol.source = core::SymbolSource::analysis;
             expected_symbols.push_back(symbol);
             const auto draft = core::events::symbol_state_changed(project, symbol, correlation);
@@ -4559,7 +4573,6 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsUnsupportedSqliteSchem
     core::Symbol expected_symbol;
     expected_symbol.id = core::EntityId{"active-schema-symbol"};
     expected_symbol.name = "Rebuilt active-schema symbol";
-    expected_symbol.namespace_name = "recovery";
     expected_symbol.source = core::SymbolSource::analysis;
     {
         // Close every event-log and SQLite handle before deleting its temporary project files on Windows.
@@ -4620,7 +4633,6 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryCancellationResumesAfterTheDur
         core::Symbol symbol;
         symbol.id = core::EntityId{"cancel-resume-symbol-" + std::to_string(index)};
         symbol.name = "Symbol " + std::to_string(index);
-        symbol.namespace_name = "recovery";
         symbol.source = core::SymbolSource::analysis;
         drafts.push_back(core::events::symbol_state_changed(project, symbol, correlation));
     }
@@ -4690,7 +4702,6 @@ TEST(RuntimeInfrastructureTest, CommitHooksEnqueueBeforeEventLogAndReleaseOnlyAt
         core::Symbol symbol;
         symbol.id = core::EntityId{"commit-hook-symbol"};
         symbol.name = "Boundary";
-        symbol.namespace_name = "runtime-test";
         symbol.source = core::SymbolSource::analysis;
         return core::events::symbol_state_changed(project, symbol, correlation);
     };
@@ -4821,6 +4832,7 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     initial.key = core::FunctionKey{core::EntityId{"batched-function"}, core::Address{ram, 0x1000U}};
     initial.name = "before_batch_name";
     initial.namespace_name = "before";
+    initial.namespace_id = core::NamespaceId{"namespace-before"};
     initial.body.add(core::AddressRange{initial.key.entry, core::Address{ram, 0x1004U}});
     core::FunctionSignature initial_signature;
     initial_signature.return_type = core::DataTypeId{"before-return-type"};
@@ -4830,6 +4842,7 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     moved.key.entry = core::Address{ram, 0x2000U};
     moved.name = "after_batch_name";
     moved.namespace_name = "after";
+    moved.namespace_id = core::NamespaceId{"namespace-after"};
     moved.body = {};
     moved.body.add(core::AddressRange{moved.key.entry, core::Address{ram, 0x2002U}});
     moved.body.add(core::AddressRange{core::Address{ram, 0x2010U}, core::Address{ram, 0x2014U}});
@@ -4838,10 +4851,18 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     moved.signature = moved_signature;
 
     const std::array events{
+        make_projection_test_envelope(core::events::namespace_created(
+                                          project, initial.namespace_id, initial.namespace_name,
+                                          core::CorrelationId{correlation.value() + "-before"}),
+                                      1U, "namespace-before"),
+        make_projection_test_envelope(core::events::namespace_created(
+                                          project, moved.namespace_id, moved.namespace_name,
+                                          core::CorrelationId{correlation.value() + "-after"}),
+                                      2U, "namespace-after"),
         make_projection_test_envelope(
-            core::events::function_state_changed(project, initial, correlation), 1U, "function-batch-first"),
+            core::events::function_state_changed(project, initial, correlation), 3U, "function-batch-first"),
         make_projection_test_envelope(
-            core::events::function_state_changed(project, moved, correlation), 2U, "function-batch-second"),
+            core::events::function_state_changed(project, moved, correlation), 4U, "function-batch-second"),
     };
     std::vector<telemetry::CapturedSpanRecord> captured_batch_spans;
     {
@@ -4943,7 +4964,7 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     for (const auto table : {"applied_events", "event_history", "event_history_fts_v2_keys"}) {
         const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
         ASSERT_TRUE(count) << table;
-        EXPECT_EQ(*count, 2U) << table;
+        EXPECT_EQ(*count, 4U) << table;
     }
     std::error_code error;
     std::filesystem::remove_all(directory, error);

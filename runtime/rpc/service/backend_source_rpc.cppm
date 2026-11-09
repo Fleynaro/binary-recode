@@ -1274,16 +1274,11 @@ private:
         file.dependency_coverage = core::SourceDependencyCoverage::complete;
         std::vector<std::string> function_ids;
         std::set<core::SourceEntityDependency> semantic_dependencies;
-        const auto add_namespace_dependencies = [&](std::string_view namespace_name) {
-            for (const auto& prefix : core::namespace_path_prefixes(namespace_name))
-                semantic_dependencies.emplace(core::SourceDependencyEntityKind::namespace_path, prefix, "");
+        const auto add_namespace_dependency = [&](const core::NamespaceId& namespace_id) {
+            if (!namespace_id.empty())
+                semantic_dependencies.emplace(core::SourceDependencyEntityKind::namespace_id,
+                                              namespace_id.value(), "");
         };
-        const auto add_qualified_namespace_dependencies = [&](std::string_view name,
-                                                              std::string_view explicit_namespace) {
-            add_namespace_dependencies(core::namespace_path_for_qualified_name(name, explicit_namespace));
-        };
-        for (const auto& namespace_name : layout.namespace_order)
-            add_namespace_dependencies(namespace_name);
         for (const auto& member : layout.members) {
             switch (member.entity_kind) {
             case core::GeneratedSourceEntityKind::function:
@@ -1360,7 +1355,7 @@ private:
                 semantic_dependencies.emplace(kind, std::string{entity_id}, "");
         };
         for (const auto& type : dependency_types) {
-            add_qualified_namespace_dependencies(type.name, type.namespace_name);
+            add_namespace_dependency(type.namespace_id);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, type.id);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, type.element_type);
             for (const auto& field : type.fields) {
@@ -1379,7 +1374,7 @@ private:
             }
         }
         for (const auto& global : globals) {
-            add_qualified_namespace_dependencies(global.name, global.namespace_name);
+            add_namespace_dependency(global.namespace_id);
             add_semantic_dependency(core::SourceDependencyEntityKind::global_symbol, global.id);
             add_semantic_dependency(core::SourceDependencyEntityKind::data_type, global.type_id);
         }
@@ -2107,50 +2102,54 @@ private:
         return context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
     }
 
-    /// Returns one immutable, revision-keyed namespace path index shared by source generation and mapping requests.
-    /// The index is capped at 4096 sparse overrides / 16 MiB; it never scans entity catalogs.
+    /// Returns an empty legacy path map. Live namespace names are resolved from NamespaceId on bounded entity reads;
+    /// paths are mutable labels and cannot safely serve as identity or rename keys.
     [[nodiscard]] core::Result<std::shared_ptr<const core::NamespacePathMappingIndex>>
     namespace_path_mapping_index(std::shared_ptr<const core::contracts::IProjectQuery> query) const {
-        if (!query) {
-            static const auto empty = std::make_shared<const core::NamespacePathMappingIndex>();
-            return empty;
-        }
-        const auto& project = context_.project_state.descriptor;
-        const auto revision = query->current_revision().value;
-        std::scoped_lock lock{namespace_path_mapping_mutex_};
-        if (namespace_path_mapping_cache_ && namespace_path_mapping_project_id_ == project.id &&
-            namespace_path_mapping_project_root_ == project.rootPath && namespace_path_mapping_revision_ == revision)
-            return namespace_path_mapping_cache_;
-        const auto mappings = query->namespace_path_mappings_checked();
-        if (!mappings)
-            return std::unexpected(mappings.error());
-        auto index = std::make_shared<const core::NamespacePathMappingIndex>(
-            core::index_namespace_path_mappings(*mappings));
-        namespace_path_mapping_project_id_ = project.id;
-        namespace_path_mapping_project_root_ = project.rootPath;
-        namespace_path_mapping_revision_ = revision;
-        namespace_path_mapping_cache_ = index;
-        return index;
+        static_cast<void>(query);
+        static const auto empty = std::make_shared<const core::NamespacePathMappingIndex>();
+        return empty;
     }
 
-    /// Resolves snapshot namespace names to the sparse current paths before bounded source materialization.
-    /// The renderer receives only per-file inputs, so it cannot query project rename state on its own.
+    /// Resolves snapshot namespace names from their stable IDs before bounded source materialization.
+    /// The renderer receives only per-file inputs, so it cannot query the namespace catalog on its own.
     void apply_current_namespace_paths(
         core::SourceMaterializationInput& input,
         const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-        const auto namespace_index = namespace_path_mapping_index(query);
-        if (!namespace_index)
-            throw RpcError{-32001, "Unable to load namespace paths for source materialization: " +
-                                       namespace_index.error().message};
-        const auto apply = [&](std::string& namespace_name) {
-            namespace_name = core::current_namespace_path(**namespace_index, namespace_name);
+        if (!query)
+            return;
+        std::vector<core::NamespaceId> namespace_ids;
+        namespace_ids.reserve(input.types.size() + input.functions.size() + input.globals.size());
+        std::unordered_set<core::NamespaceId> seen;
+        seen.reserve(namespace_ids.capacity());
+        const auto collect = [&namespace_ids, &seen](const auto& rows) {
+            for (const auto& row : rows)
+                if (!row.namespace_id.empty() && seen.emplace(row.namespace_id).second)
+                    namespace_ids.push_back(row.namespace_id);
         };
-        for (auto& type : input.types)
-            apply(type.namespace_name);
-        for (auto& function : input.functions)
-            apply(function.namespace_name);
-        for (auto& global : input.globals)
-            apply(global.namespace_name);
+        collect(input.types);
+        collect(input.functions);
+        collect(input.globals);
+        std::unordered_map<core::NamespaceId, std::string> current_paths;
+        current_paths.reserve(namespace_ids.size());
+        constexpr std::size_t batch_size{400U};
+        for (std::size_t offset{}; offset < namespace_ids.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, namespace_ids.size() - offset);
+            const auto mappings = query->namespace_paths_by_identity_checked(
+                std::span<const core::NamespaceId>{namespace_ids}.subspan(offset, count));
+            if (!mappings)
+                throw RpcError{-32001, "Unable to resolve source namespace identities: " + mappings.error().message};
+            for (const auto& mapping : *mappings)
+                current_paths.insert_or_assign(mapping.namespace_id, mapping.current_path);
+        }
+        const auto apply = [&current_paths](auto& rows) {
+            for (auto& row : rows)
+                if (const auto path = current_paths.find(row.namespace_id); path != current_paths.end())
+                    row.namespace_name = path->second;
+        };
+        apply(input.types);
+        apply(input.functions);
+        apply(input.globals);
     }
 
     /// Reads one durable entity timestamp while keeping project query ownership in BackendService.
@@ -2166,12 +2165,6 @@ private:
     mutable std::mutex source_project_metadata_mutex_;
     /// Reuses immutable source metadata while its approximate heap estimate stays within the cache budget.
     mutable std::shared_ptr<const SourceProjectMetadata> source_project_metadata_cache_;
-    /// Reuses the bounded sparse namespace index until a new project revision is observed.
-    mutable std::mutex namespace_path_mapping_mutex_;
-    mutable std::string namespace_path_mapping_project_id_;
-    mutable std::string namespace_path_mapping_project_root_;
-    mutable std::uint64_t namespace_path_mapping_revision_{};
-    mutable std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mapping_cache_;
     /// Allows bounded report workers to recover different function signatures without racing this shared memo table.
     mutable std::mutex recovered_function_signatures_mutex_;
 
@@ -3416,7 +3409,7 @@ public:
                 span.fail(error, "query_unavailable");
                 return std::unexpected(error);
             }
-            const auto query = project_query->pinned_snapshot();
+            auto query = project_query->pinned_snapshot();
             if (!query) {
                 const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "The current project snapshot is unavailable");
@@ -3494,6 +3487,10 @@ public:
                 auto globals = collect_generated_global_symbols();
                 const auto global_aliases = merge_project_global_symbols(globals, *metadata);
                 context_.source_state.repository.set_generated_global_symbols(globals);
+                // Shared-cache in-memory SQLite cannot commit while this startup read snapshot is open. The
+                // metadata above owns the bounded type/symbol rows needed by the renderer, so release the snapshot
+                // and let each subsequent live-query lookup use its own short-lived reader.
+                query.reset();
                 const auto global_files =
                     prepare_default_global_sources(globals, project_query, metadata, global_aliases);
                 source_revision = source_version();
@@ -3562,11 +3559,6 @@ public:
                 return {};
             }
 
-            auto text_context = generated_source_text_context(project_query, metadata, true, true);
-            const auto type_file_dependency_plan =
-                source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(
-                    metadata->data_type_files, metadata->data_types, text_context.type_file_paths_by_id);
-            text_context.omitted_type_file_dependencies = type_file_dependency_plan.omitted_dependencies;
             if (owns_state_lock) {
                 state_lock.lock();
                 if (context_.project_state.descriptor.id != project_id ||
@@ -3584,8 +3576,28 @@ public:
             auto globals = collect_generated_global_symbols();
             const auto global_aliases = merge_project_global_symbols(globals, *metadata);
             context_.source_state.repository.set_generated_global_symbols(globals);
+            // The new file assignments are SQLite writes. A pinned snapshot would retain shared-cache read locks,
+            // so render through short-lived readers from the live query, then pin the committed layout below.
+            query.reset();
             const auto global_files = prepare_default_global_sources(globals, project_query, metadata, global_aliases);
             source_revision = source_version();
+            query = project_query->pinned_snapshot();
+            if (!query)
+                throw RpcError{-32001, "Unable to pin generated source layouts after global-shard assignment."};
+            const auto current_type_revision =
+                query->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+            const auto current_symbol_revision =
+                query->project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
+            if (!current_type_revision || !current_symbol_revision ||
+                *current_type_revision != metadata->type_family_revision ||
+                *current_symbol_revision != metadata->symbol_family_revision)
+                throw RpcError{-32001,
+                               "Project type or symbol data changed while initial generated headers were being prepared."};
+            auto text_context = generated_source_text_context(query, metadata, true, true);
+            const auto type_file_dependency_plan =
+                source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(
+                    metadata->data_type_files, metadata->data_types, text_context.type_file_paths_by_id);
+            text_context.omitted_type_file_dependencies = type_file_dependency_plan.omitted_dependencies;
 
             // The immutable query and metadata snapshot now contain every input needed for publication. Release the
             // backend state lock before rendering/writing tens of thousands of imported headers, so workspace and
@@ -5992,6 +6004,11 @@ public:
             selected_members.push_back(
                 {core::GeneratedSourceEntityKind::function, id, core::GeneratedSourceEntityRole::definition});
         }
+        // Artifacts are prepared before ownership moves so they survive type-cache invalidation. Capture the old
+        // declaration owners now; the grouped implementation will emit the new shared header as its dependency.
+        std::unordered_set<std::string> superseded_function_header_paths;
+        if (!current_type_path.empty())
+            superseded_function_header_paths.emplace(std::filesystem::path{current_type_path}.generic_string());
         const auto append_member = [](core::GeneratedSourceFile& file, const core::GeneratedSourceFileMember& member) {
             if (std::ranges::find(file.members, member) == file.members.end())
                 file.members.push_back(member);
@@ -6079,6 +6096,16 @@ public:
             for (const auto& file : *files)
                 old_files_by_id.emplace(file.id, file);
         }
+        for (const auto& [member, file_id] : owners_by_member) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::function ||
+                member.role != core::GeneratedSourceEntityRole::declaration)
+                continue;
+            if (const auto old_file = old_files_by_id.find(file_id); old_file != old_files_by_id.end())
+                superseded_function_header_paths.emplace(
+                    std::filesystem::path{old_file->second.relative_path}.generic_string());
+            else if (file_id == target_header.id)
+                superseded_function_header_paths.emplace(std::filesystem::path{target_header.relative_path}.generic_string());
+        }
 
         for (const auto& member : selected_members)
             append_member(member.role == core::GeneratedSourceEntityRole::definition ? target_implementation
@@ -6151,7 +6178,8 @@ public:
         append_unique(changes.invalidated_files, header_path);
         if (publish_implementation) {
             publish_function_file_layout(updated_implementation->value(), std::nullopt, {},
-                                         &prepared_function_artifacts);
+                                         &prepared_function_artifacts, true,
+                                         &superseded_function_header_paths);
             append_unique(changes.changed_files, implementation_path);
             append_unique(changes.invalidated_files, implementation_path);
         } else if (target_implementation_existed) {
@@ -11028,6 +11056,21 @@ public:
                            ? std::addressof(function_artifact_timings)
                            : nullptr};
         auto build_function = function;
+        if (!build_function.namespace_id.empty()) {
+            // The backend's startup function inventory may retain an older display path after a namespace rename.
+            // Source presentation uses the pinned current namespace catalog by identity so the generated function
+            // declaration cannot mix that cached spelling with types resolved from this current query.
+            const std::array namespace_identity{build_function.namespace_id};
+            const auto current_names = query->namespace_paths_by_identity_checked(namespace_identity);
+            if (!current_names)
+                throw RpcError{-32001,
+                               "Unable to resolve the current function namespace: " + current_names.error().message};
+            const auto current_name = std::ranges::find(*current_names, build_function.namespace_id,
+                                                        &core::NamespacePathMapping::namespace_id);
+            if (current_name == current_names->end())
+                throw RpcError{-32001, "The function namespace identity is missing from the current project catalog"};
+            build_function.namespace_name = current_name->current_path;
+        }
         if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
             build_function.signature = durable_inferred_signature;
         telemetry::Span artifact_build_span{"source.function.artifact_build", telemetry::current_operation_id(),
@@ -11438,7 +11481,8 @@ public:
         std::string_view replacement_text = {},
         const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>* replacement_sources =
             nullptr,
-        bool queue_missing_function_artifacts = true) const {
+        bool queue_missing_function_artifacts = true,
+        const std::unordered_set<std::string>* superseded_function_header_paths = nullptr) const {
         telemetry::Span prepare_span{"source.function.implementation.prepare", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
         prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
@@ -11551,6 +11595,49 @@ public:
         for (const auto& function : input.functions)
             functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
         input.function_artifacts.reserve(file.members.size());
+        // When a structure and its methods move to one shared header, an immutable native artifact may still
+        // contain a call include for a callee's former header. The current declaration owner is already in this
+        // implementation's paired header, so suppress those intra-file includes while retaining external callees.
+        const auto omit_intra_file_callee_includes = [&](std::string_view source_text, const auto& callees) {
+            std::unordered_set<std::string> omitted_paths;
+            if (superseded_function_header_paths != nullptr)
+                omitted_paths.insert(superseded_function_header_paths->begin(),
+                                     superseded_function_header_paths->end());
+            for (const auto& callee : callees)
+                if (functions_by_id.contains(callee.function_id) && !callee.header_path.empty())
+                    omitted_paths.emplace(std::filesystem::path{callee.header_path}.generic_string());
+            if (omitted_paths.empty())
+                return std::string{source_text};
+
+            std::string filtered;
+            filtered.reserve(source_text.size());
+            for (std::size_t line_begin{}; line_begin < source_text.size();) {
+                const auto newline = source_text.find('\n', line_begin);
+                const auto line_end = newline == std::string_view::npos ? source_text.size() : newline;
+                const auto line = source_text.substr(line_begin, line_end - line_begin);
+                const auto first = line.find_first_not_of(" \t\r");
+                bool omit_line{};
+                if (first != std::string_view::npos && line.substr(first).starts_with("#include")) {
+                    const auto directive = line.substr(first);
+                    const auto quote_begin = directive.find('"');
+                    const auto quote_end = quote_begin == std::string_view::npos
+                                               ? std::string_view::npos
+                                               : directive.find('"', quote_begin + 1U);
+                    if (quote_begin != std::string_view::npos && quote_end != std::string_view::npos) {
+                        const auto include_path = std::filesystem::path{
+                            directive.substr(quote_begin + 1U, quote_end - quote_begin - 1U)}.generic_string();
+                        omit_line = omitted_paths.contains(include_path);
+                    }
+                }
+                if (!omit_line) {
+                    filtered.append(line);
+                    if (newline != std::string_view::npos)
+                        filtered.push_back('\n');
+                }
+                line_begin = newline == std::string_view::npos ? source_text.size() : newline + 1U;
+            }
+            return filtered;
+        };
         telemetry::Span function_artifact_span{"source.function.implementation.function_artifacts",
                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                                "source"};
@@ -11566,8 +11653,11 @@ public:
                     if (!prepared->second)
                         throw RpcError{-32001,
                                        "A prepared function artifact is unavailable for implementation output."};
+                    const auto& artifact = *prepared->second;
                     input.function_artifacts.push_back(
-                        {member.entity_id, prepared->second->source, prepared->second->signature,
+                        {member.entity_id,
+                         omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies),
+                         artifact.signature,
                          resolved_function_namespace(*function->second)});
                     continue;
                 }
@@ -11584,11 +11674,12 @@ public:
             if (!artifact || artifact->source.empty())
                 throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
             input.function_artifacts.push_back(
-                {member.entity_id, artifact->source, artifact->signature,
+                {member.entity_id,
+                 omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies), artifact->signature,
                  resolved_function_namespace(*function->second)});
             function_artifact_source_bytes += artifact->source.size();
             for (const auto& callee : artifact->callee_dependencies) {
-                if (callee.header_path.empty())
+                if (functions_by_id.contains(callee.function_id) || callee.header_path.empty())
                     continue;
                 const std::filesystem::path callee_header{callee.header_path};
                 if (callee_header.is_absolute() || callee_header.has_root_name() || callee_header.has_root_directory() ||
@@ -11696,7 +11787,9 @@ public:
                                       std::string_view replacement_text = {},
                                       const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>*
                                           replacement_sources = nullptr,
-                                      bool queue_missing_function_artifacts = true) const {
+                                      bool queue_missing_function_artifacts = true,
+                                      const std::unordered_set<std::string>* superseded_function_header_paths =
+                                          nullptr) const {
         if (file.kind != core::GeneratedSourceFileKind::header &&
             file.kind != core::GeneratedSourceFileKind::implementation)
             throw RpcError{-32602, "Function members require a generated .h or .cpp file."};
@@ -11718,7 +11811,8 @@ public:
             !replacement_text.empty() && replacement_sources == nullptr;
         if (file.kind == core::GeneratedSourceFileKind::implementation && !single_function_replacement) {
             publish_grouped_function_implementation_file(file, replacement_member, replacement_text,
-                                                         replacement_sources, queue_missing_function_artifacts);
+                                                         replacement_sources, queue_missing_function_artifacts,
+                                                         superseded_function_header_paths);
             mark_function_file_members_materialized(file);
             return;
         }
@@ -12181,10 +12275,14 @@ public:
             return;
 
         const auto live_query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
-        const auto namespace_index = namespace_path_mapping_index(live_query);
-        if (!namespace_index)
-            throw RpcError{-32001, "Unable to load namespace source-map paths: " + namespace_index.error().message};
-        const auto current_path = core::current_namespace_path(**namespace_index, function.namespace_name);
+        std::string current_path = function.namespace_name;
+        if (live_query && !function.namespace_id.empty()) {
+            const auto path = live_query->namespace_path_by_id_checked(function.namespace_id);
+            if (!path)
+                throw RpcError{-32001, "Unable to resolve namespace source-map identity: " + path.error().message};
+            if (path->has_value())
+                current_path = **path;
+        }
         if (current_path.empty())
             return;
         const auto source_text_context = generated_source_text_context(live_query, {}, false, false);
@@ -12228,6 +12326,15 @@ public:
                 .file_id = std::move(file_id),
                 .relative_path = relative_path,
                 .file_generation = source_version(),
+                .namespace_id_by_current_path = [live_query](std::string_view path)
+                    -> std::optional<core::NamespaceId> {
+                    if (!live_query)
+                        return std::nullopt;
+                    const auto id = live_query->namespace_id_by_current_path_checked(path);
+                    if (!id)
+                        throw RpcError{-32001, "Unable to resolve namespace source-map path: " + id.error().message};
+                    return *id;
+                },
             },
         };
         const auto mapped = context_.materialization_service->map_namespace_declarations(request);
@@ -12238,6 +12345,7 @@ public:
                 {"range", source_range(entry.start_line, entry.start_column, entry.end_line, entry.end_column)},
                 {"entityType", "namespace"},
                 {"entityId", entry.entity_id},
+                {"namespaceId", entry.namespace_id.value()},
                 {"name", entry.name},
                 {"editTarget", entry.edit_target},
                 {"namespacePath", entry.namespace_path},
@@ -12915,6 +13023,59 @@ public:
         if (!namespace_mapping_index)
             throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_mapping_index.error().message};
         const auto namespace_index = *namespace_mapping_index;
+        std::vector<core::NamespaceId> selected_namespace_ids;
+        selected_namespace_ids.reserve(type_lookup_cache->size() + selected_functions.size());
+        for (auto& [type_id, descriptor] : *type_lookup_cache) {
+            static_cast<void>(type_id);
+            if (descriptor && !descriptor->namespace_id.empty())
+                selected_namespace_ids.push_back(descriptor->namespace_id);
+        }
+        for (auto& function : selected_functions)
+            if (!function.namespace_id.empty())
+                selected_namespace_ids.push_back(function.namespace_id);
+        std::unordered_map<core::NamespaceId, std::string> current_path_by_namespace_id;
+        if (query && !selected_namespace_ids.empty()) {
+            const auto selected_paths = query->namespace_paths_by_identity_checked(selected_namespace_ids);
+            if (!selected_paths)
+                throw RpcError{-32001, "Unable to resolve selected namespace IDs: " + selected_paths.error().message};
+            current_path_by_namespace_id.reserve(selected_paths->size());
+            for (const auto& mapping : *selected_paths)
+                current_path_by_namespace_id.insert_or_assign(mapping.namespace_id, mapping.current_path);
+            for (auto& [type_id, descriptor] : *type_lookup_cache) {
+                static_cast<void>(type_id);
+                if (!descriptor)
+                    continue;
+                if (const auto path = current_path_by_namespace_id.find(descriptor->namespace_id);
+                    path != current_path_by_namespace_id.end())
+                    descriptor->namespace_name = path->second;
+            }
+            for (auto& function : selected_functions)
+                if (const auto path = current_path_by_namespace_id.find(function.namespace_id);
+                    path != current_path_by_namespace_id.end())
+                    function.namespace_name = path->second;
+        }
+        std::set<std::string, std::less<>> namespace_prefix_paths;
+        const auto append_namespace_prefixes = [&namespace_prefix_paths](std::string_view path) {
+            for (const auto& prefix : core::namespace_path_prefixes(path))
+                namespace_prefix_paths.emplace(prefix);
+        };
+        for (const auto& [namespace_id, path] : current_path_by_namespace_id) {
+            static_cast<void>(namespace_id);
+            append_namespace_prefixes(path);
+        }
+        std::shared_ptr<const std::unordered_map<std::string, core::NamespaceId>> namespace_id_by_path;
+        if (query && !namespace_prefix_paths.empty()) {
+            const std::vector<std::string> requested_paths{namespace_prefix_paths.begin(), namespace_prefix_paths.end()};
+            const auto resolved = query->namespace_ids_by_current_paths_checked(requested_paths);
+            if (!resolved)
+                throw RpcError{-32001, "Unable to resolve namespace source-map identities: " +
+                                           resolved.error().message};
+            auto index = std::make_shared<std::unordered_map<std::string, core::NamespaceId>>();
+            index->reserve(resolved->size());
+            for (const auto& mapping : *resolved)
+                index->insert_or_assign(mapping.current_path, mapping.namespace_id);
+            namespace_id_by_path = std::move(index);
+        }
         const auto source_type_metadata = cached_source_project_metadata(query);
         std::shared_ptr<const std::unordered_map<std::string, std::string>> source_type_name_overrides;
         std::shared_ptr<const std::map<std::pair<std::string, std::string>, std::string>> type_name_owners;
@@ -13015,6 +13176,14 @@ public:
                 return core::current_namespace_path(*namespace_index, namespace_path);
             },
             .source_namespace_name = source_type_context.source_namespace_name,
+            .namespace_id_by_current_path = [namespace_id_by_path](std::string_view namespace_path)
+                -> std::optional<core::NamespaceId> {
+                if (!namespace_id_by_path)
+                    return std::nullopt;
+                const auto found = namespace_id_by_path->find(std::string{namespace_path});
+                return found == namespace_id_by_path->end() ? std::nullopt
+                                                            : std::optional<core::NamespaceId>{found->second};
+            },
             .find_type =
                 [query, type_lookup_cache](std::string_view type_id) {
                     const std::string key{type_id};
@@ -13868,14 +14037,14 @@ public:
     }
 
     /// Persists one namespace rename as a sparse path override and republishes only the selected generated header.
-    /// @param params JSON-RPC parameters: `namespacePath`, `newName`, and `documentPath`; grouped headers may also
+    /// @param params JSON-RPC parameters: `namespaceId`, `newName`, and `documentPath`; grouped headers may also
     /// provide the selected `functionId` whose namespace wrapper is being edited.
     /// @return Mutation metadata for the namespace and the selected header invalidated for shared source refresh.
     [[nodiscard]] JsonValue rename_namespace(const JsonValue& params) {
         telemetry::Span span{"rpc.source.rename_namespace", telemetry::current_operation_id(),
                              telemetry::SpanKind::server, "rpc"};
         span.attribute("rpc.method", "source/renameNamespace");
-        const auto namespace_path = required_string(params, "namespacePath");
+        const auto namespace_id_text = required_string(params, "namespaceId");
         const auto new_name = required_string(params, "newName");
         const auto document_path = required_string(params, "documentPath");
         const auto* selected_function_id = params.find("functionId");
@@ -13883,8 +14052,8 @@ public:
             (!selected_function_id->is_string() || selected_function_id->string().empty() ||
              selected_function_id->string().size() > 512U))
             throw RpcError{-32602, "functionId must be a nonempty stable function identity"};
-        if (namespace_path.size() > 4096U || new_name.size() > 4096U)
-            throw RpcError{-32602, "Namespace path and newName must contain at most 4096 bytes"};
+        if (namespace_id_text.size() > 256U || new_name.size() > 4096U)
+            throw RpcError{-32602, "namespaceId and newName exceed their supported lengths"};
         const auto is_identifier_start = [](unsigned char character) {
             return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
                    character == '_';
@@ -13900,9 +14069,16 @@ public:
         if (!context_.project_state.facade)
             throw RpcError{-32001, "A project must be open before renaming a namespace"};
         const auto query_owner = context_.project_state.facade->query();
-        const auto query = query_owner ? query_owner->pinned_snapshot() : nullptr;
+        auto query = query_owner ? query_owner->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "The project query is unavailable while renaming a namespace"};
+        const core::NamespaceId namespace_id{namespace_id_text};
+        const auto selected_path = query->namespace_path_by_id_checked(namespace_id);
+        if (!selected_path)
+            throw RpcError{-32001, "Unable to resolve namespace identity: " + selected_path.error().message};
+        if (!selected_path->has_value())
+            throw RpcError{-32602, "The selected namespace identity is no longer current"};
+        const auto& namespace_path = **selected_path;
 
         const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
             document_path, context_.project_state.descriptor.rootPath);
@@ -13958,41 +14134,38 @@ public:
         const auto mapped_namespace = std::ranges::find_if(selected_map.at("entries").array(),
                                                            [&](const auto& entry) {
             const auto* type = entry.find("entityType");
-            const auto* path = entry.find("namespacePath");
-            return type != nullptr && type->is_string() && type->string() == "namespace" && path != nullptr &&
-                   path->is_string() && path->string() == namespace_path;
+            const auto* id = entry.find("namespaceId");
+            return type != nullptr && type->is_string() && type->string() == "namespace" && id != nullptr &&
+                   id->is_string() && id->string() == namespace_id.value();
         });
         if (mapped_namespace == selected_map.at("entries").array().end())
             throw RpcError{-32602, "The namespace is not mapped in the selected generated header"};
-
-        const auto mappings = query->namespace_path_mappings_checked();
-        if (!mappings)
-            throw RpcError{-32001, "Unable to read namespace rename state: " + mappings.error().message};
-        const auto original_path = core::original_namespace_path(*mappings, namespace_path);
-        if (!original_path || original_path->empty())
-            throw RpcError{-32001, "The selected namespace has no canonical project path"};
         const auto separator = namespace_path.rfind("::");
         auto new_path = namespace_path.substr(0U, separator == std::string::npos ? 0U : separator + 2U);
         new_path += new_name;
         if (new_path == namespace_path)
-            return object({{"entityId", *original_path},
+            return object({{"entityId", namespace_id.value()},
                            {"changedFiles", JsonValue::Array{}},
                            {"removedFiles", JsonValue::Array{}},
                            {"invalidatedFiles", JsonValue::Array{}},
                            {"sourceVersion", static_cast<std::int64_t>(source_version())}});
 
-        const auto committed = context_.project_state.facade->rename_namespace_path(
-            *original_path, namespace_path, new_path, query->current_revision(), std::move(source_file_seed));
+        const auto expected_revision = query->current_revision();
+        // The namespace path and selected-file evidence are now copied into local values. Release the shared-cache
+        // reader before committing the rename, then let the facade reject any intervening project revision change.
+        query.reset();
+        const auto committed = context_.project_state.facade->rename_namespace(
+            namespace_id, namespace_path, new_path, expected_revision, std::move(source_file_seed));
         if (!committed)
             throw RpcError{-32001, "Namespace rename was not committed: " + committed.error().message};
 
-        auto result = object({{"entityId", *original_path},
+        auto result = object({{"entityId", namespace_id.value()},
                               {"changedFiles", JsonValue::Array{}},
                               {"removedFiles", JsonValue::Array{}},
                               {"invalidatedFiles", JsonValue::Array{*relative_path}},
                               {"sourceVersion", static_cast<std::int64_t>(source_version())}})
                           .object();
-        span.attribute("recode.source.namespace.original_path", *original_path);
+        span.attribute("recode.source.namespace.id", namespace_id.value());
         span.attribute("recode.source.namespace.new_path", new_path);
         span.attribute("recode.source.namespace.selected_file", *relative_path);
         span.result("source_refresh_queued");
@@ -14147,6 +14320,29 @@ public:
         if (!mappings)
             throw RpcError{-32001, "Unable to load namespace rename mappings: " + mappings.error().message};
         return core::current_namespace_path(**mappings, imported_path);
+    }
+
+    /// Resolves an entity's current namespace path by its stable identity.
+    /// @param namespace_id Stable namespace identity recorded on the entity snapshot.
+    /// @param project_query Optional pinned project query to reuse for the surrounding operation.
+    /// @return The current namespace path, or an empty path for an unnamespaced entity.
+    [[nodiscard]] std::string current_namespace_path_for(
+        const core::NamespaceId& namespace_id,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        if (namespace_id.empty())
+            return {};
+        const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
+        if (!live_query)
+            throw RpcError{-32001, "Cannot resolve a namespace identity without an open project query"};
+        const auto query = live_query->pinned_snapshot();
+        if (!query)
+            throw RpcError{-32001, "Cannot resolve a namespace identity without a pinned project query"};
+        const auto path = query->namespace_path_by_id_checked(namespace_id);
+        if (!path)
+            throw RpcError{-32001, "Unable to resolve namespace identity: " + path.error().message};
+        if (!*path)
+            throw RpcError{-32001, "Namespace identity is absent from the current project catalog"};
+        return **path;
     }
 
     /// Resolves a current user-visible path back to its imported spelling for indexed canonical-name searches.

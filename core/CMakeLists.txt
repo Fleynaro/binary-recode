@@ -2,6 +2,7 @@ set(RECODE_CORE_MODULES
     core.cppm
     domain/domain.cppm
     domain/identifiers.cppm
+    domain/namespace_identity.cppm
     domain/fact_state.cppm
     domain/digest.cppm
     domain/diagnostics.cppm

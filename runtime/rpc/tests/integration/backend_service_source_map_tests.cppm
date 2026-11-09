@@ -251,8 +251,8 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
            "event per referenced type\n" << type_map_lookup_diagnostic;
 }
 
-/// Verifies F2 namespace renames persist as sparse project state, republish the selected header, and compose through
-/// nested and ancestor renames without rewriting the canonical type snapshot.
+/// Verifies F2 namespace renames use stable identities, republish the selected header, and compose through nested and
+/// ancestor renames without rewriting the canonical type snapshot.
 TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAncestorSourceRefreshes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -281,12 +281,14 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     });
     ASSERT_NE(initial_namespace, entries.end()) << source_map.stringify();
     EXPECT_EQ(initial_namespace->at("editTarget").string(), "name");
+    const auto nested_namespace_id = initial_namespace->at("namespaceId").string();
     const auto initial_parent_namespace = std::ranges::find_if(entries, [&](const auto& entry) {
         const auto* path = entry.find("namespacePath");
         return entry.at("entityType").string() == "namespace" && path != nullptr &&
                path->string() == namespace_name;
     });
     ASSERT_NE(initial_parent_namespace, entries.end()) << source_map.stringify();
+    const auto parent_namespace_id = initial_parent_namespace->at("namespaceId").string();
     const auto resolved_namespace = service().handle(
         "source/resolveSymbol",
         object({{"documentPath", document_path},
@@ -296,11 +298,11 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     EXPECT_EQ(resolved_namespace.at("namespacePath").string(), initial_path);
 
     std::vector<std::chrono::milliseconds> namespace_rename_latencies;
-    const auto rename_namespace = [&](std::string current_path, std::string new_name, std::string_view step) {
+    const auto rename_namespace = [&](std::string namespace_id, std::string new_name, std::string_view step) {
         const auto started_at = std::chrono::steady_clock::now();
         try {
             auto response = service().handle("source/renameNamespace",
-                                             object({{"namespacePath", std::move(current_path)},
+                                             object({{"namespaceId", std::move(namespace_id)},
                                                      {"newName", std::move(new_name)},
                                                      {"documentPath", document_path}}));
             namespace_rename_latencies.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -315,8 +317,8 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     const auto rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                               std::chrono::system_clock::now().time_since_epoch())
                                               .count();
-    const auto outer_rename = rename_namespace(namespace_name, "rpc_namespace_after_" + suffix, "parent rename");
-    EXPECT_EQ(outer_rename.at("entityId").string(), namespace_name);
+    const auto outer_rename = rename_namespace(parent_namespace_id, "rpc_namespace_after_" + suffix, "parent rename");
+    EXPECT_EQ(outer_rename.at("entityId").string(), parent_namespace_id);
     EXPECT_TRUE(outer_rename.at("changedFiles").array().empty());
     EXPECT_TRUE(std::ranges::find(outer_rename.at("invalidatedFiles").array(), relative_path,
                                   [](const auto& value) { return value.string(); }) !=
@@ -382,7 +384,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     const auto nested_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                      std::chrono::system_clock::now().time_since_epoch())
                                                      .count();
-    static_cast<void>(rename_namespace("rpc_namespace_after_" + suffix + "::Nested", "NestedRenamed",
+    static_cast<void>(rename_namespace(nested_namespace_id, "NestedRenamed",
                                        "nested rename after parent refresh"));
     static_cast<void>(wait_for_source_file_regeneration(service(), namespace_file_layout.at("fileId").string(),
                                                         nested_rename_requested_unix_ms));
@@ -393,10 +395,10 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
         return entry.at("entityType").string() == "namespace" && path != nullptr &&
                path->string() == "rpc_namespace_after_" + suffix + "::NestedRenamed";
     })) << nested_map.stringify();
-    const auto ancestor_rename = rename_namespace("rpc_namespace_after_" + suffix,
+    const auto ancestor_rename = rename_namespace(parent_namespace_id,
                                                    "rpc_namespace_final_" + suffix,
                                                    "ancestor rename after nested refresh");
-    EXPECT_EQ(ancestor_rename.at("entityId").string(), namespace_name);
+    EXPECT_EQ(ancestor_rename.at("entityId").string(), parent_namespace_id);
     static_cast<void>(wait_for_latest_source_refresh());
     ASSERT_EQ(namespace_rename_latencies.size(), 3U);
     const auto slowest_namespace_rename =
@@ -431,9 +433,9 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
         << generated_text;
     EXPECT_NE(generated_text.find("namespace NestedRenamed"), std::string::npos) << generated_text;
 
-    // The imported descriptor remains the immutable pre-rename snapshot; the current namespace is supplied by the
-    // persisted sparse namespace-path projection used by source mapping and source generation.
-    EXPECT_EQ(service().handle("type/get", object({{"typeId", type_id}})).at("namespaceName").string(), initial_path);
+    // Namespace display names are hydrated from the stable identity after each rename.
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", type_id}})).at("namespaceName").string(),
+              "rpc_namespace_final_" + suffix + "::NestedRenamed");
     static_cast<void>(service().handle("type/delete", object({{"typeId", type_id}})));
 }
 
@@ -458,18 +460,19 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameUsesTheSelectedIndexedHeade
     const auto document_path = (project_root_ / "recode" / relative_path).string();
     const auto initial_map = service().handle(
         "source/map", object({{"documentPath", document_path}, {"typeFileRelativePath", relative_path}}));
-    ASSERT_TRUE(std::ranges::any_of(initial_map.at("entries").array(), [&](const auto& entry) {
+    const auto namespace_entry = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         const auto* path = entry.find("namespacePath");
         return entry.at("entityType").string() == "namespace" && path != nullptr &&
                path->string() == namespace_path;
-    })) << initial_map.stringify();
+    });
+    ASSERT_NE(namespace_entry, initial_map.at("entries").array().end()) << initial_map.stringify();
 
     telemetry::SpanCaptureScope captured_rename;
     const auto renamed = service().handle("source/renameNamespace",
-                                          object({{"namespacePath", namespace_path},
+                                          object({{"namespaceId", namespace_entry->at("namespaceId").string()},
                                                   {"newName", "rpc_legacy_namespace_after_" + suffix},
                                                   {"documentPath", document_path}}));
-    EXPECT_EQ(renamed.at("entityId").string(), namespace_path);
+    EXPECT_EQ(renamed.at("entityId").string(), namespace_entry->at("namespaceId").string());
     EXPECT_TRUE(std::ranges::find(renamed.at("invalidatedFiles").array(), relative_path,
                                  [](const auto& value) { return value.string(); }) !=
                 renamed.at("invalidatedFiles").array().end());

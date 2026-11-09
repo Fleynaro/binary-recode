@@ -81,6 +81,8 @@ struct FunctionIdentityMetadata final {
     bool external{};
     /// C++ namespace path used when a caller needs a readable, fully qualified display name.
     std::string namespace_name;
+    /// Stable namespace identity used by dependency invalidation and current-name rendering.
+    NamespaceId namespace_id;
 };
 
 /// Carries only the function fields needed to install a native call prototype.
@@ -101,6 +103,8 @@ struct FunctionPrototypeMetadata final {
     std::optional<FunctionSignature> signature;
     /// Exact function whose ABI is forwarded by this function when it is a verified direct tail thunk.
     std::optional<FunctionKey> thunk_target;
+    /// Stable namespace identity used by dependency invalidation and current-name rendering.
+    NamespaceId namespace_id;
 
     /// Supports deterministic provider and projection comparisons.
     friend bool operator==(const FunctionPrototypeMetadata&, const FunctionPrototypeMetadata&) = default;
@@ -2246,7 +2250,7 @@ public:
             result.push_back(FunctionPrototypeMetadata{function->key.entity, function->key.entry, function->name,
                                                        function->namespace_name, function->external,
                                                        function->no_return, function->signature,
-                                                       function->thunk_target});
+                                                       function->thunk_target, function->namespace_id});
         }
         return result;
     }
@@ -2312,7 +2316,8 @@ public:
             if (function->has_value())
                 result.push_back(FunctionIdentityMetadata{function->value().key.entity, function->value().name,
                                                           function->value().key.entry, function->value().external,
-                                                          function->value().namespace_name});
+                                                          function->value().namespace_name,
+                                                          function->value().namespace_id});
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
         return result;
@@ -2599,9 +2604,39 @@ public:
     /// Returns all current canonical data-type descriptors in stable ID order.
     [[nodiscard]] virtual std::vector<DataTypeDescriptor> data_types() const = 0;
 
-    /// Returns the sparse current namespace-path rename map from the pinned project revision.
-    /// The result contains only namespace paths explicitly edited by a user, not one row per project entity.
-    [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>> namespace_path_mappings_checked() const {
+    /// Resolves the current display path for one stable namespace identity through the namespace primary key.
+    [[nodiscard]] virtual Result<std::optional<std::string>>
+    namespace_path_by_id_checked(const NamespaceId& namespace_id) const {
+        static_cast<void>(namespace_id);
+        return std::optional<std::string>{};
+    }
+
+    /// Resolves one exact current spelling to its stable namespace identity through the unique path index.
+    [[nodiscard]] virtual Result<std::optional<NamespaceId>>
+    namespace_id_by_current_path_checked(std::string_view current_path) const {
+        static_cast<void>(current_path);
+        return std::optional<NamespaceId>{};
+    }
+
+    /// Resolves IDs for one exact current path and its bounded descendants through the current-path index.
+    [[nodiscard]] virtual Result<std::vector<NamespaceId>>
+    namespace_ids_in_current_subtree_checked(std::string_view current_path, std::size_t limit = 4096U) const {
+        static_cast<void>(current_path);
+        static_cast<void>(limit);
+        return std::vector<NamespaceId>{};
+    }
+
+    /// Resolves a bounded set of stable namespace identities without scanning the project-wide namespace catalog.
+    [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>>
+    namespace_paths_by_identity_checked(std::span<const NamespaceId> namespace_ids) const {
+        static_cast<void>(namespace_ids);
+        return std::vector<NamespacePathMapping>{};
+    }
+
+    /// Resolves a bounded set of exact current paths through the namespace catalog's unique path index.
+    [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>>
+    namespace_ids_by_current_paths_checked(std::span<const std::string> current_paths) const {
+        static_cast<void>(current_paths);
         return std::vector<NamespacePathMapping>{};
     }
 

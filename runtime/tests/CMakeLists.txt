@@ -32,6 +32,7 @@ if(BUILD_TESTING)
         RECODE_INSTRUCTION_CHUNK_SELF_PATH="$<TARGET_FILE:recode_runtime_tests>"
     )
     add_test(NAME recode_runtime_tests COMMAND recode_runtime_tests)
-    # Bound persistence fixtures that launch a child process or exercise recovery from incomplete writes.
-    set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 120)
+    # This target contains the full persistence/query regression suite (214 cases); allow its bounded recovery
+    # fixtures to finish even when CTest runs the registered executables serially.
+    set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 300)
 endif()

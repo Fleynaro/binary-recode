@@ -43,6 +43,7 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     player.id = "type.player";
     player.name = "Player";
     player.namespace_name = "game";
+    player.namespace_id = core::NamespaceId{"namespace.game"};
     player.kind = core::DataTypeKind::structure;
     player.size = 4U;
     player.alignment = 4U;
@@ -78,6 +79,7 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     };
     function.name = "update";
     function.namespace_name = "game";
+    function.namespace_id = core::NamespaceId{"namespace.game"};
     return function;
 }
 
@@ -115,6 +117,7 @@ TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSource
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
     input.functions.front().name = "engine::types::update";
     input.functions.front().namespace_name.clear();
+    input.functions.front().namespace_id = core::NamespaceId{"namespace.engine.types"};
 
     const auto result = renderer.materialize(input, {});
 
@@ -122,10 +125,8 @@ TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSource
     ASSERT_EQ(result->files.size(), 1U);
     const auto& dependencies = result->files.front().dependencies;
     EXPECT_TRUE(std::ranges::contains(dependencies, core::SourceEntityDependency{
-                                                         core::SourceDependencyEntityKind::namespace_path, "engine", {}}));
-    EXPECT_TRUE(std::ranges::contains(dependencies, core::SourceEntityDependency{
-                                                         core::SourceDependencyEntityKind::namespace_path,
-                                                         "engine::types", {}}));
+                                                         core::SourceDependencyEntityKind::namespace_id,
+                                                         "namespace.engine.types", {}}));
 }
 
 TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncludeIdentity) {
@@ -863,8 +864,8 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
         return entry.file_generation == 6U && entry.relative_path == "types/player.h";
     }));
     EXPECT_TRUE(std::ranges::any_of(file.dependencies, [](const auto& dependency) {
-        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
-               dependency.entity_id == "game";
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
+               dependency.entity_id == "namespace.game";
     })) << "A generated file must index namespaces used by its declarations";
 }
 
@@ -872,10 +873,11 @@ TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunct
     const service::SourceMaterializationService renderer;
     auto input = make_type_file_input();
     input.types.back().namespace_name = "engine::types";
+    input.types.back().namespace_id = core::NamespaceId{"namespace.engine.types"};
     input.file.namespace_order = {"engine::types"};
     input.function_dependencies.push_back(core::SourceFunctionDependencySnapshot{
         "function:caller", core::SourceDependencyCoverage::complete,
-        {{core::SourceDependencyEntityKind::namespace_path, "engine::calls", {}}}});
+        {{core::SourceDependencyEntityKind::namespace_id, "namespace.engine.calls", {}}}});
 
     const auto result = renderer.materialize(input, {});
 
@@ -883,16 +885,12 @@ TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunct
     ASSERT_EQ(result->files.size(), 1U);
     const auto& dependencies = result->files.front().dependencies;
     EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
-        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
-               dependency.entity_id == "engine";
-    }));
-    EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
-        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
-               dependency.entity_id == "engine::types";
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
+               dependency.entity_id == "namespace.engine.types";
     }));
     EXPECT_FALSE(std::ranges::any_of(dependencies, [](const auto& dependency) {
-        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
-               dependency.entity_id == "engine::calls";
+        return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
+               dependency.entity_id == "namespace.engine.calls";
     }));
 }
 
@@ -907,7 +905,7 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
         input.function_dependencies.push_back(core::SourceFunctionDependencySnapshot{
             "function.main", core::SourceDependencyCoverage::complete,
             {{core::SourceDependencyEntityKind::global_symbol, "global.body_only", {}},
-             {core::SourceDependencyEntityKind::namespace_path, "body::only", {}}}});
+             {core::SourceDependencyEntityKind::namespace_id, "namespace.body.only", {}}}});
         core::FunctionSignature artifact_signature;
         artifact_signature.return_type = core::DataTypeId{"type.artifact_return"};
         artifact_signature.parameters.push_back(core::FunctionParameter{
@@ -938,7 +936,7 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
     };
     EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::data_type, "type.body_local"));
     EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::global_symbol, "global.body_only"));
-    EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::namespace_path, "body::only"));
+    EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::namespace_id, "namespace.body.only"));
     EXPECT_TRUE(has_dependency(header_file, core::SourceDependencyEntityKind::data_type, "type.artifact_return"));
     EXPECT_TRUE(has_dependency(header_file, core::SourceDependencyEntityKind::function_parameter,
                                "parameter.artifact_signature"));
@@ -946,7 +944,8 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
                                "type.artifact_parameter"));
     EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::data_type, "type.body_local"));
     EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::global_symbol, "global.body_only"));
-    EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::namespace_path, "body::only"));
+    EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::namespace_id,
+                               "namespace.body.only"));
 }
 
 // A grouped structure header keeps the complete layout ahead of methods and retains one scope for shared namespaces.

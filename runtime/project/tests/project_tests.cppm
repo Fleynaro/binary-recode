@@ -127,6 +127,117 @@ read_project_event_history(const recode::runtime::project::ProjectConfig& config
     return std::move(history->events);
 }
 
+/// Verifies namespace identity survives rename and that its released spelling can belong to a different identity.
+TEST(ProjectRuntimeTest, RenamedNamespaceKeepsTypeIdentityWhileItsOldPathIsReused) {
+    ProjectConfig config;
+    config.id = core::ProjectId{"namespace-identity-path-reuse-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-namespace-identity-path-reuse-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 32U});
+    auto opened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto original_namespace = session->create_namespace("engine");
+    ASSERT_TRUE(original_namespace) << (original_namespace ? "" : original_namespace.error().message);
+    EXPECT_EQ(original_namespace->id.value().find("engine"), std::string::npos);
+    core::DataTypeDescriptor original_type;
+    original_type.id = "type.original-engine-entity";
+    original_type.name = "Entity";
+    original_type.kind = core::DataTypeKind::structure;
+    original_type.size = 4U;
+    original_type.alignment = 4U;
+    original_type.namespace_name = "engine";
+    original_type.namespace_id = original_namespace->id;
+    const auto original_type_saved = session->upsert_data_type(original_type);
+    ASSERT_TRUE(original_type_saved) << (original_type_saved ? "" : original_type_saved.error().message);
+    const auto nested_namespace = session->create_namespace("engine::types");
+    ASSERT_TRUE(nested_namespace) << (nested_namespace ? "" : nested_namespace.error().message);
+    core::DataTypeDescriptor nested_type = original_type;
+    nested_type.id = "type.original-engine-nested-entity";
+    nested_type.namespace_name = "engine::types";
+    nested_type.namespace_id = nested_namespace->id;
+    const auto nested_type_saved = session->upsert_data_type(nested_type);
+    ASSERT_TRUE(nested_type_saved) << (nested_type_saved ? "" : nested_type_saved.error().message);
+    const auto nested_namespace_id = session->query()->namespace_id_by_current_path_checked("engine::types");
+    ASSERT_TRUE(nested_namespace_id);
+    ASSERT_TRUE(nested_namespace_id->has_value());
+    EXPECT_EQ(nested_namespace->id, nested_namespace_id->value());
+    const auto namespace_subtree = session->query()->namespace_ids_in_current_subtree_checked("engine");
+    ASSERT_TRUE(namespace_subtree);
+    EXPECT_TRUE(std::ranges::contains(*namespace_subtree, original_namespace->id));
+    EXPECT_TRUE(std::ranges::contains(*namespace_subtree, nested_namespace_id->value()));
+    const auto type_family_revision_before_rename =
+        session->query()->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+    ASSERT_TRUE(type_family_revision_before_rename);
+
+    const auto renamed = session->rename_namespace(original_namespace->id, "engine", "eng");
+    ASSERT_TRUE(renamed) << (renamed ? "" : renamed.error().message);
+    const auto type_family_revision_after_rename =
+        session->query()->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+    ASSERT_TRUE(type_family_revision_after_rename);
+    EXPECT_GT(*type_family_revision_after_rename, *type_family_revision_before_rename);
+    session->close();
+    session.reset();
+    auto reopened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    session = std::move(*reopened);
+    const auto renamed_path_owner = session->query()->namespace_id_by_current_path_checked("eng");
+    ASSERT_TRUE(renamed_path_owner);
+    ASSERT_TRUE(renamed_path_owner->has_value());
+    EXPECT_EQ(renamed_path_owner->value(), original_namespace->id);
+    const auto reused_namespace = session->create_namespace("engine");
+    ASSERT_TRUE(reused_namespace) << (reused_namespace ? "" : reused_namespace.error().message);
+    EXPECT_NE(reused_namespace->id, original_namespace->id);
+
+    const auto original_type_after_rename = session->query()->data_type(original_type.id);
+    ASSERT_TRUE(original_type_after_rename);
+    EXPECT_EQ(original_type_after_rename->namespace_id, original_namespace->id);
+    EXPECT_EQ(original_type_after_rename->namespace_name, "eng");
+    const auto nested_type_after_rename = session->query()->data_type(nested_type.id);
+    ASSERT_TRUE(nested_type_after_rename);
+    EXPECT_EQ(nested_type_after_rename->namespace_id, nested_namespace_id->value());
+    EXPECT_EQ(nested_type_after_rename->namespace_name, "eng::types");
+
+    core::DataTypeDescriptor reused_type;
+    reused_type.id = "type.reused-engine-entity";
+    reused_type.name = "Entity";
+    reused_type.kind = core::DataTypeKind::structure;
+    reused_type.size = 8U;
+    reused_type.alignment = 8U;
+    reused_type.namespace_name = "engine";
+    const auto reused_type_saved = session->upsert_data_type(reused_type);
+    ASSERT_TRUE(reused_type_saved) << (reused_type_saved ? "" : reused_type_saved.error().message);
+
+    const auto reused_type_after_commit = session->query()->data_type(reused_type.id);
+    ASSERT_TRUE(reused_type_after_commit);
+    EXPECT_EQ(reused_type_after_commit->namespace_id, reused_namespace->id);
+    EXPECT_EQ(reused_type_after_commit->namespace_name, "engine");
+
+    const auto original_by_current_name = session->query()->data_type_by_name("eng", "Entity");
+    ASSERT_TRUE(original_by_current_name) << (original_by_current_name ? "" : original_by_current_name.error().message);
+    ASSERT_TRUE(original_by_current_name->has_value());
+    EXPECT_EQ(original_by_current_name->value().id, original_type.id);
+    const auto reused_by_current_name = session->query()->data_type_by_name("engine", "Entity");
+    ASSERT_TRUE(reused_by_current_name) << (reused_by_current_name ? "" : reused_by_current_name.error().message);
+    ASSERT_TRUE(reused_by_current_name->has_value());
+    EXPECT_EQ(reused_by_current_name->value().id, reused_type.id);
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies imported PDB prototypes, including the hidden receiver on `__thiscall` members, map to canonical types
 /// without changing the project's intentional integer aliases or accepting incomplete signatures.
 TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFailsClosed) {

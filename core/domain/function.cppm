@@ -68,6 +68,8 @@ struct FunctionSnapshot {
     std::string analysis_status;
     /// Marks graph and instruction membership caches invalidated by a user listing overlay.
     bool listing_state_stale{};
+    /// Stable namespace identity; empty denotes a legacy path-only snapshot or global scope.
+    NamespaceId namespace_id;
 };
 
 /// Finds the indexes of instructions owned by one function without building a project-wide reverse membership map.

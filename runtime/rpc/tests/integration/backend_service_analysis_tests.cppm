@@ -625,9 +625,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(mapped_global_name->at("name").string(), "engine_static_cache")
         << global_source_map.stringify();
 
-    // Namespace renames intentionally leave imported function/type snapshots immutable. RPC presentation must resolve
-    // their original namespace through the one sparse path override instead of requiring one FunctionStateChanged
-    // event per function.
+    // Namespace renames keep entity snapshots stable and resolve their current names from NamespaceId.
     const auto ped_namespace_map = pdb_service.handle(
         "source/map", object({{"documentPath", ped_file->at("absolutePath")}}));
     const auto engine_namespace = std::ranges::find_if(ped_namespace_map.at("entries").array(), [](const auto& entry) {
@@ -638,21 +636,32 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto renamed_engine =
         "rpc_renamed_engine_" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto pdb_function_id = pdb_only_function->at("id").string();
+    static_cast<void>(decompiler_get_when_ready(pdb_service, pdb_function_id));
+    const auto function_run_before_namespace_rename =
+        latest_function_source_run_id(pdb_service, pdb_function_id);
     const auto namespace_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                         std::chrono::system_clock::now().time_since_epoch())
                                                         .count();
     static_cast<void>(pdb_service.handle(
-        "source/renameNamespace", object({{"namespacePath", "engine"},
+        "source/renameNamespace", object({{"namespaceId", engine_namespace->at("namespaceId").string()},
                                            {"newName", renamed_engine},
                                            {"documentPath", ped_file->at("absolutePath")}})));
+    static_cast<void>(wait_for_function_source_task_after(pdb_service, pdb_function_id,
+                                                          function_run_before_namespace_rename));
+    const auto renamed_function = pdb_service.handle(
+        "function/get", object({{"functionId", pdb_only_function->at("id")}}));
+    const auto renamed_function_source = decompiler_get_when_ready(pdb_service, pdb_function_id).at("source").string();
+    EXPECT_NE(renamed_function_source.find(renamed_engine + "::Entity"), std::string::npos)
+        << renamed_function_source;
+    EXPECT_EQ(renamed_function_source.find("engine::Entity"), std::string::npos)
+        << renamed_function_source << "\nFunction query: " << renamed_function.stringify();
     const auto ped_layout = pdb_service.handle(
         "source/file/get", object({{"relativePath", ped_file->at("relativePath").string()}}));
     static_cast<void>(wait_for_latest_source_refresh(pdb_service));
     static_cast<void>(wait_for_source_file_regeneration(pdb_service, ped_layout.at("fileId").string(),
                                                         namespace_rename_requested_unix_ms));
 
-    const auto renamed_function = pdb_service.handle(
-        "function/get", object({{"functionId", pdb_only_function->at("id")}}));
     EXPECT_EQ(renamed_function.at("namespace").string(), renamed_engine + "::Entity")
         << renamed_function.stringify();
     const auto function_summary = pdb_service.handle(
@@ -681,10 +690,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         original_function_search.at("results").array(), [&](const auto& result) {
             return result.at("navigation").at("address").string() == pdb_only_function_address;
         });
-    ASSERT_NE(original_function_result, original_function_search.at("results").array().end())
+    EXPECT_EQ(original_function_result, original_function_search.at("results").array().end())
+        << "The old namespace path must no longer resolve the renamed function: "
         << original_function_search.stringify();
-    EXPECT_EQ(original_function_result->at("name").string(), renamed_engine + "::Entity::update")
-        << original_function_result->stringify();
 
     const auto renamed_type_map =
         pdb_service.handle("source/map", object({{"documentPath", ped_file->at("absolutePath")}}));
@@ -746,6 +754,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                 entity_function_is_indexed())
         << "The namespaced method did not reach the current type-use index: "
         << entity_dependency_page.stringify() << " / " << entity_index_status.stringify();
+    ASSERT_EQ(entity_dependency_page.at("functionDetails").at(entity_function_id).at("namespaceName").string(),
+              renamed_engine + "::Entity")
+        << entity_dependency_page.stringify();
 
     constexpr std::string_view entity_group_header{"classes/Entity/Entity.h"};
     const auto grouped_entity = pdb_service.handle(
@@ -778,7 +789,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                                                                 .count();
     const auto group_namespace_rename = pdb_service.handle(
         "source/renameNamespace",
-        object({{"namespacePath", renamed_engine},
+        object({{"namespaceId", current_group_namespace->at("namespaceId").string()},
                 {"newName", new_group_namespace},
                 {"documentPath", grouped_entity_path},
                 {"functionId", entity_function_id}}));

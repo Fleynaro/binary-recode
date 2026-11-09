@@ -3,6 +3,7 @@
 export module recode.core.source_materialization;
 
 import std;
+import recode.core.identifiers;
 
 export namespace recode::core {
 
@@ -36,7 +37,7 @@ enum class SourceDependencyEntityKind : std::uint8_t {
     memory_region, ///< A stable memory-region key used by a native function represented in this file.
     call_target, ///< A resolved or unresolved call target used by a native function represented in this file.
     other, ///< A future semantic category retained conservatively for source fan-out.
-    namespace_path, ///< A canonical namespace path used by a declaration or generated implementation.
+    namespace_id, ///< A stable namespace identity used by a declaration or generated implementation.
 };
 
 /// Records whether all supported semantic inputs to one generated source file were captured.
@@ -75,6 +76,8 @@ struct NamespacePathMapping final {
     std::string original_path;
     /// Current namespace path rendered into materialized source.
     std::string current_path;
+    /// Stable identity of the namespace represented by these presentation paths.
+    NamespaceId namespace_id;
     friend bool operator==(const NamespacePathMapping&, const NamespacePathMapping&) = default;
 };
 
@@ -84,6 +87,10 @@ struct NamespacePathMappingIndex final {
     std::unordered_map<std::string, std::string> current_by_original;
     /// Reverse lookup avoids walking the sparse map for each current qualified type spelling.
     std::unordered_map<std::string, std::string> original_by_current;
+    /// Current presentation path by stable namespace identity; reused spellings remain separate identities.
+    std::unordered_map<NamespaceId, std::string> current_by_id;
+    /// Exact current paths win over ambiguous old spellings in path-only presentation lookups.
+    std::unordered_set<std::string> current_paths;
 };
 
 /// Builds a bounded lookup index from the persistent namespace-path rows.
@@ -92,11 +99,24 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
     NamespacePathMappingIndex result;
     result.current_by_original.reserve(mappings.size());
     result.original_by_current.reserve(mappings.size());
+    result.current_paths.reserve(mappings.size());
     for (const auto& mapping : mappings) {
         result.current_by_original.insert_or_assign(mapping.original_path, mapping.current_path);
         result.original_by_current.insert_or_assign(mapping.current_path, mapping.original_path);
+        result.current_paths.emplace(mapping.current_path);
+        if (!mapping.namespace_id.empty())
+            result.current_by_id.insert_or_assign(mapping.namespace_id, mapping.current_path);
     }
     return result;
+}
+
+/// Resolves one entity's current namespace spelling without confusing a reused path with another namespace identity.
+[[nodiscard]] inline std::string current_namespace_path(const NamespacePathMappingIndex& mappings,
+                                                        const NamespaceId& namespace_id,
+                                                        std::string_view fallback_path) {
+    if (const auto found = mappings.current_by_id.find(namespace_id); found != mappings.current_by_id.end())
+        return found->second;
+    return std::string{fallback_path};
 }
 
 /// Returns whether a namespace path is one namespace or a descendant of the supplied namespace prefix.
@@ -151,6 +171,7 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
 /// @param path Namespace path stored on a type, function, or symbol snapshot.
 [[nodiscard]] inline std::string current_namespace_path(const NamespacePathMappingIndex& mappings,
                                                         std::string_view path) {
+    std::size_t selected_current_length{};
     std::size_t selected_original_length{};
     std::string selected_current_path;
     std::size_t template_depth{};
@@ -160,6 +181,8 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
         else if (path[cursor] == '>' && template_depth != 0U)
             --template_depth;
         else if (template_depth == 0U && path[cursor] == ':' && path[cursor + 1U] == ':') {
+            if (mappings.current_paths.contains(std::string{path.substr(0U, cursor)}))
+                selected_current_length = cursor;
             if (const auto selected = mappings.current_by_original.find(std::string{path.substr(0U, cursor)});
                 selected != mappings.current_by_original.end()) {
                 selected_original_length = cursor;
@@ -168,6 +191,10 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
             cursor += 1U;
         }
     }
+    if (mappings.current_paths.contains(std::string{path}))
+        return std::string{path};
+    if (selected_current_length != 0U)
+        return std::string{path};
     if (const auto selected = mappings.current_by_original.find(std::string{path});
         selected != mappings.current_by_original.end())
         return selected->second;

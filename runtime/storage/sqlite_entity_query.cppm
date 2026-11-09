@@ -129,39 +129,169 @@ public:
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
 
-    /// Reads the sparse namespace-path rename index for this pinned project revision.
-    ///
-    /// The scan is bounded to at most 4096 user-edited namespace paths; it never walks type, function, or symbol
-    /// records. Rendering callers reuse this small map while applying it to their selected entity snapshots.
-    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>> namespace_path_mappings() const {
-        constexpr std::size_t maximum_namespace_path_mappings{4096U};
-        if (!connection_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Namespace-path lookup requires a pinned SQLite reader"));
+    /// Resolves one current namespace path by its stable identity through the catalog primary key.
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    namespace_path_by_id(const core::NamespaceId& namespace_id) const {
+        if (!connection_ || namespace_id.empty() || namespace_id.value().size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace path lookup requires a valid namespace ID"));
         const auto rows = connection_->query_text_rows_without_span(
-            "SELECT original_path,current_path FROM project_namespace_paths WHERE project_id=? "
-            "ORDER BY original_path;",
-            std::array<std::string, 1U>{project_.value()});
+            "SELECT current_path FROM project_namespaces WHERE project_id=? AND namespace_id=?;",
+            std::array<std::string, 2U>{project_.value(), namespace_id.value()});
         if (!rows)
             return std::unexpected(rows.error());
-        if (rows->size() > maximum_namespace_path_mappings)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Namespace-path index exceeds its 4096-row budget"));
-        std::size_t total_bytes{};
-        std::vector<core::NamespacePathMapping> mappings;
-        mappings.reserve(rows->size());
+        if (rows->empty())
+            return std::optional<std::string>{};
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Namespace catalog returned an invalid identity row"));
+        return std::optional<std::string>{rows->front().front()};
+    }
+
+    /// Resolves an exact current namespace spelling through the catalog's unique path index.
+    [[nodiscard]] core::Result<std::optional<core::NamespaceId>>
+    namespace_id_by_current_path(std::string_view current_path) const {
+        if (!connection_ || current_path.empty() || current_path.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace ID lookup requires a valid current path"));
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT namespace_id FROM project_namespaces WHERE project_id=? AND current_path=?;",
+            std::array<std::string, 2U>{project_.value(), std::string{current_path}});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::NamespaceId>{};
+        if (rows->size() != 1U || rows->front().size() != 1U || rows->front().front().empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Namespace current-path index returned an invalid identity row"));
+        return std::optional<core::NamespaceId>{core::NamespaceId{rows->front().front()}};
+    }
+
+    /// Reads stable identities for one current namespace and its descendants through the path index.
+    [[nodiscard]] core::Result<std::vector<core::NamespaceId>>
+    namespace_ids_in_current_subtree(std::string_view current_path, std::size_t limit) const {
+        constexpr std::size_t maximum_namespace_subtree{4096U};
+        if (!connection_ || current_path.empty() || current_path.size() > 4096U || limit == 0U ||
+            limit > maximum_namespace_subtree)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace subtree lookup is outside its supported bounds"));
+        std::string lower_bound{current_path};
+        lower_bound.append("::");
+        std::string upper_bound = lower_bound;
+        upper_bound.append("\xF4\x8F\xBF\xBF");
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_current_path "
+            "WHERE project_id=? AND (current_path=? OR (current_path>=? AND current_path<?)) "
+            "ORDER BY current_path LIMIT ?;",
+            std::array<std::string, 5U>{project_.value(), std::string{current_path}, lower_bound, upper_bound,
+                                        std::to_string(limit + 1U)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > limit)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Namespace rename exceeds the bounded 4096-identity subtree limit"));
+        std::vector<core::NamespaceId> identities;
+        identities.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 2U || row[0].empty() || row[1].empty() || row[0].size() > 4096U ||
-                row[1].size() > 4096U)
+            if (row.size() != 1U || row.front().empty() || row.front().size() > 256U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                         "Namespace-path index contains an invalid mapping"));
-            if (row[0].size() + row[1].size() > 16U * 1024U * 1024U - total_bytes)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Namespace-path index exceeds its 16 MiB memory budget"));
-            total_bytes += row[0].size() + row[1].size();
-            mappings.push_back({row[0], row[1]});
+                                                         "Namespace subtree query returned an invalid identity"));
+            identities.emplace_back(row.front());
         }
-        return mappings;
+        return identities;
+    }
+
+    /// Reads current paths for only the requested namespace IDs using bounded indexed chunks.
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_paths_by_identity(std::span<const core::NamespaceId> namespace_ids) const {
+        constexpr std::size_t maximum_ids{4096U};
+        constexpr std::size_t chunk_size{400U};
+        if (!connection_ || namespace_ids.size() > maximum_ids)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace identity batch exceeds its 4096-ID bound"));
+        std::vector<std::string> ids;
+        ids.reserve(namespace_ids.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& id : namespace_ids) {
+            if (id.empty() || id.value().size() > 256U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Namespace identity batch contains an invalid ID"));
+            if (seen.insert(id.value()).second)
+                ids.push_back(id.value());
+        }
+        std::vector<core::NamespacePathMapping> result;
+        result.reserve(ids.size());
+        for (std::size_t offset{}; offset < ids.size(); offset += chunk_size) {
+            const auto count = std::min(chunk_size, ids.size() - offset);
+            std::string sql{"SELECT namespace_id,original_path,current_path FROM project_namespaces "
+                            "WHERE project_id=? AND namespace_id IN ("};
+            std::vector<std::string> parameters{project_.value()};
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+                parameters.push_back(ids[offset + index]);
+            }
+            sql += ") ORDER BY namespace_id;";
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() != 3U || row[0].empty() || row[1].empty() || row[2].empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Namespace catalog contains an invalid path row"));
+                result.push_back({row[1], row[2], core::NamespaceId{row[0]}});
+            }
+        }
+        return result;
+    }
+
+    /// Resolves exact current paths for a bounded source-map or import request in indexed chunks.
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_ids_by_current_paths(std::span<const std::string> current_paths) const {
+        constexpr std::size_t maximum_paths{50'000U};
+        constexpr std::size_t chunk_size{400U};
+        if (!connection_ || current_paths.size() > maximum_paths)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace path batch exceeds its 50,000-path bound"));
+        std::vector<std::string> paths;
+        paths.reserve(current_paths.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& path : current_paths) {
+            if (path.empty() || path.size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Namespace path batch contains an invalid path"));
+            if (seen.insert(path).second)
+                paths.push_back(path);
+        }
+        std::vector<core::NamespacePathMapping> result;
+        result.reserve(paths.size());
+        for (std::size_t offset{}; offset < paths.size(); offset += chunk_size) {
+            const auto count = std::min(chunk_size, paths.size() - offset);
+            std::string sql{"SELECT namespace_id,original_path,current_path FROM project_namespaces "
+                            "WHERE project_id=? AND current_path IN ("};
+            std::vector<std::string> parameters{project_.value()};
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+                parameters.push_back(paths[offset + index]);
+            }
+            sql += ") ORDER BY current_path;";
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() != 3U || row[0].empty() || row[1].empty() || row[2].empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Namespace catalog contains an invalid current path row"));
+                result.push_back({row[1], row[2], core::NamespaceId{row[0]}});
+            }
+        }
+        return result;
     }
 
     /// Returns the checkpoint watermark for symbols or types from this exact pinned SQLite view.
@@ -895,11 +1025,27 @@ public:
         std::string_view page_sql;
         std::string_view aggregate_kind;
         std::string_view event_type;
+        std::string function_namespace_id;
         switch (search.kind) {
             case contracts::ProjectModelNameSearchKind::functions:
-                count_sql = "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=? AND namespace=?;";
+                if (!search.namespace_name.empty()) {
+                    const auto namespace_id = namespace_id_by_current_path(search.namespace_name);
+                    if (!namespace_id)
+                        return std::unexpected(namespace_id.error());
+                    if (!*namespace_id) {
+                        if (offset != 0U)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "Project-model name-search offset exceeds its match count"));
+                        return SqliteEntityEventPage{
+                            contracts::ProjectModelEnumerationKind::functions, offset, 0U, {}};
+                    }
+                    function_namespace_id = (**namespace_id).value();
+                }
+                count_sql = "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=? "
+                            "AND namespace_id=?;";
                 page_sql = "SELECT event_id,entity_id FROM function_current_by_name WHERE project_id=? AND name=? "
-                           "AND namespace=? ORDER BY entity_id LIMIT ? OFFSET ?;";
+                           "AND namespace_id=? ORDER BY entity_id LIMIT ? OFFSET ?;";
                 aggregate_kind = "function";
                 event_type = "FunctionStateChanged";
                 break;
@@ -920,7 +1066,10 @@ public:
                 return std::unexpected(error);
             }
         }
-        const std::vector<std::string> values{project_.value(), search.name, search.namespace_name};
+        const std::vector<std::string> values{project_.value(), search.name,
+                                              search.kind == contracts::ProjectModelNameSearchKind::functions
+                                                  ? function_namespace_id
+                                                  : search.namespace_name};
         const auto count_rows = connection_->query_text_rows_without_span(count_sql, values);
         if (!count_rows) {
             span.fail(count_rows.error(), "count_name_search_matches");
@@ -993,9 +1142,32 @@ public:
             return std::unexpected(error);
         }
 
+        const auto namespace_separator = request.query.rfind("::");
+        const bool qualified_namespace_query = namespace_separator != std::string::npos && namespace_separator > 0U &&
+                                               namespace_separator + 2U < request.query.size();
+        std::string function_name_query = request.query;
+        std::string function_namespace_id;
+        if (qualified_namespace_query) {
+            const auto namespace_path = std::string_view{request.query}.substr(0U, namespace_separator);
+            const auto namespace_id = namespace_id_by_current_path(namespace_path);
+            if (!namespace_id) {
+                span.fail(namespace_id.error(), "resolve_qualified_namespace");
+                return std::unexpected(namespace_id.error());
+            }
+            if (!*namespace_id) {
+                if (request.cursor_last_modified_at)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Function text-search cursor exceeds its match count"));
+                return SqliteEntityEventPage{contracts::ProjectModelEnumerationKind::functions, 0U, 0U, {}};
+            }
+            function_namespace_id = (**namespace_id).value();
+            function_name_query = request.query.substr(namespace_separator + 2U);
+        }
+
         std::string pattern{"%"};
-        pattern.reserve(request.query.size() + 2U);
-        for (const auto character : request.query) {
+        pattern.reserve(function_name_query.size() + 2U);
+        for (const auto character : function_name_query) {
             // LIKE wildcard characters are user text here, so quote them before adding substring wildcards.
             if (character == '%' || character == '_' || character == '\\')
                 pattern.push_back('\\');
@@ -1004,9 +1176,10 @@ public:
         pattern.push_back('%');
         // FTS only narrows common ASCII identifier candidates; the exact SQL predicate below preserves literal
         // substring semantics and removes false positives from nonadjacent trigram matches.
-        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(request.query);
+        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(function_name_query);
         const bool query_all = request.query.empty();
-        const bool use_trigram_index = fts_match.has_value() && request.query.find("::") == std::string::npos;
+        const bool use_trigram_index = !qualified_namespace_query && fts_match.has_value() &&
+                                       request.query.find("::") == std::string::npos;
         // Empty queries can walk the recency index directly; qualified-name searches need one SQL predicate because
         // the event-history text projection stores namespace and basename as separate fields.
         const std::string from = query_all
@@ -1021,7 +1194,9 @@ public:
                                              "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
         std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
                                           : " WHERE n.project_id=?";
-        const std::string exact_name_predicate =
+        const std::string exact_name_predicate = qualified_namespace_query
+            ? " AND n.namespace_id=? AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')"
+            :
             " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
             "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
             "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
@@ -1032,8 +1207,13 @@ public:
         const auto make_values = [&]() {
             std::vector<std::string> values{project_.value()};
             if (!query_all) {
-                values.push_back(pattern);
-                values.push_back(pattern);
+                if (qualified_namespace_query) {
+                    values.push_back(function_namespace_id);
+                    values.push_back(pattern);
+                } else {
+                    values.push_back(pattern);
+                    values.push_back(pattern);
+                }
             }
             return values;
         };
@@ -3401,13 +3581,35 @@ public:
             span.fail(error, "validate_type_name");
             return std::unexpected(error);
         }
+        std::string query_namespace{ name_space };
+        if (!name_space.empty()) {
+            const auto namespace_id_rows = connection_->query_text_rows_without_span(
+                "SELECT namespace_id FROM project_namespaces WHERE project_id=? AND current_path=?;",
+                std::array<std::string, 2U>{project_.value(), std::string{name_space}});
+            if (!namespace_id_rows) {
+                span.fail(namespace_id_rows.error(), "resolve_current_namespace_id");
+                return std::unexpected(namespace_id_rows.error());
+            }
+            if (namespace_id_rows->empty()) {
+                span.result("namespace_not_found");
+                return std::optional<core::events::EventEnvelope>{};
+            }
+            if (namespace_id_rows->size() != 1U || namespace_id_rows->front().size() != 1U ||
+                namespace_id_rows->front().front().empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Current namespace path returned an invalid identity");
+                span.fail(error, "validate_current_namespace_id");
+                return std::unexpected(error);
+            }
+            query_namespace = namespace_id_rows->front().front();
+        }
         const auto rows = connection_->query_text_rows_without_span(
             "SELECT d.event_id,d.type_id FROM data_type_search_documents d "
             "JOIN current_entity_events current ON current.project_id=d.project_id "
             "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
-            "WHERE d.project_id=? AND d.category<>'field' AND d.namespace=? AND d.name=? "
+            "WHERE d.project_id=? AND d.category<>'field' AND d.namespace_id=? AND d.name=? "
             "ORDER BY d.type_id LIMIT 1;",
-            std::array<std::string, 3>{project_.value(), std::string{name_space}, std::string{name}});
+            std::array<std::string, 3>{project_.value(), std::move(query_namespace), std::string{name}});
         if (!rows) {
             span.fail(rows.error(), "select_type_by_name");
             return std::unexpected(rows.error());

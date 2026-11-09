@@ -176,6 +176,7 @@ public:
         auto result =
             object({{"id", type.id},
                     {"name", type.name},
+                    {"namespaceId", type.namespace_id.value()},
                     {"namespaceName", type.namespace_name},
                     {"kind", type_wire_kind(type.kind)},
                     {"comment", type.comment},

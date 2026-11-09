@@ -52,6 +52,10 @@ struct SearchRpcContext final {
     /// Callback that resolves an imported namespace path to its current user-visible path.
     std::function<std::string(std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>
         current_namespace_path;
+    /// Callback that resolves a stable namespace identity to its current user-visible path.
+    std::function<std::string(const core::NamespaceId&,
+                              std::shared_ptr<const core::contracts::IProjectQuery>)>
+        current_namespace_path_by_id;
     /// Callback that maps a current user-visible namespace query back to the indexed imported spelling.
     std::function<std::string(std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>
         original_namespace_path;
@@ -265,9 +269,9 @@ public:
         // Pin one revision for the complete search so ranking, entity pages, and derived-global timestamps share one
         // stable projection view.
         const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
-        const auto indexed_query = context_.original_namespace_path
-                                       ? context_.original_namespace_path(query, query_view)
-                                       : query;
+        // Namespace IDs identify entities. Reverse-mapping a current path to an imported spelling can select a
+        // different namespace after the old path is reused, so search the current namespace path directly.
+        const auto indexed_query = query;
         const auto lowered_indexed_query = lower(indexed_query);
         std::size_t generated_global_cache_scan_count{};
         std::size_t generated_global_cache_match_count{};
@@ -303,11 +307,14 @@ public:
             return lowered_value.find(lowered_query) != std::string::npos ||
                    lowered_value.find(lowered_indexed_query) != std::string::npos;
         };
-        const auto display_qualified_name = [this, &query_view](std::string_view namespace_name,
+        const auto display_qualified_name = [this, &query_view](const core::NamespaceId& namespace_id,
+                                                                std::string_view namespace_name,
                                                                 std::string_view name) {
-            const auto current_namespace = context_.current_namespace_path
-                                               ? context_.current_namespace_path(namespace_name, query_view)
-                                               : std::string{namespace_name};
+            const auto current_namespace = !namespace_id.empty() && context_.current_namespace_path_by_id
+                                               ? context_.current_namespace_path_by_id(namespace_id, query_view)
+                                               : context_.current_namespace_path
+                                                     ? context_.current_namespace_path(namespace_name, query_view)
+                                                     : std::string{namespace_name};
             return current_namespace.empty() ? std::string{name}
                                              : current_namespace + "::" + std::string{name};
         };
@@ -382,7 +389,7 @@ public:
                     const auto simple_name = function.name.empty()
                                                  ? core::make_function_identifier(function.key.entry.offset)
                                                  : function.name;
-                    const auto name = display_qualified_name(function.namespace_name, simple_name);
+                    const auto name = display_qualified_name(function.namespace_id, function.namespace_name, simple_name);
                     // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
                     const auto address_text = context_.address_string(function.key.entry);
                     auto result = object(
@@ -436,7 +443,7 @@ public:
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
                          {"dependencyEntityId", "global." + match.address->space.name() + "." + address_text},
-                         {"name", display_qualified_name(match.namespace_name, match.name)},
+                         {"name", display_qualified_name({}, match.namespace_name, match.name)},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                          {"navigation",
@@ -452,7 +459,7 @@ public:
                                    {"kind", "functions"},
                                    {"entityKind", "functions"},
                                    {"category", match.category},
-                                      {"name", display_qualified_name(match.namespace_name, match.name)},
+                                      {"name", display_qualified_name({}, match.namespace_name, match.name)},
                                    {"detail", imported ? "external symbol" : "exported symbol"},
                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                    {"navigation", object({{"kind", "listing"},
@@ -533,7 +540,8 @@ public:
                                            {"kind", "globals"},
                                            {"entityKind", "globals"},
                                            {"dependencyEntityId", "global." + global.space + "." + address_text},
-                                              {"name", display_qualified_name(global.namespace_name, global.name)},
+                                              {"name", display_qualified_name(global.namespace_id, global.namespace_name,
+                                                                               global.name)},
                                            {"detail", "global variable at " + address_text},
                                            {"lastModified", static_cast<std::int64_t>(timestamps[index])},
                                            {"navigation", object({{"kind", "listing"},
@@ -726,7 +734,7 @@ public:
                     if (type == nullptr)
                         return {std::string{id}, core::DataTypeKind::unknown};
                     const auto qualified_name = [&display_qualified_name, type] {
-                        return display_qualified_name(type->namespace_name, type->name);
+                        return display_qualified_name(type->namespace_id, type->namespace_name, type->name);
                     };
                     if (!active.emplace(type->id).second)
                         return {qualified_name(), type->kind};
@@ -764,7 +772,8 @@ public:
                         const auto field = std::ranges::find(type.fields, match.entity_id, &core::DataTypeField::id);
                         if (field == type.fields.end())
                             throw RpcError{-32001, "Indexed type search returned a missing field descriptor"};
-                        const auto parent_name = display_qualified_name(type.namespace_name, type.name);
+                        const auto parent_name = display_qualified_name(type.namespace_id, type.namespace_name,
+                                                                         type.name);
                         const auto detail = parent_name + "." + field->name + " : " + field_type_name(field->type_id);
                         auto result = object({{"id", field->id},
                                            {"kind", "fields"},
@@ -784,7 +793,8 @@ public:
                                            {"kind", "types"},
                                            {"entityKind", "types"},
                                            {"category", std::string{type_category(type.kind)}},
-                                              {"name", display_qualified_name(type.namespace_name, type.name)},
+                                              {"name", display_qualified_name(type.namespace_id, type.namespace_name,
+                                                                               type.name)},
                                            {"detail", detail},
                                               {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}});
                         if (type_picker &&

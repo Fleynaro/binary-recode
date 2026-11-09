@@ -1655,21 +1655,12 @@ private:
             dependencies.emplace(core::SourceEntityDependency{kind, std::string{entity_id}, {}});
     }
 
-    /// Adds one canonical namespace and every ancestor as source-file dependencies.
+    /// Adds one stable namespace identity as a source-file dependency.
     /// @param dependencies Deduplicated entity keys for the generated physical file.
-    /// @param namespace_name Immutable namespace path carried by a revision-pinned source input.
+    /// @param namespace_id Stable namespace identity carried by a revision-pinned source input.
     static void add_namespace_dependencies(std::set<core::SourceEntityDependency>& dependencies,
-                                           std::string_view namespace_name) {
-        for (const auto& prefix : core::namespace_path_prefixes(namespace_name))
-            add_source_dependency(dependencies, core::SourceDependencyEntityKind::namespace_path, prefix);
-    }
-
-    /// Adds the effective namespace used by source rendering for a qualified or separately scoped name.
-    static void add_qualified_namespace_dependencies(std::set<core::SourceEntityDependency>& dependencies,
-                                                     std::string_view name,
-                                                     std::string_view explicit_namespace) {
-        add_namespace_dependencies(dependencies,
-                                   core::namespace_path_for_qualified_name(name, explicit_namespace));
+                                           const core::NamespaceId& namespace_id) {
+        add_source_dependency(dependencies, core::SourceDependencyEntityKind::namespace_id, namespace_id.value());
     }
 
     /// Collects source dependencies from the same bounded typed inputs used to render one physical file.
@@ -1678,8 +1669,6 @@ private:
     [[nodiscard]] static SourceDependencyCollection
     source_entity_dependencies(const core::SourceMaterializationInput& input) {
         std::set<core::SourceEntityDependency> dependencies;
-        for (const auto& namespace_name : input.file.namespace_order)
-            add_namespace_dependencies(dependencies, namespace_name);
         for (const auto& member : input.file.members) {
             switch (member.entity_kind) {
             case core::GeneratedSourceEntityKind::data_type:
@@ -1695,7 +1684,7 @@ private:
             }
         }
         for (const auto& type : input.types) {
-            add_qualified_namespace_dependencies(dependencies, type.name, type.namespace_name);
+            add_namespace_dependencies(dependencies, type.namespace_id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, type.id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, type.element_type);
             for (const auto& field : type.fields) {
@@ -1716,12 +1705,12 @@ private:
             }
         }
         for (const auto& global : input.globals) {
-            add_qualified_namespace_dependencies(dependencies, global.name, global.namespace_name);
+            add_namespace_dependencies(dependencies, global.namespace_id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::global_symbol, global.id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, global.type_id);
         }
         for (const auto& function : input.functions) {
-            add_qualified_namespace_dependencies(dependencies, function.name, function.namespace_name);
+            add_namespace_dependencies(dependencies, function.namespace_id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::function,
                                   function.key.entity.value());
             if (function.signature) {

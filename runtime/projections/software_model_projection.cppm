@@ -839,6 +839,15 @@ public:
                     break;
                 }
             }
+            const auto hydrate_namespace_rows = [this](auto& rows) -> core::Result<void> {
+                using Row = typename std::remove_reference_t<decltype(rows)>::value_type;
+                if constexpr (requires(Row& row) { row.namespace_id; row.namespace_name; })
+                    return hydrate_namespace_names(std::span{rows});
+                else
+                    return {};
+            };
+            if (const auto hydrated = std::visit(hydrate_namespace_rows, page.rows); !hydrated)
+                return std::unexpected(hydrated.error());
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
                     page, enumeration.kind, offset, limit);
                 !valid)
@@ -915,6 +924,8 @@ public:
                     return std::unexpected(decoded.error());
                 rows.push_back(std::move(*decoded));
             }
+            if (const auto hydrated = hydrate_namespace_names(std::span{rows}); !hydrated)
+                return std::unexpected(hydrated.error());
             Page page{EnumerationKind::symbols, offset, selected->total_count, std::move(rows)};
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
                     page, EnumerationKind::symbols, offset, limit, std::nullopt,
@@ -982,6 +993,8 @@ public:
                     result.push_back(std::move(*decoded));
                 }
             }
+            if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated)
+                return std::unexpected(hydrated.error());
             return result;
         }
         if (pinned_entity_query_ || uses_durable_read_head())
@@ -1052,6 +1065,8 @@ public:
                 result.push_back(std::move(*decoded));
             }
         }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated)
+            return std::unexpected(hydrated.error());
         return result;
     }
 
@@ -1629,8 +1644,7 @@ public:
             Page page{selected->total_count, {}};
             page.rows.reserve(selected->events.size());
             for (const auto& event : selected->events) {
-                auto decoded = decode_entity_row<core::FunctionSnapshot>(
-                    event, [](const auto& model) { return model.functions(); });
+                auto decoded = decode_function_entity_row(event);
                 if (!decoded) {
                     log_entity_query_failure("function_text_search_page_decode", decoded.error());
                     return std::unexpected(decoded.error());
@@ -1723,6 +1737,8 @@ public:
                 }
                 page.types.push_back(std::move(*decoded));
             }
+            if (const auto hydrated = hydrate_namespace_names(std::span{page.types}); !hydrated)
+                return std::unexpected(hydrated.error());
             if (const auto valid = validate_project_model_type_text_search_page(request, page); !valid) {
                 log_entity_query_failure("type_text_search_page_validate", valid.error());
                 return std::unexpected(valid.error());
@@ -2463,8 +2479,7 @@ public:
             } else if (!*selected) {
                 return std::nullopt;
             } else {
-                auto decoded = decode_entity_row<core::FunctionSnapshot>(
-                    **selected, [](const auto& model) { return model.functions(); });
+                auto decoded = decode_function_entity_row(**selected);
                 if (decoded)
                     return std::move(*decoded);
                 log_entity_query_failure("function_at_decode", decoded.error());
@@ -2535,7 +2550,11 @@ public:
             }
             result.push_back(core::contracts::FunctionPrototypeMetadata{
                 decoded->key.entity, decoded->key.entry, decoded->name, decoded->namespace_name, decoded->external,
-                decoded->no_return, decoded->signature, decoded->thunk_target});
+                decoded->no_return, decoded->signature, decoded->thunk_target, decoded->namespace_id});
+        }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated) {
+            span.fail(hydrated.error(), "resolve_function_namespace_names");
+            return std::unexpected(hydrated.error());
         }
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
         span.result(result.empty() ? "no_matches" : "loaded_batch");
@@ -2623,7 +2642,7 @@ public:
                 return std::unexpected(events.error());
             }
             for (const auto& event : *events) {
-                auto function = decode_function_entity_row(event);
+                auto function = decode_function_entity_row(event, false);
                 if (!function) {
                     log_entity_query_failure("function_snapshots_by_identity_decode", function.error());
                     span.fail(function.error(), "decode_function_batch");
@@ -2631,6 +2650,10 @@ public:
                 }
                 result.push_back(std::move(*function));
             }
+        }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated) {
+            span.fail(hydrated.error(), "resolve_function_namespace_names");
+            return std::unexpected(hydrated.error());
         }
         std::ranges::sort(result, {}, [](const auto& function) { return function.key.entity.value(); });
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
@@ -2684,7 +2707,7 @@ public:
                 const auto function = model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
                 if (function)
                     result.push_back({function->key.entity, function->name, function->key.entry,
-                                      function->external, function->namespace_name});
+                                      function->external, function->namespace_name, function->namespace_id});
             }
             std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
             span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
@@ -2703,15 +2726,19 @@ public:
                 return std::unexpected(events.error());
             }
             for (const auto& event : *events) {
-                auto function = decode_function_entity_row(event);
+                auto function = decode_function_entity_row(event, false);
                 if (!function) {
                     log_entity_query_failure("function_metadata_by_identity_decode", function.error());
                     span.fail(function.error(), "decode_function_batch");
                     return std::unexpected(function.error());
                 }
                 result.push_back({function->key.entity, function->name, function->key.entry, function->external,
-                                  function->namespace_name});
+                                  function->namespace_name, function->namespace_id});
             }
+        }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated) {
+            span.fail(hydrated.error(), "resolve_function_namespace_names");
+            return std::unexpected(hydrated.error());
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
         span.attribute("recode.project_query.unique_count", static_cast<std::int64_t>(identities.size()));
@@ -2758,6 +2785,8 @@ public:
             }
             result.push_back(std::move(*decoded));
         }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated)
+            return std::unexpected(hydrated.error());
         return result;
     }
 
@@ -2784,9 +2813,7 @@ public:
         std::vector<core::FunctionSnapshot> result;
         result.reserve(events->size());
         for (const auto& event : *events) {
-            auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [](const auto& model) {
-                return model.functions();
-            });
+            auto decoded = decode_function_entity_row(event);
             if (!decoded) {
                 log_entity_query_failure("function_candidates_containing_decode", decoded.error());
                 return std::unexpected(decoded.error());
@@ -2897,6 +2924,16 @@ public:
             }
             result.push_back({index, std::move(*decoded)});
         }
+        std::vector<core::FunctionSnapshot> namespace_rows;
+        namespace_rows.reserve(result.size());
+        for (auto& match : result)
+            namespace_rows.push_back(std::move(match.function));
+        if (const auto hydrated = hydrate_namespace_names(std::span{namespace_rows}); !hydrated) {
+            span.fail(hydrated.error(), "resolve_function_namespace_names");
+            return std::unexpected(hydrated.error());
+        }
+        for (std::size_t index{}; index < result.size(); ++index)
+            result[index].function = std::move(namespace_rows[index]);
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
         span.result(result.empty() ? "no_owners" : "owners_loaded_in_batch");
         return result;
@@ -2913,8 +2950,7 @@ public:
                     return std::nullopt;
             } else {
                 for (const auto& event : *candidates) {
-                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
-                        event, [](const auto& model) { return model.functions(); });
+                    auto decoded = decode_function_entity_row(event);
                     if (!decoded) {
                         log_entity_query_failure("function_containing_decode", decoded.error());
                         if (pinned_entity_query_ || uses_durable_read_head())
@@ -3685,8 +3721,14 @@ public:
             } else if (*event) {
                 auto decoded = decode_entity_row<core::Symbol>(
                     **event, [](const auto& model) { return model.symbols(); });
-                if (decoded)
-                    return std::move(*decoded);
+                if (decoded) {
+                    std::array<core::Symbol, 1U> selected{std::move(*decoded)};
+                    if (const auto hydrated = hydrate_namespace_names(std::span{selected}); !hydrated) {
+                        log_entity_query_failure("symbol_by_identity_namespace", hydrated.error());
+                        return std::nullopt;
+                    }
+                    return std::move(selected.front());
+                }
                 log_entity_query_failure("symbol_by_identity_decode", decoded.error());
                 if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
@@ -3760,15 +3802,44 @@ public:
             core::contracts::ProjectModelEnumerationKind::data_types, "data_types");
     }
 
-    /// Reads the bounded sparse namespace-path overrides from this query's pinned SQLite revision.
-    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
-    namespace_path_mappings_checked() const override {
-        if (!reference_store_ && !pinned_entity_query_)
-            return std::vector<core::NamespacePathMapping>{};
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    namespace_path_by_id_checked(const core::NamespaceId& namespace_id) const override {
         const auto query = entity_query_handle();
         if (!query)
             return std::unexpected(query.error());
-        return (*query)->namespace_path_mappings();
+        return (*query)->namespace_path_by_id(namespace_id);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::NamespaceId>>
+    namespace_id_by_current_path_checked(std::string_view current_path) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_id_by_current_path(current_path);
+    }
+
+    [[nodiscard]] core::Result<std::vector<core::NamespaceId>>
+    namespace_ids_in_current_subtree_checked(std::string_view current_path, std::size_t limit) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_ids_in_current_subtree(current_path, limit);
+    }
+
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_paths_by_identity_checked(std::span<const core::NamespaceId> namespace_ids) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_paths_by_identity(namespace_ids);
+    }
+
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_ids_by_current_paths_checked(std::span<const std::string> current_paths) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_ids_by_current_paths(current_paths);
     }
 
     /// Returns one canonical data type by stable identity.
@@ -3783,11 +3854,19 @@ public:
             } else if (*event) {
                 auto decoded = decode_entity_row<core::DataTypeDescriptor>(
                     **event, [](const auto& model) { return model.data_types(); });
-                if (decoded)
-                    return std::move(*decoded);
-                log_entity_query_failure("data_type_decode", decoded.error());
-                if (pinned_entity_query_ || uses_durable_read_head())
-                    return std::nullopt;
+                if (!decoded) {
+                    log_entity_query_failure("data_type_decode", decoded.error());
+                    if (pinned_entity_query_ || uses_durable_read_head())
+                        return std::nullopt;
+                } else {
+                    std::array<core::DataTypeDescriptor, 1U> selected{std::move(*decoded)};
+                    const auto hydrated = hydrate_namespace_names(std::span{selected});
+                    if (hydrated)
+                        return std::move(selected.front());
+                    log_entity_query_failure("data_type_namespace_decode", hydrated.error());
+                    if (pinned_entity_query_ || uses_durable_read_head())
+                        return std::nullopt;
+                }
             }
         }
         if (pinned_entity_query_ || uses_durable_read_head())
@@ -3821,6 +3900,8 @@ public:
                     }
                     descriptors.push_back(std::move(*decoded));
                 }
+                if (const auto hydrated = hydrate_namespace_names(std::span{descriptors}); !hydrated)
+                    return std::unexpected(hydrated.error());
                 return descriptors;
             }
         } else if (pinned_entity_query_ || uses_durable_read_head()) {
@@ -3949,6 +4030,8 @@ public:
                     }
                     symbols.push_back(std::move(*decoded));
                 }
+                if (const auto hydrated = hydrate_namespace_names(std::span{symbols}); !hydrated)
+                    return std::unexpected(hydrated.error());
                 return symbols;
             }
         } else if (pinned_entity_query_ || uses_durable_read_head()) {
@@ -4061,7 +4144,10 @@ public:
                 log_entity_query_failure("data_type_by_name_decode", decoded.error());
                 return std::unexpected(decoded.error());
             }
-            return std::optional<core::DataTypeDescriptor>{std::move(*decoded)};
+            std::array<core::DataTypeDescriptor, 1U> selected{std::move(*decoded)};
+            if (const auto hydrated = hydrate_namespace_names(std::span{selected}); !hydrated)
+                return std::unexpected(hydrated.error());
+            return std::optional<core::DataTypeDescriptor>{std::move(selected.front())};
         }
         if (pinned_entity_query_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -4090,7 +4176,10 @@ public:
                 log_entity_query_failure("data_type_by_unqualified_name_decode", decoded.error());
                 return std::unexpected(decoded.error());
             }
-            return std::optional<core::DataTypeDescriptor>{std::move(*decoded)};
+            std::array<core::DataTypeDescriptor, 1U> selected{std::move(*decoded)};
+            if (const auto hydrated = hydrate_namespace_names(std::span{selected}); !hydrated)
+                return std::unexpected(hydrated.error());
+            return std::optional<core::DataTypeDescriptor>{std::move(selected.front())};
         }
         if (pinned_entity_query_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -5549,12 +5638,49 @@ public:
         return std::move(rows.front());
     }
 
+    /// Hydrates current display paths for one bounded set of entity snapshots using indexed namespace-ID lookups.
+    ///
+    /// The query cost is proportional to the selected rows, in chunks of 400 IDs; it never scans namespace or entity
+    /// catalogs. Detached in-memory projections may omit the SQLite namespace catalog and retain their stored names.
+    template <typename Row, std::size_t Extent>
+    [[nodiscard]] core::Result<void> hydrate_namespace_names(std::span<Row, Extent> rows) const {
+        std::vector<core::NamespaceId> identities;
+        identities.reserve(rows.size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(rows.size());
+        for (const auto& row : rows)
+            if (!row.namespace_id.empty() && seen.insert(row.namespace_id.value()).second)
+                identities.push_back(row.namespace_id);
+        if (identities.empty())
+            return {};
+
+        std::unordered_map<std::string, std::string> current_path_by_id;
+        constexpr std::size_t batch_size{400U};
+        for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, identities.size() - offset);
+            const auto mappings = namespace_paths_by_identity_checked(
+                std::span<const core::NamespaceId>{identities}.subspan(offset, count));
+            if (!mappings) {
+                if (pinned_entity_query_ || uses_durable_read_head())
+                    return std::unexpected(mappings.error());
+                return {};
+            }
+            for (const auto& mapping : *mappings)
+                current_path_by_id.insert_or_assign(mapping.namespace_id.value(), mapping.current_path);
+        }
+        for (auto& row : rows)
+            if (const auto current = current_path_by_id.find(row.namespace_id.value());
+                current != current_path_by_id.end())
+                row.namespace_name = current->second;
+        return {};
+    }
+
     /// Decodes just one current function row without invoking the whole-function enumeration compatibility API.
     /// @param event Verified function-state event selected by a pinned entity index.
     /// @return The current function snapshot, or a reducer/event-integrity diagnostic.
-    [[nodiscard]] static core::Result<core::FunctionSnapshot>
-    decode_function_entity_row(const core::events::EventEnvelope& event) {
-        return decode_entity_row<core::FunctionSnapshot>(event, [&event](const auto& model) {
+    [[nodiscard]] core::Result<core::FunctionSnapshot>
+    decode_function_entity_row(const core::events::EventEnvelope& event, bool hydrate_namespace = true) const {
+        auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [&event](const auto& model) {
             std::vector<core::FunctionSnapshot> rows;
             if (const auto function = model_query::SoftwareModelQuery::function_by_identity(
                     model.query_context(), event.aggregate_id);
@@ -5562,6 +5688,12 @@ public:
                 rows.push_back(*function);
             return rows;
         });
+        if (!decoded || !hydrate_namespace)
+            return decoded;
+        std::array<core::FunctionSnapshot, 1U> selected{std::move(*decoded)};
+        if (const auto hydrated = hydrate_namespace_names(std::span{selected}); !hydrated)
+            return std::unexpected(hydrated.error());
+        return std::move(selected.front());
     }
 
     /// Copies reducer rows only for a detached query that has no event-backed entity reader.
@@ -5771,14 +5903,22 @@ public:
                     core::DiagnosticCode::event_corrupt,
                     "Project migration event has an invalid producer, aggregate, or snapshot reference"));
         }
-        if (event.event_type == "NamespacePathRenamed") {
-            if (event.aggregate_kind != "namespace_path" ||
-                !core::events::has_supported_namespace_path_event_fields_v1(fields) ||
-                event.aggregate_id != fields.at("original_path"))
+        if (event.event_type == "NamespaceCreated") {
+            if (event.aggregate_kind != "namespace" ||
+                event.schema_version != core::events::namespace_created_event_schema_version ||
+                !core::events::has_supported_namespace_created_fields_v1(fields) ||
+                event.aggregate_id != fields.at("namespace_id"))
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Namespace-path rename has an invalid aggregate or payload"));
-            // The SQLite sparse namespace-path table owns the edit. Canonical entity snapshots remain immutable.
+                    core::DiagnosticCode::event_corrupt, "Namespace creation has an invalid aggregate or payload"));
+            // The revision-pinned SQLite catalog owns namespace identity and path rows; this reducer stores no catalog.
+        } else if (event.event_type == "NamespaceRenamed") {
+            if (event.aggregate_kind != "namespace" ||
+                event.schema_version != core::events::namespace_renamed_event_schema_version ||
+                !core::events::has_supported_namespace_renamed_fields_v1(fields) ||
+                event.aggregate_id != fields.at("namespace_id"))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Namespace rename has an invalid aggregate or payload"));
+            // The revision-pinned SQLite catalog owns current paths; entity snapshots remain keyed by NamespaceId.
         } else if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
             event.event_type == core::events::analyzer_reference_set_part_event_type ||
             event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
@@ -5848,6 +5988,8 @@ public:
             type.source_name = fields.contains("source_name") ? fields.at("source_name") : *name;
             type.name = core::events::source_data_type_identifier(type.source_name, *parsed_kind);
             type.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
+            if (const auto namespace_id = fields.find("namespace_id"); namespace_id != fields.end())
+                type.namespace_id = core::NamespaceId{namespace_id->second};
             type.kind = *parsed_kind;
             type.size = static_cast<std::uint32_t>(*size);
             type.alignment = static_cast<std::uint32_t>(*alignment);
@@ -6186,6 +6328,8 @@ public:
             function.source_name = fields.contains("source_name") ? fields.at("source_name") : *name;
             function.name = core::source_symbol_identifier(function.source_name);
             function.namespace_name = std::move(*name_space);
+            if (const auto namespace_id = fields.find("namespace_id"); namespace_id != fields.end())
+                function.namespace_id = core::NamespaceId{namespace_id->second};
             function.analysis_status = std::move(*status);
             function.no_return = *no_return == "1";
             function.external = *external == "1";
@@ -6513,6 +6657,8 @@ public:
                         core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
             }
             symbol.namespace_name = fields.at("namespace");
+            if (const auto namespace_id = fields.find("namespace_id"); namespace_id != fields.end())
+                symbol.namespace_id = core::NamespaceId{namespace_id->second};
             if (const auto comment = fields.find("comment"); comment != fields.end())
                 symbol.comment = comment->second;
             if (!serialized_address->empty()) {
