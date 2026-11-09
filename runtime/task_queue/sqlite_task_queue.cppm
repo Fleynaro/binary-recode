@@ -315,6 +315,18 @@ struct TaskClaimBatch final {
     std::int64_t candidate_query_us{};
     /// Time from transaction begin through commit, in microseconds.
     std::int64_t transaction_elapsed_us{};
+    /// True when the claim transaction also marked every reserved member started.
+    bool members_started_inline{};
+};
+
+/// One successful task settlement grouped into a single bounded SQLite transaction.
+struct TaskCompletion final {
+    /// Stable logical task identity.
+    std::int64_t task_id{};
+    /// Execution generation captured by the worker when it started the task.
+    std::int64_t run_id{};
+    /// Compact result stored with the durable task history.
+    std::string result_key;
 };
 
 /// Keeps only bounded fields needed to render one task-history page row.
@@ -1079,7 +1091,8 @@ public:
     /// Selection follows the existing priority/FIFO order and stops at a kind boundary or work-unit budget.
     [[nodiscard]] core::Result<std::optional<TaskClaimBatch>>
     claim_next_batch(std::string_view queue_name, std::string_view session_id, std::string_view lease_owner,
-                     std::size_t worker_slot, std::chrono::milliseconds lease_duration) {
+                     std::size_t worker_slot, std::chrono::milliseconds lease_duration,
+                     bool start_members_inline = false) {
         if (queue_name.empty() || session_id.empty() || lease_owner.empty() ||
             lease_duration <= std::chrono::milliseconds::zero())
             return std::unexpected(core::Error::make(
@@ -1338,6 +1351,40 @@ public:
         if (*run_started != static_cast<std::int64_t>(task_ids.size()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Task batch did not link every active run"));
+        if (start_members_inline) {
+            // Claim and start under the same mutex/transaction. The dispatcher is the sole owner of this reservation,
+            // so the previous separate start transition only added another serialized SQLite round trip.
+            const auto started_runs = connection_->execute_cached(
+                "UPDATE runtime_task_runs SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? "
+                "WHERE run_id IN (SELECT t.active_run_id FROM runtime_tasks t JOIN runtime_task_claim_batch_members m "
+                "ON m.task_id=t.task_id WHERE m.batch_id=?) AND status='running';",
+                std::array<std::string, 3>{std::to_string(now), std::to_string(now), std::to_string(batch_id)});
+            if (!started_runs)
+                return std::unexpected(started_runs.error());
+            if (*started_runs != static_cast<std::int64_t>(task_ids.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A task run in the inline start group is no longer startable"));
+            const auto started_members = connection_->execute_cached(
+                "UPDATE runtime_task_claim_batch_members SET started_at_ms=COALESCE(started_at_ms,?) "
+                "WHERE batch_id=?;",
+                std::array<std::string, 2>{std::to_string(now), std::to_string(batch_id)});
+            if (!started_members)
+                return std::unexpected(started_members.error());
+            if (*started_members != static_cast<std::int64_t>(task_ids.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A task batch member disappeared before its inline start"));
+            const auto started_tasks = connection_->execute_cached(
+                "UPDATE runtime_tasks SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? "
+                "WHERE task_id IN (SELECT task_id FROM runtime_task_claim_batch_members WHERE batch_id=?) "
+                "AND status='running' AND active_run_id=current_run_id AND lease_owner=?;",
+                std::array<std::string, 4>{std::to_string(now), std::to_string(now), std::to_string(batch_id),
+                                           std::string(lease_owner)});
+            if (!started_tasks)
+                return std::unexpected(started_tasks.error());
+            if (*started_tasks != static_cast<std::int64_t>(task_ids.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A claimed task lost ownership before its inline start"));
+        }
         auto tasks = read_claim_batch_locked(batch_id);
         if (!tasks)
             return std::unexpected(tasks.error());
@@ -1362,7 +1409,7 @@ public:
                                                              static_cast<std::uint32_t>(total_work_units),
                                                              std::move(*tasks), candidate_count, claim_elapsed_us,
                                                              mutex_wait_us, readiness_query_us, candidate_query_us,
-                                                             transaction_elapsed_us}};
+                                                             transaction_elapsed_us, start_members_inline}};
     }
 
     /// Starts one reserved item immediately before handler execution, correcting a request that changed in the meantime.
@@ -1471,6 +1518,238 @@ public:
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return TaskClaimStart::started;
+    }
+
+    /// Starts a bounded reserved worker batch in one SQLite transaction.
+    /// The dispatcher checks for newly requested pauses between short handler groups.
+    [[nodiscard]] core::Result<std::vector<TaskClaimStart>>
+    start_claimed_batch_tasks(std::int64_t batch_id, std::span<const TaskRecord> tasks,
+                              std::string_view lease_owner) {
+        constexpr std::size_t maximum_group_size{50U};
+        if (batch_id <= 0 || tasks.empty() || tasks.size() > maximum_group_size || lease_owner.empty() ||
+            std::ranges::any_of(tasks, [](const auto& task) { return task.task_id <= 0 || task.active_run_id <= 0; }))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Starting a task batch requires 1..50 claimed tasks, active runs, and a lease owner"));
+        std::unordered_set<std::int64_t> unique_ids;
+        unique_ids.reserve(tasks.size());
+        for (const auto& task : tasks)
+            if (!unique_ids.insert(task.task_id).second)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "A task-start group cannot contain duplicate task identities"));
+
+        telemetry::Span span{"task_queue.sqlite.start_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.task_queue.batch_id", batch_id);
+        span.attribute("recode.task_queue.batch_member_count", static_cast<std::int64_t>(tasks.size()));
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        const auto mutex_acquired = std::chrono::steady_clock::now();
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto transaction_started = std::chrono::steady_clock::now();
+
+        std::string placeholders;
+        std::vector<std::string> query_values;
+        query_values.reserve(tasks.size() + 2U);
+        for (const auto& task : tasks) {
+            placeholders += placeholders.empty() ? "?" : ",?";
+            query_values.push_back(std::to_string(task.task_id));
+        }
+        query_values.push_back(std::to_string(batch_id));
+        query_values.emplace_back(lease_owner);
+        const auto ownership = connection_->query_text_rows(
+            "SELECT t.task_id,t.current_run_id,t.active_run_id,t.paused,t.pause_requested "
+            "FROM runtime_tasks t JOIN runtime_task_runs r ON r.run_id=t.active_run_id "
+            "JOIN runtime_task_claim_batch_members m ON m.task_id=t.task_id "
+            "WHERE t.task_id IN (" + placeholders + ") AND m.batch_id=? AND t.status='running' AND t.lease_owner=?;",
+            query_values);
+        if (!ownership)
+            return std::unexpected(ownership.error());
+        std::unordered_map<std::int64_t, std::array<std::string, 4>> state_by_task;
+        state_by_task.reserve(ownership->size());
+        for (const auto& row : *ownership) {
+            if (row.size() != 5U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Task batch start group returned an invalid ownership row"));
+            const auto task_id = task_queue_detail::parse_i64(row[0], "task identity");
+            if (!task_id)
+                return std::unexpected(task_id.error());
+            state_by_task.emplace(*task_id, std::array<std::string, 4>{row[1], row[2], row[3], row[4]});
+        }
+
+        std::vector<const TaskRecord*> started_tasks;
+        std::vector<const TaskRecord*> skipped_tasks;
+        std::vector<TaskClaimStart> results(tasks.size(), TaskClaimStart::skipped);
+        started_tasks.reserve(tasks.size());
+        skipped_tasks.reserve(tasks.size());
+        for (std::size_t index{}; index < tasks.size(); ++index) {
+            const auto& task = tasks[index];
+            const auto state = state_by_task.find(task.task_id);
+            if (state == state_by_task.end())
+                continue;
+            const auto current_run = task_queue_detail::parse_i64(state->second[0], "current task run identity");
+            const auto active_run = task_queue_detail::parse_i64(state->second[1], "active task run identity");
+            if (!current_run || !active_run)
+                return std::unexpected(!current_run ? current_run.error() : active_run.error());
+            if (*active_run != task.active_run_id)
+                continue;
+            if (*current_run != task.active_run_id || state->second[2] == "1" || state->second[3] == "1")
+                skipped_tasks.push_back(&task);
+            else {
+                started_tasks.push_back(&task);
+                results[index] = TaskClaimStart::started;
+            }
+        }
+
+        const auto make_id_values = [](std::span<const TaskRecord* const> selected) {
+            std::vector<std::string> values;
+            values.reserve(selected.size());
+            for (const auto* task : selected)
+                values.push_back(std::to_string(task->task_id));
+            return values;
+        };
+        const auto make_placeholders = [](std::size_t count) {
+            std::string value;
+            for (std::size_t index{}; index < count; ++index)
+                value += index == 0U ? "?" : ",?";
+            return value;
+        };
+        const auto now = std::to_string(task_queue_detail::now_milliseconds());
+        if (!skipped_tasks.empty()) {
+            const auto skip_ids = make_id_values(skipped_tasks);
+            const auto skip_marks = make_placeholders(skip_ids.size());
+            const auto settled_runs = connection_->execute_cached(
+                "UPDATE runtime_task_runs SET attempt_count=CASE WHEN COALESCE((SELECT m.started_at_ms "
+                "FROM runtime_task_claim_batch_members m WHERE m.task_id=runtime_task_runs.task_id),0)=0 "
+                "THEN MAX(0,attempt_count-1) ELSE attempt_count END,status=CASE WHEN run_id<>(SELECT current_run_id "
+                "FROM runtime_tasks WHERE active_run_id=runtime_task_runs.run_id) THEN 'superseded' ELSE 'paused' END,"
+                "result_key=CASE WHEN run_id<>(SELECT current_run_id FROM runtime_tasks WHERE "
+                "active_run_id=runtime_task_runs.run_id) THEN 'superseded' ELSE 'paused' END,last_error='',updated_at_ms=?,"
+                "completed_at_ms=? WHERE run_id IN (SELECT active_run_id FROM runtime_tasks WHERE task_id IN (" +
+                    skip_marks + ") AND status='running' AND active_run_id>0);",
+                [&] {
+                    auto values = std::vector<std::string>{now, now};
+                    values.insert(values.end(), skip_ids.begin(), skip_ids.end());
+                    return values;
+                }());
+            if (!settled_runs)
+                return std::unexpected(settled_runs.error());
+            if (*settled_runs != static_cast<std::int64_t>(skipped_tasks.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A skipped task group lost an active run"));
+            const auto released = connection_->execute_cached(
+                "UPDATE runtime_tasks SET attempt_count=CASE WHEN COALESCE((SELECT started_at_ms "
+                "FROM runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id),0)=0 "
+                "THEN MAX(0,attempt_count-1) ELSE attempt_count END,status='pending',paused=CASE WHEN "
+                "current_run_id=active_run_id AND (paused=1 OR pause_requested=1) THEN 1 ELSE 0 END,pause_requested=0,"
+                "active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,result_key=CASE WHEN "
+                "current_run_id<>active_run_id THEN 'superseded' ELSE 'paused' END,last_error='',updated_at_ms=? "
+                "WHERE task_id IN (" + skip_marks + ") AND status='running' AND lease_owner=?;",
+                [&] {
+                    auto values = skip_ids;
+                    values.push_back(now);
+                    values.emplace_back(lease_owner);
+                    return values;
+                }());
+            if (!released)
+                return std::unexpected(released.error());
+            if (*released != static_cast<std::int64_t>(skipped_tasks.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A skipped task group lost its active lease"));
+        }
+
+        if (!started_tasks.empty()) {
+            const auto start_ids = make_id_values(started_tasks);
+            const auto start_marks = make_placeholders(start_ids.size());
+            const auto started_runs = connection_->execute_cached(
+                "UPDATE runtime_task_runs SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? "
+                "WHERE run_id IN (SELECT active_run_id FROM runtime_tasks WHERE task_id IN (" + start_marks + ") "
+                "AND status='running') AND status='running';",
+                [&] {
+                    auto values = std::vector<std::string>{now, now};
+                    values.insert(values.end(), start_ids.begin(), start_ids.end());
+                    return values;
+                }());
+            if (!started_runs)
+                return std::unexpected(started_runs.error());
+            if (*started_runs != static_cast<std::int64_t>(started_tasks.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A task run in the start group is no longer startable"));
+            auto member_values = std::vector<std::string>{now, std::to_string(batch_id)};
+            member_values.insert(member_values.end(), start_ids.begin(), start_ids.end());
+            const auto started_members = connection_->execute_cached(
+                "UPDATE runtime_task_claim_batch_members SET started_at_ms=COALESCE(started_at_ms,?) "
+                "WHERE batch_id=? AND task_id IN (" + start_marks + ");",
+                member_values);
+            if (!started_members)
+                return std::unexpected(started_members.error());
+            if (*started_members != static_cast<std::int64_t>(started_tasks.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A task batch member disappeared before its group started"));
+            auto task_values = std::vector<std::string>{now, now};
+            task_values.insert(task_values.end(), start_ids.begin(), start_ids.end());
+            task_values.emplace_back(lease_owner);
+            task_values.push_back(std::to_string(batch_id));
+            const auto started_rows = connection_->execute_cached(
+                "UPDATE runtime_tasks SET started_at_ms=COALESCE(started_at_ms,?),updated_at_ms=? WHERE task_id IN (" +
+                    start_marks + ") AND status='running' AND lease_owner=? AND EXISTS(SELECT 1 FROM "
+                    "runtime_task_claim_batch_members WHERE task_id=runtime_tasks.task_id AND batch_id=?);",
+                task_values);
+            if (!started_rows)
+                return std::unexpected(started_rows.error());
+            if (*started_rows != static_cast<std::int64_t>(started_tasks.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A task in the start group lost ownership before starting"));
+        }
+
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        const auto transaction_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - transaction_started)
+                                        .count();
+        span.attribute("recode.task_queue.started_count", static_cast<std::int64_t>(started_tasks.size()));
+        span.attribute("recode.task_queue.skipped_count", static_cast<std::int64_t>(skipped_tasks.size()));
+        span.attribute("recode.task_queue.mutex_wait_us", std::chrono::duration_cast<std::chrono::microseconds>(
+                                                               mutex_acquired - mutex_wait_started)
+                                                               .count());
+        span.attribute("recode.task_queue.transaction_us", transaction_us);
+        span.result("started");
+        return results;
+    }
+
+    /// Checks whether an active member of a claimed batch received a pause request after the batch started.
+    /// @param batch_id Durable reservation group currently processed by one worker.
+    /// @param lease_owner Owner token that must still match every running member.
+    /// @return True when at least one still-running member is paused or requests a pause.
+    [[nodiscard]] core::Result<bool> claimed_batch_has_pause_request(std::int64_t batch_id,
+                                                                     std::string_view lease_owner) const {
+        if (batch_id <= 0 || lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Pause polling requires a claimed batch and lease owner"));
+        telemetry::Span span{"task_queue.sqlite.batch_pause_check", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.task_queue.batch_id", batch_id);
+        const auto started_at = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT 1 FROM runtime_task_claim_batch_members m JOIN runtime_tasks t ON t.task_id=m.task_id "
+            "WHERE m.batch_id=? AND t.status='running' AND t.lease_owner=? "
+            "AND (t.paused=1 OR t.pause_requested=1) LIMIT 1;",
+            std::array<std::string, 2>{std::to_string(batch_id), std::string(lease_owner)});
+        span.attribute("recode.task_queue.query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - started_at)
+                           .count());
+        if (!rows) {
+            span.fail(rows.error(), "query_pause_request");
+            return std::unexpected(rows.error());
+        }
+        const bool pause_requested = !rows->empty();
+        span.attribute("recode.task_queue.pause_requested", pause_requested);
+        span.result(pause_requested ? "pause_requested" : "continue");
+        return pause_requested;
     }
 
     /// Releases a worker reservation and safely returns any unfinished members to the durable queue.
@@ -1654,6 +1933,176 @@ public:
         }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        return {};
+    }
+
+    /// Completes a bounded group of successful runs under one store lock and SQLite transaction.
+    /// @param completions Task/run generations and compact results produced by one worker batch.
+    /// @param lease_owner Owner token that must still match every running lease.
+    /// @return Success only when every task still belongs to the caller; any conflict rolls back the entire group.
+    [[nodiscard]] core::Result<void> complete_batch(std::span<const TaskCompletion> completions,
+                                                    std::string_view lease_owner) {
+        if (completions.empty())
+            return {};
+        constexpr std::size_t maximum_completion_batch_size{50U};
+        if (completions.size() > maximum_completion_batch_size || lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Task completion batch exceeds its bounded size"));
+        std::unordered_map<std::int64_t, const TaskCompletion*> completion_by_task_id;
+        completion_by_task_id.reserve(completions.size());
+        for (const auto& completion : completions) {
+            if (completion.task_id <= 0 || completion.run_id <= 0)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Task completion batch contains an invalid task run"));
+            if (!completion_by_task_id.emplace(completion.task_id, std::addressof(completion)).second)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Task completion batch contains a duplicate task identity"));
+        }
+
+        telemetry::Span storage_span{"task_queue.sqlite.complete_batch", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "task_queue"};
+        storage_span.attribute("recode.task_queue.completion_count", static_cast<std::int64_t>(completions.size()));
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
+        std::unique_lock lock{mutex_, std::defer_lock};
+        lock.lock();
+        storage_span.attribute("recode.task_queue.mutex_wait_us",
+                               std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - mutex_wait_started)
+                                   .count());
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto transaction_started = std::chrono::steady_clock::now();
+        const auto now = std::to_string(task_queue_detail::now_milliseconds());
+        std::string completion_values;
+        std::vector<std::string> completion_parameters;
+        completion_values.reserve(completions.size() * 8U);
+        completion_parameters.reserve(completions.size() * 3U + 4U);
+        for (std::size_t index{}; index < completions.size(); ++index) {
+            if (index != 0U)
+                completion_values.push_back(',');
+            completion_values += "(?,?,?)";
+            const auto& completion = completions[index];
+            completion_parameters.push_back(std::to_string(completion.task_id));
+            completion_parameters.push_back(std::to_string(completion.run_id));
+            completion_parameters.push_back(completion.result_key);
+        }
+        const std::string completion_cte = "WITH completion(task_id,run_id,result_key) AS (VALUES " +
+                                           completion_values + ") ";
+        auto ownership_parameters = completion_parameters;
+        ownership_parameters.emplace_back(lease_owner);
+        const auto ownership = connection_->query_text_rows(
+            completion_cte +
+                "SELECT c.task_id,t.current_run_id,t.active_run_id,r.status FROM completion c "
+                "JOIN runtime_tasks t ON t.task_id=c.task_id "
+                "JOIN runtime_task_runs r ON r.run_id=t.active_run_id "
+                "WHERE t.status='running' AND t.lease_owner=?;",
+            ownership_parameters);
+        if (!ownership)
+            return std::unexpected(ownership.error());
+        if (ownership->size() != completions.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Task completion batch lost a running lease"));
+        std::size_t current_run_count{};
+        std::size_t superseded_run_count{};
+        for (const auto& row : *ownership) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Task completion batch returned an invalid ownership row"));
+            const auto task_id = task_queue_detail::parse_i64(row[0], "task identity");
+            const auto current_run = task_queue_detail::parse_i64(row[1], "current task run identity");
+            const auto active_run = task_queue_detail::parse_i64(row[2], "active task run identity");
+            if (!task_id || !current_run || !active_run)
+                return std::unexpected(!task_id ? task_id.error() : !current_run ? current_run.error()
+                                                                                : active_run.error());
+            const auto completion = completion_by_task_id.find(*task_id);
+            if (completion == completion_by_task_id.end() || completion->second->run_id != *active_run ||
+                row[3] != "running")
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Task completion batch contains an obsolete worker run"));
+            if (*current_run == *active_run)
+                ++current_run_count;
+            else
+                ++superseded_run_count;
+        }
+
+        const auto make_update_parameters = [&] {
+            auto values = completion_parameters;
+            values.emplace_back(now);
+            values.emplace_back(now);
+            values.emplace_back(lease_owner);
+            return values;
+        };
+        if (current_run_count != 0U) {
+            const auto completed_runs = connection_->execute_cached(
+                completion_cte +
+                    "UPDATE runtime_task_runs SET status='completed',result_key=(SELECT c.result_key FROM completion c "
+                    "WHERE c.run_id=runtime_task_runs.run_id),last_error='',updated_at_ms=?,"
+                    "completed_at_ms=COALESCE(completed_at_ms,?) WHERE status='running' AND run_id IN "
+                    "(SELECT c.run_id FROM completion c JOIN runtime_tasks t ON t.task_id=c.task_id "
+                    "WHERE t.status='running' AND t.lease_owner=? AND t.active_run_id=c.run_id "
+                    "AND t.current_run_id=c.run_id);",
+                make_update_parameters());
+            if (!completed_runs)
+                return std::unexpected(completed_runs.error());
+            if (*completed_runs != static_cast<std::int64_t>(current_run_count))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Task completion batch could not update every current run"));
+            const auto completed_tasks = connection_->execute_cached(
+                completion_cte +
+                    "UPDATE runtime_tasks SET status='completed',result_key=(SELECT c.result_key FROM completion c "
+                    "WHERE c.task_id=runtime_tasks.task_id),completed_at_ms=?,updated_at_ms=?,active_run_id=0,"
+                    "lease_owner=NULL,lease_expires_at_ms=NULL,last_error='',pause_requested=0 "
+                    "WHERE status='running' AND lease_owner=? AND EXISTS(SELECT 1 FROM completion c "
+                    "WHERE c.task_id=runtime_tasks.task_id AND c.run_id=runtime_tasks.active_run_id "
+                    "AND c.run_id=runtime_tasks.current_run_id);",
+                make_update_parameters());
+            if (!completed_tasks)
+                return std::unexpected(completed_tasks.error());
+            if (*completed_tasks != static_cast<std::int64_t>(current_run_count))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Task completion batch lost a current task row"));
+        }
+        if (superseded_run_count != 0U) {
+            const auto superseded_runs = connection_->execute_cached(
+                completion_cte +
+                    "UPDATE runtime_task_runs SET status='superseded',result_key='superseded',last_error='',"
+                    "updated_at_ms=?,completed_at_ms=COALESCE(completed_at_ms,?) WHERE status='running' AND run_id IN "
+                    "(SELECT c.run_id FROM completion c JOIN runtime_tasks t ON t.task_id=c.task_id "
+                    "WHERE t.status='running' AND t.lease_owner=? AND t.active_run_id=c.run_id "
+                    "AND t.current_run_id<>c.run_id);",
+                make_update_parameters());
+            if (!superseded_runs)
+                return std::unexpected(superseded_runs.error());
+            if (*superseded_runs != static_cast<std::int64_t>(superseded_run_count))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Task completion batch could not update every superseded run"));
+            const auto released_tasks = connection_->execute_cached(
+                completion_cte +
+                    "UPDATE runtime_tasks SET status='pending',active_run_id=0,lease_owner=NULL,"
+                    "lease_expires_at_ms=NULL,retry_at_ms=NULL,completed_at_ms=NULL,result_key='superseded',"
+                    "last_error='',updated_at_ms=? WHERE status='running' AND lease_owner=? AND EXISTS "
+                    "(SELECT 1 FROM completion c WHERE c.task_id=runtime_tasks.task_id "
+                    "AND c.run_id=runtime_tasks.active_run_id AND c.run_id<>runtime_tasks.current_run_id);",
+                [&] {
+                    auto values = completion_parameters;
+                    values.emplace_back(now);
+                    values.emplace_back(lease_owner);
+                    return values;
+                }());
+            if (!released_tasks)
+                return std::unexpected(released_tasks.error());
+            if (*released_tasks != static_cast<std::int64_t>(superseded_run_count))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Task completion batch lost a superseded task row"));
+        }
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        storage_span.attribute("recode.task_queue.transaction_us",
+                               std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - transaction_started)
+                                   .count());
+        storage_span.result("completed");
         return {};
     }
 

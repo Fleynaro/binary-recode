@@ -603,6 +603,24 @@ struct SourceFileIndexRecord final {
     bool pending{};
 };
 
+/// Captures the previous file path and generation chosen while atomically marking a new publication pending.
+struct SourceFilePublicationPreparation final {
+    /// Monotonic generation assigned to this pending writer.
+    std::uint64_t generation{};
+    /// Previously indexed project-relative path, if the typed file identity already had a state row.
+    std::optional<std::string> previous_relative_path;
+};
+
+/// Captures the complete, exact source-call target set collected while a function's decompilation inputs were loaded.
+struct DirectSourceCalleeSnapshot final {
+    /// Whether target collection and indexed function resolution completed without a fallback condition.
+    bool complete{};
+    /// Current stable function identities, ordered by identity.
+    std::vector<std::string> function_identities;
+    /// Whether this copy came from the bounded process-local cache.
+    bool cache_hit{};
+};
+
 /// Owns transactional artifact publication and indexed bidirectional function/entity dependency lookup.
 class SqliteDependencyIndex final {
 public:
@@ -762,6 +780,7 @@ public:
             return std::unexpected(run_completed.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        erase_direct_source_callee_snapshot_cache(function_identity);
         return ArtifactPublicationStatus::published;
     }
 
@@ -812,6 +831,113 @@ public:
     }
 
 private:
+    struct DirectSourceCalleeCacheEntry final {
+        DirectSourceCalleeSnapshot snapshot;
+        std::size_t estimated_bytes{};
+        std::list<std::string>::iterator lru_position;
+    };
+
+    /// Replaces the bounded cache entry after its source dependency generation commits.
+    void cache_direct_source_callee_snapshot(
+        std::string_view function_identity,
+        std::optional<DirectSourceCalleeSnapshot> snapshot) const {
+        if (function_identity.empty())
+            return;
+        if (!snapshot) {
+            erase_direct_source_callee_snapshot_cache(function_identity);
+            return;
+        }
+        std::size_t estimated_bytes = sizeof(DirectSourceCalleeCacheEntry) + 256U + function_identity.size() * 2U +
+                                     snapshot->function_identities.capacity() * sizeof(std::string);
+        for (const auto& identity : snapshot->function_identities)
+            estimated_bytes += identity.capacity();
+        constexpr std::size_t maximum_estimated_bytes{16U * 1024U * 1024U};
+        if (estimated_bytes > maximum_estimated_bytes) {
+            erase_direct_source_callee_snapshot_cache(function_identity);
+            return;
+        }
+
+        std::scoped_lock cache_lock{source_callee_cache_mutex_};
+        if (const auto existing = source_callee_cache_.find(std::string{function_identity});
+            existing != source_callee_cache_.end()) {
+            source_callee_cache_bytes_ -= existing->second.estimated_bytes;
+            source_callee_cache_lru_.erase(existing->second.lru_position);
+            source_callee_cache_.erase(existing);
+        }
+        source_callee_cache_lru_.emplace_front(function_identity);
+        auto key = source_callee_cache_lru_.front();
+        snapshot->cache_hit = false;
+        source_callee_cache_.emplace(std::move(key), DirectSourceCalleeCacheEntry{
+                                                         std::move(*snapshot), estimated_bytes,
+                                                         source_callee_cache_lru_.begin()});
+        source_callee_cache_bytes_ += estimated_bytes;
+        constexpr std::size_t maximum_cached_functions{512U};
+        while (source_callee_cache_.size() > maximum_cached_functions ||
+               source_callee_cache_bytes_ > maximum_estimated_bytes) {
+            const auto oldest = std::prev(source_callee_cache_lru_.end());
+            const auto found = source_callee_cache_.find(*oldest);
+            if (found != source_callee_cache_.end()) {
+                source_callee_cache_bytes_ -= found->second.estimated_bytes;
+                source_callee_cache_.erase(found);
+            }
+            source_callee_cache_lru_.erase(oldest);
+        }
+    }
+
+    /// Drops one potentially stale source-callee snapshot without touching the SQLite connection lock.
+    void erase_direct_source_callee_snapshot_cache(std::string_view function_identity) const {
+        std::scoped_lock cache_lock{source_callee_cache_mutex_};
+        const auto found = source_callee_cache_.find(std::string{function_identity});
+        if (found == source_callee_cache_.end())
+            return;
+        source_callee_cache_bytes_ -= found->second.estimated_bytes;
+        source_callee_cache_lru_.erase(found->second.lru_position);
+        source_callee_cache_.erase(found);
+    }
+
+    /// Returns and promotes one process-local callee snapshot, if present.
+    [[nodiscard]] std::optional<DirectSourceCalleeSnapshot>
+    cached_direct_source_callee_snapshot(std::string_view function_identity) const {
+        std::scoped_lock cache_lock{source_callee_cache_mutex_};
+        const auto found = source_callee_cache_.find(std::string{function_identity});
+        if (found == source_callee_cache_.end())
+            return std::nullopt;
+        source_callee_cache_lru_.splice(source_callee_cache_lru_.begin(), source_callee_cache_lru_,
+                                        found->second.lru_position);
+        found->second.lru_position = source_callee_cache_lru_.begin();
+        auto snapshot = found->second.snapshot;
+        snapshot.cache_hit = true;
+        return snapshot;
+    }
+
+    /// Extracts the exact source-callee snapshot marker and target IDs from one committed function generation.
+    [[nodiscard]] static std::optional<DirectSourceCalleeSnapshot>
+    direct_source_callee_snapshot_from_dependencies(const FunctionDependencySnapshot& dependencies) {
+        DirectSourceCalleeSnapshot snapshot;
+        bool marker_found{};
+        for (const auto& dependency : dependencies.dependencies) {
+            if (dependency.key.entity_kind == DependencyEntityKind::call_target &&
+                dependency.key.entity_id == dependencies.function_identity &&
+                dependency.key.facet == "source_callee_snapshot" &&
+                (dependency.relation == "source_callee_snapshot_complete" ||
+                 dependency.relation == "source_callee_snapshot_partial")) {
+                marker_found = true;
+                snapshot.complete = dependency.relation == "source_callee_snapshot_complete";
+            } else if (dependency.key.entity_kind == DependencyEntityKind::function &&
+                       dependency.key.facet == "source_callee_target" &&
+                       dependency.relation == "direct_source_callee" && !dependency.key.entity_id.empty()) {
+                snapshot.function_identities.push_back(dependency.key.entity_id);
+            }
+        }
+        if (!marker_found)
+            return std::nullopt;
+        std::ranges::sort(snapshot.function_identities);
+        snapshot.function_identities.erase(
+            std::unique(snapshot.function_identities.begin(), snapshot.function_identities.end()),
+            snapshot.function_identities.end());
+        return snapshot;
+    }
+
     /// Shares validation, generation fencing, graph replacement, and optional function-task completion in one transaction.
     /// @param artifact Portable source/CFG/DFG payloads for one function generation.
     /// @param dependencies Dependency rows extracted from the same immutable decompilation result.
@@ -986,6 +1112,8 @@ private:
         }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        cache_direct_source_callee_snapshot(
+            artifact.function_identity, direct_source_callee_snapshot_from_dependencies(dependencies));
         telemetry::log(telemetry::Severity::info, "dependency_index",
                        "Decompilation artifact and dependencies published atomically",
                        std::array{telemetry::Field{"recode.function.id", artifact.function_identity},
@@ -1300,6 +1428,89 @@ public:
         return page;
     }
 
+    /// Selects the next source generation and marks it pending in one indexed transaction.
+    /// This combines the prior-state read and pending write so concurrent source workers acquire the index lock once.
+    [[nodiscard]] core::Result<SourceFilePublicationPreparation>
+    prepare_source_file_publication(const core::SourceFileIdentity& identity, std::string_view relative_path,
+                                    std::uint64_t requested_generation, std::uint64_t project_revision) {
+        if (identity.id.empty() || identity.id.size() > 4096U || relative_path.empty() ||
+            relative_path.size() > 4096U || requested_generation >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source publication requires a valid identity, path, generation, and project revision"));
+
+        telemetry::Span span{"dependency_index.source_file.pending_prepare", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(identity.kind));
+        const auto lock_started = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(lock_acquired - lock_started).count());
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto transaction_started = std::chrono::steady_clock::now();
+        const auto current = connection_->query_text_rows(
+            "SELECT relative_path,generation,project_revision FROM source_file_state "
+            "WHERE project_id=? AND source_kind=? AND source_id=?;",
+            std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
+        if (!current)
+            return std::unexpected(current.error());
+
+        SourceFilePublicationPreparation preparation{std::max<std::uint64_t>(1U, requested_generation),
+                                                      std::nullopt};
+        if (!current->empty()) {
+            if (current->size() != 1U || current->front().size() != 3U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source publication state returned a malformed row"));
+            const auto old_generation = dependency_index_detail::parse_u64(current->front()[1], "source generation");
+            const auto old_revision = dependency_index_detail::parse_u64(current->front()[2], "source revision");
+            if (!old_generation || !old_revision)
+                return std::unexpected(!old_generation ? old_generation.error() : old_revision.error());
+            if (*old_revision > project_revision)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A newer source-file revision is already indexed"));
+            if (*old_generation >= preparation.generation) {
+                if (*old_generation == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Source-file generation counter is exhausted"));
+                preparation.generation = *old_generation + 1U;
+            }
+            preparation.previous_relative_path = current->front()[0];
+        }
+
+        const auto written = connection_->execute_cached(
+            "INSERT INTO source_file_state(project_id,source_kind,source_id,relative_path,generation,project_revision,"
+            "content_digest,dependency_coverage,publication_state,updated_at_ms) VALUES(?,?,?,?,?,?,'','unknown','pending',?) "
+            "ON CONFLICT(project_id,source_kind,source_id) DO UPDATE SET generation=excluded.generation,"
+            "project_revision=excluded.project_revision,publication_state='pending',"
+            "updated_at_ms=excluded.updated_at_ms WHERE source_file_state.generation<=excluded.generation AND "
+            "source_file_state.project_revision<=excluded.project_revision;",
+            std::array<std::string, 7>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
+                                       std::string(relative_path), std::to_string(preparation.generation),
+                                       std::to_string(project_revision),
+                                       std::to_string(now_milliseconds())});
+        if (!written)
+            return std::unexpected(written.error());
+        if (*written != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A newer source-file generation won publication preparation"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        span.attribute("recode.dependency_index.source_file.generation",
+                       static_cast<std::int64_t>(preparation.generation));
+        span.attribute("recode.dependency_index.source_file.had_previous_state", preparation.previous_relative_path.has_value());
+        span.attribute("recode.dependency_index.transaction_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - transaction_started)
+                           .count());
+        span.result("pending");
+        return preparation;
+    }
+
     /// Marks one physical source generation pending before its filesystem bytes are replaced.
     /// Existing dependency edges remain queryable until the matching source snapshot commits.
     /// @param identity Stable tagged identity of the physical generated file.
@@ -1362,10 +1573,21 @@ public:
             file.content_digest.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Source-file index snapshot is missing identity, path, generation, or digest"));
+        telemetry::Span span{"dependency_index.source_file.snapshot_commit", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(identity.kind));
+        span.attribute("recode.source.file.dependency_count", static_cast<std::int64_t>(file.dependencies.size()));
+        span.attribute("recode.source.file.include_count",
+                       static_cast<std::int64_t>(file.included_source_files.size()));
+        const auto lock_started = std::chrono::steady_clock::now();
         std::scoped_lock lock{mutex_};
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(lock_acquired - lock_started).count());
         auto transaction = begin_transaction();
         if (!transaction)
             return std::unexpected(transaction.error());
+        const auto transaction_started = std::chrono::steady_clock::now();
         const auto current = connection_->query_text_rows(
             "SELECT generation,project_revision FROM source_file_state WHERE project_id=? AND source_kind=? AND source_id=?;",
             std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id});
@@ -1384,31 +1606,68 @@ public:
                 "DELETE FROM source_file_dependencies WHERE project_id=? AND source_kind=? AND source_id=?;",
                 std::array<std::string, 3>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id}); !removed)
             return std::unexpected(removed.error());
-        for (const auto& dependency : file.dependencies) {
-            if (dependency.entity_id.empty() || dependency.entity_id.size() > 4096U || dependency.facet.size() > 4096U)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Source-file semantic dependency exceeds its stable-key bounds"));
-            if (const auto inserted = connection_->execute_cached(
-                    "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
-                    "entity_id,facet,target_source_kind,target_source_id) VALUES(?,?,?,'entity',?,?,?,'','');",
-                    std::array<std::string, 6>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
-                                              std::string(dependency_index_detail::entity_kind_name(
-                                                  static_cast<std::uint8_t>(dependency.entity_kind))),
-                                              dependency.entity_id, dependency.facet}); !inserted)
+        // Keep each statement below SQLite's traditional 999-variable limit (6 variables per semantic edge).
+        constexpr std::size_t maximum_edge_rows_per_insert{128U};
+        std::size_t semantic_insert_batches{};
+        std::size_t include_insert_batches{};
+        for (std::size_t offset{}; offset < file.dependencies.size(); offset += maximum_edge_rows_per_insert) {
+            const auto count = std::min(maximum_edge_rows_per_insert, file.dependencies.size() - offset);
+            std::string sql{
+                "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
+                "entity_id,facet,target_source_kind,target_source_id) VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count * 6U);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto& dependency = file.dependencies[offset + index];
+                if (dependency.entity_id.empty() || dependency.entity_id.size() > 4096U || dependency.facet.size() > 4096U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Source-file semantic dependency exceeds its stable-key bounds"));
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?,?,?,'entity',?,?,?,'','')";
+                values.push_back(project_id_);
+                values.emplace_back(source_file_kind_name(identity.kind));
+                values.push_back(identity.id);
+                values.emplace_back(dependency_index_detail::entity_kind_name(
+                    static_cast<std::uint8_t>(dependency.entity_kind)));
+                values.push_back(dependency.entity_id);
+                values.push_back(dependency.facet);
+            }
+            if (const auto inserted = connection_->execute_cached(sql, values); !inserted)
                 return std::unexpected(inserted.error());
+            ++semantic_insert_batches;
         }
+        std::vector<core::SourceFileIdentity> included_files;
+        included_files.reserve(file.included_source_files.size());
         for (const auto& included : file.included_source_files) {
             if (included.id.empty() || included.id.size() > 4096U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Included source-file identity exceeds its stable-key bounds"));
-            if (included == identity)
-                continue;
-            if (const auto inserted = connection_->execute_cached(
-                    "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
-                    "entity_id,facet,target_source_kind,target_source_id) VALUES(?,?,?,'included_file','','','',?,?);",
-                    std::array<std::string, 5>{project_id_, std::string{source_file_kind_name(identity.kind)}, identity.id,
-                                              std::string{source_file_kind_name(included.kind)}, included.id}); !inserted)
+            if (included != identity)
+                included_files.push_back(included);
+        }
+        for (std::size_t offset{}; offset < included_files.size(); offset += maximum_edge_rows_per_insert) {
+            const auto count = std::min(maximum_edge_rows_per_insert, included_files.size() - offset);
+            std::string sql{
+                "INSERT OR IGNORE INTO source_file_dependencies(project_id,source_kind,source_id,edge_kind,entity_kind,"
+                "entity_id,facet,target_source_kind,target_source_id) VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count * 5U);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto& included = included_files[offset + index];
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?,?,?,'included_file','','','',?,?)";
+                values.push_back(project_id_);
+                values.emplace_back(source_file_kind_name(identity.kind));
+                values.push_back(identity.id);
+                values.emplace_back(source_file_kind_name(included.kind));
+                values.push_back(included.id);
+            }
+            if (const auto inserted = connection_->execute_cached(sql, values); !inserted)
                 return std::unexpected(inserted.error());
+            ++include_insert_batches;
         }
         const auto state = connection_->execute_cached(
             "INSERT INTO source_file_state(project_id,source_kind,source_id,relative_path,generation,project_revision,"
@@ -1424,7 +1683,18 @@ public:
                                       std::to_string(now_milliseconds())});
         if (!state)
             return std::unexpected(state.error());
-        return transaction->commit();
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        span.attribute("recode.dependency_index.source_file.semantic_insert_batches",
+                       static_cast<std::int64_t>(semantic_insert_batches));
+        span.attribute("recode.dependency_index.source_file.include_insert_batches",
+                       static_cast<std::int64_t>(include_insert_batches));
+        span.attribute("recode.dependency_index.transaction_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - transaction_started)
+                           .count());
+        span.result("committed");
+        return {};
     }
 
     /// Removes only one file's indexed generation and outgoing semantic/include edges.
@@ -1566,18 +1836,18 @@ public:
         return transaction->commit();
     }
 
-    /// Reads at most 500 distinct staged files after a typed keyset cursor.
+    /// Reads at most 1,000 distinct staged files after a typed keyset cursor.
     [[nodiscard]] core::Result<SourceRefreshFilePage>
     query_source_refresh_files(std::uint64_t task_id, std::uint64_t run_id,
                                const core::SourceFileIdentity& after, std::uint32_t limit) const {
         constexpr auto maximum_sqlite_integer = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (task_id == 0U || run_id == 0U || task_id > maximum_sqlite_integer || run_id > maximum_sqlite_integer ||
-            limit == 0U || limit > 500U ||
+            limit == 0U || limit > 1'000U ||
             (!after.id.empty() &&
              static_cast<std::uint8_t>(after.kind) >
                  static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout)))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Source-refresh file page requires a valid run and limit 1..500"));
+                                                     "Source-refresh file page requires a valid run and limit 1..1000"));
         std::scoped_lock lock{mutex_};
         std::string sql = "SELECT source_kind,source_id FROM source_refresh_worklist WHERE project_id=? "
                           "AND task_id=? AND run_id=? AND item_kind='source_file' ";
@@ -1940,6 +2210,96 @@ public:
             result.push_back(row.front());
         }
         return result;
+    }
+
+    /// Reads the source-specific callee snapshot captured from flow targets and native P-Code during decompilation.
+    /// A missing marker means the row predates this snapshot format and callers must use their bounded fallback.
+    [[nodiscard]] core::Result<std::optional<DirectSourceCalleeSnapshot>>
+    query_direct_source_callee_snapshot(std::string_view function_identity) const {
+        constexpr std::size_t maximum_callees{32'768U};
+        if (function_identity.empty() || function_identity.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Direct source-callee lookup requires one valid function identity"));
+        telemetry::Span span{"dependency_index.source_callee_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.function.id", function_identity);
+        if (auto cached = cached_direct_source_callee_snapshot(function_identity)) {
+            span.attribute("recode.dependency_index.source_callee.cache_hit", true);
+            span.attribute("recode.dependency_index.source_callee.identity_count",
+                           static_cast<std::int64_t>(cached->function_identities.size()));
+            span.result(cached->complete ? "cache_hit_complete" : "cache_hit_partial");
+            return std::optional<DirectSourceCalleeSnapshot>{std::move(*cached)};
+        }
+        span.attribute("recode.dependency_index.source_callee.cache_hit", false);
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        const auto mutex_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(mutex_acquired - mutex_wait_started)
+                           .count());
+        const auto query_started = std::chrono::steady_clock::now();
+        const auto rows = connection_->query_text_rows(
+            "SELECT entity_kind,entity_id,facet,relation FROM function_dependencies "
+            "WHERE project_id=? AND function_identity=? AND ((entity_kind='call_target' AND entity_id=? "
+            "AND facet='source_callee_snapshot' AND relation IN ('source_callee_snapshot_complete',"
+            "'source_callee_snapshot_partial')) OR (entity_kind='function' AND facet='source_callee_target' "
+            "AND relation='direct_source_callee')) ORDER BY entity_kind,entity_id LIMIT ?;",
+            std::array<std::string, 4>{project_id_, std::string{function_identity}, std::string{function_identity},
+                                       std::to_string(maximum_callees + 2U)});
+        span.attribute("recode.dependency_index.source_callee.query_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                            query_started)
+                           .count());
+        if (!rows) {
+            span.fail(rows.error(), "query_source_callee_snapshot");
+            return std::unexpected(rows.error());
+        }
+        span.attribute("recode.dependency_index.source_callee.row_count", static_cast<std::int64_t>(rows->size()));
+        if (rows->empty()) {
+            span.result("snapshot_missing");
+            return std::optional<DirectSourceCalleeSnapshot>{};
+        }
+        if (rows->size() > maximum_callees + 1U) {
+            span.result("snapshot_over_limit");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The selected function has more source callees than one synchronous source edit can resolve"));
+        }
+
+        DirectSourceCalleeSnapshot snapshot;
+        bool marker_found{};
+        for (const auto& row : *rows) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Direct source-callee index returned a malformed row"));
+            if (row[0] == "call_target" && row[1] == function_identity && row[2] == "source_callee_snapshot") {
+                if (marker_found)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Direct source-callee index returned duplicate snapshot markers"));
+                marker_found = true;
+                snapshot.complete = row[3] == "source_callee_snapshot_complete";
+            } else if (row[0] == "function" && row[2] == "source_callee_target" &&
+                       row[3] == "direct_source_callee") {
+                if (row[1].empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Direct source-callee index returned an empty function identity"));
+                snapshot.function_identities.push_back(row[1]);
+            }
+        }
+        if (!marker_found) {
+            span.result("snapshot_marker_missing");
+            return std::optional<DirectSourceCalleeSnapshot>{};
+        }
+        if (snapshot.function_identities.size() > maximum_callees) {
+            span.result("snapshot_over_limit");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The selected function has more source callees than one synchronous source edit can resolve"));
+        }
+        span.attribute("recode.dependency_index.source_callee.identity_count",
+                       static_cast<std::int64_t>(snapshot.function_identities.size()));
+        span.result(snapshot.complete ? "snapshot_complete" : "snapshot_partial");
+        return std::optional<DirectSourceCalleeSnapshot>{std::move(snapshot)};
     }
 
     /// Updates project-wide backfill coverage after a bounded enumeration or full index reconciliation.
@@ -2441,6 +2801,8 @@ public:
         }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
+        for (const auto& function_identity : unresolved)
+            erase_direct_source_callee_snapshot_cache(function_identity);
         return unresolved;
     }
 
@@ -2543,7 +2905,11 @@ public:
             if (!pending)
                 return std::unexpected(pending.error());
         }
-        return transaction->commit();
+        if (const auto committed = transaction->commit(); !committed)
+            return committed;
+        for (const auto& function_identity : function_identities)
+            erase_direct_source_callee_snapshot_cache(function_identity);
+        return {};
     }
 
     /// Marks a removed function outside the backfill denominator without retaining stale reverse dependencies.
@@ -2568,7 +2934,10 @@ public:
                                        std::to_string(now_milliseconds())});
         if (!marked)
             return std::unexpected(marked.error());
-        return transaction->commit();
+        if (const auto committed = transaction->commit(); !committed)
+            return committed;
+        erase_direct_source_callee_snapshot_cache(function_identity);
+        return {};
     }
 
     /// Lists bounded pending, partial, and unknown function rows for conservative mutation fan-out.
@@ -3714,6 +4083,14 @@ private:
 
     /// Serializes multi-statement publication and reads on the shared SQLite connection.
     mutable std::mutex mutex_;
+    /// Protects the bounded recent-callee cache independently from SQLite reads and publications.
+    mutable std::mutex source_callee_cache_mutex_;
+    /// Recent exact source-callee snapshots; capped at 512 functions and an estimated 16 MiB.
+    mutable std::unordered_map<std::string, DirectSourceCalleeCacheEntry> source_callee_cache_;
+    /// Least-recently-used order for the bounded source-callee snapshot cache.
+    mutable std::list<std::string> source_callee_cache_lru_;
+    /// Estimated retained cache bytes used for deterministic eviction.
+    mutable std::size_t source_callee_cache_bytes_{};
     /// SQLite connection for artifact envelopes and dependency relationships.
     std::shared_ptr<storage::SqliteConnection> connection_;
     /// Project namespace used to scope reverse and forward edge indexes in the sidecar.

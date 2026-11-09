@@ -49,6 +49,32 @@ using recode::runtime::rpc::service::source::SourceResolutionContext;
 using recode::runtime::rpc::service::source::SourceResolutionService;
 using recode::runtime::rpc::service::source::TypeRendering;
 
+/// Identifies an unavailable durable decompilation artifact while rendering a generated source file.
+/// The coordinator only schedules file publication after its decompilation phase has settled, so retrying this
+/// specific condition cannot make the file publishable within the same input generation.
+class MissingGeneratedFunctionArtifact final : public std::runtime_error {
+public:
+    /// Creates a source-publication diagnostic tied to the missing function and output kind.
+    MissingGeneratedFunctionArtifact(std::string function_id, std::string output_kind)
+        : std::runtime_error("Generated " + output_kind + " has no durable decompilation artifact for function " +
+                             function_id),
+          function_id_(std::move(function_id)), output_kind_(std::move(output_kind)) {}
+
+    /// Returns the function whose durable artifact is missing.
+    [[nodiscard]] const std::string& function_id() const noexcept {
+        return function_id_;
+    }
+
+    /// Returns the generated output kind that required the missing artifact.
+    [[nodiscard]] const std::string& output_kind() const noexcept {
+        return output_kind_;
+    }
+
+private:
+    std::string function_id_;
+    std::string output_kind_;
+};
+
 /// Provides the source service with borrowed backend state and lifecycle callbacks.
 /// These references remain valid while the owning BackendService is alive and its request/state locks are held.
 struct BackendSourceRpcContext final {
@@ -530,6 +556,7 @@ public:
                                  static_cast<std::int64_t>(generated_source.size()));
             std::vector<std::size_t> stripe_indices;
             std::vector<std::unique_lock<std::recursive_mutex>> stripe_locks;
+            const auto stripe_lock_started_at = std::chrono::steady_clock::now();
             if (shared_layout_fast_path) {
                 auto& stripes = source_file_publication_stripes();
                 stripe_indices.reserve(file_layouts->size());
@@ -541,6 +568,13 @@ public:
                 for (const auto stripe : stripe_indices)
                     stripe_locks.emplace_back(stripes[stripe]);
             }
+            files_span.attribute(
+                "recode.source.function.files_write.publication_lock_wait_us",
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                       stripe_lock_started_at)
+                    .count());
+            files_span.attribute("recode.source.function.files_write.publication_lock_count",
+                                 static_cast<std::int64_t>(stripe_indices.size()));
             const auto file_write_started_at = std::chrono::steady_clock::now();
             for (const auto& file : *file_layouts) {
                 const auto member = core::GeneratedSourceFileMember{
@@ -805,12 +839,15 @@ public:
     [[nodiscard]] core::Result<void> regenerate_source_file(const core::SourceFileIdentity& identity,
                                                              std::uint64_t requested_revision,
                                                              std::string_view input_fingerprint,
+                                                             std::uint64_t source_cache_generation_id,
                                                              std::stop_token stop) {
         telemetry::Span span{"source.file.task_regenerate", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(identity.kind));
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
         span.attribute("recode.source.file.input_fingerprint_bytes", static_cast<std::int64_t>(input_fingerprint.size()));
+        span.attribute("recode.source.file.cache_generation_id",
+                       static_cast<std::int64_t>(source_cache_generation_id));
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Source-file regeneration was cancelled before input capture"));
@@ -865,6 +902,7 @@ public:
             if (stop.stop_requested())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                          "Source-file regeneration was cancelled before rendering"));
+            const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
             publish_current_generated_source_file(selected->value(), false);
             // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
             // Re-mark function members after the file and its dependency snapshot are both current; this also covers
@@ -872,6 +910,22 @@ public:
             mark_function_file_members_materialized(selected->value());
             span.result("generated_layout_published");
             return {};
+        } catch (const MissingGeneratedFunctionArtifact& error) {
+            const auto diagnostic = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Generated source file references a function without a durable decompilation artifact", error.what());
+            span.attribute("recode.source.file.missing_function_id", error.function_id());
+            span.attribute("recode.source.file.missing_artifact_output_kind", error.output_kind());
+            span.fail(diagnostic, "missing_function_artifact");
+            telemetry::log(
+                telemetry::Severity::warning, "source",
+                "Source-file regeneration cannot render a function without a durable decompilation artifact",
+                std::array{telemetry::Field{"recode.source.file.identity", identity.id},
+                           telemetry::Field{"recode.source.file.identity_kind",
+                                            static_cast<std::int64_t>(identity.kind)},
+                           telemetry::Field{"recode.source.file.missing_function_id", error.function_id()},
+                           telemetry::Field{"recode.source.file.missing_artifact_output_kind", error.output_kind()}});
+            return std::unexpected(diagnostic);
         } catch (const RpcError& error) {
             const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
                                                       "Unable to regenerate the selected generated source file",
@@ -888,6 +942,30 @@ public:
     }
 
 private:
+    /// Generation attached to the current file-task call chain; source workers have independent thread-local state.
+    inline static thread_local std::uint64_t active_source_artifact_cache_generation_id_{};
+
+    /// Restores the previous cache generation after nested or consecutive source-file task execution.
+    class ScopedSourceArtifactCacheGeneration final {
+    public:
+        explicit ScopedSourceArtifactCacheGeneration(std::uint64_t generation_id) noexcept
+            : previous_(std::exchange(active_source_artifact_cache_generation_id_, generation_id)) {}
+        ~ScopedSourceArtifactCacheGeneration() {
+            active_source_artifact_cache_generation_id_ = previous_;
+        }
+        ScopedSourceArtifactCacheGeneration(const ScopedSourceArtifactCacheGeneration&) = delete;
+        ScopedSourceArtifactCacheGeneration& operator=(const ScopedSourceArtifactCacheGeneration&) = delete;
+
+    private:
+        std::uint64_t previous_{};
+    };
+
+    /// Serializes source-text cache misses for one function so its header and implementation share one durable read.
+    [[nodiscard]] static std::mutex& source_artifact_cache_generation_mutex(std::string_view function_id) {
+        static std::array<std::mutex, 256U> stripes;
+        return stripes[std::hash<std::string_view>{}(function_id) % stripes.size()];
+    }
+
     /// Returns a fixed set of reentrant locks that serialize every publisher of the same physical source path.
     /// A collision only serializes unrelated files; it never weakens same-path write safety.
     [[nodiscard]] static std::array<std::recursive_mutex, 128>& source_file_publication_stripes() {
@@ -940,8 +1018,12 @@ private:
         core::SourceMaterializationInput& input,
         const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
         static_cast<void>(query);
-        if (input.functions.empty())
+        // A generated header contains declarations only. Body references and local-variable types belong to its
+        // implementation file and querying them here only adds index contention without affecting the header.
+        if (input.file.kind != core::GeneratedSourceFileKind::implementation || input.functions.empty()) {
+            input.function_dependencies.clear();
             return;
+        }
         const auto facade = context_.project_state.facade;
         const auto dependency_index = facade ? facade->dependency_index() : nullptr;
         if (!dependency_index)
@@ -970,6 +1052,16 @@ private:
     /// @param file Materializer output containing typed owner, exact digest, semantic edges, and direct includes.
     /// @throws RpcError when the owner, path, disk write, pending transition, or SQLite commit is invalid.
     void publish_materialized_source_file(const core::SourceMaterializedFile& file) const {
+        telemetry::Span publication_span{"source.file.publish", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "source"};
+        publication_span.attribute("recode.source.file.identity_kind",
+                                   static_cast<std::int64_t>(file.source_identity.kind));
+        publication_span.attribute("recode.source.file.content_bytes",
+                                   static_cast<std::int64_t>(file.content.size()));
+        publication_span.attribute("recode.source.file.dependency_count",
+                                   static_cast<std::int64_t>(file.dependencies.size()));
+        publication_span.attribute("recode.source.file.include_count",
+                                   static_cast<std::int64_t>(file.included_source_files.size()));
         const auto facade = context_.project_state.facade;
         const auto dependency_index = facade ? facade->dependency_index() : nullptr;
         if (!dependency_index)
@@ -983,44 +1075,50 @@ private:
             }) || (relative_path.extension() != ".h" && relative_path.extension() != ".cpp"))
             throw RpcError{-32001, "Materialized source-file output has an unsafe or unsupported relative path."};
         auto& stripes = source_file_publication_stripes();
-        std::scoped_lock path_publication_lock{
-            stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()]};
+        const auto path_lock_started_at = std::chrono::steady_clock::now();
+        std::unique_lock<std::recursive_mutex> path_publication_lock{
+            stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()], std::defer_lock};
+        path_publication_lock.lock();
+        publication_span.attribute(
+            "recode.source.file.path_lock_wait_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                   path_lock_started_at)
+                .count());
 
-        auto indexed = dependency_index->source_file_record(file.source_identity);
-        if (!indexed)
-            throw RpcError{-32001, "Unable to read the prior source-file generation: " + indexed.error().message};
-        const std::optional<std::string> previous_relative_path =
-            indexed->has_value() ? std::optional<std::string>{indexed->value().relative_path} : std::nullopt;
-        auto generation = std::max<std::uint64_t>(1U, file.generation);
-        if (indexed->has_value()) {
-            if (indexed->value().project_revision > file.project_revision)
-                throw RpcError{-32001, "A stale generated source file cannot replace a newer project revision."};
-            if (indexed->value().generation >= generation) {
-                if (indexed->value().generation == std::numeric_limits<std::uint64_t>::max())
-                    throw RpcError{-32001, "Generated source-file generation counter is exhausted."};
-                generation = indexed->value().generation + 1U;
-            }
-        }
-        const auto pending = dependency_index->mark_source_file_pending(
-            file.source_identity, file.relative_path, generation, file.project_revision);
-        if (!pending)
-            throw RpcError{-32001, "Unable to mark generated source-file publication pending: " + pending.error().message};
+        telemetry::Span prepare_span{"source.file.index_prepare", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+        const auto preparation = dependency_index->prepare_source_file_publication(
+            file.source_identity, file.relative_path, file.generation, file.project_revision);
+        if (!preparation)
+            throw RpcError{-32001, "Unable to prepare generated source-file publication: " +
+                                       preparation.error().message};
+        const auto previous_relative_path = preparation->previous_relative_path;
+        const auto generation = preparation->generation;
+        prepare_span.result("publication_pending");
+        prepare_span.end();
 
         const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / relative_path;
         std::error_code error;
-        std::filesystem::create_directories(target.parent_path(), error);
-        if (error)
-            throw RpcError{-32001, "Unable to create the generated source-file directory: " + error.message()};
-        source::GeneratedSourceRepository::write_generated(target, file.content, error);
+        telemetry::Span write_span{"source.file.disk_write", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "source"};
+        source::GeneratedSourceRepository::write_generated(target, file.content, error, &write_span);
         if (error)
             throw RpcError{-32001, "Unable to publish generated source bytes: " + error.message()};
+        write_span.result("written");
+        write_span.end();
 
         auto committed_file = file;
         committed_file.generation = generation;
+        telemetry::Span commit_span{"source.file.dependency_commit", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "source"};
         const auto committed = dependency_index->publish_source_file_snapshot(committed_file);
         if (!committed)
             throw RpcError{-32001, "Unable to commit generated source dependencies: " + committed.error().message};
+        commit_span.result("committed");
+        commit_span.end();
 
+        telemetry::Span follow_up_span{"source.file.publish_follow_up", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "source"};
         if (previous_relative_path && *previous_relative_path != file.relative_path) {
             const std::filesystem::path old_relative_path{*previous_relative_path};
             if (old_relative_path.is_absolute() || old_relative_path.has_root_name() ||
@@ -1091,6 +1189,8 @@ private:
                 }
             }
         }
+        follow_up_span.result("complete");
+        publication_span.result("published");
     }
 
     /// Removes one stale file generation without deleting a path that still has a current owner.
@@ -1406,6 +1506,12 @@ private:
     /// @return Success after the complete current source file and dependency snapshot have been published.
     void publish_current_generated_source_file(const core::GeneratedSourceFile& file,
                                                bool queue_missing_function_artifacts = true) const {
+        telemetry::Span span{"source.file.regenerate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.file.kind", static_cast<std::int64_t>(file.kind));
+        span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
+        span.attribute("recode.source.file.extension",
+                       std::filesystem::path{file.relative_path}.extension().string());
         auto& stripes = source_file_publication_stripes();
         std::scoped_lock path_publication_lock{
             stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()]};
@@ -1419,20 +1525,24 @@ private:
         const bool has_types = has_kind(core::GeneratedSourceEntityKind::data_type);
         if (file.kind == core::GeneratedSourceFileKind::implementation) {
             publish_function_file_layout(file, std::nullopt, {}, nullptr, queue_missing_function_artifacts);
+            span.result("implementation_published");
             return;
         }
         if (has_functions || (has_globals && has_types)) {
             static_cast<void>(publish_mixed_header_file_layout(file, std::nullopt, {}, true, nullptr,
                                                                queue_missing_function_artifacts));
+            span.result("mixed_header_published");
             return;
         }
         if (has_globals || file.members.empty()) {
             static_cast<void>(publish_global_file_layout(file));
+            span.result("global_header_published");
             return;
         }
         if (has_types) {
             static_cast<void>(publish_type_header(file.members.front().entity_id,
                                                   file.members.front().entity_id));
+            span.result("type_header_published");
             return;
         }
         throw RpcError{-32602, "The selected generated source file has no supported declaration members."};
@@ -2939,6 +3049,21 @@ private:
         telemetry::Span span{"rpc.backend.source.called_functions", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.function.id", function.key.entity.value());
+        const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (query) {
+            if (const auto indexed_identities = source_callee_identities_from_index(function)) {
+                const auto result = source_callee_function_snapshots_from_identities(
+                    function, query, *indexed_identities);
+                span.attribute("recode.function.instruction_source", "decompilation_dependency_index");
+                span.attribute("recode.function.indexed_callee_count",
+                               static_cast<std::int64_t>(indexed_identities->size()));
+                span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
+                span.attribute("recode.function.callee_lookup", "decompilation_dependency_index");
+                span.result("decompilation_dependency_index");
+                return result;
+            }
+        }
         // Collect distinct exact entries from this function's bounded body, then resolve them in indexed batches.
         constexpr std::size_t maximum_direct_targets{32'768U};
         std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> targets_by_space;
@@ -2956,8 +3081,6 @@ private:
             if (target != function.key.entry)
                 targets_by_space[target.space.name()].try_emplace(target.offset, target);
         };
-        const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
-        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!instruction_snapshot.empty()) {
             // The decompiler already loaded this function's revision-pinned body for source-map generation. Resolve
             // includes from those exact rows so call targets cannot diverge from report/decompiler output, and avoid
@@ -3060,6 +3183,87 @@ private:
         return result;
     }
 
+    /// Loads the exact direct callee IDs captured with the caller's decompilation, if that snapshot is complete.
+    /// A missing/partial marker means the caller must retain the bounded instruction-query fallback.
+    [[nodiscard]] std::optional<std::vector<std::string>>
+    source_callee_identities_from_index(const core::FunctionSnapshot& function) const {
+        telemetry::Span span{"source.function.callee_index_lookup", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        const auto facade = context_.project_state.facade;
+        const auto dependency_index = facade ? facade->dependency_index() : nullptr;
+        if (!dependency_index) {
+            span.result("dependency_index_unavailable");
+            return std::nullopt;
+        }
+        const auto snapshot = dependency_index->query_direct_source_callee_snapshot(function.key.entity.value());
+        if (!snapshot)
+            throw RpcError{-32000, "Unable to read indexed source callees: " + snapshot.error().message};
+        if (!snapshot->has_value()) {
+            span.result("snapshot_missing");
+            return std::nullopt;
+        }
+        span.attribute("recode.source.function.callee_index_cache_hit", snapshot->value().cache_hit);
+        span.attribute("recode.source.function.callee_identity_count",
+                       static_cast<std::int64_t>(snapshot->value().function_identities.size()));
+        if (!snapshot->value().complete) {
+            span.result("snapshot_partial");
+            return std::nullopt;
+        }
+        span.result("snapshot_complete");
+        return snapshot->value().function_identities;
+    }
+
+    /// Resolves a bounded list of indexed callee IDs with set-oriented identity batches.
+    [[nodiscard]] std::vector<core::FunctionSnapshot>
+    source_callee_function_snapshots_from_identities(
+        const core::FunctionSnapshot& function,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+        std::span<const std::string> callee_identities) const {
+        telemetry::Span span{"source.function.callee_identity_refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.function.callee_lookup", "bounded_identity_batch");
+        span.attribute("recode.source.function.callee_identity_count",
+                       static_cast<std::int64_t>(callee_identities.size()));
+        if (!query) {
+            span.result("project_query_unavailable");
+            return {};
+        }
+
+        std::vector<std::string> identities;
+        identities.reserve(callee_identities.size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(callee_identities.size());
+        for (const auto& identity : callee_identities)
+            if (!identity.empty() && identity != function.key.entity.value() && seen.emplace(identity).second)
+                identities.push_back(identity);
+        constexpr std::size_t maximum_direct_targets{32'768U};
+        if (identities.size() > maximum_direct_targets)
+            throw RpcError{-32000, "Function source has more than 32768 distinct direct callee identities"};
+
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(identities.size());
+        constexpr auto batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+        std::size_t query_batches{};
+        for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, identities.size() - offset);
+            const auto selected = query->function_snapshots_by_identity(
+                std::span<const std::string>{identities}.subspan(offset, count));
+            if (!selected)
+                throw RpcError{-32000, "Unable to refresh indexed callee snapshots: " + selected.error().message};
+            result.insert(result.end(), selected->begin(), selected->end());
+            ++query_batches;
+        }
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tuple{GeneratedSourceRepository::function_source_name(left), left.key.entity.value()} <
+                   std::tuple{GeneratedSourceRepository::function_source_name(right), right.key.entity.value()};
+        });
+        span.attribute("recode.source.function.callee_identity_count", static_cast<std::int64_t>(identities.size()));
+        span.attribute("recode.source.function.callee_returned_count", static_cast<std::int64_t>(result.size()));
+        span.attribute("recode.source.function.callee_snapshot_batches", static_cast<std::int64_t>(query_batches));
+        span.result(result.size() == identities.size() ? "refreshed" : "missing_callee_identity");
+        return result;
+    }
+
     /// Reconstructs the bounded callee inputs that affect a durable function source presentation.
     /// @param function Current caller snapshot whose direct call targets are selected from its indexed body.
     /// @param project_query Query used to resolve current callee header ownership.
@@ -3074,17 +3278,58 @@ private:
         if (!query)
             return {};
         const auto callees = called_functions(function, {}, project_query, decompiler_call_targets);
+        const auto header_paths = assigned_function_source_relative_paths(query, callees);
         std::vector<source::GeneratedFunctionCalleeDependency> result;
         result.reserve(callees.size());
-        for (const auto& callee : callees) {
-            const auto header_path =
-                assigned_function_source_relative_path(query, callee, core::GeneratedSourceEntityRole::declaration);
+        for (std::size_t index{}; index < callees.size(); ++index) {
+            const auto& callee = callees[index];
             result.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
-                              GeneratedSourceRepository::function_source_name(callee), header_path.generic_string()});
+                              GeneratedSourceRepository::function_source_name(callee),
+                              header_paths[index].generic_string()});
         }
         std::ranges::sort(result);
         result.erase(std::unique(result.begin(), result.end()), result.end());
         return result;
+    }
+
+    /// Refreshes callee names and header owners from the durable artifact's bounded identity list.
+    /// The caller's function revision produced this list, so source regeneration need not reload its listing chunks.
+    [[nodiscard]] std::vector<source::GeneratedFunctionCalleeDependency>
+    current_callee_source_dependencies_from_identities(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query,
+        std::span<const std::string> callee_identities) const {
+        if (!project_query && context_.project_state.facade)
+            project_query = context_.project_state.facade->query();
+        auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+        if (!query)
+            return {};
+        auto callees = source_callee_function_snapshots_from_identities(function, query, callee_identities);
+        const auto header_paths = assigned_function_source_relative_paths(query, callees);
+        std::vector<source::GeneratedFunctionCalleeDependency> result;
+        result.reserve(callees.size());
+        for (std::size_t index{}; index < callees.size(); ++index) {
+            const auto& callee = callees[index];
+            result.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
+                              GeneratedSourceRepository::function_source_name(callee),
+                              header_paths[index].generic_string()});
+        }
+        std::ranges::sort(result);
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    }
+
+    /// Loads the exact source-call set captured by the decompilation dependency extractor, if available.
+    /// Older or partial snapshots fall back to the bounded instruction-based resolver.
+    [[nodiscard]] std::optional<std::vector<source::GeneratedFunctionCalleeDependency>>
+    current_callee_source_dependencies_from_index(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query) const {
+        const auto indexed_identities = source_callee_identities_from_index(function);
+        if (!indexed_identities)
+            return std::nullopt;
+        return current_callee_source_dependencies_from_identities(
+            function, std::move(project_query), *indexed_identities);
     }
 
     /// Extracts only stable direct call addresses from a durable native build-input envelope.
@@ -8222,6 +8467,9 @@ public:
                                      std::string_view replacement_text = {}, bool write_file = true,
                                      core::SourceMaterializedFile* materialized_output = nullptr,
                                      bool queue_missing_function_artifacts = true) const {
+        telemetry::Span prepare_span{"source.mixed_header.prepare", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+        prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
         if (file.kind != core::GeneratedSourceFileKind::header)
             throw RpcError{-32602, "Mixed generated entity layouts are supported only in headers."};
         if (!context_.project_state.facade)
@@ -8243,6 +8491,8 @@ public:
             else if (member.entity_kind != core::GeneratedSourceEntityKind::global)
                 throw RpcError{-32602, "The generated header contains an unsupported entity kind."};
         }
+        prepare_span.attribute("recode.source.file.function_count", static_cast<std::int64_t>(function_ids.size()));
+        prepare_span.attribute("recode.source.file.type_count", static_cast<std::int64_t>(type_ids.size()));
 
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
@@ -8317,6 +8567,9 @@ public:
         std::vector<core::FunctionSnapshot> functions;
         std::vector<core::SourceMaterializationFunctionArtifact> function_artifacts;
         constexpr auto function_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+        telemetry::Span function_snapshot_span{"source.mixed_header.function_snapshot_read",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "source"};
         for (std::size_t offset{}; offset < function_ids.size(); offset += function_batch_size) {
             const auto count = std::min(function_batch_size, function_ids.size() - offset);
             const auto selected = query->function_snapshots_by_identity(
@@ -8326,32 +8579,53 @@ public:
                                "Unable to read function members of the generated header: " + selected.error().message};
             functions.insert(functions.end(), selected->begin(), selected->end());
         }
+        function_snapshot_span.attribute("recode.source.file.function_count",
+                                         static_cast<std::int64_t>(functions.size()));
+        function_snapshot_span.result("function_snapshots_loaded");
+        function_snapshot_span.end();
         if (functions.size() != function_ids.size())
             throw RpcError{-32001, "A function assigned to the generated header no longer exists."};
         std::ranges::sort(functions, {}, [](const auto& function) { return function.key.entity.value(); });
         function_artifacts.reserve(functions.size());
+        telemetry::Span function_artifact_span{"source.mixed_header.function_artifacts",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "source"};
+        function_artifact_span.attribute("recode.source.function.artifact_build_mode", "source_text");
+        std::size_t function_artifact_source_bytes{};
         for (const auto& function : functions) {
             if (function.signature) {
                 enqueue_type(function.signature->return_type.value());
                 for (const auto& parameter : function.signature->parameters)
                     enqueue_type(parameter.type.value());
             }
-            for (const auto& variable : function.variables)
-                enqueue_type(variable.type.value());
             const auto artifact = generated_function_artifact(function, nullptr, nullptr, query, nullptr,
-                                                              queue_missing_function_artifacts);
+                                                              queue_missing_function_artifacts, false,
+                                                              source::GeneratedFunctionArtifactBuildMode::source_text);
             if (!artifact)
-                throw RpcError{-32001,
-                               "A function assigned to the generated header has no decompilation-index artifact."};
+                throw MissingGeneratedFunctionArtifact{function.key.entity.value(), "header"};
             if (artifact->signature) {
                 enqueue_type(artifact->signature->return_type.value());
                 for (const auto& parameter : artifact->signature->parameters)
                     enqueue_type(parameter.type.value());
             }
+            function_artifact_source_bytes += artifact->source.size();
             input.function_artifacts.push_back({function.key.entity.value(), artifact->source, artifact->signature});
         }
+        function_artifact_span.attribute("recode.source.file.artifact_count",
+                                         static_cast<std::int64_t>(input.function_artifacts.size()));
+        function_artifact_span.attribute("recode.source.file.artifact_source_bytes",
+                                         static_cast<std::int64_t>(function_artifact_source_bytes));
+        function_artifact_span.result("source_text_artifacts_loaded");
+        function_artifact_span.end();
         input.functions = std::move(functions);
+        telemetry::Span function_dependency_span{"source.mixed_header.function_dependencies",
+                                                 telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                 "source"};
         populate_function_dependency_snapshots(input, query);
+        function_dependency_span.attribute("recode.source.file.function_count",
+                                           static_cast<std::int64_t>(input.function_dependencies.size()));
+        function_dependency_span.result("skipped_declaration_file");
+        function_dependency_span.end();
 
         telemetry::Span dependency_span{"source.mixed_header.type_dependency_prefetch",
                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
@@ -8369,6 +8643,7 @@ public:
         dependency_span.attribute("recode.source.type_dependency.fallback_lookup_count",
                                   static_cast<std::int64_t>(fallback_lookup_count));
         dependency_span.result("bounded_type_closure_loaded");
+        dependency_span.end();
         input.types.reserve(type_cache.size());
         std::vector<std::string> emitted_type_ids;
         emitted_type_ids.reserve(type_cache.size());
@@ -8465,8 +8740,21 @@ public:
 
         include_namespace_type_collision_owners(input, query);
         apply_current_namespace_paths(input, query);
+        prepare_span.attribute("recode.source.file.dependency_file_count",
+                               static_cast<std::int64_t>(input.dependency_files.size()));
+        prepare_span.attribute("recode.source.file.type_descriptor_count",
+                               static_cast<std::int64_t>(input.types.size()));
+        prepare_span.result("inputs_ready");
+        prepare_span.end();
         const auto& materializer = *context_.materialization_service;
+        telemetry::Span materialize_span{"source.mixed_header.materialize", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "source"};
         const auto output = materializer.materialize(input, {});
+        materialize_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
+        materialize_span.attribute("recode.source.file.type_descriptor_count",
+                                   static_cast<std::int64_t>(input.types.size()));
+        materialize_span.result(output ? "materialized" : "failed");
+        materialize_span.end();
         if (!output)
             throw RpcError{-32001, "Unable to materialize the mixed generated header: " + output.error().message};
         if (output->readiness == core::SourceMaterializationReadiness::native_refresh_required) {
@@ -10047,12 +10335,17 @@ public:
                                 std::span<const core::Instruction> supplied_function_instructions = {}) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
-        const auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
-                                   ? source_text_artifact_cache_key(function)
-                                   : source_artifact_cache_key(function);
+        auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
+                             ? source_text_artifact_cache_key(function)
+                             : source_artifact_cache_key(function);
         if (!context_.project_state.facade)
             throw RpcError{-32001, "No project is open"};
         const auto function_id = function.key.entity.value();
+        telemetry::Span artifact_span{"source.function.artifact", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "source"};
+        artifact_span.attribute("recode.source.function.artifact_build_mode",
+                                build_mode == source::GeneratedFunctionArtifactBuildMode::source_text ? "source_text"
+                                                                                                      : "complete");
         // Process-local edits can change the presentation without changing the durable native generation. They must
         // be applied while reconstructing a missing file pair from saved builder provenance.
         const bool has_process_local_overlays = has_process_local_source_overlays(function_id);
@@ -10066,6 +10359,30 @@ public:
                 return cached;
             }
         }
+        const auto source_generation_id = active_source_artifact_cache_generation_id_;
+        const bool generation_scoped_source_text_cache =
+            build_mode == source::GeneratedFunctionArtifactBuildMode::source_text && source_generation_id != 0U &&
+            !has_process_local_overlays && supplied_durable_envelope == nullptr && !force_rebuild_from_durable_input;
+        std::unique_lock<std::mutex> source_generation_cache_lock;
+        if (generation_scoped_source_text_cache) {
+            source_generation_cache_lock =
+                std::unique_lock<std::mutex>{source_artifact_cache_generation_mutex(function_id)};
+            cache_key += ":source-run:" + std::to_string(source_generation_id);
+            if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
+                artifact_span.attribute("recode.source.function.artifact_cache_generation_id",
+                                        static_cast<std::int64_t>(source_generation_id));
+                artifact_span.attribute("recode.source.function.source_run_cache_hit", true);
+                artifact_span.attribute("recode.source.function.artifact_source_bytes",
+                                        static_cast<std::int64_t>(cached->source.size()));
+                artifact_span.result("source_run_cache_hit");
+                if (cache_hit != nullptr)
+                    *cache_hit = true;
+                return cached;
+            }
+            artifact_span.attribute("recode.source.function.artifact_cache_generation_id",
+                                    static_cast<std::int64_t>(source_generation_id));
+            artifact_span.attribute("recode.source.function.source_run_cache_hit", false);
+        }
         std::optional<JsonValue> durable_envelope;
         std::optional<core::FunctionSignature> durable_inferred_signature;
         bool existing_artifact_needs_upgrade{};
@@ -10075,16 +10392,52 @@ public:
         } else {
             // Rebuildable presentation data is part of the durable artifact envelope. Load it even when session
             // overlays are active so they can be rendered over native provenance without a second decompiler run.
+            telemetry::Span durable_read_span{"source.function.durable_artifact_read", telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "source"};
             const auto durable = context_.project_state.facade->durable_artifact(function.key.entity.value());
             if (!durable)
                 throw RpcError{-32000, durable.error().message};
-            // Another process can publish or invalidate the function while this RPC service stays alive, so discard
-            // any old presentation only after the authoritative read succeeded and before rebuilding from its row.
+            durable_read_span.attribute("recode.source.function.durable_artifact_found",
+                                        durable->has_value());
+            if (durable->has_value()) {
+                durable_read_span.attribute("recode.source.function.durable_artifact_bytes",
+                                            static_cast<std::int64_t>(durable->value().artifact_json.size()));
+            }
+            durable_read_span.result(durable->has_value() ? "durable_artifact_loaded" : "no_durable_artifact");
+            durable_read_span.end();
+            // Source-only file rendering uses the durable native generation as its cache generation. Headers and
+            // implementations for the same function can then reuse one bounded immutable artifact without an extra
+            // durable SQLite write. A changed generation selects a different key and removes the prior entry below.
+            if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text && !has_process_local_overlays &&
+                !force_rebuild_from_durable_input && durable->has_value()) {
+                if (!generation_scoped_source_text_cache) {
+                    cache_key += ":" + durable->value().input_fingerprint;
+                    if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
+                        artifact_span.attribute("recode.source.function.artifact_path", "process_source_text_cache");
+                        artifact_span.attribute("recode.source.function.artifact_source_bytes",
+                                                static_cast<std::int64_t>(cached->source.size()));
+                        artifact_span.result("process_source_text_cache_hit");
+                        if (cache_hit != nullptr)
+                            *cache_hit = true;
+                        return cached;
+                    }
+                }
+            }
+            // Another process can publish a different function generation while this service stays alive. A
+            // fingerprint-keyed source-text hit above is safe to retain; otherwise discard older local presentations
+            // only after the authoritative durable read succeeded.
             context_.source_state.repository.invalidate_function(function.key.entity.value());
             if (durable->has_value()) {
                 existing_artifact_needs_upgrade = true;
                 try {
+                    telemetry::Span envelope_parse_span{"source.function.durable_envelope_parse",
+                                                        telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                        "source"};
                     const auto envelope = JsonValue::parse(durable->value().artifact_json);
+                    envelope_parse_span.attribute("recode.source.function.durable_artifact_bytes",
+                                                  static_cast<std::int64_t>(durable->value().artifact_json.size()));
+                    envelope_parse_span.result("durable_envelope_parsed");
+                    envelope_parse_span.end();
                     if (!function.signature)
                         durable_inferred_signature = signature_from_durable_artifact(durable->value(), envelope);
                     const auto* presentation = envelope.find("rpcArtifact");
@@ -10106,20 +10459,40 @@ public:
                             const auto durable_call_targets = durable_pcode_call_targets(envelope);
                             auto dependency_query = project_query ? project_query
                                                                   : context_.project_state.facade->query();
-                            const auto current_dependencies =
-                                current_callee_source_dependencies(function, std::move(dependency_query),
-                                                                   durable_call_targets);
+                            const auto stored_dependencies = durable_callee_source_dependencies(*presentation);
+                            // Decompilation already captured the exact flow and P-Code callee set. Refresh those
+                            // identities from the current query instead of reopening large listing chunks. The
+                            // presentation list supports generations from before that indexed snapshot existed.
+                            const auto indexed_dependencies =
+                                current_callee_source_dependencies_from_index(function, dependency_query);
+                            std::vector<std::string> stored_callee_identities;
+                            if (stored_dependencies) {
+                                stored_callee_identities.reserve(stored_dependencies->size());
+                                for (const auto& dependency : *stored_dependencies)
+                                    stored_callee_identities.push_back(dependency.function_id);
+                            }
+                            const auto current_dependencies = indexed_dependencies
+                                ? *indexed_dependencies
+                                : stored_dependencies
+                                      ? current_callee_source_dependencies_from_identities(
+                                            function, dependency_query, stored_callee_identities)
+                                      : current_callee_source_dependencies(function, dependency_query,
+                                                                           durable_call_targets);
                             if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
                                 // Compare only the compact callee dependency list before taking the source-only fast
                                 // path. A changed/missing dependency forces a rebuild from durable native input while
                                 // avoiding restoration of debugger-only graph DTOs on the common cache hit.
-                                const auto stored_dependencies = durable_callee_source_dependencies(*presentation);
                                 if (stored_dependencies && *stored_dependencies == current_dependencies) {
                                     source::GeneratedFunctionArtifact artifact;
                                     artifact.source = presented_source->string();
                                     artifact.signature = std::move(signature);
                                     artifact.callee_dependencies = *stored_dependencies;
                                     artifact.high_pcode_complete = false;
+                                    artifact_span.attribute("recode.source.function.artifact_path",
+                                                            "durable_source_text_fast_path");
+                                    artifact_span.attribute("recode.source.function.artifact_source_bytes",
+                                                            static_cast<std::int64_t>(artifact.source.size()));
+                                    artifact_span.result("durable_source_text_fast_path");
                                     return context_.source_state.repository.get_or_create_artifact(
                                         cache_key, [&] { return std::move(artifact); });
                                 }
@@ -10410,6 +10783,7 @@ public:
                                           std::chrono::steady_clock::now() - global_lookup_started)
                                           .count());
         global_context_span.result("function_scoped_global_context_loaded");
+        global_context_span.end();
         // Native decompilation already carries the exact revision-pinned function instructions. Reuse that bounded
         // snapshot for source-map neighbor facts instead of reading and deserializing the same body chunks again.
         std::vector<core::Instruction> source_map_owned_instructions;
@@ -10417,6 +10791,12 @@ public:
         {
             telemetry::Span source_map_span{"source.function.instruction_snapshot", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "source"};
+            if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
+                source_map_span.attribute("recode.source.function.instructions_required", false);
+                source_map_span.attribute("recode.source.function.instruction_count", std::int64_t{0});
+                source_map_span.result("not_required_for_source_text");
+                source_map_span.end();
+            } else {
             const bool reused_decompiler_snapshot = result != nullptr && !result->raw_instructions.empty();
             const bool reused_report_snapshot = !reused_decompiler_snapshot &&
                                                 !supplied_function_instructions.empty();
@@ -10435,6 +10815,8 @@ public:
             source_map_span.attribute("recode.source.function.instructions_reused_from_report",
                                       reused_report_snapshot);
             source_map_span.result("function_instruction_snapshot_ready");
+            source_map_span.end();
+            }
         }
         std::vector<core::Address> pcode_call_targets;
         constexpr std::size_t maximum_pcode_call_targets{32'768U};
@@ -10467,6 +10849,8 @@ public:
         }
         const auto& function_materializer = *context_.materialization_service;
         const auto function_source_text_context = generated_source_text_context(query, {}, false);
+        std::size_t global_file_path_lookup_count{};
+        std::int64_t global_file_path_lookup_elapsed_us{};
         source::GeneratedFunctionArtifactBuildTimings function_artifact_timings;
         const source::GeneratedFunctionArtifactBuildContext context{
             .materialization_service = std::addressof(function_materializer),
@@ -10573,8 +10957,15 @@ public:
                 },
             .type_file_path = find_function_type_file_path,
             .source_namespace_name = function_source_text_context.source_namespace_name,
-            .global_file_path = [this, query](const GeneratedGlobalSymbol& global) {
-                return generated_global_file_path(query, global);
+            .global_file_path = [this, query, &global_file_path_lookup_count,
+                                 &global_file_path_lookup_elapsed_us](const GeneratedGlobalSymbol& global) {
+                const auto started = std::chrono::steady_clock::now();
+                auto path = generated_global_file_path(query, global);
+                ++global_file_path_lookup_count;
+                global_file_path_lookup_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::steady_clock::now() - started)
+                                                          .count();
+                return path;
             },
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
@@ -10637,7 +11028,21 @@ public:
         auto build_function = function;
         if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
             build_function.signature = durable_inferred_signature;
+        telemetry::Span artifact_build_span{"source.function.artifact_build", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "source"};
+        artifact_build_span.attribute("recode.source.function.artifact_build_mode",
+                                      build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
+                                          ? "source_text"
+                                          : "complete");
         auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context, build_mode);
+        artifact_build_span.attribute("recode.source.function.artifact_source_bytes",
+                                      static_cast<std::int64_t>(artifact.source.size()));
+        artifact_build_span.attribute("recode.source.function.global_file_path_lookup_count",
+                                      static_cast<std::int64_t>(global_file_path_lookup_count));
+        artifact_build_span.attribute("recode.source.function.global_file_path_lookup_elapsed_us",
+                                      global_file_path_lookup_elapsed_us);
+        artifact_build_span.attribute("recode.source.function.global_symbol_count",
+                                      static_cast<std::int64_t>(artifact.globals.size()));
         const auto artifact_builder_elapsed_us =
             function_artifact_timings.setup_elapsed_us + function_artifact_timings.varnode_reconciliation_elapsed_us +
             function_artifact_timings.recovered_variable_reconciliation_elapsed_us +
@@ -10645,46 +11050,48 @@ public:
             function_artifact_timings.global_markup_resolution_elapsed_us +
             function_artifact_timings.source_composition_elapsed_us;
         if (artifact_builder_elapsed_us >= 10'000) {
-            global_context_span.attribute("recode.source.function.builder.total_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.total_elapsed_us",
                                           artifact_builder_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.setup_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.setup_elapsed_us",
                                           function_artifact_timings.setup_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.varnode_reconciliation_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.varnode_reconciliation_elapsed_us",
                                           function_artifact_timings.varnode_reconciliation_elapsed_us);
-            global_context_span.attribute(
+            artifact_build_span.attribute(
                 "recode.source.function.builder.recovered_variable_reconciliation_elapsed_us",
                 function_artifact_timings.recovered_variable_reconciliation_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.initial_source_rewrite_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.initial_source_rewrite_elapsed_us",
                                           function_artifact_timings.initial_source_rewrite_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.global_markup_resolution_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.global_markup_resolution_elapsed_us",
                                           function_artifact_timings.global_markup_resolution_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.source_composition_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.source_composition_elapsed_us",
                                           function_artifact_timings.source_composition_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.final_source_edits_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.final_source_edits_elapsed_us",
                                           function_artifact_timings.final_source_edits_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.called_functions_lookup_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.called_functions_lookup_elapsed_us",
                                           function_artifact_timings.called_functions_lookup_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.function_include_resolution_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.function_include_resolution_elapsed_us",
                                           function_artifact_timings.function_include_resolution_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.function_namespace_resolution_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.function_namespace_resolution_elapsed_us",
                                           function_artifact_timings.function_namespace_resolution_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.current_function_header_path_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.current_function_header_path_elapsed_us",
                                           function_artifact_timings.current_function_header_path_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.function_type_header_paths_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.function_type_header_paths_elapsed_us",
                                           function_artifact_timings.function_type_header_paths_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.callee_header_owner_lookup_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.callee_header_owner_lookup_elapsed_us",
                                           function_artifact_timings.callee_header_owner_lookup_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.callee_dependency_assembly_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.callee_dependency_assembly_elapsed_us",
                                           function_artifact_timings.callee_dependency_assembly_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.callee_dependency_sort_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.callee_dependency_sort_elapsed_us",
                                           function_artifact_timings.callee_dependency_sort_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.global_include_resolution_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.global_include_resolution_elapsed_us",
                                           function_artifact_timings.global_include_resolution_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.compose_function_source_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.compose_function_source_elapsed_us",
                                           function_artifact_timings.compose_function_source_elapsed_us);
-            global_context_span.attribute("recode.source.function.builder.post_composition_adjustments_elapsed_us",
+            artifact_build_span.attribute("recode.source.function.builder.post_composition_adjustments_elapsed_us",
                                           function_artifact_timings.post_composition_adjustments_elapsed_us);
         }
+        artifact_build_span.result("function_artifact_built");
+        artifact_build_span.end();
         {
             std::scoped_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
             for (const auto& [symbol_id, symbol_name] : generated_global_symbol_names)
@@ -10694,17 +11101,22 @@ public:
             for (const auto& [symbol_id, symbol_name] : generated_local_symbol_names)
                 context_.source_state.local_symbol_names.try_emplace(symbol_id, symbol_name);
         }
-        global_context_span.attribute("recode.source.function.type_cache_entries",
-                                      static_cast<std::int64_t>(function_type_cache->descriptors.size()));
-        global_context_span.attribute("recode.source.function.type_cache_estimated_bytes",
-                                      static_cast<std::int64_t>(function_type_cache->estimated_bytes));
-        global_context_span.attribute("recode.source.function.type_cache_budget_exceeded",
-                                      function_type_cache->budget_exceeded);
-        global_context_span.attribute(
+        artifact_span.attribute("recode.source.function.type_cache_entries",
+                                static_cast<std::int64_t>(function_type_cache->descriptors.size()));
+        artifact_span.attribute("recode.source.function.type_cache_estimated_bytes",
+                                static_cast<std::int64_t>(function_type_cache->estimated_bytes));
+        artifact_span.attribute("recode.source.function.type_cache_budget_exceeded",
+                                function_type_cache->budget_exceeded);
+        artifact_span.attribute(
             "recode.source.function.artifact_build_mode",
             build_mode == source::GeneratedFunctionArtifactBuildMode::source_text ? "source_text" : "complete");
-        if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text)
-            return std::make_shared<const source::GeneratedFunctionArtifact>(std::move(artifact));
+        if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
+            artifact_span.attribute("recode.source.function.artifact_path", "source_text_build");
+            artifact_span.attribute("recode.source.function.artifact_source_bytes",
+                                    static_cast<std::int64_t>(artifact.source.size()));
+            artifact_span.result("source_text_artifact_built");
+            return context_.source_state.repository.get_or_create_artifact(cache_key, [&] { return std::move(artifact); });
+        }
         if (!has_process_local_overlays) {
             // Presentation caching is opportunistic: source generation remains available if the sidecar is read-only,
             // while a successful update makes later clean-session source/High-Pcode reads independent of native work.
@@ -10720,6 +11132,10 @@ public:
                                    telemetry::Field{"recode.error.code", std::string{"presentation_cache_failed"}}});
             }
         }
+        artifact_span.attribute("recode.source.function.artifact_path", "complete_build");
+        artifact_span.attribute("recode.source.function.artifact_source_bytes",
+                                static_cast<std::int64_t>(artifact.source.size()));
+        artifact_span.result("complete_artifact_built");
         return context_.source_state.repository.get_or_create_artifact(cache_key, [&] { return std::move(artifact); });
     }
 
@@ -11021,6 +11437,9 @@ public:
         const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>* replacement_sources =
             nullptr,
         bool queue_missing_function_artifacts = true) const {
+        telemetry::Span prepare_span{"source.function.implementation.prepare", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+        prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
         if (file.kind != core::GeneratedSourceFileKind::implementation)
             throw RpcError{-32602, "Grouped function definitions require a generated .cpp file."};
         std::vector<std::string> function_ids;
@@ -11052,6 +11471,9 @@ public:
             false; // The editor uses the detailed function artifact maps for implementation cursors.
         input.functions.reserve(function_ids.size());
         constexpr auto batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+        telemetry::Span function_snapshot_span{"source.function.implementation.function_snapshot_read",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "source"};
         for (std::size_t offset{}; offset < function_ids.size(); offset += batch_size) {
             const auto count = std::min(batch_size, function_ids.size() - offset);
             const auto selected = query->function_snapshots_by_identity(
@@ -11061,7 +11483,18 @@ public:
                                            selected.error().message};
             input.functions.insert(input.functions.end(), selected->begin(), selected->end());
         }
+        function_snapshot_span.attribute("recode.source.file.function_count",
+                                         static_cast<std::int64_t>(input.functions.size()));
+        function_snapshot_span.result("function_snapshots_loaded");
+        function_snapshot_span.end();
+        telemetry::Span function_dependency_span{"source.function.implementation.function_dependencies",
+                                                 telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                 "source"};
         populate_function_dependency_snapshots(input, query);
+        function_dependency_span.attribute("recode.source.file.function_count",
+                                           static_cast<std::int64_t>(input.function_dependencies.size()));
+        function_dependency_span.result("function_dependencies_loaded");
+        function_dependency_span.end();
         if (input.functions.size() != function_ids.size())
             throw RpcError{-32001, "A function assigned to the generated implementation no longer exists."};
         const auto function_source_text_context = generated_source_text_context(query, {}, false);
@@ -11116,6 +11549,11 @@ public:
         for (const auto& function : input.functions)
             functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
         input.function_artifacts.reserve(file.members.size());
+        telemetry::Span function_artifact_span{"source.function.implementation.function_artifacts",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "source"};
+        function_artifact_span.attribute("recode.source.function.artifact_build_mode", "source_text");
+        std::size_t function_artifact_source_bytes{};
         for (const auto& member : file.members) {
             const auto function = functions_by_id.find(member.entity_id);
             if (function == functions_by_id.end())
@@ -11139,13 +11577,14 @@ public:
                 continue;
             }
             const auto artifact = generated_function_artifact(*function->second, nullptr, nullptr, query, nullptr,
-                                                              queue_missing_function_artifacts);
+                                                              queue_missing_function_artifacts, false,
+                                                              source::GeneratedFunctionArtifactBuildMode::source_text);
             if (!artifact || artifact->source.empty())
-                throw RpcError{
-                    -32001, "A function assigned to the generated implementation has no decompilation-index artifact."};
+                throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
             input.function_artifacts.push_back(
                 {member.entity_id, artifact->source, artifact->signature,
                  resolved_function_namespace(*function->second)});
+            function_artifact_source_bytes += artifact->source.size();
             for (const auto& callee : artifact->callee_dependencies) {
                 if (callee.header_path.empty())
                     continue;
@@ -11166,6 +11605,12 @@ public:
                 input.dependency_files.push_back(std::move(dependency));
             }
         }
+        function_artifact_span.attribute("recode.source.file.artifact_count",
+                                         static_cast<std::int64_t>(input.function_artifacts.size()));
+        function_artifact_span.attribute("recode.source.file.artifact_source_bytes",
+                                         static_cast<std::int64_t>(function_artifact_source_bytes));
+        function_artifact_span.result("source_text_artifacts_loaded");
+        function_artifact_span.end();
 
         std::set<std::string, std::less<>> referenced_function_headers;
         for (const auto& artifact : input.function_artifacts) {
@@ -11218,8 +11663,21 @@ public:
             }
         }
 
+        prepare_span.attribute("recode.source.file.function_count", static_cast<std::int64_t>(input.functions.size()));
+        prepare_span.attribute("recode.source.file.artifact_count",
+                               static_cast<std::int64_t>(input.function_artifacts.size()));
+        prepare_span.attribute("recode.source.file.dependency_file_count",
+                               static_cast<std::int64_t>(input.dependency_files.size()));
+        prepare_span.result("inputs_ready");
+        prepare_span.end();
         const auto& materializer = *context_.materialization_service;
+        telemetry::Span materialize_span{"source.function.implementation.materialize",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        materialize_span.attribute("recode.source.file.function_count",
+                                   static_cast<std::int64_t>(input.functions.size()));
         const auto output = materializer.materialize(input, {});
+        materialize_span.result(output ? "materialized" : "failed");
+        materialize_span.end();
         if (!output)
             throw RpcError{-32001, "Unable to materialize the generated implementation: " + output.error().message};
         if (output->readiness == core::SourceMaterializationReadiness::native_refresh_required)

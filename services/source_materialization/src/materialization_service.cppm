@@ -1720,32 +1720,51 @@ private:
                                           parameter.type.value());
                 }
             }
-            for (const auto& variable : function.variables)
+            if (input.file.kind == core::GeneratedSourceFileKind::implementation)
+                for (const auto& variable : function.variables)
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                          variable.type.value());
+        }
+        for (const auto& artifact : input.function_artifacts) {
+            if (!artifact.signature)
+                continue;
+            add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
+                                  artifact.signature->return_type.value());
+            for (const auto& parameter : artifact.signature->parameters) {
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::function_parameter,
+                                      parameter.id);
                 add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type,
-                                      variable.type.value());
+                                      parameter.type.value());
+            }
         }
 
         std::unordered_map<std::string, const core::SourceFunctionDependencySnapshot*> function_dependencies;
-        function_dependencies.reserve(input.function_dependencies.size());
+        const bool includes_function_bodies = input.file.kind == core::GeneratedSourceFileKind::implementation;
+        if (includes_function_bodies)
+            function_dependencies.reserve(input.function_dependencies.size());
         bool invalid_snapshot{};
         bool incomplete_snapshot{};
-        for (const auto& snapshot : input.function_dependencies) {
-            if (snapshot.function_id.empty() ||
-                !function_dependencies.emplace(snapshot.function_id, std::addressof(snapshot)).second) {
-                invalid_snapshot = true;
-                continue;
+        if (includes_function_bodies) {
+            for (const auto& snapshot : input.function_dependencies) {
+                if (snapshot.function_id.empty() ||
+                    !function_dependencies.emplace(snapshot.function_id, std::addressof(snapshot)).second) {
+                    invalid_snapshot = true;
+                    continue;
+                }
+                incomplete_snapshot |= snapshot.coverage != core::SourceDependencyCoverage::complete;
+                for (const auto& dependency : snapshot.dependencies)
+                    if (!dependency.entity_id.empty())
+                        dependencies.insert(dependency);
             }
-            incomplete_snapshot |= snapshot.coverage != core::SourceDependencyCoverage::complete;
-            for (const auto& dependency : snapshot.dependencies)
-                if (!dependency.entity_id.empty())
-                    dependencies.insert(dependency);
         }
-        for (const auto& function : input.functions)
-            if (!function_dependencies.contains(function.key.entity.value()))
-                incomplete_snapshot = true;
-        if (function_dependencies.size() != input.function_dependencies.size() ||
-            function_dependencies.size() > input.functions.size())
-            invalid_snapshot = true;
+        if (includes_function_bodies) {
+            for (const auto& function : input.functions)
+                if (!function_dependencies.contains(function.key.entity.value()))
+                    incomplete_snapshot = true;
+            if (function_dependencies.size() != input.function_dependencies.size() ||
+                function_dependencies.size() > input.functions.size())
+                invalid_snapshot = true;
+        }
 
         SourceDependencyCollection result;
         result.dependencies.assign(dependencies.begin(), dependencies.end());

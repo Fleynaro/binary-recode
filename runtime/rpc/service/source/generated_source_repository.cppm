@@ -715,7 +715,9 @@ public:
         }
 
         constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
-        constexpr std::size_t maximum_cached_artifact_count{128U};
+        // The shared 64 MiB byte budget remains the hard resident-memory bound. A larger item cap lets one bounded
+        // all-functions source pass retain compact source-text artifacts between each function's header and body.
+        constexpr std::size_t maximum_cached_artifact_count{512U};
         const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes &&
                                           entry->resident_bytes <= category_limit;
         const auto footprint = recode::runtime::storage::CacheFootprint{entry->resident_bytes, 0U, 0U};
@@ -963,21 +965,45 @@ public:
     /// @param text Complete UTF-8 file contents to publish.
     /// @param error Receives filesystem errors from permission and rename operations.
     /// @throws RpcError when directory creation, writing, publication, or permission updates fail.
-    static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
+    static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error,
+                                telemetry::Span* timing_span = nullptr) {
         // Source-tree reconciliation, source refresh, and queued function publication can overlap. Serialize writes
         // to the same destination while allowing independent generated files to publish concurrently.
+        const auto elapsed_us = [](const auto started_at) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started_at)
+                .count();
+        };
+        const auto write_started_at = std::chrono::steady_clock::now();
+        const auto lock_started_at = std::chrono::steady_clock::now();
         const std::scoped_lock publication_lock{generated_file_publication_mutex(path)};
+        const auto lock_wait_us = elapsed_us(lock_started_at);
+        if (timing_span) {
+            timing_span->attribute("recode.source.file.write.lock_wait_us", lock_wait_us);
+            timing_span->attribute("recode.source.file.write.content_bytes",
+                                   static_cast<std::int64_t>(text.size()));
+        }
         error.clear();
         const auto temporary = path.string() + ".tmp";
+        const auto directory_started_at = std::chrono::steady_clock::now();
         std::filesystem::create_directories(path.parent_path(), error);
+        if (timing_span)
+            timing_span->attribute("recode.source.file.write.directory_create_us", elapsed_us(directory_started_at));
         if (error)
             throw RpcError{-32001, "Unable to create generated source directory: " + error.message()};
+        const auto exists_started_at = std::chrono::steady_clock::now();
         if (std::filesystem::exists(path, error)) {
+            if (timing_span)
+                timing_span->attribute("recode.source.file.write.exists_check_us", elapsed_us(exists_started_at));
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
             // Repeated source-tree reads often produce identical headers; skip their temporary-file and permission
             // churn when the canonical bytes already match, while preserving the generated-readonly contract.
+            const auto compare_started_at = std::chrono::steady_clock::now();
             if (generated_file_matches(path, text, error)) {
+                if (timing_span) {
+                    timing_span->attribute("recode.source.file.write.compare_us", elapsed_us(compare_started_at));
+                    timing_span->attribute("recode.source.file.write.existing_file_unchanged", true);
+                }
                 if (error)
                     throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
                 const auto existing_permissions = std::filesystem::status(path, error).permissions();
@@ -987,20 +1013,36 @@ public:
                                                      std::filesystem::perms::group_write |
                                                      std::filesystem::perms::others_write;
                 if ((existing_permissions & writable_permissions) != std::filesystem::perms::none) {
+                    const auto permission_started_at = std::chrono::steady_clock::now();
                     make_generated_readonly(path, error);
+                    if (timing_span)
+                        timing_span->attribute("recode.source.file.write.permission_us",
+                                               elapsed_us(permission_started_at));
                     if (error)
                         throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
                 }
                 return;
             }
+            if (timing_span) {
+                timing_span->attribute("recode.source.file.write.compare_us", elapsed_us(compare_started_at));
+                timing_span->attribute("recode.source.file.write.existing_file_unchanged", false);
+            }
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            const auto permission_started_at = std::chrono::steady_clock::now();
             make_generated_writable(path, error);
+            if (timing_span)
+                timing_span->attribute("recode.source.file.write.permission_us", elapsed_us(permission_started_at));
             if (error)
                 throw RpcError{-32001, "Unable to make generated source writable: " + path.string()};
         } else if (error) {
+            if (timing_span)
+                timing_span->attribute("recode.source.file.write.exists_check_us", elapsed_us(exists_started_at));
             throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+        } else if (timing_span) {
+            timing_span->attribute("recode.source.file.write.exists_check_us", elapsed_us(exists_started_at));
         }
+        const auto temporary_write_started_at = std::chrono::steady_clock::now();
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output)
             throw RpcError{-32001, "Unable to write generated source: " + path.string()};
@@ -1011,7 +1053,11 @@ public:
             std::filesystem::remove(temporary, cleanup_error);
             throw RpcError{-32001, "Unable to write generated source: " + path.string()};
         }
+        if (timing_span)
+            timing_span->attribute("recode.source.file.write.temporary_write_us", elapsed_us(temporary_write_started_at));
+        const auto rename_started_at = std::chrono::steady_clock::now();
         std::filesystem::rename(temporary, path, error);
+        std::int64_t rename_retry_count{};
         if (error) {
             // Windows readers such as antivirus/indexing hooks may briefly deny delete sharing after a readonly
             // generated file is opened. Retry only this exceptional replacement path; the steady-state writer is
@@ -1019,6 +1065,7 @@ public:
             constexpr std::array retry_delays{std::chrono::milliseconds{25}, std::chrono::milliseconds{75},
                                               std::chrono::milliseconds{175}};
             for (const auto delay : retry_delays) {
+                ++rename_retry_count;
                 std::error_code remove_error;
                 static_cast<void>(std::filesystem::remove(path, remove_error));
                 if (remove_error && remove_error != std::errc::no_such_file_or_directory) {
@@ -1036,15 +1083,34 @@ public:
                 std::this_thread::sleep_for(delay);
             }
         }
+        if (timing_span) {
+            timing_span->attribute("recode.source.file.write.rename_us", elapsed_us(rename_started_at));
+            timing_span->attribute("recode.source.file.write.rename_retry_count", rename_retry_count);
+        }
         if (error) {
             const auto publish_error = error.message();
             std::error_code cleanup_error;
             std::filesystem::remove(temporary, cleanup_error);
             throw RpcError{-32001, "Unable to publish generated source: " + path.string() + " (" + publish_error + ")"};
         }
+        const auto readonly_started_at = std::chrono::steady_clock::now();
         make_generated_readonly(path, error);
+        if (timing_span)
+            timing_span->attribute("recode.source.file.write.permission_us", elapsed_us(readonly_started_at));
         if (error)
             throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+        const auto total_write_us = elapsed_us(write_started_at);
+        if (timing_span) {
+            timing_span->attribute("recode.source.file.write.total_us", total_write_us);
+            if (total_write_us >= 250'000) {
+                telemetry::log(
+                    telemetry::Severity::warning, "source", "Generated source file write exceeded the slow-path threshold",
+                    std::array{telemetry::Field{"recode.source.file.write.total_us", total_write_us},
+                               telemetry::Field{"recode.source.file.write.lock_wait_us", lock_wait_us},
+                               telemetry::Field{"recode.source.file.write.content_bytes",
+                                                static_cast<std::int64_t>(text.size())}});
+            }
+        }
     }
 
     /// Adds the owner write permission before replacing or removing a generated file.

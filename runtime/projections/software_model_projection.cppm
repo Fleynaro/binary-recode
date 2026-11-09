@@ -4221,6 +4221,18 @@ public:
         return file;
     }
 
+    /// Resolves a bounded set of generated-source paths with one pinned SQLite snapshot and one indexed batch query.
+    [[nodiscard]] core::Result<std::vector<core::contracts::GeneratedSourceFileSummary>>
+    generated_source_file_summaries_by_path(std::span<const std::string> relative_paths) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto summaries = (*entity_query)->generated_source_file_summaries_by_path(relative_paths);
+        if (!summaries)
+            log_entity_query_failure("generated_source_file_summaries_by_path", summaries.error());
+        return summaries;
+    }
+
     /// Resolves one entity role to its explicit generated-source file through the reverse-membership index.
     [[nodiscard]] core::Result<std::optional<core::GeneratedSourceFile>>
     generated_source_file_for_member(core::GeneratedSourceEntityKind entity_kind, std::string_view entity_id,

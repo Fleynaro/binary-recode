@@ -9,7 +9,10 @@ export module recode.runtime.project.software_model_reference_tests;
 import recode.core;
 import recode.core.events.code;
 import recode.core.events.function;
+import recode.core.events.generated_source;
 import recode.core.events.reference;
+import recode.runtime.event_store.log;
+import recode.observability.telemetry;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.projection;
@@ -20,6 +23,7 @@ namespace recode::runtime::project::tests {
 namespace {
 
 namespace core = recode::core;
+namespace event_store = recode::runtime::event_store;
 namespace projections = recode::runtime::projections;
 namespace storage = recode::runtime::storage;
 
@@ -204,6 +208,56 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     ASSERT_TRUE(replayed_reference_fingerprint);
     EXPECT_EQ(*updated_reference_fingerprint, *replayed_reference_fingerprint);
     EXPECT_EQ(projection.references_from(call_source).size(), 1U);
+}
+
+/// Verifies generated-source path batches use one SQLite snapshot rather than one snapshot per requested path.
+TEST(SoftwareModelReferenceProjection, GeneratedSourcePathSummariesUseOneSnapshotForTheBatch) {
+    const auto project = core::ProjectId{"generated-source-path-batch-project"};
+    const auto directory = reference_test_directory("generated-source-path-batch");
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *opened_log);
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+
+    std::vector<std::string> paths;
+    std::vector<core::events::EventDraft> drafts;
+    constexpr std::size_t file_count{12U};
+    paths.reserve(file_count);
+    drafts.reserve(file_count);
+    for (std::size_t index{}; index < file_count; ++index) {
+        const auto file_id = "generated-source:module-" + std::to_string(index) + ".h";
+        const auto path = "modules/module-" + std::to_string(index) + ".h";
+        core::GeneratedSourceFile file;
+        file.id = file_id;
+        file.relative_path = path;
+        file.kind = core::GeneratedSourceFileKind::header;
+        drafts.push_back(core::events::generated_source_file_state_changed(
+            project, file, core::CorrelationId{"generated-source-path-batch-" + std::to_string(index)}));
+        paths.push_back(path);
+    }
+    const auto appended = (*opened_log)->append(project, drafts);
+    ASSERT_TRUE(appended) << (appended ? "" : appended.error().message);
+    ASSERT_TRUE(projection_store->persist_batch(appended->batch.events));
+    ASSERT_TRUE(projection.apply_batch(appended->batch.events));
+    std::ranges::sort(paths);
+
+    std::vector<core::contracts::GeneratedSourceFileSummary> summaries;
+    std::vector<recode::observability::telemetry::CapturedSpanRecord> captured;
+    {
+        recode::observability::telemetry::SpanCaptureScope spans{"storage.sqlite_projection.query_snapshot"};
+        auto queried = projection.generated_source_file_summaries_by_path(paths);
+        ASSERT_TRUE(queried) << queried.error().message;
+        summaries = std::move(*queried);
+        captured = spans.spans();
+        EXPECT_EQ(spans.truncated_span_count(), 0U);
+    }
+
+    ASSERT_EQ(summaries.size(), file_count);
+    EXPECT_EQ(captured.size(), 1U);
+    EXPECT_EQ(summaries[0].relative_path, paths[0]);
+    EXPECT_EQ(summaries.back().relative_path, paths.back());
 }
 
 /// Verifies XREF views prefer the active decoded flow over an analyzer-imported duplicate route.

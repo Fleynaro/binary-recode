@@ -1242,6 +1242,8 @@ struct SourceRefreshImpactTask final {
 struct RegenerateSourceFileTask final {
     /// Generated-file owner whose current membership and dependencies must be re-read.
     recode::core::SourceFileIdentity identity;
+    /// Coordinator run used only to share immutable source text across this file pair.
+    std::uint64_t source_cache_generation_id{};
 };
 
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
@@ -1269,6 +1271,8 @@ struct DecompileAllFunctionsTask final {
 
 /// Bounds the number of identity/fingerprint pairs retained by the persistent all-functions coordinator.
 inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
+/// Keeps enough distinct output files in flight to saturate the source workers' 14 x 50 work-unit capacity.
+inline constexpr std::size_t maximum_decompile_all_source_file_page_size{1'000U};
 
 /// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
 /// @param options Handler behaviors selected by a typed project API call.
@@ -1439,7 +1443,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         !json.contains("sourceFileCursorId") || !json["sourceFileCursorId"].is_string() ||
         json["sourceFileCursorId"].get_ref<const std::string&>().size() > 4096U ||
         !json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
-        json["pageSourceFiles"].size() > 500U)
+        json["pageSourceFiles"].size() > maximum_decompile_all_source_file_page_size)
         return std::nullopt;
     if (json.contains("signatureArtifactRunCeiling") &&
         (!json["signatureArtifactRunCeiling"].is_number_integer() ||
@@ -1784,23 +1788,28 @@ parse_source_refresh_impact_task(std::string_view payload) {
                                            std::to_string(forced_generation_id));
 }
 
-/// Serializes one typed source-file identity for durable one-file regeneration.
+/// Serializes execution data for one typed source-file regeneration; cache scope is mutable input, not task identity.
 [[nodiscard]] std::string serialize_regenerate_source_file_task(const RegenerateSourceFileTask& task) {
-    const nlohmann::json payload{{"schemaVersion", 1},
+    const nlohmann::json payload{{"schemaVersion", 2},
                                  {"sourceKind", static_cast<std::uint8_t>(task.identity.kind)},
-                                 {"sourceId", task.identity.id}};
-    return "regenerate-source-file-v1;" + payload.dump();
+                                 {"sourceId", task.identity.id},
+                                 {"sourceCacheGenerationId", task.source_cache_generation_id}};
+    return "regenerate-source-file-v2;" + payload.dump();
 }
 
-/// Parses one typed source-file identity from durable task input without accepting partial or oversized keys.
+/// Parses stable file identity plus optional execution-only cache scope, accepting older identity-only payloads.
 [[nodiscard]] std::optional<RegenerateSourceFileTask>
 parse_regenerate_source_file_task(std::string_view payload) {
-    constexpr std::string_view prefix{"regenerate-source-file-v1;"};
-    if (!payload.starts_with(prefix))
+    constexpr std::string_view legacy_prefix{"regenerate-source-file-v1;"};
+    constexpr std::string_view current_prefix{"regenerate-source-file-v2;"};
+    const bool legacy_payload = payload.starts_with(legacy_prefix);
+    const auto prefix = legacy_payload ? legacy_prefix : current_prefix;
+    if (!legacy_payload && !payload.starts_with(current_prefix))
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json["schemaVersion"].is_number_integer() ||
+        json["schemaVersion"].get<int>() != (legacy_payload ? 1 : 2) ||
         !json.contains("sourceKind") || !json["sourceKind"].is_number_unsigned() ||
         json["sourceKind"].get<std::uint64_t>() >
             static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
@@ -1808,9 +1817,50 @@ parse_regenerate_source_file_task(std::string_view payload) {
         json["sourceId"].get_ref<const std::string&>().empty() ||
         json["sourceId"].get_ref<const std::string&>().size() > 4096U)
         return std::nullopt;
+    std::uint64_t source_cache_generation_id{};
+    if (!legacy_payload) {
+        if (!json.contains("sourceCacheGenerationId"))
+            return std::nullopt;
+        const auto& generation = json["sourceCacheGenerationId"];
+        if (generation.is_number_unsigned())
+            source_cache_generation_id = generation.get<std::uint64_t>();
+        else if (generation.is_number_integer()) {
+            const auto value = generation.get<std::int64_t>();
+            if (value < 0)
+                return std::nullopt;
+            source_cache_generation_id = static_cast<std::uint64_t>(value);
+        } else {
+            return std::nullopt;
+        }
+    }
     return RegenerateSourceFileTask{{static_cast<recode::core::SourceFileIdentityKind>(
                                         json["sourceKind"].get<std::uint8_t>()),
-                                    json["sourceId"].get<std::string>()}};
+                                    json["sourceId"].get<std::string>()},
+                                   source_cache_generation_id};
+}
+
+/// Reads the shared source-cache generation from a queued file task; older persisted rows safely use generation zero.
+[[nodiscard]] std::optional<std::uint64_t>
+parse_source_file_cache_generation(std::string_view parameters_json) {
+    if (parameters_json.empty())
+        return std::uint64_t{};
+    const auto json = nlohmann::json::parse(parameters_json, nullptr, false);
+    if (json.is_discarded() || !json.is_object())
+        return std::nullopt;
+    const auto generation_key = json.contains("sourceCacheGenerationId")
+                                    ? std::string_view{"sourceCacheGenerationId"}
+                                    : std::string_view{"sourceGenerationId"};
+    if (!json.contains(generation_key))
+        return std::uint64_t{};
+    const auto& generation = json[generation_key];
+    if (generation.is_number_unsigned())
+        return generation.get<std::uint64_t>();
+    if (generation.is_number_integer()) {
+        const auto value = generation.get<std::int64_t>();
+        if (value >= 0)
+            return static_cast<std::uint64_t>(value);
+    }
+    return std::nullopt;
 }
 
 /// Creates one stable file task identity; matching file generations coalesce across coordinators.
@@ -1820,7 +1870,8 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
                                          std::optional<std::int64_t> gate_batch_id = std::nullopt,
                                          std::uint64_t source_overlay_revision = 0U,
                                          bool restart_if_terminal = false,
-                                         std::uint64_t forced_generation_id = 0U) {
+                                         std::uint64_t forced_generation_id = 0U,
+                                         std::uint64_t source_cache_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
     const nlohmann::json parameters{{"sourceKind", static_cast<std::uint8_t>(task.identity.kind)},
                                     {"sourceId", task.identity.id}};
@@ -1828,7 +1879,7 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
             .task_kind = "regenerate_source_file",
             .deduplication_key = resource_key,
             .function_identity = resource_key,
-            .payload_json = serialize_regenerate_source_file_task(task),
+            .payload_json = serialize_regenerate_source_file_task({task.identity, source_cache_generation_id}),
             .input_fingerprint = source_file_regeneration_fingerprint(task.identity, project_revision,
                                                                      source_overlay_revision,
                                                                      forced_generation_id),
@@ -2167,7 +2218,7 @@ namespace listing = recode::runtime::storage::listing;
 
 /// Rebuilds one physical generated file from its current indexed membership and publishes its new dependency snapshot.
 using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
-    const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::stop_token)>;
+    const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::uint64_t, std::stop_token)>;
 
 /// Persists one bounded set of generated function-file layouts before its decompilation tasks are admitted.
 /// The expected revision fences layout planning against unrelated project mutations.
@@ -4959,10 +5010,19 @@ private:
             return task_queue::TaskHandlerResult{"all_internal_function_artifacts_complete", false};
         }
         if (state.page_source_files.empty()) {
+            telemetry::Span source_page_span{"task_queue.decompile_all.source_file_page",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "task_queue"};
+            source_page_span.attribute("recode.task_queue.requested_page_size",
+                                       static_cast<std::int64_t>(
+                                           project_session_detail::maximum_decompile_all_source_file_page_size));
             const auto page = dependency_index_->query_source_refresh_files(
-                task.task_id, state.worklist_run_id, state.source_file_cursor, 500U);
+                task.task_id, state.worklist_run_id, state.source_file_cursor,
+                static_cast<std::uint32_t>(project_session_detail::maximum_decompile_all_source_file_page_size));
             if (!page)
                 return std::unexpected(page.error());
+            source_page_span.attribute("recode.task_queue.page_size",
+                                       static_cast<std::int64_t>(page->source_files.size()));
             if (page->source_files.empty()) {
                 state.source_files_complete = true;
                 if (state.failed_source_files == 0U)
@@ -4972,6 +5032,7 @@ private:
                         return std::unexpected(cleared.error());
                 span.attribute("recode.source_refresh.all_functions.unique_source_files",
                                static_cast<std::int64_t>(state.completed_source_files));
+                source_page_span.result("worklist_complete");
                 return task_queue::TaskHandlerResult{
                     state.failed_source_files == 0U ? "all_internal_functions_and_sources_complete"
                                                     : "all_internal_functions_sources_partial",
@@ -4979,26 +5040,38 @@ private:
             }
             state.page_source_files = page->source_files;
             state.source_file_page_enqueued = false;
+            source_page_span.result("page_loaded");
         }
         std::vector<std::string> resource_keys;
         resource_keys.reserve(state.page_source_files.size());
         for (const auto& identity : state.page_source_files)
             resource_keys.push_back(project_session_detail::source_file_task_resource_key(identity));
         if (!state.source_file_page_enqueued) {
+            telemetry::Span enqueue_span{"task_queue.decompile_all.source_file_page_enqueue",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "task_queue"};
+            enqueue_span.attribute("recode.task_queue.page_size",
+                                   static_cast<std::int64_t>(state.page_source_files.size()));
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.page_source_files.size());
             for (const auto& identity : state.page_source_files)
                 requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
                     {identity}, state.project_revision, 100, std::nullopt, 0U, true,
-                    state.force_all ? state.worklist_run_id : 0U));
+                    state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
             state.source_file_page_enqueued = true;
             if (task_dispatcher_)
                 task_dispatcher_->wake();
+            enqueue_span.result("page_admitted");
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         }
+        telemetry::Span status_span{"task_queue.decompile_all.source_file_page_status",
+                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                    "task_queue"};
+        status_span.attribute("recode.task_queue.page_size",
+                              static_cast<std::int64_t>(state.page_source_files.size()));
         const auto file_counts = task_queue_->task_page_counts("decompilation", "regenerate_source_file", resource_keys);
         if (!file_counts)
             return std::unexpected(file_counts.error());
@@ -5006,8 +5079,14 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Project-wide refresh lost one or more globally shared source-file tasks"));
-        if (file_counts->active() != 0U)
+        status_span.attribute("recode.task_queue.completed_count", static_cast<std::int64_t>(file_counts->completed));
+        status_span.attribute("recode.task_queue.active_count", static_cast<std::int64_t>(file_counts->active()));
+        status_span.attribute("recode.task_queue.failed_count", static_cast<std::int64_t>(file_counts->failed));
+        if (file_counts->active() != 0U) {
+            status_span.result("page_in_progress");
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        }
+        status_span.result("page_complete");
         state.failed_source_files += file_counts->failed + file_counts->cancelled + file_counts->superseded;
         state.completed_source_files += file_counts->completed + file_counts->failed + file_counts->cancelled +
                                         file_counts->superseded;
@@ -5213,7 +5292,8 @@ private:
                     state.options.source_overlay_revision, true,
                     (state.restart_existing_tasks || state.options.force_native_decompilation)
                         ? state.worklist_run_id
-                        : 0U));
+                        : 0U,
+                    state.worklist_run_id));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
@@ -5540,9 +5620,21 @@ private:
                 core::DiagnosticCode::resource_unavailable,
                 "Generated-source file task publisher is not registered for this project",
                 "Open the project through the backend source service before dispatching source-file work."));
+        const auto legacy_source_cache_generation =
+            project_session_detail::parse_source_file_cache_generation(task.parameters_json);
+        if (!legacy_source_cache_generation)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Source-file regeneration received an invalid source-cache generation"));
+        const auto source_cache_generation = parsed->source_cache_generation_id != 0U
+                                                 ? parsed->source_cache_generation_id
+                                                 : *legacy_source_cache_generation;
         span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(parsed->identity.kind));
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
-        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint, stop);
+        span.attribute("recode.source.file.cache_generation_id",
+                       static_cast<std::int64_t>(source_cache_generation));
+        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint,
+                                      source_cache_generation, stop);
         if (!output) {
             span.fail(output.error(), "source_file_publication");
             return std::unexpected(output.error());
