@@ -572,6 +572,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     const core::contracts::ISourceMaterializationService* materialization_service{};
     /// The data types associated with this generated function artifact build context.
     std::span<const core::DataTypeDescriptor> data_types;
+    /// Sparse namespace paths captured for this artifact's pinned project revision.
+    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
     /// The data objects associated with this generated function artifact build context.
     std::span<const core::DataObject> data_objects;
     /// Address-backed project symbols whose canonical data types may cover interior global references.
@@ -1272,6 +1274,9 @@ public:
             rename != context.function_renames.end())
             initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                             rename->second.first, rename->second.second, {}});
+        if (context.namespace_path_mappings && !context.namespace_path_mappings->current_by_original.empty())
+            initial_source_edits.push_back(
+                {core::SourceMaterializationFunctionTextEditKind::namespace_qualified_names, {}, {}, {}});
 
         // Native C rendering still owns local declaration types, so send resolved declarator edits to the service
         // while retaining each native initializer and its stable local identity.
@@ -1304,6 +1309,7 @@ public:
             core::SourceMaterializationFunctionTextRewriteRequest request;
             request.source = std::move(artifact.source);
             request.edits = std::move(edits);
+            request.namespace_path_mappings = context.namespace_path_mappings;
             request.render_source_namespace = context.source_namespace_name;
             request.maximum_source_bytes = 64U * 1024U * 1024U;
             request.maximum_output_bytes = 72U * 1024U * 1024U;

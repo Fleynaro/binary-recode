@@ -4098,6 +4098,31 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
+/// Renders current namespace paths for native type names while preserving canonical descriptor identities.
+TEST(DecompilerServiceTypeProvider, ResolvesAndRendersRenamedNamespacePaths) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor ped;
+    ped.id = "type.test.engine_ped";
+    ped.name = "Ped";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    ped.size = 8U;
+    ped.alignment = 8U;
+    types->by_id.emplace(ped.id, ped);
+    types->id_by_name.emplace("engine::Ped", ped.id);
+
+    const std::array namespace_mappings{core::NamespacePathMapping{"engine", "eng"}};
+    auto namespace_paths = std::make_shared<const core::NamespacePathMappingIndex>(
+        core::index_namespace_path_mappings(namespace_mappings));
+    QueryTypeProvider provider{types, {}, 8U, namespace_paths};
+
+    const auto projected = provider.type_named("eng::Ped");
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "eng::Ped");
+    EXPECT_EQ(types->by_id.at(ped.id).namespace_name, "engine");
+}
+
 /// Preserves function-definition signatures instead of erasing callback types to integer-sized data.
 TEST(DecompilerServiceTypeProvider, PreservesFunctionDefinitionSignature) {
     auto types = std::make_shared<ProjectTypeSnapshot>();

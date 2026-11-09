@@ -2390,11 +2390,47 @@ struct ProjectTypeSnapshot final {
     mutable std::size_t cached_descriptor_bytes{};
     /// Largest declared type extent used to bound indexed predecessor-symbol queries.
     std::uint64_t maximum_type_size{1U};
+    /// The current sparse namespace map is cached for one pinned project revision and shared by concurrent requests.
+    mutable std::uint64_t namespace_path_mapping_revision{};
+    mutable bool namespace_path_mapping_initialized{};
+    mutable std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
 
     /// Returns the bounded number of canonical descriptors retained for this type-family revision.
     [[nodiscard]] std::size_t cached_type_count() const {
         std::scoped_lock lock{cache_mutex};
         return by_id.size();
+    }
+
+    /// Loads and shares the sparse namespace map once for each pinned project revision.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::NamespacePathMappingIndex>>
+    namespace_paths_for(const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        if (!query) {
+            static const auto empty = std::make_shared<const core::NamespacePathMappingIndex>();
+            return empty;
+        }
+        const auto revision = query->current_revision().value;
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (namespace_path_mapping_initialized && namespace_path_mapping_revision == revision)
+                return namespace_path_mappings;
+        }
+
+        const auto mappings = query->namespace_path_mappings_checked();
+        if (!mappings)
+            return std::unexpected(mappings.error());
+        auto indexed = std::make_shared<const core::NamespacePathMappingIndex>(
+            core::index_namespace_path_mappings(*mappings));
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (!namespace_path_mapping_initialized || revision >= namespace_path_mapping_revision) {
+                namespace_path_mapping_revision = revision;
+                namespace_path_mapping_initialized = true;
+                namespace_path_mappings = indexed;
+            }
+            if (namespace_path_mapping_revision == revision)
+                return namespace_path_mappings;
+        }
+        return indexed;
     }
 
     /// Resolves a descriptor by a previously cached source spelling without querying the project projection.
@@ -3630,8 +3666,10 @@ class QueryTypeProvider final : public recode::decompiler::TypeProvider {
 public:
     /// Retains the shared bounded type cache and this request's immutable query for cache misses.
     QueryTypeProvider(std::shared_ptr<const ProjectTypeSnapshot> types,
-                      std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint32_t pointer_size = 8U)
-        : types_(std::move(types)), query_(std::move(query)), pointer_size_(pointer_size) {}
+                      std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint32_t pointer_size = 8U,
+                      std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings = {})
+        : types_(std::move(types)), query_(std::move(query)), pointer_size_(pointer_size),
+          namespace_path_mappings_(std::move(namespace_path_mappings)) {}
 
     /// Resolves a canonical type ID or source name to native type metadata.
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
@@ -3643,7 +3681,7 @@ public:
         if (!found)
             found = types_->type_by_id(name, query_.get());
         if (!found)
-            found = types_->type_by_name(name, query_.get());
+            found = type_by_source_name(name);
         if (!found)
             return std::nullopt;
         return describe(*found);
@@ -3672,13 +3710,8 @@ private:
             return std::nullopt;
 
         std::optional<core::DataTypeDescriptor> pointee;
-        if (source_name != "void") {
-            pointee = types_->cached_type_by_name(source_name);
-            if (!pointee)
-                pointee = types_->type_by_id(source_name, query_.get());
-            if (!pointee)
-                pointee = types_->type_by_name(source_name, query_.get());
-        }
+        if (source_name != "void")
+            pointee = type_by_source_name(source_name);
         recode::decompiler::TypeDescription pointer;
         pointer.name = std::string{source_name} + " *";
         pointer.size = pointer_size_;
@@ -3691,8 +3724,36 @@ private:
     /// Produces the source lookup key for a namespaced canonical declaration.
     /// @param type Canonical descriptor whose namespace and basename form its C++ qualified-id.
     /// @return Unqualified name for global declarations, otherwise `namespace::name`.
-    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
-        return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+    [[nodiscard]] std::string qualified_name(const core::DataTypeDescriptor& type) const {
+        if (type.namespace_name.empty())
+            return type.name;
+        const auto current_namespace = namespace_path_mappings_
+                                           ? core::current_namespace_path(*namespace_path_mappings_,
+                                                                          type.namespace_name)
+                                           : type.namespace_name;
+        return current_namespace + "::" + type.name;
+    }
+
+    /// Resolves a source spelling after mapping its current namespace path back to the canonical query path.
+    /// Stable type IDs and stored descriptors remain in their original namespace.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> type_by_source_name(std::string_view source_name) const {
+        if (source_name.empty())
+            return std::nullopt;
+        std::string canonical_name{source_name};
+        const auto separator = source_name.rfind("::");
+        if (separator != std::string_view::npos && namespace_path_mappings_) {
+            const auto current_namespace = source_name.substr(0U, separator);
+            const auto original_namespace =
+                core::original_namespace_path(*namespace_path_mappings_, current_namespace);
+            if (original_namespace != current_namespace) {
+                canonical_name = std::move(original_namespace);
+                canonical_name.append(source_name.substr(separator));
+            }
+        }
+        auto found = types_->cached_type_by_name(canonical_name);
+        if (!found)
+            found = types_->type_by_name(canonical_name, query_.get());
+        return found;
     }
 
     /// Resolves a canonical type graph to the C++ spelling consumed by the native decompiler.
@@ -3854,6 +3915,8 @@ private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     /// Target ABI pointer width used when a qualified receiver pointer must be synthesized.
     std::uint32_t pointer_size_{8U};
+    /// Sparse mappings from the pinned project revision used to render current names and resolve them to canonical IDs.
+    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings_;
 };
 
 /// Builds the Windows x64 CFG dispatcher fixup from the processor contract's RAX storage.
@@ -7146,6 +7209,17 @@ public:
             // the project query to materialize the complete symbol table independently for every active worker.
             exception_stage = "project_type_snapshot";
             const auto project_types = project_type_snapshot(provider_project);
+            std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
+            if (provider_project) {
+                exception_stage = "project_namespace_path_snapshot";
+                const auto mappings = project_types->namespace_paths_for(provider_project);
+                if (!mappings)
+                    throw std::runtime_error("Unable to load namespace paths for native type rendering: " +
+                                             mappings.error().message);
+                namespace_path_mappings = *mappings;
+                span.attribute("recode.decompiler.provider.namespace_mapping_count",
+                               static_cast<std::int64_t>(namespace_path_mappings->current_by_original.size()));
+            }
             exception_stage = "imported_symbol_recovery";
             const auto symbol_catalog =
                 project_symbol_catalog(provider_project, project_types, address_space, exception_stage);
@@ -7386,7 +7460,8 @@ public:
             span.attribute("recode.decompiler.readonly_propagate", readonly_propagate);
             native_context.symbols = imported_tail_calls;
                 native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,
-                                                                           architecture.pointer_size);
+                                                                           architecture.pointer_size,
+                                                                           namespace_path_mappings);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             auto alloca_probe_fixup =
                 make_windows_x64_alloca_probe_call_fixup(request.providers.architecture.get(), architecture);

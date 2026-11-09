@@ -489,6 +489,157 @@ public:
         return rewritten;
     }
 
+    /// Rewrites only namespace prefixes found in qualified C++ names, preserving literals and comments.
+    /// The sparse map is checked against each qualified-name prefix in one source pass, so the work is proportional
+    /// to the bounded source text and its qualified identifiers rather than map size times source size.
+    [[nodiscard]] static std::optional<std::string> rewrite_namespace_qualified_names_bounded(
+        std::string source, const core::NamespacePathMappingIndex& mappings,
+        const std::function<std::string(std::string_view)>& render_source_namespace,
+        std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes)
+            return std::nullopt;
+        if (mappings.current_by_original.empty() || !render_source_namespace)
+            return source;
+
+        const auto is_identifier_start = [](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalpha(character) != 0 || value == '_';
+        };
+        const auto is_identifier_character = [](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalnum(character) != 0 || value == '_';
+        };
+        std::string rewritten;
+        rewritten.reserve(source.size());
+        std::size_t copied_until{};
+        std::size_t cursor{};
+        bool changed{};
+        const auto append = [&](std::string_view value) {
+            if (value.size() > maximum_output_bytes - rewritten.size())
+                return false;
+            rewritten.append(value);
+            return true;
+        };
+
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto line_end = source.find('\n', cursor + 2U);
+                cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto comment_end = source.find("*/", cursor + 2U);
+                cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                continue;
+            }
+            constexpr std::array<std::pair<std::string_view, std::size_t>, 5> raw_string_prefixes{{
+                {"R\"", 1U}, {"u8R\"", 3U}, {"uR\"", 2U}, {"UR\"", 2U}, {"LR\"", 2U},
+            }};
+            bool skipped_raw_string{};
+            for (const auto& [prefix, quote_offset] : raw_string_prefixes) {
+                if (source.compare(cursor, prefix.size(), prefix) != 0)
+                    continue;
+                const auto delimiter_start = cursor + quote_offset + 1U;
+                const auto delimiter_end = source.find('(', delimiter_start);
+                if (delimiter_end != std::string::npos && delimiter_end - delimiter_start <= 16U) {
+                    const auto delimiter = std::string_view{source}.substr(
+                        delimiter_start, delimiter_end - delimiter_start);
+                    const auto terminator = ")" + std::string{delimiter} + "\"";
+                    const auto raw_end = source.find(terminator, delimiter_end + 1U);
+                    cursor = raw_end == std::string::npos ? source.size() : raw_end + terminator.size();
+                    skipped_raw_string = true;
+                }
+                break;
+            }
+            if (skipped_raw_string)
+                continue;
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                if (source[cursor] == '\'') {
+                    const auto backtick = source.rfind('`', cursor);
+                    if (backtick != std::string::npos && backtick >= 2U &&
+                        source.compare(backtick - 2U, 2U, "::") == 0 &&
+                        source.find('\'', backtick + 1U) == cursor && source.find('\n', backtick) > cursor) {
+                        ++cursor;
+                        continue;
+                    }
+                }
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            if (!is_identifier_start(source[cursor])) {
+                ++cursor;
+                continue;
+            }
+
+            const auto qualified_start = cursor;
+            constexpr std::size_t maximum_qualified_name_bytes = 1024U * 1024U;
+            std::vector<std::size_t> component_ends;
+            std::vector<std::size_t> separator_offsets;
+            bool qualified_name_too_long{};
+            while (cursor < source.size() && is_identifier_start(source[cursor])) {
+                ++cursor;
+                while (cursor < source.size() && is_identifier_character(source[cursor]))
+                    ++cursor;
+                component_ends.push_back(cursor);
+                if (cursor - qualified_start > maximum_qualified_name_bytes) {
+                    qualified_name_too_long = true;
+                    break;
+                }
+                if (cursor + 2U >= source.size() || source[cursor] != ':' || source[cursor + 1U] != ':' ||
+                    !is_identifier_start(source[cursor + 2U]))
+                    break;
+                separator_offsets.push_back(cursor);
+                cursor += 2U;
+            }
+
+            if (separator_offsets.empty() || qualified_name_too_long)
+                continue;
+            std::string candidate;
+            const auto qualified_length = cursor - qualified_start;
+            candidate.reserve(qualified_length);
+            const std::pair<const std::string, std::string>* selected_mapping{};
+            std::size_t selected_prefix_end{};
+            std::size_t component_start = qualified_start;
+            for (std::size_t component_index{}; component_index < separator_offsets.size(); ++component_index) {
+                const auto component_end = component_ends[component_index];
+                candidate.append(source, component_start, component_end - component_start);
+                if (const auto mapping = mappings.current_by_original.find(candidate);
+                    mapping != mappings.current_by_original.end()) {
+                    selected_mapping = std::addressof(*mapping);
+                    selected_prefix_end = component_end;
+                }
+                candidate.append("::");
+                component_start = separator_offsets[component_index] + 2U;
+            }
+            if (selected_mapping == nullptr)
+                continue;
+
+            const auto old_prefix = std::string_view{source}.substr(qualified_start,
+                                                                    selected_prefix_end - qualified_start);
+            const auto replacement = render_source_namespace(selected_mapping->second);
+            if (replacement == old_prefix)
+                continue;
+            if (!append(std::string_view{source}.substr(copied_until, qualified_start - copied_until)) ||
+                !append(replacement))
+                return std::nullopt;
+            copied_until = selected_prefix_end;
+            changed = true;
+        }
+        if (!changed)
+            return source;
+        if (!append(std::string_view{source}.substr(copied_until)))
+            return std::nullopt;
+        return rewritten;
+    }
+
     /// Rewrites native decompiler type-ID spellings that escaped the type renderer into C++ expressions.
     /// @param source One generated function body or declaration.
     /// @return True when a supported stable type token was replaced with its source spelling.

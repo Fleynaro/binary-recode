@@ -206,7 +206,8 @@ namespace {
     std::function<std::optional<std::string>(const core::GeneratedGlobalSymbol&)> global_file_path = {},
     std::map<std::string, std::string> local_symbol_names = {},
     source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete,
-    std::function<std::string(std::string_view)> source_namespace_name = {}) {
+    std::function<std::string(std::string_view)> source_namespace_name = {},
+    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -246,6 +247,7 @@ namespace {
     const source::GeneratedFunctionArtifactBuildContext build_context{
         .materialization_service = std::addressof(materialization_service),
         .data_types = data_types,
+        .namespace_path_mappings = std::move(namespace_path_mappings),
         .data_objects = data_objects,
         .symbols = symbols,
         .find_data_object = std::move(find_data_object),
@@ -292,6 +294,49 @@ namespace {
                                                                                 build_context, mode)
                : source::GeneratedFunctionArtifactBuilder::build(function, decompilation, build_context, mode);
 }
+
+/// Rewrites stale qualified type names while rebuilding source presentation from a durable native artifact.
+TEST(RuntimeRpcGeneratedFunctionArtifact, RewritesDurableTypeNamespacesThroughCurrentNamespaceMap) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"durable-renamed-type-namespace"},
+                                     core::Address{ram, 0x140001100U}};
+    function.name = "update_ped";
+    // Namespace ownership is already current in the selected function snapshot; the durable native body is stale.
+    function.namespace_name = "eng";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "void FUN_140001100(void) {\n"
+        "    engine::Entity::update((engine::Ped*)this_);\n"
+        "    const char* label = \"engine::Entity\";\n"
+        "    return;\n"
+        "}\n";
+    const auto durable_envelope = object({
+        {"readRevision", std::int64_t{11828}},
+        {"rpcBuildInput", JsonValue::parse(decompilation_index::DecompilationSnapshotBuilder::rpc_build_input(
+                              decompilation))},
+    });
+    auto namespace_paths = std::make_shared<core::NamespacePathMappingIndex>();
+    namespace_paths->current_by_original.emplace("engine", "eng");
+
+    const auto artifact = build_named_function_artifact(
+        function, {}, {}, &durable_envelope, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text,
+        [](std::string_view name_space) {
+            return name_space == "engine" ? std::string{"eng"} : std::string{name_space};
+        },
+        namespace_paths);
+
+    EXPECT_NE(artifact.source.find("namespace eng {"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("eng::Entity::update((eng::Ped*)this_);"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("\"engine::Entity\""), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("engine::Entity::update"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("engine::Ped"), std::string::npos) << artifact.source;
+}
+
 /// Ensures a recovered project name replaces the native address label in generated function source.
 TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddressLabel) {
     const core::AddressSpaceId ram{"ram"};

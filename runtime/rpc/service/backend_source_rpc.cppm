@@ -7385,6 +7385,7 @@ public:
             .target_pointer_size = target_pointer_size(),
             .target_wchar_size = target_wchar_size(),
             .type_file_paths_by_id = std::move(type_file_paths_by_id),
+            .namespace_path_mappings = namespace_index,
             .source_namespace_name = render_namespace,
             .source_type_name = render_type_name,
             .find_type = find_type,
@@ -10855,6 +10856,7 @@ public:
         const source::GeneratedFunctionArtifactBuildContext context{
             .materialization_service = std::addressof(function_materializer),
             .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
+            .namespace_path_mappings = function_source_text_context.namespace_path_mappings,
             .data_objects = std::span<const core::DataObject>{*selected_data_objects},
             .symbols = std::span<const core::Symbol>{function_global_symbols},
             .find_data_type = find_function_type,

@@ -33,6 +33,8 @@ struct SourceMaterializationFunctionArtifact final {
 enum class SourceMaterializationFunctionTextEditKind : std::uint8_t {
     /// Replaces one exact identifier token while preserving longer names and non-code text.
     identifier,
+    /// Rewrites qualified names through the current sparse namespace-path map.
+    namespace_qualified_names,
     /// Replaces one local declaration while retaining the existing initializer.
     local_declaration,
     /// Reconciles the function definition with a canonical prototype when token spellings differ.
@@ -63,6 +65,8 @@ struct SourceMaterializationFunctionTextRewriteRequest final {
     std::string source;
     /// Ordered edits preserve the renderer's source overlay precedence.
     std::vector<SourceMaterializationFunctionTextEdit> edits;
+    /// Sparse namespace renames for the pinned project revision; canonical descriptors remain unchanged.
+    std::shared_ptr<const NamespacePathMappingIndex> namespace_path_mappings;
     /// Optional project-aware namespace renderer shared with generated declarations for scoped MSVC names.
     std::function<std::string(std::string_view)> render_source_namespace;
     /// Maximum source bytes admitted to the rewrite.

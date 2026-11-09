@@ -82,6 +82,8 @@ struct NamespacePathMapping final {
 /// paths, and each descriptor lookup checks the path's own ancestor prefixes instead of scanning every mapping.
 struct NamespacePathMappingIndex final {
     std::unordered_map<std::string, std::string> current_by_original;
+    /// Reverse lookup avoids walking the sparse map for each current qualified type spelling.
+    std::unordered_map<std::string, std::string> original_by_current;
 };
 
 /// Builds a bounded lookup index from the persistent namespace-path rows.
@@ -89,8 +91,11 @@ struct NamespacePathMappingIndex final {
 index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
     NamespacePathMappingIndex result;
     result.current_by_original.reserve(mappings.size());
-    for (const auto& mapping : mappings)
+    result.original_by_current.reserve(mappings.size());
+    for (const auto& mapping : mappings) {
         result.current_by_original.insert_or_assign(mapping.original_path, mapping.current_path);
+        result.original_by_current.insert_or_assign(mapping.current_path, mapping.original_path);
+    }
     return result;
 }
 
@@ -193,6 +198,35 @@ original_namespace_path(std::span<const NamespacePathMapping> mappings, std::str
 /// This variant is intended for read paths that already share the revision-keyed namespace index.
 [[nodiscard]] inline std::string original_namespace_path(const NamespacePathMappingIndex& mappings,
                                                          std::string_view path) {
+    if (!mappings.original_by_current.empty()) {
+        std::size_t selected_current_length{};
+        std::string selected_original_path;
+        std::size_t template_depth{};
+        for (std::size_t cursor{}; cursor + 1U < path.size(); ++cursor) {
+            if (path[cursor] == '<')
+                ++template_depth;
+            else if (path[cursor] == '>' && template_depth != 0U)
+                --template_depth;
+            else if (template_depth == 0U && path[cursor] == ':' && path[cursor + 1U] == ':') {
+                if (const auto selected = mappings.original_by_current.find(std::string{path.substr(0U, cursor)});
+                    selected != mappings.original_by_current.end()) {
+                    selected_current_length = cursor;
+                    selected_original_path = selected->second;
+                }
+                cursor += 1U;
+            }
+        }
+        if (const auto selected = mappings.original_by_current.find(std::string{path});
+            selected != mappings.original_by_current.end())
+            return selected->second;
+        if (selected_current_length != 0U) {
+            selected_original_path.append(path.substr(selected_current_length));
+            return selected_original_path;
+        }
+        return std::string{path};
+    }
+
+    // Retain compatibility with manually assembled indexes while production indexes use the reverse path map above.
     std::string_view selected_original;
     std::string_view selected_current;
     for (const auto& [original, current] : mappings.current_by_original) {

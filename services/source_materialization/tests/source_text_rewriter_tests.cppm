@@ -236,6 +236,39 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     EXPECT_TRUE(rewritten->has_scoped_msvc_global_names);
 }
 
+TEST(SourceMaterializationTextRewrite, AppliesSparseNamespaceRenamesToQualifiedCodeNamesOnly) {
+    const source::SourceMaterializationService materializer;
+    auto namespace_paths = std::make_shared<core::NamespacePathMappingIndex>();
+    namespace_paths->current_by_original.emplace("engine", "eng");
+
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void update() {\n"
+                     "    engine::Entity* entity = (engine::Ped*)this_;\n"
+                     "    engine::Entity::update();\n"
+                     "    myengine::Entity untouched;\n"
+                     "    const char* text = \"engine::Entity\";\n"
+                     "    const char* raw = u8R\"(engine::Ped)\";\n"
+                     "    /* engine::Entity */\n"
+                     "    // engine::Ped\n"
+                     "}\n";
+    request.namespace_path_mappings = std::move(namespace_paths);
+    request.render_source_namespace = [](std::string_view name_space) { return std::string{name_space}; };
+    request.edits.push_back(
+        {core::SourceMaterializationFunctionTextEditKind::namespace_qualified_names, {}, {}, {}});
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_NE(rewritten->source.find("eng::Entity* entity = (eng::Ped*)this_;"), std::string::npos)
+        << rewritten->source;
+    EXPECT_NE(rewritten->source.find("eng::Entity::update();"), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("myengine::Entity untouched;"), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("\"engine::Entity\""), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("u8R\"(engine::Ped)\""), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("/* engine::Entity */"), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("// engine::Ped"), std::string::npos) << rewritten->source;
+}
+
 TEST(SourceMaterializationTextRewrite, RejectsFunctionTextRewriteWorkAboveBudget) {
     const source::SourceMaterializationService materializer;
     core::SourceMaterializationFunctionTextRewriteRequest request;

@@ -93,6 +93,20 @@ public:
                     source = std::move(*rewritten);
                     break;
                 }
+                case core::SourceMaterializationFunctionTextEditKind::namespace_qualified_names: {
+                    if (request.namespace_path_mappings == nullptr ||
+                        request.namespace_path_mappings->current_by_original.empty())
+                        break;
+                    if (!add_work(8U))
+                        return work_limit_error();
+                    auto rewritten = SourceTextRewriter::rewrite_namespace_qualified_names_bounded(
+                        std::move(source), *request.namespace_path_mappings, request.render_source_namespace,
+                        request.maximum_output_bytes);
+                    if (!rewritten)
+                        return output_limit_error();
+                    source = std::move(*rewritten);
+                    break;
+                }
                 case core::SourceMaterializationFunctionTextEditKind::local_declaration:
                     if (!add_work(2U))
                         return work_limit_error();

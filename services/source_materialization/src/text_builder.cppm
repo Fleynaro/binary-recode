@@ -22,6 +22,8 @@ struct GeneratedSourceTextContext final {
     std::uint32_t target_wchar_size{};
     /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
     std::unordered_map<std::string, std::string> type_file_paths_by_id;
+    /// Sparse namespace paths captured for this renderer's pinned project revision.
+    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
     /// Cross-header dependencies omitted to break include cycles, keyed by owning header then dependency header.
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_type_file_dependencies;
     /// Maps only exact namespace/type collisions using the current project's indexed type-name lookup.
