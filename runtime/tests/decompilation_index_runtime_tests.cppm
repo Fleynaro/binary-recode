@@ -1036,7 +1036,8 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     header.dependency_coverage = core::SourceDependencyCoverage::complete;
     header.dependencies = {
         {core::SourceDependencyEntityKind::data_type, "type:used", {}},
-        {core::SourceDependencyEntityKind::global_symbol, "global:used", {}}};
+        {core::SourceDependencyEntityKind::global_symbol, "global:used", {}},
+        {core::SourceDependencyEntityKind::memory_region, "ram:0x1000", {}}};
     header.included_source_files = {{core::SourceFileIdentityKind::generated_layout, "layout:types"}};
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
 
@@ -1061,6 +1062,15 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     EXPECT_EQ(entity_page->source_files.front(), header.source_identity);
     EXPECT_EQ(entity_page->pending_source_files, 0U);
     EXPECT_EQ(entity_page->incomplete_source_files, 0U);
+
+    const auto address_backed_global_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1000", {}}, {}, {}, 10U);
+    ASSERT_TRUE(address_backed_global_page)
+        << (address_backed_global_page ? "" : address_backed_global_page.error().message);
+    ASSERT_EQ(address_backed_global_page->source_files.size(), 1U);
+    EXPECT_EQ(address_backed_global_page->source_files.front(), header.source_identity);
+    EXPECT_EQ(address_backed_global_page->pending_source_files, 0U);
 
     auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(query_connection);

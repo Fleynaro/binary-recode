@@ -2425,8 +2425,8 @@ private:
         return {};
     }
 
-    /// Invalidates cached default.h files when declaration-rendering semantics change without project data edits.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version = 10;
+    /// Invalidates cached default.h files when declaration or source dependency-index semantics change.
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 11;
 
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue

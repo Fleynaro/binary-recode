@@ -1511,6 +1511,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         return file.at("kind").string() == "global-header" && file.at("relativePath").string() == "globals/default.h";
     });
     ASSERT_NE(global_file, files.end());
+    const auto source_dependents = service().handle(
+        "source/dependents",
+        object({{"entityKind", "globalSymbol"},
+                {"entityId", global_dependency_id_for_export("engine_state")},
+                {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(source_dependents.at("sourceFiles").array(), [](const auto& file) {
+        return file.at("relativePath").string() == "globals/default.h";
+    })) << source_dependents.stringify();
+    EXPECT_EQ(source_dependents.at("pendingSourceFiles").integer(), 0);
     std::ifstream initial_global_header(global_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(initial_global_header);
     const std::string initial_global_contents((std::istreambuf_iterator<char>(initial_global_header)),

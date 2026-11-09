@@ -1708,6 +1708,13 @@ private:
             add_namespace_dependencies(dependencies, global.namespace_id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::global_symbol, global.id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::data_type, global.type_id);
+            // Address-backed global searches use a memory-region dependency key; persist it on the declaration
+            // header so the source-file reverse index can resolve that same identity.
+            if (!global.space.empty()) {
+                const auto address_alias = core::format_address(
+                    core::Address{core::AddressSpaceId{global.space}, global.address});
+                add_source_dependency(dependencies, core::SourceDependencyEntityKind::memory_region, address_alias);
+            }
         }
         for (const auto& function : input.functions) {
             add_namespace_dependencies(dependencies, function.namespace_id);
