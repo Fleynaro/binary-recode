@@ -1667,6 +1667,88 @@ public:
             }
         }
 
+        // Forward declarations precede their owning type markers. Index their emitted namespace/name once so each
+        // declaration line can map in constant expected time without searching the complete type set repeatedly.
+        std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>
+            forward_declarations_by_emitted_name;
+        forward_declarations_by_emitted_name.reserve(types.size());
+        for (const auto& type : types) {
+            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type &&
+                type.kind != core::DataTypeKind::enumeration)
+                continue;
+            const auto emitted_namespace = context.source_namespace_name
+                                               ? context.source_namespace_name(type.namespace_name)
+                                               : TypeRendering::source_namespace_name(type.namespace_name);
+            const auto emitted_name = TypeRendering::source_name(type, context.source_type_name);
+            const auto key = emitted_namespace.empty() ? emitted_name : emitted_namespace + "::" + emitted_name;
+            forward_declarations_by_emitted_name.try_emplace(key, std::addressof(type));
+        }
+        /** Holds the canonical spelling and token location needed to map one generated forward declaration. */
+        struct ParsedForwardDeclaration {
+            core::DataTypeKind kind; ///< Declaration family used to reject same-name types of another kind.
+            std::string_view name; ///< Identifier view into the current source line; no token copy is retained.
+            std::size_t name_column; ///< Zero-based identifier column within that source line.
+        };
+        // Accept only the declaration forms emitted by the type projector; tracking nested namespaces separately
+        // keeps this parser small and prevents unrelated declarations from acquiring a type identity.
+        const auto parse_forward_declaration = [](std::string_view line) -> std::optional<ParsedForwardDeclaration> {
+            const auto comment = line.find("//");
+            auto code = line.substr(0U, comment);
+            const auto first = code.find_first_not_of(" \t\r");
+            if (first == std::string_view::npos)
+                return std::nullopt;
+            code.remove_prefix(first);
+
+            core::DataTypeKind kind{};
+            std::string_view prefix;
+            if (code.starts_with("struct ")) {
+                kind = core::DataTypeKind::structure;
+                prefix = "struct ";
+            } else if (code.starts_with("union ")) {
+                kind = core::DataTypeKind::union_type;
+                prefix = "union ";
+            } else if (code.starts_with("enum class ")) {
+                kind = core::DataTypeKind::enumeration;
+                prefix = "enum class ";
+            } else {
+                return std::nullopt;
+            }
+
+            auto name_start = prefix.size();
+            while (name_start < code.size() && (code[name_start] == ' ' || code[name_start] == '\t'))
+                ++name_start;
+            if (name_start >= code.size())
+                return std::nullopt;
+            const auto identifier_start = [](char character) {
+                const auto value = static_cast<unsigned char>(character);
+                return std::isalpha(value) != 0 || character == '_';
+            };
+            const auto identifier_character = [&](char character) {
+                const auto value = static_cast<unsigned char>(character);
+                return std::isalnum(value) != 0 || character == '_';
+            };
+            if (!identifier_start(code[name_start]))
+                return std::nullopt;
+            auto name_end = name_start + 1U;
+            while (name_end < code.size() && identifier_character(code[name_end]))
+                ++name_end;
+            const auto name = code.substr(name_start, name_end - name_start);
+            auto suffix = code.substr(name_end);
+            const auto suffix_first = suffix.find_first_not_of(" \t\r");
+            suffix = suffix_first == std::string_view::npos ? std::string_view{} : suffix.substr(suffix_first);
+            const auto suffix_last = suffix.find_last_not_of(" \t\r");
+            if (suffix_last != std::string_view::npos)
+                suffix = suffix.substr(0U, suffix_last + 1U);
+            if (kind == core::DataTypeKind::enumeration) {
+                if (!suffix.starts_with(':') || suffix.size() < 3U || suffix.back() != ';' ||
+                    suffix.substr(1U, suffix.size() - 2U).find_first_not_of(" \t\r") == std::string_view::npos)
+                    return std::nullopt;
+            } else if (suffix != ";") {
+                return std::nullopt;
+            }
+            return ParsedForwardDeclaration{kind, name, first + name_start};
+        };
+
         std::vector<std::string> open_namespaces;
         for (std::size_t line_index{}; line_index < lines.size(); ++line_index) {
             const auto line = lines[line_index];
@@ -1714,6 +1796,30 @@ public:
                             append(std::move(entry));
                         }
                     }
+                }
+            }
+
+            if (const auto forward = parse_forward_declaration(line)) {
+                std::string emitted_namespace;
+                for (const auto& component : open_namespaces) {
+                    if (!emitted_namespace.empty())
+                        emitted_namespace += "::";
+                    emitted_namespace += component;
+                }
+                const auto key = emitted_namespace.empty()
+                                     ? std::string{forward->name}
+                                     : emitted_namespace + "::" + std::string{forward->name};
+                if (const auto found = forward_declarations_by_emitted_name.find(key);
+                    found != forward_declarations_by_emitted_name.end() && found->second->kind == forward->kind) {
+                    const auto& type = *found->second;
+                    const auto name_end = forward->name_column + forward->name.size();
+                    const auto range = core::SourceMapEntry{
+                        .start_line = static_cast<std::uint32_t>(line_index),
+                        .start_column = static_cast<std::uint32_t>(forward->name_column),
+                        .end_line = static_cast<std::uint32_t>(line_index),
+                        .end_column = static_cast<std::uint32_t>(name_end)};
+                    append(make_entry(context, type.id, core::SourceMaterializationEntityKind::data_type,
+                                      core::SourceMaterializationRangeRole::declaration, range, {}, type.name, "name"));
                 }
             }
 
@@ -2175,7 +2281,7 @@ public:
                 .start_line = start_line, .start_column = start_column, .end_line = end_line, .end_column = end_column};
         };
         std::vector<core::SourceMapEntry> entries;
-        entries.reserve(std::min(context.maximum_entries, 3U + (signature ? signature->parameters.size() * 2U : 0U)));
+        entries.reserve(std::min(context.maximum_entries, 4U + (signature ? signature->parameters.size() * 2U : 0U)));
         const auto append = [&](core::SourceMapEntry entry) {
             if (entries.size() >= context.maximum_entries)
                 return false;
@@ -2306,6 +2412,26 @@ public:
                            {}, {}, function.name, "prototype"))
             return std::unexpected(
                 core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
+
+        if (signature && !signature->calling_convention.name.empty()) {
+            const auto declaration_prefix = source.substr(declaration_start, name_offset - declaration_start);
+            const auto convention = std::string_view{signature->calling_convention.name};
+            for (auto offset = declaration_prefix.find(convention); offset != std::string_view::npos;
+                 offset = declaration_prefix.find(convention, offset + 1U)) {
+                const auto end = offset + convention.size();
+                const bool identifier_before = offset != 0U && is_identifier_character(declaration_prefix[offset - 1U]);
+                const bool identifier_after =
+                    end < declaration_prefix.size() && is_identifier_character(declaration_prefix[end]);
+                if (identifier_before || identifier_after)
+                    continue;
+                if (!append_entity(function_id, core::SourceMaterializationEntityKind::function,
+                                   core::SourceMaterializationRangeRole::declaration, declaration_start + offset,
+                                   declaration_start + end, {}, {}, {}, function.name, "calling-convention"))
+                    return std::unexpected(
+                        core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
+                break;
+            }
+        }
 
         if (!signature)
             return entries;

@@ -15,6 +15,20 @@ namespace source = recode::services::source_materialization;
 
 namespace {
 
+/// Returns one generated-source line by its zero-based range coordinate for exact mapping assertions.
+[[nodiscard]] std::string_view source_line_at(std::string_view source, std::uint32_t line_index) {
+    std::size_t line_start{};
+    for (std::uint32_t line{}; line < line_index; ++line) {
+        const auto line_end = source.find('\n', line_start);
+        if (line_end == std::string_view::npos)
+            return {};
+        line_start = line_end + 1U;
+    }
+    const auto line_end = source.find('\n', line_start);
+    return source.substr(line_start, line_end == std::string_view::npos ? std::string_view::npos
+                                                                        : line_end - line_start);
+}
+
 /// Builds one namespaced aggregate with two same-spelled fields and a bitfield for range-mapping coverage.
 [[nodiscard]] core::DataTypeDescriptor make_player_type() {
     core::DataTypeDescriptor type;
@@ -115,6 +129,46 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
                   source_text.find("3; // offset 4"),
                   bit_width->end_column - bit_width->start_column),
               "3");
+}
+
+/// Forward declarations are emitted before type markers, so they need an identity mapping of their own for F2.
+TEST(SourceMaterializationSourceMap, MapsNamespacedTypeForwardDeclarationsToTheirCanonicalType) {
+    auto type = make_player_type();
+    const std::vector<core::DataTypeDescriptor> types{type};
+    constexpr std::string_view source_text =
+        "namespace other {\n"
+        "struct Player;\n"
+        "} // namespace other\n"
+        "namespace emitted_game {\n"
+        "struct Player;\n"
+        "} // namespace emitted_game\n"
+        "namespace emitted_game {\n"
+        "// <recode-type id=\"type.player\">\n"
+        "struct Player {};\n"
+        "// </recode-type>\n"
+        "} // namespace emitted_game\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 43U,
+        .source_namespace_name = [](std::string_view) { return std::string{"emitted_game"}; },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto forward_declaration = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "type.player" && entry.edit_target == "name" && entry.start_line == 4U;
+    });
+    ASSERT_NE(forward_declaration, mapped->end());
+    EXPECT_EQ(forward_declaration->start_column, 7U);
+    const auto forward_line = source_line_at(source_text, forward_declaration->start_line);
+    EXPECT_EQ(forward_line.substr(forward_declaration->start_column,
+                                  forward_declaration->end_column - forward_declaration->start_column),
+              "Player");
+    EXPECT_FALSE(std::ranges::any_of(*mapped, [](const auto& entry) {
+        return entry.entity_id == "type.player" && entry.start_line == 1U;
+    })) << "Same-spelled declarations in other namespaces must not map to this type";
 }
 
 /// Verifies a generated namespace token has its own editable mapping and keeps the canonical path separate from the
@@ -698,6 +752,7 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
     function.namespace_name = "engine::Ped";
     core::FunctionSignature signature;
     signature.this_call = true;
+    signature.calling_convention.name = "__thiscall";
     signature.return_type = core::DataTypeId{"type.void"};
     signature.parameters = {
         core::FunctionParameter{.name = "this_", .type = core::DataTypeId{"type.ped_pointer"}, .ordinal = 0U},
@@ -747,6 +802,24 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
     EXPECT_TRUE(std::ranges::any_of(*implementation_mapping, [&](const auto& entry) {
         return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
     })) << "Grouped implementation mapping must use the collision-resolved qualified method spelling";
+    const auto convention = [&](const auto& entries) {
+        return std::ranges::find_if(entries, [&](const auto& entry) {
+            return entry.entity_id == function.key.entity.value() && entry.edit_target == "calling-convention";
+        });
+    };
+    const auto declaration_convention = convention(*declaration_mapping);
+    const auto implementation_convention = convention(*implementation_mapping);
+    ASSERT_NE(declaration_convention, declaration_mapping->end());
+    ASSERT_NE(implementation_convention, implementation_mapping->end());
+    const auto declaration_line = source_line_at(source_text, declaration_convention->start_line);
+    const auto implementation_line = source_line_at(implementation_text, implementation_convention->start_line);
+    EXPECT_EQ(declaration_line.substr(declaration_convention->start_column,
+                                      declaration_convention->end_column - declaration_convention->start_column),
+              "__thiscall");
+    EXPECT_EQ(implementation_line.substr(
+                  implementation_convention->start_column,
+                  implementation_convention->end_column - implementation_convention->start_column),
+              "__thiscall");
 }
 
 TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAndStatementRanges) {

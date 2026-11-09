@@ -35,7 +35,7 @@ High-Pcode SSA labels, operation categories/display text, and reverse use lists 
 
 Runtime still owns bounded project-query orchestration, construction of rich function artifacts from native decompilation results, detailed local/instruction/P-Code map DTOs, generated-file persistence, source-tree publication, mutation commands, wire-format adaptation, and durable task scheduling. The service owns mixed declaration composition, grouped implementation composition from prepared function artifacts, and typed declaration/function-body mappings; its renderer and mapping branches remain independently testable through the same core contract.
 
-Generated type-header source maps expose separate comment ranges for data types, structure fields, enum members, and function-signature parameters. The ranges cover only the displayed comment value (including the `No comment` placeholder for an empty value), so cursor resolution selects the correct canonical comment entity. Comments remain visible in byte-overlay field layouts.
+Generated type-header source maps expose forward-declaration tokens and separate comment ranges for data types, structure fields, enum members, and function-signature parameters. Forward declarations map to the canonical type before its marker-based definition; emitted function calling-convention tokens map to the owning function for the native F2 menu. Comment ranges cover only the displayed value (including the `No comment` placeholder for an empty value), so cursor resolution selects the correct canonical comment entity. Comments remain visible in byte-overlay field layouts.
 
 ## Dependencies, build, and tests
 

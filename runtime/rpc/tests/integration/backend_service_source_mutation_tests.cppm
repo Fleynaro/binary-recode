@@ -1840,6 +1840,28 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     std::ostringstream source;
     source << source_file.rdbuf();
     const auto source_text = source.str();
+    const auto forward_declaration = source_text.find("struct Player;");
+    ASSERT_NE(forward_declaration, std::string::npos) << source_text;
+    const auto forward_line = static_cast<std::int64_t>(
+        std::count(source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(forward_declaration), '\n'));
+    const auto forward_line_start = source_text.rfind('\n', forward_declaration);
+    const auto forward_line_begin = forward_line_start == std::string::npos ? 0U : forward_line_start + 1U;
+    const auto forward_line_end = source_text.find('\n', forward_declaration);
+    ASSERT_NE(forward_line_end, std::string::npos);
+    const auto forward_line_text =
+        source_text.substr(forward_line_begin, forward_line_end - forward_line_begin);
+    const auto forward_name_position = forward_line_text.find("Player");
+    ASSERT_NE(forward_name_position, std::string::npos);
+    const auto forward_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", path},
+                {"line", forward_line},
+                {"character", static_cast<std::int64_t>(forward_name_position)}}));
+    ASSERT_FALSE(forward_symbol.is_null()) << forward_line_text;
+    EXPECT_EQ(forward_symbol.at("entityType").string(), "type");
+    EXPECT_EQ(forward_symbol.at("entityId").string(), "type.player");
+    EXPECT_EQ(forward_symbol.at("editTarget").string(), "name");
+
     const auto field_marker = source_text.find("uint32_t id;");
     ASSERT_NE(field_marker, std::string::npos);
     const auto line_start = source_text.rfind('\n', field_marker);
