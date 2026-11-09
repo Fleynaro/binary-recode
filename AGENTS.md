@@ -6,6 +6,13 @@
 - The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
 - Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
+## Development-Stage Project Data Compatibility
+
+- ReCode is in active development and has no production projects to preserve. When a feature changes the database schema, persisted project format, SQLite projection, or other stored data contracts, do not add backward compatibility for older ReCode development projects by default. Prefer the simplest current format; existing development projects may need to be recreated.
+- Do not add schema migrations, legacy-format readers, dual-read/write paths, compatibility fallbacks, or other upgrade machinery solely to preserve old development project data. Add such support only when the task explicitly requires retaining existing project data or a production compatibility requirement is introduced.
+- This rule concerns compatibility between ReCode project-data versions. It does not remove support for explicitly supported input formats, such as importing Ghidra archives, into the current ReCode format.
+- If a change makes older development projects unusable, state that in the change summary and provide the direct reset or recreation step when one is needed; do not silently claim those projects remain compatible.
+
 ## Recovered Source Validity and Navigation
 
 - Binary-analysis output materialized as `.h` and `.cpp` files is the primary reverse-engineering deliverable: readable, behavior-preserving C++ intended to reconstruct the original program as compilable source, not pseudocode or isolated snippets.
