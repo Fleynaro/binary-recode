@@ -309,7 +309,9 @@ enum class ProjectModelNameSearchKind : std::uint8_t {
     /// Functions whose decoded name and namespace exactly match the request.
     functions,
     /// Symbols whose decoded name and namespace exactly match the request.
-    symbols
+    symbols,
+    /// Address-backed global symbols whose current name and namespace exactly match the request.
+    global_symbols
 };
 
 /// Defines one exact name-and-namespace lookup without exposing a storage query language.
@@ -318,8 +320,10 @@ struct ProjectModelNameSearch final {
     ProjectModelNameSearchKind kind{ProjectModelNameSearchKind::functions};
     /// Case-sensitive complete name to match.
     std::string name;
-    /// Complete namespace path compared exactly; empty selects the global namespace.
+    /// Complete namespace path compared exactly when `all_namespaces` is false; empty then selects the global namespace.
     std::string namespace_name;
+    /// When true, the exact name is searched across namespaces and `namespace_name` must be empty.
+    bool all_namespaces{};
 };
 
 /// Holds one bounded, stable-identity page from a name-and-namespace search.
@@ -1928,8 +1932,8 @@ public:
             "This project query provider cannot page functions across address spaces by keyset cursor"));
     }
 
-    /// Returns one bounded page from an exact function or symbol name-and-namespace search.
-    /// @param search Exact case-sensitive name and namespace selection.
+    /// Returns one bounded page from an exact current function or symbol name search.
+    /// @param search Exact case-sensitive name and either one current namespace path or all namespaces.
     /// @param offset Zero-based position in stable entity-ID order.
     /// @param limit Maximum result count, capped by the shared 64-row page limit.
     /// @return Stable total and typed matching rows from this query revision, or an unsupported/storage diagnostic.

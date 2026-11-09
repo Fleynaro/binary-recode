@@ -560,7 +560,8 @@ public:
             "DEFAULT '', content_object_namespace TEXT NOT NULL DEFAULT '', content_object_schema_version INTEGER NOT "
             "NULL DEFAULT 0, content_object_byte_length TEXT NOT NULL DEFAULT '0');"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
-            "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
+            "NOT NULL, namespace TEXT NOT NULL, namespace_id TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL, "
+            "kind TEXT NOT NULL, source TEXT NOT NULL, "
             "global_search_text TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', source_name TEXT NOT NULL DEFAULT '', "
             "source_name_base TEXT NOT NULL DEFAULT '', source_name_suffix INTEGER NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS global_symbol_names(entity_id TEXT PRIMARY KEY,name TEXT NOT NULL,"
@@ -797,6 +798,7 @@ public:
             "CREATE INDEX IF NOT EXISTS functions_by_name ON functions(name,entity_id);"
             "CREATE INDEX IF NOT EXISTS functions_by_space_entry ON functions(space,entry_address);"
             "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_current_name ON symbols(name,namespace_id,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_scope_address ON symbols(namespace,space,address,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_address ON symbols(space,address,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_kind_address ON symbols(space,kind,address,entity_id);"
@@ -3272,6 +3274,7 @@ private:
                 "CREATE INDEX IF NOT EXISTS functions_by_space_entry ON functions(space,entry_address);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+                "CREATE INDEX IF NOT EXISTS symbols_by_current_name ON symbols(name,namespace_id,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_scope_address ON symbols(namespace,space,address,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_address ON symbols(space,address,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_kind_address ON symbols(space,kind,address,entity_id);"
@@ -6469,6 +6472,7 @@ private:
             std::string address;
             std::string name;
             std::string name_space;
+            std::string namespace_id;
             std::string source_name;
             std::string source_name_base;
             std::string source_name_suffix;
@@ -6504,6 +6508,7 @@ private:
             row.address_space = field("address_space");
             row.address = field("address");
             row.name_space = field("namespace");
+            row.namespace_id = field("namespace_id");
             row.source_name = field("source_name").empty() ? std::string{field("name")}
                                                               : std::string{field("source_name")};
             row.source_name_base = field("source_name_base").empty()
@@ -6597,14 +6602,15 @@ private:
         std::vector<SqliteParameter> current_event_rows;
         std::vector<SqliteParameter> global_symbol_rows;
         std::vector<SqliteParameter> non_global_symbol_ids;
-        symbol_rows.reserve(rows.size() * 13U);
+        symbol_rows.reserve(rows.size() * 14U);
         current_event_rows.reserve(rows.size() * 6U);
         global_symbol_rows.reserve(rows.size() * 7U);
         non_global_symbol_ids.reserve(rows.size());
         for (const auto& row : rows) {
             detail::append_sqlite_parameters(symbol_rows, SqliteTextView{row.id}, SqliteTextView{row.address_space},
                                      sqlite_integer_or_text(row.address), SqliteTextView{row.name},
-                                     SqliteTextView{row.name_space}, sqlite_integer_or_text(row.priority),
+                                     SqliteTextView{row.name_space}, SqliteTextView{row.namespace_id},
+                                     sqlite_integer_or_text(row.priority),
                                      SqliteTextView{row.kind}, SqliteTextView{row.source},
                                      SqliteTextView{row.comment}, SqliteTextView{row.global_search_text},
                                      SqliteTextView{row.source_name}, SqliteTextView{row.source_name_base},
@@ -6623,29 +6629,30 @@ private:
             }
         }
         const auto symbol_rows_per_statement =
-            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 13U));
+            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 14U));
         for (std::size_t first{}; first < rows.size();) {
             const auto count = std::min(symbol_rows_per_statement, rows.size() - first);
             std::string sql{
                 "INSERT INTO "
-                "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text,"
+                "symbols(entity_id,space,address,name,namespace,namespace_id,priority,kind,source,comment,global_search_text,"
                 "source_name,source_name_base,source_name_suffix) "
                 "VALUES "};
             sql.reserve(sql.size() + count * 24U + 230U);
             for (std::size_t index{}; index < count; ++index) {
                 if (index != 0U)
                     sql.push_back(',');
-                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?)");
+                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?)");
             }
             sql.append(
                 " ON CONFLICT(entity_id) DO UPDATE SET "
                 "space=excluded.space,address=excluded.address,name=excluded.name,"
-                "namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,source=excluded.source,"
+                "namespace=excluded.namespace,namespace_id=excluded.namespace_id,priority=excluded.priority,"
+                "kind=excluded.kind,source=excluded.source,"
                 "comment=excluded.comment,global_search_text=excluded.global_search_text,"
                 "source_name=excluded.source_name,source_name_base=excluded.source_name_base,"
                 "source_name_suffix=excluded.source_name_suffix;");
             const auto written = connection_->execute_cached(
-                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 13U, count * 13U));
+                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 14U, count * 14U));
             if (!written)
                 return std::unexpected(written.error());
             first += count;
@@ -7795,6 +7802,7 @@ private:
                                                            sqlite_integer_or_text(address),
                                                            name,
                                                            field("namespace"),
+                                                           field("namespace_id"),
                                                            sqlite_integer_or_text(field("priority")),
                                                            field("kind"),
                                                            field("source"),
@@ -7805,11 +7813,12 @@ private:
                                                            sqlite_integer_or_text(std::to_string(source_name_suffix))};
                 entity_result = execute_entity(
                     "INSERT INTO "
-                    "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text,"
+                    "symbols(entity_id,space,address,name,namespace,namespace_id,priority,kind,source,comment,global_search_text,"
                     "source_name,source_name_base,source_name_suffix) "
-                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?) "
+                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
-                    "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
+                    "name=excluded.name,namespace=excluded.namespace,namespace_id=excluded.namespace_id,"
+                    "priority=excluded.priority,kind=excluded.kind,"
                     "source=excluded.source,comment=excluded.comment,global_search_text=excluded.global_search_text,"
                     "source_name=excluded.source_name,source_name_base=excluded.source_name_base,"
                     "source_name_suffix=excluded.source_name_suffix;",

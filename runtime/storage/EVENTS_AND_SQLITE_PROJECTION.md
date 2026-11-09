@@ -140,7 +140,7 @@ The active versions are centralized in [`format_versions.cppm`](format_versions.
 [`schema_registry.cppm`](../../core/events/schema_registry.cppm). `events.log` accepts physical frame version 2 only;
 retained payload references use the `EVT2` descriptor. Immutable object packs use `REOBJPK1`, major version 1, minor
 version 0, and codec revision 1. The recognized namespace payload schemas are `instruction-chunk` version 1 and
-`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=17` for
+`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=18` for
 the active table/index layout and checkpoint resolver version 14. An unversioned, unsupported, corrupt, or incomplete
 SQLite projection is disposable and rebuilt from the active event log. Unsupported event, object, or manifest formats
 fail clearly and require recreating the project from its primary inputs; no old storage-format decoder, upcaster, or SQL
@@ -196,7 +196,7 @@ SQLite reduces the snapshot to `functions(entity_id, space, entry_address, end_a
 
 The core builder writes active schema 4: symbol ID, optional address/space, external identity, C++-safe name, original source-name provenance, global collision metadata, namespace, kind, primary flag, source, priority, optional data_type, and supersedes. Schema 3 remains readable. Unsupported versions and extra fields are rejected. Automatic PE symbols are published in bounded batches of 128 while preserving one event per symbol. The PE loader calls it for imports and exports; the legacy adapter publishes global PDB names. The builder sets envelope source_service=symbol. The specific provenance category is payload.source (for example import, pdb, or user), so source_service does not necessarily equal the symbol’s origin.
 
-SQLite materializes entity_id, the actual address space, address, canonical name, namespace, and priority. Its composite namespace/space/address index supports full-scope address lookup. Namespace ownership remains the complete durable namespace string carried by each event. kind, primary, external_identity, source, data_type, supersedes, and original source spelling remain in the authoritative event payload rather than separate symbols columns. Ordinary symbol queries use only the canonical name; the explicit raw event inspector is the provenance fallback.
+SQLite materializes entity_id, the actual address space, address, canonical name, namespace path, stable namespace_id, and priority. `symbols_by_current_name(name,namespace_id,entity_id)` supports exact symbol/global name resolution against current namespace identities, while composite namespace/space/address indexes support full-scope address lookup. Namespace ownership remains the complete durable namespace string and stable namespace ID carried by each event. kind, primary, external_identity, source, data_type, supersedes, and original source spelling remain in the authoritative event payload rather than separate symbols columns. Ordinary symbol queries use only the canonical name; the explicit raw event inspector is the provenance fallback.
 
 `SymbolRemoved` carries only the stable symbol ID. It removes that current row and its trigram posting while preserving prior symbol snapshots and the tombstone in history. Its history description states only that the symbol left current project state. Generic analyzer symbol IDs begin with `symbol.legacy-analysis.<producer-hash>.`; each run reconciles only prefixes for analyzers that executed, while a complete profile sweeps the legacy prefix for renamed or retired producers.
 
@@ -258,7 +258,7 @@ applied_events records application, not payload. event_history stores searchable
 | memory_regions | entity_id, space, range, name, readable/writable/executable, initialized/header/file mapping facts, artifact range state/value, provenance | MemoryStateChanged upsert |
 | instructions | entity_id, address/space, length, text/bytes, mask, flow summary, p-code count, source | ListingStateChanged upsert; chunk publications do not add per-instruction rows |
 | functions | entity_id, space, entry/end, name/status/source | FunctionStateChanged upsert |
-| symbols | entity_id, address space/address, name, namespace, priority, kind/source, bounded global-search text | SymbolStateChanged upsert and SymbolRemoved tombstone |
+| symbols | entity_id, address space/address, name, namespace path/ID, priority, kind/source, bounded global-search text | SymbolStateChanged upsert and SymbolRemoved tombstone; `(name,namespace_id,entity_id)` supports exact current-name lookup |
 | symbol_search_fts | FTS row identity, symbol name, and global identity/address text | Trigram-accelerated import/export/global substring search; updated atomically with the current symbol row |
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, empty payload placeholder, sequence revision | TypeStateChanged upsert; TypeRemoved delete |

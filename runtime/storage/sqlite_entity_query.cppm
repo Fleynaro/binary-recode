@@ -1014,6 +1014,7 @@ public:
         if (!connection_ || !event_store_ || search.name.empty() || search.name.size() > 4096U ||
             search.namespace_name.size() > 4096U || limit == 0U ||
             limit > contracts::maximum_project_model_enumeration_page_size ||
+            (search.all_namespaces && !search.namespace_name.empty()) ||
             offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Indexed project name-search request is outside its supported bounds");
@@ -1021,14 +1022,18 @@ public:
             return std::unexpected(error);
         }
 
-        std::string_view count_sql;
-        std::string_view page_sql;
+        std::string count_sql;
+        std::string page_sql;
         std::string_view aggregate_kind;
         std::string_view event_type;
         std::string function_namespace_id;
+        std::string symbol_namespace_id;
+        const auto enumeration_kind = search.kind == contracts::ProjectModelNameSearchKind::functions
+                                          ? contracts::ProjectModelEnumerationKind::functions
+                                          : contracts::ProjectModelEnumerationKind::symbols;
         switch (search.kind) {
             case contracts::ProjectModelNameSearchKind::functions:
-                if (!search.namespace_name.empty()) {
+                if (!search.all_namespaces && !search.namespace_name.empty()) {
                     const auto namespace_id = namespace_id_by_current_path(search.namespace_name);
                     if (!namespace_id)
                         return std::unexpected(namespace_id.error());
@@ -1037,28 +1042,59 @@ public:
                             return std::unexpected(core::Error::make(
                                 core::DiagnosticCode::invalid_argument,
                                 "Project-model name-search offset exceeds its match count"));
-                        return SqliteEntityEventPage{
-                            contracts::ProjectModelEnumerationKind::functions, offset, 0U, {}};
+                        return SqliteEntityEventPage{enumeration_kind, offset, 0U, {}};
                     }
                     function_namespace_id = (**namespace_id).value();
                 }
-                count_sql = "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=? "
-                            "AND namespace_id=?;";
-                page_sql = "SELECT event_id,entity_id FROM function_current_by_name WHERE project_id=? AND name=? "
-                           "AND namespace_id=? ORDER BY entity_id LIMIT ? OFFSET ?;";
+                if (search.all_namespaces) {
+                    count_sql = "SELECT COUNT(*) FROM function_current_by_name INDEXED BY "
+                                "function_current_by_name_namespace WHERE project_id=? AND name=?;";
+                    page_sql = "SELECT event_id,entity_id FROM function_current_by_name INDEXED BY "
+                               "function_current_by_name_namespace WHERE project_id=? AND name=? "
+                               "ORDER BY entity_id LIMIT ? OFFSET ?;";
+                } else {
+                    count_sql = "SELECT COUNT(*) FROM function_current_by_name INDEXED BY "
+                                "function_current_by_name_namespace WHERE project_id=? AND name=? "
+                                "AND namespace_id=?;";
+                    page_sql = "SELECT event_id,entity_id FROM function_current_by_name INDEXED BY "
+                               "function_current_by_name_namespace WHERE project_id=? AND name=? "
+                               "AND namespace_id=? ORDER BY entity_id LIMIT ? OFFSET ?;";
+                }
                 aggregate_kind = "function";
                 event_type = "FunctionStateChanged";
                 break;
             case contracts::ProjectModelNameSearchKind::symbols:
-                count_sql = "SELECT COUNT(*) FROM symbols s JOIN current_entity_events c ON "
+            case contracts::ProjectModelNameSearchKind::global_symbols: {
+                if (!search.all_namespaces && !search.namespace_name.empty()) {
+                    const auto namespace_id = namespace_id_by_current_path(search.namespace_name);
+                    if (!namespace_id)
+                        return std::unexpected(namespace_id.error());
+                    if (!*namespace_id) {
+                        if (offset != 0U)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "Project-model name-search offset exceeds its match count"));
+                        return SqliteEntityEventPage{enumeration_kind, offset, 0U, {}};
+                    }
+                    symbol_namespace_id = (**namespace_id).value();
+                }
+                const std::string scoped_predicate = search.all_namespaces ? "" : " AND s.namespace_id=?";
+                const std::string global_predicate = search.kind == contracts::ProjectModelNameSearchKind::global_symbols
+                    ? " AND (s.kind='data' OR s.source='pdb' OR s.entity_id LIKE 'pdb-%') AND s.address IS NOT NULL"
+                    : "";
+                count_sql = "SELECT COUNT(*) FROM symbols AS s INDEXED BY symbols_by_current_name "
+                            "JOIN current_entity_events c ON "
                             "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id "
-                            "WHERE s.name=? AND s.namespace=?;";
-                page_sql = "SELECT c.event_id,s.entity_id FROM symbols s JOIN current_entity_events c ON "
+                            "WHERE s.name=?" + scoped_predicate + global_predicate + ";";
+                page_sql = "SELECT c.event_id,s.entity_id FROM symbols AS s INDEXED BY symbols_by_current_name "
+                           "JOIN current_entity_events c ON "
                            "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id "
-                           "WHERE s.name=? AND s.namespace=? ORDER BY s.entity_id LIMIT ? OFFSET ?;";
+                           "WHERE s.name=?" + scoped_predicate + global_predicate +
+                           " ORDER BY s.entity_id LIMIT ? OFFSET ?;";
                 aggregate_kind = "symbol";
                 event_type = "SymbolStateChanged";
                 break;
+            }
             default: {
                 const auto error = core::Error::make(core::DiagnosticCode::unsupported,
                                                      "SQLite does not support this project-model name-search family");
@@ -1066,10 +1102,11 @@ public:
                 return std::unexpected(error);
             }
         }
-        const std::vector<std::string> values{project_.value(), search.name,
-                                              search.kind == contracts::ProjectModelNameSearchKind::functions
-                                                  ? function_namespace_id
-                                                  : search.namespace_name};
+        std::vector<std::string> values{project_.value(), search.name};
+        if (!search.all_namespaces)
+            values.push_back(search.kind == contracts::ProjectModelNameSearchKind::functions
+                                 ? function_namespace_id
+                                 : symbol_namespace_id);
         const auto count_rows = connection_->query_text_rows_without_span(count_sql, values);
         if (!count_rows) {
             span.fail(count_rows.error(), "count_name_search_matches");
@@ -1105,11 +1142,7 @@ public:
             span.fail(error, "validate_name_search_coverage");
             return std::unexpected(error);
         }
-        SqliteEntityEventPage result{
-            search.kind == contracts::ProjectModelNameSearchKind::functions
-                ? contracts::ProjectModelEnumerationKind::functions
-                : contracts::ProjectModelEnumerationKind::symbols,
-            offset, total, {}};
+        SqliteEntityEventPage result{enumeration_kind, offset, total, {}};
         const auto selected = read_verified_events(*rows, aggregate_kind, event_type);
         if (!selected) {
             span.fail(selected.error(), "hydrate_name_search_matches");
@@ -3605,6 +3638,7 @@ public:
         }
         const auto rows = connection_->query_text_rows_without_span(
             "SELECT d.event_id,d.type_id FROM data_type_search_documents d "
+            "INDEXED BY data_type_search_by_namespace_id "
             "JOIN current_entity_events current ON current.project_id=d.project_id "
             "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
             "WHERE d.project_id=? AND d.category<>'field' AND d.namespace_id=? AND d.name=? "

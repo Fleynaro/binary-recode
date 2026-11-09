@@ -69,7 +69,7 @@ The source currently defines 24 named durable project event types. The detailed 
 | `TypeFileRemoved` | 1 | [`type_events.cppm`](../../core/events/type_events.cppm) | Deletes current `data_type_files` and RAM file state; history remains. |
 | `AnalysisRunStateChanged` | 1 | [`analysis_events.cppm`](../../core/events/analysis_events.cppm) | Latest status in `analysis_runs` and event history. |
 
-The active versions are event-log frame 2, retained-payload descriptor `EVT2`, object pack `REOBJPK1` major 1/minor 0 with codec revision 1, primary-input manifest 1, SQLite projection schema 12, and SQLite resolver 11. Event payload schemas are enumerated in [`schema_registry.cppm`](../../core/events/schema_registry.cppm). Unsupported event or object formats fail with a recreate-from-primary-inputs diagnostic. An unversioned, unsupported, corrupt, or incomplete SQLite cache is discarded and rebuilt from the active event log; old SQL layouts are not migrated.
+The active versions are event-log frame 2, retained-payload descriptor `EVT2`, object pack `REOBJPK1` major 1/minor 0 with codec revision 1, primary-input manifest 1, SQLite projection schema 18, and SQLite resolver 14. Event payload schemas are enumerated in [`schema_registry.cppm`](../../core/events/schema_registry.cppm). Unsupported event or object formats fail with a recreate-from-primary-inputs diagnostic. An unversioned, unsupported, corrupt, or incomplete SQLite cache is discarded and rebuilt from the active event log; old SQL layouts are not migrated.
 
 `EventCodec` encodes the common envelope and payload bytes; it does not semantically encode domain structures. Event
 schema versions are recorded per event. The active projection checkpoint records the projection schema and reducer

@@ -2777,6 +2777,70 @@ TEST_F(BackendServiceIntegrationTest, DecompilationIndexRpcExposesBoundedDepende
     }, -32602, "entityKind");
 }
 
+/// Resolves current namespace, function, global, and data-type names through the dependency RPC contract.
+/// Duplicate unqualified type names must remain ambiguous, while namespace-qualified names return stable IDs.
+TEST_F(BackendServiceIntegrationTest, EntityDependencyRpcResolvesCurrentNamesToStableIds) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto function_id = function_id_for_export("filler_engine_a");
+    const auto function_page = service().handle(
+        "function/dependents", object({{"entityKind", "function"}, {"entityName", "filler_engine_a"}}));
+    EXPECT_EQ(function_page.at("entityId").string(), function_id) << function_page.stringify();
+
+    const auto global_dependency_id = global_dependency_id_for_export("engine_state");
+    const auto global_page = service().handle(
+        "function/dependents", object({{"entityKind", "globalSymbol"}, {"entityName", "engine_state"}}));
+    EXPECT_EQ(global_page.at("entityId").string(), global_dependency_id) << global_page.stringify();
+
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string type_name{"EntityDependencyNameFixture"};
+    const auto namespace_path = "entity_lookup_" + suffix + "::physics";
+    const auto other_namespace_path = "entity_lookup_other_" + suffix + "::physics";
+    const auto type_id = "type.rpc.entity-dependency-name." + suffix;
+    const auto other_type_id = type_id + ".other";
+    const auto create_type = [&](std::string id, std::string name, std::string name_space,
+                                 std::string relative_path) {
+        const auto type = object({{"id", std::move(id)},
+                                  {"name", std::move(name)},
+                                  {"namespaceName", std::move(name_space)},
+                                  {"kind", "struct"},
+                                  {"size", std::int64_t{1}},
+                                  {"alignment", std::int64_t{1}},
+                                  {"fields", JsonValue::Array{}}});
+        return service().handle("type/create", object({{"type", type}, {"relativePath", std::move(relative_path)}}));
+    };
+    static_cast<void>(create_type(type_id, type_name, namespace_path,
+                                  "types/entity-dependency-name-" + suffix + ".h"));
+    static_cast<void>(create_type(other_type_id, type_name, other_namespace_path,
+                                  "types/entity-dependency-name-other-" + suffix + ".h"));
+
+    const auto type_detail = service().handle("type/get", object({{"typeId", type_id}}));
+    ASSERT_EQ(type_detail.at("namespaceName").string(), namespace_path) << type_detail.stringify();
+    const auto namespace_id = type_detail.at("namespaceId").string();
+
+    const auto namespace_page = service().handle(
+        "function/dependents", object({{"entityKind", "namespaceId"}, {"entityName", namespace_path}}));
+    EXPECT_EQ(namespace_page.at("entityId").string(), namespace_id) << namespace_page.stringify();
+    const auto namespace_source_page = service().handle(
+        "source/dependents", object({{"entityKind", "namespaceId"}, {"entityName", namespace_path}}));
+    EXPECT_EQ(namespace_source_page.at("entityId").string(), namespace_id) << namespace_source_page.stringify();
+
+    const auto qualified_type_name = namespace_path + "::" + type_name;
+    const auto type_page = service().handle(
+        "function/dependents", object({{"entityKind", "dataType"}, {"entityName", qualified_type_name}}));
+    EXPECT_EQ(type_page.at("entityId").string(), type_id) << type_page.stringify();
+    const auto type_source_page = service().handle(
+        "source/dependents", object({{"entityKind", "dataType"}, {"entityName", qualified_type_name}}));
+    EXPECT_EQ(type_source_page.at("entityId").string(), type_id) << type_source_page.stringify();
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("function/dependents",
+                                    object({{"entityKind", "dataType"}, {"entityName", type_name}}));
+        },
+        -32602, "No unique current data type");
+}
+
 /// Verifies generated functions remain deferred until analysis and explicit generation requests stay asynchronous.
 /// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
 /// project close must cancel the observation wait without delaying on native work. A private service and project keep

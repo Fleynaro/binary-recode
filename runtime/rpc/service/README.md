@@ -40,7 +40,7 @@ algorithms live in the `source/` child package.
   picker never loads the complete type catalog.
 - [`task_queue.cppm`](task_queue.cppm) exposes compact task-lane counts and keyset task-history pages without importing
   decompilation-index types or coverage state.
-- [`decompilation_index.cppm`](decompilation_index.cppm) owns `function/dependents` and `source/dependents`, including entity and include-path identity parsing,
+- [`decompilation_index.cppm`](decompilation_index.cppm) owns `function/dependents` and `source/dependents`, including stable-ID and exact current-name resolution for namespaces, functions, types, and globals, include-path parsing,
   bounded reverse-index paging, and the explicit coverage evidence needed to distinguish an incomplete empty page.
 - [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
   queries, bookmarks, breakpoint presentation, and settings. Its listing-info

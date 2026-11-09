@@ -28,12 +28,18 @@ public:
     explicit DecompilationIndexRpcService(std::shared_ptr<api::ProjectFacade> facade) : facade_(std::move(facade)) {}
 
     /// Returns one bounded page of functions using an entity and its index coverage state.
-    /// @param params JSON-RPC object with entityKind, entityId, and optional facet, cursor, and limit fields.
-    /// @return Stable function IDs, a continuation cursor, and coverage evidence for the entity query.
+    /// @param params JSON-RPC object with entityKind and exactly one of entityId/entityName, plus optional paging fields.
+    /// @return Stable function IDs, the resolved dependency identity, a continuation cursor, and coverage evidence.
     /// @throws RpcError for invalid identities/paging, a missing project, or index storage failures.
     [[nodiscard]] JsonValue dependents(const JsonValue& params) const {
         const auto facade = require_facade();
-        auto key = dependency_key(params);
+        auto key = [&] {
+            if (params.find("entityName") == nullptr)
+                return dependency_key(params, {});
+            const auto project_query = facade->query();
+            const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+            return dependency_key(params, query);
+        }();
         const auto requested_entity_id = key.entity_id;
         const auto cursor = optional_string(params, "afterFunctionId");
         const auto limit = bounded_limit(params, 100U);
@@ -96,17 +102,33 @@ public:
     }
 
     /// Returns one bounded page of source files using an entity or directly including a generated file.
-    /// @param params JSON-RPC object with entityKind, entityId, and optional typed file cursor and limit.
-    /// @return Relative file paths and a typed continuation cursor from the SQLite source-file index.
+    /// @param params JSON-RPC object with entityKind and exactly one of entityId/entityName, plus optional file cursor.
+    /// @return The resolved dependency identity, relative file paths, and a typed continuation cursor.
     [[nodiscard]] JsonValue source_dependents(const JsonValue& params) const {
         const auto facade = require_facade();
         const auto* kind_value = params.find("entityKind");
         const auto* identity_value = params.find("entityId");
-        if (kind_value == nullptr || !kind_value->is_string() || identity_value == nullptr ||
-            !identity_value->is_string() || identity_value->string().empty() || identity_value->string().size() > 4096U)
-            throw RpcError{-32602, "entityKind and an entityId from 1 through 4096 characters are required"};
+        const auto* name_value = params.find("entityName");
+        if (kind_value == nullptr || !kind_value->is_string())
+            throw RpcError{-32602, "entityKind is required"};
         const auto requested_kind = kind_value->string();
-        const auto requested_id = identity_value->string();
+        std::string requested_id;
+        std::optional<decompilation_index::DependencyKey> semantic_key;
+        if (requested_kind == "includeFile") {
+            if (identity_value == nullptr || !identity_value->is_string() || identity_value->string().empty() ||
+                identity_value->string().size() > 4096U || name_value != nullptr)
+                throw RpcError{-32602, "includeFile requires an entityId project-relative path"};
+            requested_id = identity_value->string();
+        } else {
+            semantic_key = [&] {
+                if (params.find("entityName") == nullptr)
+                    return dependency_key(params, {});
+                const auto project_query = facade->query();
+                const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+                return dependency_key(params, query);
+            }();
+            requested_id = semantic_key->entity_id;
+        }
         const auto limit = bounded_limit(params, 100U);
 
         core::SourceFileIdentity after_source_file{};
@@ -145,9 +167,8 @@ public:
                 page = *found;
             }
         } else {
-            auto key = dependency_key(params);
-            span.attribute("recode.dependency.entity_id", key.entity_id);
-            const auto found = facade->dependent_source_files(key, after_source_file, limit);
+            span.attribute("recode.dependency.entity_id", semantic_key->entity_id);
+            const auto found = facade->dependent_source_files(*semantic_key, after_source_file, limit);
             if (!found)
                 throw RpcError{-32000, found.error().message};
             page = *found;
@@ -191,20 +212,124 @@ private:
         return facade_;
     }
 
-    /// Parses a required entity kind, stable identity, and optional result facet.
+    /// Parses a dependency selector and resolves an optional exact current name through indexed project queries.
     /// @param params JSON object supplied by the dependency-query caller.
+    /// @param query Pinned project query used for name resolution, or null when no project query is available.
     /// @return Typed key used by the SQLite reverse index.
-    /// @throws RpcError when the required identity or entity category is invalid.
-    [[nodiscard]] static decompilation_index::DependencyKey dependency_key(const JsonValue& params) {
+    /// @throws RpcError when the selector is invalid, unsupported, missing, or ambiguous.
+    [[nodiscard]] static decompilation_index::DependencyKey
+    dependency_key(const JsonValue& params, const std::shared_ptr<const core::contracts::IProjectQuery>& query) {
         const auto* kind_value = params.find("entityKind");
         const auto* identity_value = params.find("entityId");
-        if (kind_value == nullptr || !kind_value->is_string() || identity_value == nullptr ||
-            !identity_value->is_string() || identity_value->string().empty())
-            throw RpcError{-32602, "entityKind and a non-empty entityId are required"};
+        const auto* name_value = params.find("entityName");
+        if (kind_value == nullptr || !kind_value->is_string())
+            throw RpcError{-32602, "entityKind is required"};
         const auto kind = parse_entity_kind(kind_value->string());
         if (!kind)
             throw RpcError{-32602, "entityKind is not supported by the dependency index"};
-        return decompilation_index::DependencyKey{*kind, identity_value->string(), optional_string(params, "facet")};
+        const bool has_identity = identity_value != nullptr;
+        const bool has_name = name_value != nullptr;
+        if (has_identity == has_name)
+            throw RpcError{-32602, "Provide exactly one of entityId or entityName"};
+        if (has_identity) {
+            if (!identity_value->is_string() || identity_value->string().empty() ||
+                identity_value->string().size() > 4096U)
+                throw RpcError{-32602, "entityId must contain from 1 through 4096 characters"};
+            return decompilation_index::DependencyKey{*kind, identity_value->string(),
+                                                       optional_string(params, "facet")};
+        }
+        if (!name_value->is_string() || name_value->string().empty() || name_value->string().size() > 4096U)
+            throw RpcError{-32602, "entityName must contain from 1 through 4096 characters"};
+        if (!query)
+            throw RpcError{-32000, "Current entity names cannot be resolved without a project query"};
+        return resolve_current_name(*query, *kind, name_value->string(), optional_string(params, "facet"));
+    }
+
+    /// Resolves one exact current source name to the stable identity used by the reverse index.
+    /// @param query Pinned project query for this RPC revision.
+    /// @param kind Dependency category selected by the caller.
+    /// @param current_name Current exact name, optionally qualified by its namespace path.
+    /// @param facet Optional reverse-index facet retained with the canonical identity.
+    /// @return Stable dependency key corresponding to the unique current entity name.
+    /// @throws RpcError when the name is missing, ambiguous, or unavailable for the selected entity category.
+    template <typename ProjectQuery>
+    [[nodiscard]] static decompilation_index::DependencyKey
+    resolve_current_name(const ProjectQuery& query, decompilation_index::DependencyEntityKind kind,
+                         std::string_view current_name, std::string facet) {
+        using SearchKind = core::contracts::ProjectModelNameSearchKind;
+        using enum decompilation_index::DependencyEntityKind;
+        const auto separator = current_name.rfind("::");
+        const bool qualified = separator != std::string_view::npos;
+        if (qualified && (separator == 0U || separator + 2U == current_name.size()))
+            throw RpcError{-32602, "entityName must use a valid current name or namespace-qualified name"};
+        const auto name_space = qualified ? current_name.substr(0U, separator) : std::string_view{};
+        const auto leaf_name = qualified ? current_name.substr(separator + 2U) : current_name;
+        if (leaf_name.empty())
+            throw RpcError{-32602, "entityName must include a non-empty entity name"};
+
+        const auto no_match = [&] {
+            throw RpcError{-32602, "No current " + std::string(entity_kind_name(kind)) + " is named '" +
+                                       std::string{current_name} + "'"};
+        };
+        const auto ambiguous = [&] {
+            throw RpcError{-32602, "Current name '" + std::string{current_name} + "' is ambiguous; provide a "
+                                       "namespace-qualified name or stable ID"};
+        };
+
+        if (kind == namespace_id) {
+            const auto namespace_identity = query.namespace_id_by_current_path_checked(current_name);
+            if (!namespace_identity)
+                throw RpcError{-32000, "Unable to resolve the current namespace path: " +
+                                           namespace_identity.error().message};
+            if (!namespace_identity->has_value())
+                no_match();
+            return {namespace_id, namespace_identity->value().value(), std::move(facet)};
+        }
+
+        if (kind == data_type) {
+            const auto descriptor = qualified ? query.data_type_by_name(name_space, leaf_name)
+                                              : query.data_type_by_unqualified_name(leaf_name);
+            if (!descriptor)
+                throw RpcError{-32000, "Unable to resolve the current data-type name: " + descriptor.error().message};
+            if (!descriptor->has_value()) {
+                if (qualified)
+                    no_match();
+                throw RpcError{-32602, "No unique current data type is named '" + std::string{current_name} +
+                                           "'; qualify it with its namespace or use a stable ID"};
+            }
+            return {data_type, descriptor->value().id, std::move(facet)};
+        }
+
+        if (kind == function || kind == global_symbol) {
+            const auto search_kind = kind == function ? SearchKind::functions : SearchKind::global_symbols;
+            const core::contracts::ProjectModelNameSearch search{
+                .kind = search_kind,
+                .name = std::string{leaf_name},
+                .namespace_name = std::string{name_space},
+                .all_namespaces = !qualified};
+            const auto page = query.project_model_name_search_page(search, 0U, 2U);
+            if (!page)
+                throw RpcError{-32000, "Unable to resolve the current entity name: " + page.error().message};
+            if (page->total_count == 0U)
+                no_match();
+            if (page->total_count > 1U)
+                ambiguous();
+            if (kind == function) {
+                const auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows);
+                if (functions == nullptr || functions->size() != 1U)
+                    throw RpcError{-32000, "Current function-name index returned an invalid result"};
+                return {function, functions->front().key.entity.value(), std::move(facet)};
+            }
+            const auto* symbols = std::get_if<std::vector<core::Symbol>>(&page->rows);
+            if (symbols == nullptr || symbols->size() != 1U || !symbols->front().address)
+                throw RpcError{-32000, "Current global-name index returned an invalid result"};
+            const auto& address = *symbols->front().address;
+            std::ostringstream address_text;
+            address_text << "0x" << std::hex << std::uppercase << address.offset;
+            return {global_symbol, "global." + address.space.name() + "." + address_text.str(), std::move(facet)};
+        }
+
+        throw RpcError{-32602, "Name-based lookup is not supported for this dependency entity kind"};
     }
 
     /// Maps one documented wire category to its stable index discriminator.

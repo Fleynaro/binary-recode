@@ -1525,6 +1525,7 @@ public:
         using Page = core::contracts::ProjectModelNameSearchPage;
         using core::contracts::maximum_project_model_enumeration_page_size;
         if (search.name.empty() || search.name.size() > 4096U || search.namespace_name.size() > 4096U ||
+            (search.all_namespaces && !search.namespace_name.empty()) ||
             limit == 0U || limit > maximum_project_model_enumeration_page_size ||
             offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -1543,14 +1544,19 @@ public:
                         event, [](const auto& model) { return model.functions(); });
                     if (!decoded)
                         return std::unexpected(decoded.error());
-                    if (decoded->name != search.name || decoded->namespace_name != search.namespace_name)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Function name index returned an entity outside the requested exact match"));
                     rows.push_back(std::move(*decoded));
                 }
+                if (const auto hydrated = hydrate_namespace_names(std::span{rows}); !hydrated)
+                    return std::unexpected(hydrated.error());
+                if (std::ranges::any_of(rows, [&search](const auto& function) {
+                        return function.name != search.name ||
+                               (!search.all_namespaces && function.namespace_name != search.namespace_name);
+                    }))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function name index returned an entity outside the requested exact match"));
                 page.rows = std::move(rows);
-            } else if (search.kind == SearchKind::symbols) {
+            } else if (search.kind == SearchKind::symbols || search.kind == SearchKind::global_symbols) {
                 std::vector<core::Symbol> rows;
                 rows.reserve(selected->events.size());
                 for (const auto& event : selected->events) {
@@ -1558,12 +1564,23 @@ public:
                         event, [](const auto& model) { return model.symbols(); });
                     if (!decoded)
                         return std::unexpected(decoded.error());
-                    if (decoded->name != search.name || decoded->namespace_name != search.namespace_name)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Symbol name index returned an entity outside the requested exact match"));
                     rows.push_back(std::move(*decoded));
                 }
+                if (const auto hydrated = hydrate_namespace_names(std::span{rows}); !hydrated)
+                    return std::unexpected(hydrated.error());
+                const auto is_global_symbol = [](const core::Symbol& symbol) {
+                    return symbol.kind == core::SymbolKind::data || symbol.source == core::SymbolSource::pdb ||
+                           symbol.id.value().starts_with("pdb-");
+                };
+                if (std::ranges::any_of(rows, [&search, &is_global_symbol](const auto& symbol) {
+                        return symbol.name != search.name ||
+                               (!search.all_namespaces && symbol.namespace_name != search.namespace_name) ||
+                               (search.kind == SearchKind::global_symbols &&
+                                (!is_global_symbol(symbol) || !symbol.address.has_value()));
+                    }))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Symbol name index returned an entity outside the requested exact match"));
                 page.rows = std::move(rows);
             } else {
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -1585,7 +1602,8 @@ public:
             std::vector<core::FunctionSnapshot> matches;
             for (const auto& [entry, function] : functions_) {
                 static_cast<void>(entry);
-                if (function.name == search.name && function.namespace_name == search.namespace_name)
+                if (function.name == search.name &&
+                    (search.all_namespaces || function.namespace_name == search.namespace_name))
                     matches.push_back(function);
             }
             page.total_count = matches.size();
@@ -1596,11 +1614,17 @@ public:
             page.rows = std::vector<core::FunctionSnapshot>(
                 matches.begin() + static_cast<std::ptrdiff_t>(offset),
                 matches.begin() + static_cast<std::ptrdiff_t>(offset + std::min(limit, matches.size() - offset)));
-        } else if (search.kind == SearchKind::symbols) {
+        } else if (search.kind == SearchKind::symbols || search.kind == SearchKind::global_symbols) {
             std::vector<core::Symbol> matches;
             for (const auto& [id, symbol] : symbols_) {
                 static_cast<void>(id);
-                if (symbol.name == search.name && symbol.namespace_name == search.namespace_name)
+                const bool global_symbol = symbol.kind == core::SymbolKind::data ||
+                                           symbol.source == core::SymbolSource::pdb ||
+                                           symbol.id.value().starts_with("pdb-");
+                if (symbol.name == search.name &&
+                    (search.all_namespaces || symbol.namespace_name == search.namespace_name) &&
+                    (search.kind != SearchKind::global_symbols ||
+                     (global_symbol && symbol.address.has_value())))
                     matches.push_back(symbol);
             }
             page.total_count = matches.size();
