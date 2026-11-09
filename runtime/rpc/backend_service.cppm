@@ -2537,8 +2537,10 @@ private:
             refresh_model();
         // Decompile tasks own artifacts; source bytes are published by one-file regeneration tasks.
         project_state_.facade->set_generated_source_file_task_publisher(
-            [this](const auto& identity, auto revision, std::string_view fingerprint, std::stop_token stop) {
-                return source_rpc_.regenerate_source_file(identity, revision, fingerprint, stop);
+            [this](const auto& identity, auto revision, std::string_view fingerprint,
+                   auto source_cache_generation_id, std::stop_token stop) {
+                return source_rpc_.regenerate_source_file(identity, revision, fingerprint,
+                                                          source_cache_generation_id, stop);
             });
         project_state_.facade->set_generated_source_function_layout_preparer(
             [this](std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {

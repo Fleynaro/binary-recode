@@ -168,15 +168,27 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     EXPECT_GE(first->value().candidate_query_us, 0);
     EXPECT_GE(first->value().transaction_elapsed_us, 0);
 
-    for (const auto& task : first->value().tasks) {
-        const auto started = (*store)->start_claimed_batch_task(first->value().batch_id, task,
-                                                                "owner-fifty-regeneration-claim");
-        ASSERT_TRUE(started) << (started ? "" : started.error().message);
-        ASSERT_EQ(*started, task_queue::TaskClaimStart::started);
-        ASSERT_TRUE((*store)->complete(task.task_id, task.active_run_id, "owner-fifty-regeneration-claim",
-                                       "test:regenerated"));
-    }
+    std::vector<task_queue::TaskCompletion> completions;
+    completions.reserve(first->value().tasks.size());
+    const auto started = (*store)->start_claimed_batch_tasks(
+        first->value().batch_id, first->value().tasks, "owner-fifty-regeneration-claim");
+    ASSERT_TRUE(started) << (started ? "" : started.error().message);
+    ASSERT_EQ(started->size(), 50U);
+    EXPECT_TRUE(std::ranges::all_of(*started, [](const auto result) {
+        return result == task_queue::TaskClaimStart::started;
+    }));
+    for (const auto& task : first->value().tasks)
+        completions.push_back({task.task_id, task.active_run_id, "test:regenerated"});
+    ASSERT_TRUE((*store)->complete_batch(completions, "owner-fifty-regeneration-claim"));
+    const auto completed = (*store)->read_task(first->value().tasks.front().task_id);
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(completed->status, "completed");
+    EXPECT_EQ(completed->result_key, "test:regenerated");
     ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-fifty-regeneration-claim"));
+    const auto completed_counts = (*store)->counts("decompilation");
+    ASSERT_TRUE(completed_counts) << (completed_counts ? "" : completed_counts.error().message);
+    EXPECT_EQ(completed_counts->completed, 50U);
+    EXPECT_EQ(completed_counts->pending, 7U);
 
     const auto final = (*store)->claim_next_batch("decompilation", "session-fifty-regeneration-claim",
                                                   "owner-fifty-regeneration-claim", 0U,
@@ -188,6 +200,82 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     EXPECT_EQ(final->value().work_unit_budget, 50U);
     EXPECT_EQ(final->value().work_units, 7U);
     ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-fifty-regeneration-claim"));
+}
+
+/// Verifies the single-unit decompilation claim starts atomically without a second queue transaction.
+TEST(RuntimeTaskQueue, DecompilationClaimStartsMemberInline) {
+    ScopedTaskQueueDirectory directory{"decompilation-inline-start"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-inline-start"));
+    const task_queue::TaskRequest request{"decompilation", "decompile_function", "function-inline-start",
+                                          "function-inline-start", "{}", "fingerprint-inline-start", 1U, 10};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 1U);
+
+    const auto claimed = (*store)->claim_next_batch("decompilation", "session-inline-start", "owner-inline-start",
+                                                    0U, std::chrono::seconds{30}, true);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_EQ(claimed->value().tasks.size(), 1U);
+    EXPECT_TRUE(claimed->value().members_started_inline);
+    EXPECT_GT(claimed->value().tasks.front().started_at_ms, 0);
+
+    const std::array completion{
+        task_queue::TaskCompletion{claimed->value().tasks.front().task_id,
+                                   claimed->value().tasks.front().active_run_id, "test:decompiled"}};
+    ASSERT_TRUE((*store)->complete_batch(completion, "owner-inline-start"));
+    ASSERT_TRUE((*store)->release_claim_batch(claimed->value().batch_id, "owner-inline-start"));
+    const auto completed = (*store)->read_task(claimed->value().tasks.front().task_id);
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(completed->status, "completed");
+}
+
+/// Verifies a pause requested after batch start is observable and release preserves the paused task.
+TEST(RuntimeTaskQueue, ClaimedBatchPauseRequestIsDetectedAndReleased) {
+    ScopedTaskQueueDirectory directory{"batch-pause-request"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-batch-pause-request"));
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "regenerate_source_file", "source-file:pause-a",
+                                "source-file:pause-a", "{}", "fingerprint-pause-a", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "regenerate_source_file", "source-file:pause-b",
+                                "source-file:pause-b", "{}", "fingerprint-pause-b", 1U, 10, std::nullopt},
+    };
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), requests.size());
+
+    const auto batch = (*store)->claim_next_batch("decompilation", "session-batch-pause-request",
+                                                  "owner-batch-pause-request", 0U,
+                                                  std::chrono::seconds{30});
+    ASSERT_TRUE(batch) << (batch ? "" : batch.error().message);
+    ASSERT_TRUE(batch->has_value());
+    ASSERT_EQ(batch->value().tasks.size(), 2U);
+    const auto started = (*store)->start_claimed_batch_tasks(
+        batch->value().batch_id, batch->value().tasks, "owner-batch-pause-request");
+    ASSERT_TRUE(started) << (started ? "" : started.error().message);
+    ASSERT_TRUE(std::ranges::all_of(*started, [](const auto result) {
+        return result == task_queue::TaskClaimStart::started;
+    }));
+
+    const auto paused = (*store)->control_task(batch->value().tasks.front().task_id,
+                                               task_queue::TaskControlAction::pause);
+    ASSERT_TRUE(paused) << (paused ? "" : paused.error().message);
+    const auto pause_requested =
+        (*store)->claimed_batch_has_pause_request(batch->value().batch_id, "owner-batch-pause-request");
+    ASSERT_TRUE(pause_requested) << (pause_requested ? "" : pause_requested.error().message);
+    EXPECT_TRUE(*pause_requested);
+    ASSERT_TRUE((*store)->release_claim_batch(batch->value().batch_id, "owner-batch-pause-request"));
+    const auto counts = (*store)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->paused, 1U);
+    EXPECT_EQ(counts->pending, 1U);
+    EXPECT_EQ(counts->running, 0U);
 }
 
 /// Captures the oldest active function run so a coordinator can exclude signatures that may publish during its scan.
@@ -535,6 +623,44 @@ TEST(RuntimeTaskQueue, StableParametersReuseTaskAcrossPendingAndRunningInputChan
     ASSERT_TRUE(next->has_value());
     EXPECT_EQ(next->value().task_id, running->value().task_id);
     EXPECT_EQ(next->value().input_fingerprint, "input-6");
+}
+
+/// Verifies a per-run source-text cache token travels as mutable execution input, not as a new file-task identity.
+TEST(RuntimeTaskQueue, SourceFileCacheGenerationChangesReuseTheStableFileTask) {
+    ScopedTaskQueueDirectory directory{"source-cache-generation"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    task_queue::TaskRequest first{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = "source-file:function-layout-A",
+        .function_identity = "source-file:function-layout-A",
+        .payload_json =
+            R"(regenerate-source-file-v2;{"schemaVersion":2,"sourceKind":0,"sourceId":"function-layout-A","sourceCacheGenerationId":17})",
+        .input_fingerprint = "source-revision-17",
+        .requested_revision = 17U,
+        .parameters_json = R"({"sourceKind":0,"sourceId":"function-layout-A"})"};
+    const auto initial = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    ASSERT_EQ(initial->size(), 1U);
+
+    auto next_generation = first;
+    next_generation.payload_json =
+        R"(regenerate-source-file-v2;{"schemaVersion":2,"sourceKind":0,"sourceId":"function-layout-A","sourceCacheGenerationId":18})";
+    next_generation.input_fingerprint = "source-revision-18";
+    next_generation.requested_revision = 18U;
+    const auto refreshed = (*store)->enqueue_page(std::span{&next_generation, 1U});
+    ASSERT_TRUE(refreshed) << (refreshed ? "" : refreshed.error().message);
+    ASSERT_EQ(refreshed->size(), 1U);
+    EXPECT_TRUE(refreshed->front().coalesced);
+    EXPECT_EQ(refreshed->front().task_id, initial->front().task_id);
+
+    const auto current = (*store)->read_task(initial->front().task_id);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    EXPECT_EQ(current->parameters_json, first.parameters_json);
+    EXPECT_EQ(current->payload_json, next_generation.payload_json);
 }
 
 /// Verifies identical function requests from separate SQLite connections share the active run and only failed work

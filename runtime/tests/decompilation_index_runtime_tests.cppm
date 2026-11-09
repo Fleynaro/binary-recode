@@ -84,7 +84,11 @@ make_nested_generation(std::uint64_t task_id, std::string second_field = "field:
          {{decompilation_index::DependencyEntityKind::structure_field, "field:outer.field1", "read"}, "field_read", site},
          {{decompilation_index::DependencyEntityKind::structure_field, std::move(second_field), "read"}, "field_read", site},
          {{decompilation_index::DependencyEntityKind::data_type, "type:leaf", "type_use"}, "value_type", site},
-         {{decompilation_index::DependencyEntityKind::function, "function:callee", "call"}, "direct_call", std::nullopt}}};
+         {{decompilation_index::DependencyEntityKind::function, "function:callee", "call"}, "direct_call", std::nullopt},
+         {{decompilation_index::DependencyEntityKind::function, "function:callee", "source_callee_target"},
+          "direct_source_callee", std::nullopt},
+         {{decompilation_index::DependencyEntityKind::call_target, "function:consumer", "source_callee_snapshot"},
+          "source_callee_snapshot_complete", std::nullopt}}};
     return {std::move(artifact), std::move(dependencies)};
 }
 
@@ -677,6 +681,18 @@ TEST(RuntimeDependencyIndex, NestedFieldsAndArrayIndexesRoundTripThroughTheSidec
     const auto callees = (*index)->query_direct_function_callees("function:consumer");
     ASSERT_TRUE(callees) << (callees ? "" : callees.error().message);
     EXPECT_EQ(*callees, (std::vector<std::string>{"function:callee"}));
+    const auto source_callees = (*index)->query_direct_source_callee_snapshot("function:consumer");
+    ASSERT_TRUE(source_callees) << (source_callees ? "" : source_callees.error().message);
+    ASSERT_TRUE(source_callees->has_value());
+    EXPECT_TRUE(source_callees->value().complete);
+    EXPECT_EQ(source_callees->value().function_identities, (std::vector<std::string>{"function:callee"}));
+    EXPECT_TRUE(source_callees->value().cache_hit);
+    const std::array stale_source_callee_identity{std::string{"function:consumer"}};
+    ASSERT_TRUE((*index)->mark_functions_pending(stale_source_callee_identity));
+    const auto invalidated_source_callees = (*index)->query_direct_source_callee_snapshot("function:consumer");
+    ASSERT_TRUE(invalidated_source_callees) << (invalidated_source_callees ? "" : invalidated_source_callees.error().message);
+    ASSERT_TRUE(invalidated_source_callees->has_value());
+    EXPECT_FALSE(invalidated_source_callees->value().cache_hit);
 
     const auto persisted = (*index)->access_sites("function:consumer");
     ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
@@ -987,6 +1003,12 @@ TEST(RuntimeDependencyIndex, SourceRefreshWorklistDeduplicatesTypedFilesAndPages
     EXPECT_EQ(distinct.size(), 3U);
     EXPECT_TRUE(distinct.contains({core::SourceFileIdentityKind::generated_layout, "shared"}));
     EXPECT_TRUE(distinct.contains({core::SourceFileIdentityKind::data_type_binding, "shared"}));
+    const auto expanded_page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1'000U);
+    ASSERT_TRUE(expanded_page) << (expanded_page ? "" : expanded_page.error().message);
+    EXPECT_EQ(expanded_page->source_files.size(), 3U);
+    EXPECT_FALSE(expanded_page->next_cursor.has_value());
+    const auto oversized_page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1'001U);
+    EXPECT_FALSE(oversized_page);
 
     ASSERT_TRUE((*opened)->clear_source_refresh_files(17U, 3U));
     page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1U);
@@ -1139,7 +1161,12 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     EXPECT_EQ(path_include_page->source_files,
               (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
 
-    ASSERT_TRUE((*opened)->mark_source_file_pending(header.source_identity, "x-moved.h", 3U, 10U));
+    const auto preparation = (*opened)->prepare_source_file_publication(
+        header.source_identity, "x-moved.h", 3U, 10U);
+    ASSERT_TRUE(preparation) << (preparation ? "" : preparation.error().message);
+    EXPECT_EQ(preparation->generation, 3U);
+    ASSERT_TRUE(preparation->previous_relative_path.has_value());
+    EXPECT_EQ(*preparation->previous_relative_path, "x.h");
     const auto pending_recovery_page = (*opened)->query_pending_source_files({}, 10U);
     ASSERT_TRUE(pending_recovery_page) << (pending_recovery_page ? "" : pending_recovery_page.error().message);
     EXPECT_EQ(pending_recovery_page->source_files,

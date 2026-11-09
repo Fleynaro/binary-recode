@@ -1132,7 +1132,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         return core::Result<void>{};
     });
     session->set_generated_source_file_task_publisher(
-        [&](const auto&, std::uint64_t, std::string_view, std::stop_token) {
+        [&](const auto&, std::uint64_t, std::string_view, std::uint64_t, std::stop_token) {
         if (!project_headers_published.load(std::memory_order_acquire))
             source_file_published_before_headers.store(true, std::memory_order_release);
         const auto function_tasks = session_observer->runtime_task_page(0U, 500U, std::nullopt, std::nullopt,
@@ -1260,7 +1260,8 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
     std::string failed_file_identity;
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
     session->set_generated_source_file_task_publisher(
-        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::stop_token)
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::uint64_t,
+            std::stop_token)
             -> core::Result<void> {
         bool fail_this_file{};
         {

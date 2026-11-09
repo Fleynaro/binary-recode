@@ -941,6 +941,20 @@ public:
         const auto instructions = decompilation.raw_instructions.empty()
                                      ? std::span<const core::Instruction>{queried_instructions}
                                      : std::span<const core::Instruction>{decompilation.raw_instructions};
+        std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> source_callee_targets_by_space;
+        const auto add_source_callee_target = [&](const core::Address& target) {
+            if (target != function.key.entry)
+                source_callee_targets_by_space[target.space.name()].try_emplace(target.offset, target);
+        };
+        for (const auto& instruction : instructions) {
+            const bool has_source_callee_flow = instruction.flow.kind == core::FlowKind::call ||
+                                                instruction.flow.kind == core::FlowKind::conditional_call ||
+                                                instruction.flow.kind == core::FlowKind::indirect_call ||
+                                                instruction.flow.kind == core::FlowKind::branch ||
+                                                instruction.flow.kind == core::FlowKind::conditional_branch;
+            if (has_source_callee_flow && instruction.flow.target)
+                add_source_callee_target(*instruction.flow.target);
+        }
         constexpr std::size_t reference_batch_size{1024U};
         constexpr std::size_t reference_page_size{64U};
         std::size_t reference_batch_queries{};
@@ -1302,6 +1316,9 @@ public:
                 extraction_complete = false;
                 continue;
             }
+            if (call_operation && operation.call_target_address && operation.call_target_space)
+                add_source_callee_target(core::Address{core::AddressSpaceId{*operation.call_target_space},
+                                                       *operation.call_target_address});
             if (operation.call_target_address && operation.call_target_space) {
                 const core::Address call_target{core::AddressSpaceId{*operation.call_target_space},
                                                 *operation.call_target_address};
@@ -1323,6 +1340,63 @@ public:
                                                          "callee_namespace");
                 }
             }
+        }
+        {
+            telemetry::Span source_callee_span{"decompilation_index.snapshot.source_callees",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "decompilation_index"};
+            std::size_t target_count{};
+            for (const auto& [unused_space, targets] : source_callee_targets_by_space) {
+                static_cast<void>(unused_space);
+                target_count += targets.size();
+            }
+            constexpr std::size_t maximum_direct_targets{32'768U};
+            constexpr auto target_batch_size = core::contracts::maximum_function_prototype_lookup_batch_size;
+            std::size_t lookup_batches{};
+            bool source_callee_snapshot_complete = target_count <= maximum_direct_targets;
+            if (source_callee_snapshot_complete) {
+                for (const auto& [unused_space, targets] : source_callee_targets_by_space) {
+                    static_cast<void>(unused_space);
+                    std::vector<core::Address> addresses;
+                    addresses.reserve(targets.size());
+                    for (const auto& [unused_offset, address] : targets) {
+                        static_cast<void>(unused_offset);
+                        addresses.push_back(address);
+                    }
+                    for (std::size_t offset{}; offset < addresses.size(); offset += target_batch_size) {
+                        const auto count = std::min(target_batch_size, addresses.size() - offset);
+                        ++lookup_batches;
+                        const auto prototypes = query.function_prototypes_at(
+                            std::span<const core::Address>{addresses}.subspan(offset, count));
+                        if (!prototypes) {
+                            source_callee_snapshot_complete = false;
+                            extraction_complete = false;
+                            continue;
+                        }
+                        for (const auto& callee : *prototypes) {
+                            dependencies.dependencies.push_back(FunctionDependency{
+                                {DependencyEntityKind::function, callee.identity.value(), "source_callee_target"},
+                                "direct_source_callee", std::nullopt});
+                            add_qualified_namespace_dependencies(callee.name, callee.namespace_name,
+                                                                 "callee_namespace");
+                        }
+                    }
+                }
+            } else {
+                extraction_complete = false;
+            }
+            dependencies.dependencies.push_back(FunctionDependency{
+                {DependencyEntityKind::call_target, function_identity, "source_callee_snapshot"},
+                source_callee_snapshot_complete ? "source_callee_snapshot_complete"
+                                                : "source_callee_snapshot_partial",
+                std::nullopt});
+            source_callee_span.attribute("recode.decompilation.snapshot.source_callee_target_count",
+                                         static_cast<std::int64_t>(target_count));
+            source_callee_span.attribute("recode.decompilation.snapshot.source_callee_lookup_batches",
+                                         static_cast<std::int64_t>(lookup_batches));
+            source_callee_span.attribute("recode.decompilation.snapshot.source_callee_snapshot_complete",
+                                         source_callee_snapshot_complete);
+            source_callee_span.result(source_callee_snapshot_complete ? "complete" : "partial");
         }
         if (decompilation.pcode_provenance.empty() && !instructions.empty())
             extraction_complete = false;

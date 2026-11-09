@@ -868,7 +868,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     })) << "A generated file must index namespaces used by its declarations";
 }
 
-TEST(SourceMaterializationService, IndexesNamespaceAncestorsAndFunctionDependenciesPerPhysicalFile) {
+TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_file_input();
     input.types.back().namespace_name = "engine::types";
@@ -890,10 +890,63 @@ TEST(SourceMaterializationService, IndexesNamespaceAncestorsAndFunctionDependenc
         return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
                dependency.entity_id == "engine::types";
     }));
-    EXPECT_TRUE(std::ranges::any_of(dependencies, [](const auto& dependency) {
+    EXPECT_FALSE(std::ranges::any_of(dependencies, [](const auto& dependency) {
         return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_path &&
                dependency.entity_id == "engine::calls";
     }));
+}
+
+TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImplementationFiles) {
+    const service::SourceMaterializationService renderer;
+    const auto make_input = [](core::GeneratedSourceFileKind kind) {
+        auto input = make_function_input(kind);
+        input.functions.front().variables.push_back(core::VariableDescription{
+            .type_state = core::FactState::present,
+            .type = core::DataTypeId{"type.body_local"},
+        });
+        input.function_dependencies.push_back(core::SourceFunctionDependencySnapshot{
+            "function.main", core::SourceDependencyCoverage::complete,
+            {{core::SourceDependencyEntityKind::global_symbol, "global.body_only", {}},
+             {core::SourceDependencyEntityKind::namespace_path, "body::only", {}}}});
+        core::FunctionSignature artifact_signature;
+        artifact_signature.return_type = core::DataTypeId{"type.artifact_return"};
+        artifact_signature.parameters.push_back(core::FunctionParameter{
+            .type = core::DataTypeId{"type.artifact_parameter"},
+            .id = "parameter.artifact_signature",
+        });
+        input.function_artifacts.push_back(core::SourceMaterializationFunctionArtifact{
+            "function.main", "void update(void)\n{\n    return;\n}\n", artifact_signature, {}});
+        return input;
+    };
+    auto header_input = make_input(core::GeneratedSourceFileKind::header);
+    auto implementation_input = make_input(core::GeneratedSourceFileKind::implementation);
+
+    const auto header = renderer.materialize(header_input, {});
+    const auto implementation = renderer.materialize(implementation_input, {});
+
+    ASSERT_TRUE(header) << header.error().message;
+    ASSERT_TRUE(implementation) << implementation.error().message;
+    ASSERT_EQ(header->files.size(), 1U);
+    ASSERT_EQ(implementation->files.size(), 1U);
+    const auto& header_file = header->files.front();
+    const auto& implementation_file = implementation->files.front();
+    const auto has_dependency = [](const auto& file, core::SourceDependencyEntityKind kind,
+                                   std::string_view id) {
+        return std::ranges::any_of(file.dependencies, [kind, id](const auto& dependency) {
+            return dependency.entity_kind == kind && dependency.entity_id == id;
+        });
+    };
+    EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::data_type, "type.body_local"));
+    EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::global_symbol, "global.body_only"));
+    EXPECT_FALSE(has_dependency(header_file, core::SourceDependencyEntityKind::namespace_path, "body::only"));
+    EXPECT_TRUE(has_dependency(header_file, core::SourceDependencyEntityKind::data_type, "type.artifact_return"));
+    EXPECT_TRUE(has_dependency(header_file, core::SourceDependencyEntityKind::function_parameter,
+                               "parameter.artifact_signature"));
+    EXPECT_TRUE(has_dependency(header_file, core::SourceDependencyEntityKind::data_type,
+                               "type.artifact_parameter"));
+    EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::data_type, "type.body_local"));
+    EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::global_symbol, "global.body_only"));
+    EXPECT_TRUE(has_dependency(implementation_file, core::SourceDependencyEntityKind::namespace_path, "body::only"));
 }
 
 // A grouped structure header keeps the complete layout ahead of methods and retains one scope for shared namespaces.
