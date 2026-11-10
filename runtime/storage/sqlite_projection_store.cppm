@@ -22,6 +22,22 @@ import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.observability.telemetry;
 
+namespace recode::runtime::storage {
+
+namespace {
+
+/// Resolves the namespace leaf persisted beside its full path for indexed unqualified-prefix search.
+/// @param path Current namespace path whose segments are separated by `::`.
+/// @return The final path component, or the full path when it has no separator.
+[[nodiscard]] std::string namespace_leaf_name(std::string_view path) {
+    const auto separator = path.rfind("::");
+    return std::string{separator == std::string_view::npos ? path : path.substr(separator + 2U)};
+}
+
+} // namespace
+
+} // namespace recode::runtime::storage
+
 namespace recode::runtime::storage::detail {
 
 namespace {
@@ -571,6 +587,8 @@ public:
             "global_symbol_names(source_name_base,source_name_suffix,entity_id);"
             "CREATE INDEX IF NOT EXISTS global_symbol_names_by_name ON global_symbol_names(name,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_namespace_name ON symbols(namespace_id,name,entity_id) "
+            "WHERE namespace_id<>'';"
             "CREATE TABLE IF NOT EXISTS listing_bookmarks(project_id TEXT NOT NULL,bookmark_id TEXT NOT NULL,"
             "entry_id TEXT NOT NULL,address_space TEXT NOT NULL,address TEXT NOT NULL,color TEXT NOT NULL,"
             "comment TEXT NOT NULL,name TEXT NOT NULL,category TEXT NOT NULL,last_modified INTEGER NOT NULL,"
@@ -703,11 +721,16 @@ public:
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_types_by_size ON data_types(size DESC);"
             "CREATE TABLE IF NOT EXISTS project_namespaces(project_id TEXT NOT NULL,namespace_id TEXT NOT NULL,"
-            "original_path TEXT NOT NULL,current_path TEXT NOT NULL,source_path TEXT NOT NULL,"
+            "original_path TEXT NOT NULL,current_path TEXT NOT NULL,leaf_name TEXT NOT NULL DEFAULT '',"
+            "source_path TEXT NOT NULL,"
             "revision INTEGER NOT NULL DEFAULT 0,"
             "PRIMARY KEY(project_id,namespace_id),UNIQUE(project_id,current_path));"
             "CREATE INDEX IF NOT EXISTS project_namespaces_by_current_path ON "
             "project_namespaces(project_id,current_path,namespace_id);"
+            "CREATE INDEX IF NOT EXISTS project_namespaces_by_search_path ON "
+            "project_namespaces(project_id,current_path COLLATE NOCASE,namespace_id);"
+            "CREATE INDEX IF NOT EXISTS project_namespaces_by_leaf_name ON "
+            "project_namespaces(project_id,leaf_name COLLATE NOCASE,namespace_id);"
             "CREATE INDEX IF NOT EXISTS project_namespaces_by_source_path ON "
             "project_namespaces(project_id,source_path,namespace_id);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
@@ -751,6 +774,8 @@ public:
             "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_prefix ON "
             "data_type_search_documents(project_id,namespace COLLATE NOCASE,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON data_type_search_documents(project_id,category);"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_field_type ON "
+            "data_type_search_documents(project_id,field_type_id) WHERE category='field';"
             "CREATE VIRTUAL TABLE IF NOT EXISTS data_type_search_fts USING fts5(search_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
             "entity_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,created_key TEXT NOT NULL,"
@@ -785,6 +810,8 @@ public:
             "PRIMARY KEY(project_id,entity_id));"
             "CREATE INDEX IF NOT EXISTS function_current_by_name_namespace ON function_current_by_name(project_id,"
             "name,namespace_id,entity_id);"
+            "CREATE INDEX IF NOT EXISTS function_current_by_namespace_name ON function_current_by_name(project_id,"
+            "namespace_id,name,entity_id) WHERE namespace_id<>'';"
             "CREATE INDEX IF NOT EXISTS function_current_by_event ON function_current_by_name(project_id,event_id,"
             "entity_id);"
             "CREATE TABLE IF NOT EXISTS current_type_file_members(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
@@ -3186,6 +3213,9 @@ private:
                 "DROP INDEX IF EXISTS functions_by_space_entry;"
                 "DROP INDEX IF EXISTS symbols_by_classification;"
                 "DROP INDEX IF EXISTS symbols_by_name_namespace;"
+                "DROP INDEX IF EXISTS symbols_by_namespace_name;"
+                "DROP INDEX IF EXISTS project_namespaces_by_search_path;"
+                "DROP INDEX IF EXISTS project_namespaces_by_leaf_name;"
                 "DROP INDEX IF EXISTS symbols_by_scope_address;"
                 "DROP INDEX IF EXISTS symbols_by_address;"
                 "DROP INDEX IF EXISTS regions_by_address;"
@@ -3199,6 +3229,7 @@ private:
                 "DROP INDEX IF EXISTS data_type_search_by_field_type;"
                 "DROP INDEX IF EXISTS data_type_search_page_by_recent;"
                 "DROP INDEX IF EXISTS current_type_file_members_by_file;"
+                "DROP INDEX IF EXISTS function_current_by_namespace_name;"
                 // Do not perform one dirty-scope B-tree lookup per imported function and symbol. Finalization
                 // derives the distinct affected scopes with set-based scans, then restores these runtime triggers.
                 "DROP TRIGGER IF EXISTS listing_rank_function_insert;"
@@ -3277,6 +3308,8 @@ private:
                 "CREATE INDEX IF NOT EXISTS functions_by_space_entry ON functions(space,entry_address);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+                "CREATE INDEX IF NOT EXISTS symbols_by_namespace_name ON symbols(namespace_id,name,entity_id) "
+                "WHERE namespace_id<>'';"
                 "CREATE INDEX IF NOT EXISTS symbols_by_current_name ON symbols(name,namespace_id,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_scope_address ON symbols(namespace,space,address,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_address ON symbols(space,address,entity_id);"
@@ -3303,7 +3336,13 @@ private:
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_namespace_prefix ON "
                 "data_type_search_documents(project_id,namespace COLLATE NOCASE,name,type_id) WHERE category<>'field';"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_field_type ON "
-                "data_type_search_documents(project_id,field_type_id) WHERE category='field';"};
+                "data_type_search_documents(project_id,field_type_id) WHERE category='field';"
+                "CREATE INDEX IF NOT EXISTS function_current_by_namespace_name ON function_current_by_name(project_id,"
+                "namespace_id,name,entity_id) WHERE namespace_id<>'';"
+                "CREATE INDEX IF NOT EXISTS project_namespaces_by_search_path ON "
+                "project_namespaces(project_id,current_path COLLATE NOCASE,namespace_id);"
+                "CREATE INDEX IF NOT EXISTS project_namespaces_by_leaf_name ON "
+                "project_namespaces(project_id,leaf_name COLLATE NOCASE,namespace_id);"};
             restored_indexes += control_flow_reference_index_statements();
             const auto restored = connection_->execute(restored_indexes);
             if (!restored) {
@@ -3623,7 +3662,7 @@ private:
     /// Maximum number of IDs retained while coalescing FTS5 updates inside one SQLite transaction.
     static constexpr std::size_t search_index_batch_size = 400U;
     /// Query-side B-trees deferred during migration and rebuilt before the project is made ready.
-    static constexpr std::int64_t migration_deferred_secondary_index_count{26};
+    static constexpr std::int64_t migration_deferred_secondary_index_count{30};
     /// Maximum source-payload bytes represented by one deferred event-history working set.
     static constexpr std::uint64_t event_history_buffer_payload_limit = 8U * 1024U * 1024U;
 
@@ -8109,9 +8148,9 @@ private:
             if (!occupant->empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "A namespace already owns this current path"));
-            return execute("INSERT INTO project_namespaces(project_id,namespace_id,original_path,current_path,source_path,revision) "
-                           "VALUES(?,?,?,?,?,?);",
-                           {project_->value(), namespace_id, path, path,
+            return execute("INSERT INTO project_namespaces(project_id,namespace_id,original_path,current_path,leaf_name,source_path,revision) "
+                           "VALUES(?,?,?,?,?,?,?);",
+                           {project_->value(), namespace_id, path, path, namespace_leaf_name(path),
                             core::source_namespace_identifier_path(path),
                             sqlite_integer_or_text(event.global_sequence)});
         }
@@ -8182,9 +8221,10 @@ private:
             }
             for (const auto& [id, path] : renamed_paths) {
                 const auto moved = execute(
-                    "UPDATE project_namespaces SET current_path=?,source_path=?,revision=? "
+                    "UPDATE project_namespaces SET current_path=?,leaf_name=?,source_path=?,revision=? "
                     "WHERE project_id=? AND namespace_id=?;",
-                    {path, core::source_namespace_identifier_path(path), sqlite_integer_or_text(event.global_sequence),
+                    {path, namespace_leaf_name(path), core::source_namespace_identifier_path(path),
+                     sqlite_integer_or_text(event.global_sequence),
                      project_->value(), id});
                 if (!moved)
                     return moved;

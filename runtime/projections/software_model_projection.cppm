@@ -1814,6 +1814,38 @@ public:
             "Project-model string text search requires an indexed SQLite entity query"));
     }
 
+    /// Delegates namespace prefix search to the revision-pinned SQLite entity query without materializing a catalog.
+    /// @param request Prefix, optional stable-identity cursor, and bounded page limit.
+    /// @return Exact count and selected current namespace rows, or an argument, storage, or integrity diagnostic.
+    /// @throws No exception; query-provider failures are returned as diagnostics.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelNamespaceTextSearchPage>
+    project_model_namespace_text_search_page(
+        const core::contracts::ProjectModelNamespaceTextSearchRequest& request) const override {
+        using Page = core::contracts::ProjectModelNamespaceTextSearchPage;
+        if (request.query.size() > 4096U || request.cursor_namespace_id.size() > 256U || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model namespace text search is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->namespace_text_search_page(request);
+            if (!selected) {
+                log_entity_query_failure("namespace_text_search_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            if (selected->rows.size() > request.limit)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Namespace text-search page exceeded its row bound"));
+            return Page{selected->total_count, std::move(selected->rows)};
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite namespace search query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Project-model namespace text search requires an indexed SQLite entity query"));
+    }
+
     /// Returns the most recent durable event timestamp for one aggregate identity.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {

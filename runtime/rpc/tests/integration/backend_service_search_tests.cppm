@@ -267,6 +267,14 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         return result.at("id").string().starts_with("symbol.legacy-analysis.") &&
                result.at("name").string() == "demangle_fixture::Calculator::add";
     })) << analyzer_symbol_search.stringify();
+    const auto qualified_symbol_namespace_search = service().handle(
+        "search/global", object({{"query", "demangle_fixture::Calculator"}, {"filter", "functions"},
+                                  {"requestId", "rpc-qualified-symbol-namespace-search"},
+                                  {"limit", std::int64_t{30}}}));
+    EXPECT_TRUE(std::ranges::any_of(qualified_symbol_namespace_search.at("results").array(), [](const auto& result) {
+        return result.at("id").string().starts_with("symbol.legacy-analysis.") &&
+               result.at("name").string() == "demangle_fixture::Calculator::add";
+    })) << qualified_symbol_namespace_search.stringify();
 
     const auto listing_entry = first_instruction_entry();
     const auto listing_entry_id = listing_entry.at("id").string();
@@ -699,8 +707,9 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         EXPECT_EQ(namespace_display_name, function_symbol)
             << "Namespace lookup did not preserve the qualified function identity";
 
+        const auto qualified_type_name = std::string{"engine::"} + std::string{type_name};
         const auto type_search = service().handle(
-            "search/global", object({{"query", std::string{type_name}}, {"filter", "types"},
+            "search/global", object({{"query", qualified_type_name}, {"filter", "types"},
                                       {"requestId", "rpc-dependent-type-" + std::string{type_name}}}));
         std::optional<JsonValue> selected_type;
         for (const auto& result : type_search.at("results").array()) {
@@ -724,6 +733,26 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         }
         ASSERT_TRUE(selected_type.has_value()) << "PDB-derived engine type was not searchable: " << type_name
                                                << "; search=" << type_search.stringify();
+
+        if (type_name == "Entity") {
+            const auto partial_qualified_type_search = service().handle(
+                "search/global", object({{"query", "engine::Ent"}, {"filter", "types"},
+                                          {"requestId", "rpc-qualified-type-name-fragment"},
+                                          {"limit", std::int64_t{30}}}));
+            EXPECT_TRUE(std::ranges::any_of(partial_qualified_type_search.at("results").array(),
+                                            [&](const auto& result) {
+                return result.at("id").string() == selected_type->at("id").string();
+            })) << partial_qualified_type_search.stringify();
+            const auto qualified_function_search = service().handle(
+                "search/global", object({{"query", qualified_type_name}, {"filter", "functions"},
+                                          {"requestId", "rpc-qualified-function-namespace-search"},
+                                          {"limit", std::int64_t{30}}}));
+            EXPECT_TRUE(std::ranges::any_of(qualified_function_search.at("results").array(),
+                                            [&](const auto& result) {
+                return result.at("id").string() == function_id &&
+                       result.at("name").string() == function_symbol;
+            })) << qualified_function_search.stringify();
+        }
 
         const auto [type_contains_function, type_coverage, type_display_name] =
             includes_function("dataType", selected_type->at("id").string(), function_id);

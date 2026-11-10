@@ -162,8 +162,9 @@ public:
         const auto raw_query = query_value->string();
         const auto filter = required_string(params, "filter");
         const auto request_id = required_string(params, "requestId");
-        static constexpr std::array<std::string_view, 8> filters{"all",       "functions", "globals", "types",
-                                                                 "fields",    "strings",   "bookmarks", "breakpoints"};
+        static constexpr std::array<std::string_view, 9> filters{"all",       "functions", "globals", "types",
+                                                                 "fields",    "strings",   "bookmarks", "breakpoints",
+                                                                 "namespaces"};
         if (std::ranges::find(filters, filter) == filters.end())
             throw RpcError{-32602, "Unsupported search filter: " + filter};
         const auto first_query_character = raw_query.find_first_not_of(" \t\r\n");
@@ -200,7 +201,8 @@ public:
         const auto valid_group = [&](std::string_view value) {
             if (filter == "all")
                 return value == "functions" || value == "globals" || value == "types" || value == "fields" ||
-                       value == "strings" || value == "bookmarks" || value == "breakpoints";
+                       value == "strings" || value == "bookmarks" || value == "breakpoints" ||
+                       value == "namespaces";
             if (filter == "functions")
                 return is_function_category(value);
             if (filter == "types")
@@ -258,6 +260,12 @@ public:
             std::string source_kind;
         };
         const auto candidate_precedes = [](const SearchCandidate& left, const SearchCandidate& right) {
+            if (left.bucket == "namespaces" && right.bucket == "namespaces") {
+                const auto& left_name = left.result.at("name").string();
+                const auto& right_name = right.result.at("name").string();
+                return left_name == right_name ? left.result.at("id").string() < right.result.at("id").string()
+                                               : left_name < right_name;
+            }
             const auto left_time = left.result.at("lastModified").integer();
             const auto right_time = right.result.at("lastModified").integer();
             if (left_time != right_time)
@@ -277,7 +285,7 @@ public:
         std::size_t generated_global_cache_match_count{};
         std::size_t generated_global_timestamp_batch_count{};
         const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
-                                    bool record_category_count = true) {
+                                    bool record_category_count = true, bool cursor_applied_in_storage = false) {
             const auto& kind = result.at("kind").string();
             const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
             if (record_category_count)
@@ -285,7 +293,7 @@ public:
             if ((!page_category.empty() && page_category != bucket) ||
                 (category_filter != "all" && category_filter != bucket))
                 return;
-            if (cursor_timestamp.has_value()) {
+            if (cursor_timestamp.has_value() && !cursor_applied_in_storage) {
                 const auto timestamp = result.at("lastModified").integer();
                 const auto& id = result.at("id").string();
                 if (timestamp > *cursor_timestamp || (timestamp == *cursor_timestamp && id <= cursor_id))
@@ -307,14 +315,52 @@ public:
             return lowered_value.find(lowered_query) != std::string::npos ||
                    lowered_value.find(lowered_indexed_query) != std::string::npos;
         };
-        const auto display_qualified_name = [this, &query_view](const core::NamespaceId& namespace_id,
-                                                                std::string_view namespace_name,
-                                                                std::string_view name) {
-            const auto current_namespace = !namespace_id.empty() && context_.current_namespace_path_by_id
-                                               ? context_.current_namespace_path_by_id(namespace_id, query_view)
-                                               : context_.current_namespace_path
-                                                     ? context_.current_namespace_path(namespace_name, query_view)
-                                                     : std::string{namespace_name};
+        std::unordered_map<std::string, std::string> current_namespace_paths_by_id;
+        const auto preload_namespace_paths = [&](std::span<const core::NamespaceId> namespace_ids) {
+            if (!query_view)
+                return;
+            std::vector<core::NamespaceId> missing_ids;
+            std::unordered_set<std::string> seen;
+            seen.reserve(namespace_ids.size());
+            for (const auto& namespace_id : namespace_ids) {
+                if (namespace_id.empty() || current_namespace_paths_by_id.contains(namespace_id.value()) ||
+                    !seen.emplace(namespace_id.value()).second)
+                    continue;
+                missing_ids.push_back(namespace_id);
+            }
+            constexpr std::size_t namespace_batch_size{400U};
+            for (std::size_t offset{}; offset < missing_ids.size(); offset += namespace_batch_size) {
+                const auto count = std::min(namespace_batch_size, missing_ids.size() - offset);
+                const auto mappings = query_view->namespace_paths_by_identity_checked(
+                    std::span<const core::NamespaceId>{missing_ids}.subspan(offset, count));
+                if (!mappings)
+                    throw RpcError{-32001, "Global search could not resolve current namespace paths: " +
+                                               mappings.error().message};
+                for (const auto& mapping : *mappings)
+                    current_namespace_paths_by_id.insert_or_assign(mapping.namespace_id.value(),
+                                                                    mapping.current_path);
+            }
+            for (const auto& namespace_id : missing_ids)
+                if (!current_namespace_paths_by_id.contains(namespace_id.value()))
+                    throw RpcError{-32001, "Global search could not resolve namespace identity " +
+                                               namespace_id.value()};
+        };
+        const auto display_qualified_name = [this, &query_view,
+                                             &current_namespace_paths_by_id](const core::NamespaceId& namespace_id,
+                                                                             std::string_view namespace_name,
+                                                                             std::string_view name) {
+            std::string current_namespace;
+            if (!namespace_id.empty()) {
+                if (const auto path = current_namespace_paths_by_id.find(namespace_id.value());
+                    path != current_namespace_paths_by_id.end())
+                    current_namespace = path->second;
+                else if (context_.current_namespace_path_by_id)
+                    current_namespace = context_.current_namespace_path_by_id(namespace_id, query_view);
+            } else if (context_.current_namespace_path) {
+                current_namespace = context_.current_namespace_path(namespace_name, query_view);
+            } else {
+                current_namespace = namespace_name;
+            }
             return current_namespace.empty() ? std::string{name}
                                              : current_namespace + "::" + std::string{name};
         };
@@ -384,6 +430,11 @@ public:
                 span.attribute("recode.search.function_catalog_scan_count", std::int64_t{0});
                 span.attribute("recode.search.function_search_source", "sqlite_projection");
                 category_counts[std::string{function_bucket}] += total;
+                std::vector<core::NamespaceId> namespace_ids;
+                namespace_ids.reserve(selected->rows.size());
+                for (const auto& match : selected->rows)
+                    namespace_ids.push_back(match.function.namespace_id);
+                preload_namespace_paths(namespace_ids);
                 for (const auto& match : selected->rows) {
                     const auto& function = match.function;
                     const auto simple_name = function.name.empty()
@@ -417,8 +468,12 @@ public:
             request.query = indexed_query;
             request.filter = std::string{filter};
             request.category_filter = category_filter;
-            request.page_category = page_category;
-            if (cursor_timestamp) {
+            const bool valid_symbol_page_category =
+                page_category.empty() ||
+                (filter == "all" && (page_category == "functions" || page_category == "globals")) ||
+                (filter == "functions" && (page_category == "import" || page_category == "export"));
+            request.page_category = valid_symbol_page_category ? page_category : std::string{};
+            if (cursor_timestamp && !request.page_category.empty()) {
                 request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
                 request.cursor_entity_id = cursor_id;
             }
@@ -428,6 +483,12 @@ public:
                 throw RpcError{-32001, "Global symbol search failed: " + selected.error().message};
             for (const auto& [category, count] : selected->category_counts)
                 category_counts[category] += static_cast<std::int64_t>(count);
+
+            std::vector<core::NamespaceId> namespace_ids;
+            namespace_ids.reserve(selected->rows.size());
+            for (const auto& match : selected->rows)
+                namespace_ids.emplace_back(match.namespace_id);
+            preload_namespace_paths(namespace_ids);
 
             for (const auto& match : selected->rows) {
                 if (match.category == "global") {
@@ -443,7 +504,8 @@ public:
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
                          {"dependencyEntityId", "global." + match.address->space.name() + "." + address_text},
-                         {"name", display_qualified_name({}, match.namespace_name, match.name)},
+                         {"name", display_qualified_name(core::NamespaceId{match.namespace_id}, match.namespace_name,
+                                                         match.name)},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                          {"navigation",
@@ -459,7 +521,8 @@ public:
                                    {"kind", "functions"},
                                    {"entityKind", "functions"},
                                    {"category", match.category},
-                                      {"name", display_qualified_name({}, match.namespace_name, match.name)},
+                                      {"name", display_qualified_name(core::NamespaceId{match.namespace_id},
+                                                                      match.namespace_name, match.name)},
                                    {"detail", imported ? "external symbol" : "exported symbol"},
                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                    {"navigation", object({{"kind", "listing"},
@@ -494,6 +557,19 @@ public:
                 std::vector<const GeneratedGlobal*> pending_globals;
                 pending_globals.reserve(timestamp_batch_limit);
                 const auto flush_generated_globals = [&] {
+                    if (pending_globals.empty()) {
+                        pending_globals.clear();
+                        return;
+                    }
+                    std::vector<core::NamespaceId> namespace_ids;
+                    namespace_ids.reserve(pending_globals.size());
+                    for (const auto* global : pending_globals)
+                        namespace_ids.push_back(global->namespace_id);
+                    preload_namespace_paths(namespace_ids);
+                    std::erase_if(pending_globals, [&](const GeneratedGlobal* global) {
+                        return !query_matches(display_qualified_name(global->namespace_id, global->namespace_name,
+                                                                     global->name));
+                    });
                     if (pending_globals.empty())
                         return;
                     std::vector<std::string> entity_ids;
@@ -536,12 +612,13 @@ public:
                         const auto& global = *pending_globals[index];
                         const auto address_text =
                             context_.address_string(core::Address{core::AddressSpaceId{global.space}, global.address});
+                        const auto display_name =
+                            display_qualified_name(global.namespace_id, global.namespace_name, global.name);
                         auto result = object({{"id", global.id},
                                            {"kind", "globals"},
                                            {"entityKind", "globals"},
                                            {"dependencyEntityId", "global." + global.space + "." + address_text},
-                                              {"name", display_qualified_name(global.namespace_id, global.namespace_name,
-                                                                               global.name)},
+                                              {"name", display_name},
                                            {"detail", "global variable at " + address_text},
                                            {"lastModified", static_cast<std::int64_t>(timestamps[index])},
                                            {"navigation", object({{"kind", "listing"},
@@ -676,6 +753,32 @@ public:
                                                                std::string{error.what()}.substr(0U, 256U)}});
                 }
         }
+        if ((filter == "all" || filter == "namespaces") && !type_picker) {
+            if (!query_view)
+                throw RpcError{-32001, "Global namespace search requires a pinned SQLite project query"};
+            core::contracts::ProjectModelNamespaceTextSearchRequest request;
+            request.query = indexed_query;
+            request.limit = static_cast<std::size_t>(page_size);
+            if (cursor_timestamp && page_category == "namespaces")
+                request.cursor_namespace_id = cursor_id;
+            const auto selected = query_view->project_model_namespace_text_search_page(request);
+            if (!selected)
+                throw RpcError{-32001, "Global namespace search failed: " + selected.error().message};
+            category_counts["namespaces"] += static_cast<std::int64_t>(selected->total_count);
+            for (const auto& match : selected->rows) {
+                const auto namespace_id = match.namespace_id.value();
+                add_result(object({{"id", namespace_id},
+                                   {"kind", "namespaces"},
+                                   {"entityKind", "namespaces"},
+                                   {"name", match.current_path},
+                                   {"detail", "child namespace"},
+                                   {"lastModified", std::int64_t{0}},
+                                   {"navigation", object({{"kind", "namespace"},
+                                                          {"namespaceId", namespace_id}})}}),
+                           {}, {}, false, true);
+            }
+        }
+
         const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
             switch (kind) {
                 case core::DataTypeKind::pointer:
@@ -704,8 +807,12 @@ public:
             request.filter = std::string{filter};
             request.category_filter = category_filter;
             request.type_candidates_only = type_picker;
-            request.page_category = page_category;
-            if (cursor_timestamp)
+            const bool valid_type_page_category =
+                page_category.empty() ||
+                (filter == "all" && (page_category == "types" || page_category == "fields")) ||
+                (filter == "types" && is_type_category(page_category));
+            request.page_category = valid_type_page_category ? page_category : std::string{};
+            if (cursor_timestamp && !request.page_category.empty())
                 request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
             request.cursor_entity_id = cursor_id;
             request.limit = static_cast<std::size_t>(page_size);
@@ -713,6 +820,12 @@ public:
             if (selected) {
                 for (const auto& [category, count] : selected->category_counts)
                     category_counts[category] += static_cast<std::int64_t>(count);
+
+                std::vector<core::NamespaceId> namespace_ids;
+                namespace_ids.reserve(selected->types.size());
+                for (const auto& type : selected->types)
+                    namespace_ids.push_back(type.namespace_id);
+                preload_namespace_paths(namespace_ids);
 
                 std::unordered_map<std::string_view, const core::DataTypeDescriptor*> types_by_id;
                 types_by_id.reserve(selected->types.size());
@@ -723,8 +836,13 @@ public:
                     if (const auto cached = types_by_id.find(id); cached != types_by_id.end())
                         return cached->second;
                     const auto [type, inserted] = fetched_types.try_emplace(std::string{id});
-                    if (inserted)
+                    if (inserted) {
                         type->second = query_view->data_type(id);
+                        if (type->second) {
+                            const std::array<core::NamespaceId, 1U> namespace_ids{type->second->namespace_id};
+                            preload_namespace_paths(namespace_ids);
+                        }
+                    }
                     return type->second ? &*type->second : nullptr;
                 };
                 const auto render_type_name = [&](const auto& self, std::string_view id,
@@ -856,6 +974,16 @@ public:
             const auto right_time = right.at("lastModified").integer();
             if (left_time != right_time)
                 return left_time > right_time;
+            const auto& left_kind = left.at("kind").string();
+            const auto& right_kind = right.at("kind").string();
+            if (left_kind != right_kind)
+                return left_kind < right_kind;
+            if (left_kind == "namespaces") {
+                const auto& left_name = left.at("name").string();
+                const auto& right_name = right.at("name").string();
+                if (left_name != right_name)
+                    return left_name < right_name;
+            }
             return left.at("id").string() < right.at("id").string();
         });
         auto serialized_category_counts = object({});
