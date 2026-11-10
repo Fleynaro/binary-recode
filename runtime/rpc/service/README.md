@@ -85,7 +85,10 @@ algorithms live in the `source/` child package.
   value and its shared address projection over borrowed function, instruction,
   symbol, and bounded PE memory-region snapshots. Rows keep narrow indexes, so
   adding a small set of segment headers does not embed region strings in every
-  listing record.
+  listing record. Listing pages reconcile data and padding row categories with
+  the pinned SQLite memory-region query before resolving analyzer data objects,
+  so stale in-memory permissions cannot turn executable fill bytes into typed
+  data rows.
 - [`source/`](source/README.md) contains stateless generated-source support;
   its type renderer depends on core descriptors and a borrowed resolver, while
   its repository owns the process-local generated artifact cache.
