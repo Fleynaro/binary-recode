@@ -1,0 +1,45 @@
+# Task Execution Report
+
+## Task Statement
+
+Diagnose and fix why F2 cannot change a generated function parameter type in the GZF migration profile. The initial report concerned a grouped `recode/classes/Ped_/Ped_.h` header; the user later provided a live reproduction in `recode/functions/FUN_140002080/FUN_140002080.h`. In that header, F2 on the first parameter's collision-safe receiver type `engine::Ped_*` fails to open the type picker, while F2 on the second parameter's `int4` works. The same receiver parameter is editable in the corresponding `.cpp` function definition. Reproduce through the running migration backend, trace editor context resolution and source mapping, implement the fix, and run focused validation.
+
+The first attached diagnostic records the active grouped header, caret token `int1`, and `source/resolveSymbol` mapping the declaration to `function/prototype`; the user confirmed they pressed F2 on the type token. The later attached screenshot and diagnostic identify `Ped_` in the ordinary function header, line `void_t __thiscall damage(engine::Ped_* this_, int4 param_1);`, with `generatedTypeChangeable: false`. The user explicitly confirmed that F2 works on `int4` and that the receiver type works in the `.cpp` definition.
+
+## Execution Timeline
+
+- 2026-11-10 16:42 UTC - Task started; inspected the user-provided diagnostic and screenshot.
+- 2026-11-10 17:25 UTC - User supplied a fresh live migration reproduction in `FUN_140002080.h`; confirmed the failure is on `engine::Ped_*`, while `int4` and the `.cpp` receiver type work.
+- 2026-11-10 17:38 UTC - Used `runtime/rpc/rpc-agent.bat discover` to identify the active backend, then made read-only `source/map` and `function/get` calls against the user workspace.
+- 2026-11-10 17:41 UTC - Confirmed the `.h` map has only a parameter entry with transient `typeId: engine::Ped_*`, while the `.cpp` map has the canonical receiver pointer ID. Implemented a canonical-signature-first header map and added GZF integration coverage.
+- 2026-11-10 17:42–17:44 UTC (approx.) - Built `recode_runtime_rpc_tests` in the isolated `build/qualified-name-validation-vs2026` directory. The alternate build reconfigured and rebuilt most targets (766 Ninja steps); it did not touch the active primary backend executable.
+- 2026-11-10 17:45 UTC (approx.) - First focused GZF test run failed because the new test expected the per-function header before requesting source refresh. Added an explicit refresh and wait.
+- 2026-11-10 17:47 UTC (approx.) - A build attempt without the Visual Studio developer environment failed immediately on missing `<cstddef>`. Retried with `VsDevCmd.bat`; the incremental build and link succeeded, while CMake emitted non-fatal C++ module-location disagreement diagnostics.
+- 2026-11-10 17:48 UTC (approx.) - Focused test then exposed that the explicit refresh had been placed before the existing assertion that migration queues no decompilation. Moved the regression after that invariant.
+- 2026-11-10 17:51–17:54 UTC (approx.) - Rebuilt the changed integration test, reran the focused GZF migration test successfully, and confirmed `git diff --check` passes.
+
+## Implementation Details
+
+`generated_function_source_map` built header maps by parsing the decompiler's C++ source first, even when a canonical signature was available on the artifact or function snapshot. For this function, the parsed receiver spelling was `engine::Ped_*`, a source alias created to avoid a collision between a type and namespace. It was not a SQLite data-type identity, so descriptor lookup failed and no `editTarget: type` range was emitted for `Ped_`. The `.cpp` map retained the canonical pointer entry from the function artifact, explaining why editing that same receiver type worked in the definition. Header mapping now prefers the canonical artifact or snapshot signature before falling back to source parsing. Added a GZF migration regression that checks both the exact receiver token range and `source/resolveSymbol` result in the generated function header. See [`runtime/rpc/service/backend_source_rpc.cppm`](../runtime/rpc/service/backend_source_rpc.cppm) and [`runtime/rpc/tests/integration/backend_service_project_tests.cppm`](../runtime/rpc/tests/integration/backend_service_project_tests.cppm).
+
+## Problems and Resolutions
+
+An earlier focused grouped-method test command was interrupted before it returned, so it produced no result. The active VS Code session holds the primary `build/recode-backend.exe`; validation therefore used the existing isolated `build/qualified-name-validation-vs2026` directory and built only its RPC test target, avoiding the `build.bat rpc` wrapper that removes the published backend executable before rebuilding.
+
+The first new regression run reached the check before the header was materialized. The test now explicitly requests `source/refreshEntity` and waits for that function's generated files. Placing that request before the test's existing no-automatic-decompilation assertion caused the next run to fail because the explicit request left a completed decompile task in the queue; moving the regression after that invariant resolved the ordering issue without weakening the migration assertion.
+
+One incremental build was first invoked without `VsDevCmd.bat` and failed in 0.3 seconds because MSVC could not find `<cstddef>`. Retrying with the developer environment succeeded. CMake printed module-location disagreement diagnostics during dyndep generation on both incremental builds, but Ninja completed compilation and linking with exit code 0.
+
+## Validation
+
+Read-only active-backend validation on 2026-11-10: `source/map` for `FUN_140002080.h` returned the receiver parameter with transient `typeId: engine::Ped_*` but no typed range; the same request for `FUN_140002080.cpp` returned an editable type range with canonical ID `ghidra.type.288230376151711754`. `function/get` confirmed the canonical parameter identity.
+
+The isolated RPC test target compiled and linked successfully. The first focused invocation failed after 13.6 seconds because the function header had not been materialized; the second failed after 26.3 seconds because the explicit source refresh preceded the test's queue-empty invariant. After moving that coverage below the invariant, the final focused invocation passed: `BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive` (28.2 seconds). It verifies the generated `Ped_` range carries the receiver parameter's canonical type ID and that `source/resolveSymbol` returns `editTarget: type` and the expected `fieldId`. `git diff --check` passed. No full backend suite was run for this targeted mapping fix.
+
+## Performance and Process Reflection
+
+Total wall-clock time from report creation at 2026-11-10 16:42:31 UTC to final update at 17:54:15 UTC was about 1 hour 12 minutes. The first roughly 59 minutes covered reproducing and tracing the live editor context and source-map behavior; the remaining 13 minutes covered implementation, builds, focused retries, and reporting. Editing and investigation time were not instrumented separately. Four target-build invocations were made: one broad isolated rebuild that took at least 2 minutes 30 seconds as observed across command waits, one incremental attempt that failed in 0.3 seconds without the Visual Studio environment, and two successful incremental builds taking 11.5 and 13.3 seconds. The focused GZF filter was invoked three times, taking 13.6 seconds, 26.3 seconds, and 28.2 seconds; the first two exposed test setup/order issues and the final run passed. One earlier grouped-method filtered command was interrupted before returning and produced no result or reliable duration. `git diff --check` was run four times in this task and passed each time. The final validation was intentionally a single filtered GZF migration integration test because it directly covers this source-map regression; a full suite was unnecessary for this narrow backend change. No agent or worktree conflicts occurred. The main avoidable delay was starting a large alternate build tree with stale compiler outputs; next time, check whether a ready isolated test target exists before configuring or rebuilding it, and preserve the Visual Studio developer environment on every build invocation.
+
+## Final Outcome
+
+The generated function-header source map now prefers the canonical artifact or function signature, falling back to parsing rendered source only when no canonical signature exists. Regression coverage confirms that the collision-safe `Ped_` receiver token in `FUN_140002080.h` maps to the canonical parameter type and remains resolvable through `source/resolveSymbol`. The isolated RPC test target built, the focused GZF migration test passed, and `git diff --check` passed. No frontend code or RPC contract changed. The user's already-running migration session still has the old backend process loaded; close/relaunch that session to exercise this backend fix interactively. No full backend suite was run for this targeted issue.

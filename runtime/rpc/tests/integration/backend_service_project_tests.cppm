@@ -1683,6 +1683,71 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     expect_no_function_decompilation_tasks();
 
+    // Keep migration's no-automatic-decompilation invariant above this explicit source request. The imported receiver's
+    // generated source name is collision-safe (`Ped_`), while its canonical parameter retains a stable Ghidra pointer
+    // identity. Header F2 must resolve that token through the canonical signature instead of reparsing the alias into
+    // an unindexed transient type ID.
+    constexpr std::string_view receiver_function_id{"FUN_140002080"};
+    const auto receiver_function = migration_service.handle(
+        "function/get", object({{"functionId", std::string{receiver_function_id}}}));
+    ASSERT_TRUE(receiver_function.is_object()) << receiver_function.stringify();
+    ASSERT_FALSE(receiver_function.at("parameters").array().empty()) << receiver_function.stringify();
+    const auto& receiver_parameter = receiver_function.at("parameters").array().front();
+    const auto receiver_parameter_id = receiver_parameter.at("id").string();
+    const auto receiver_type_id = receiver_parameter.at("typeId").string();
+    const auto receiver_header_path =
+        generated_root / receiver_function.at("sourceFiles").at("declarationPath").string();
+    static_cast<void>(migration_service.handle(
+        "source/refreshEntity", object({{"entityId", std::string{receiver_function_id}}})));
+    static_cast<void>(wait_for_function_source_files(migration_service, receiver_function_id));
+    ASSERT_TRUE(std::filesystem::is_regular_file(receiver_header_path)) << receiver_header_path.string();
+    const auto receiver_header_map = migration_service.handle(
+        "source/map", object({{"documentPath", receiver_header_path.string()},
+                              {"functionId", std::string{receiver_function_id}}}));
+    const auto receiver_type_entry = std::ranges::find_if(
+        receiver_header_map.at("entries").array(), [&](const auto& entry) {
+            const auto* field_id = entry.find("fieldId");
+            const auto* edit_target = entry.find("editTarget");
+            return entry.at("entityType").string() == "type" && field_id != nullptr &&
+                   field_id->string() == receiver_parameter_id && edit_target != nullptr &&
+                   edit_target->string() == "type";
+        });
+    ASSERT_NE(receiver_type_entry, receiver_header_map.at("entries").array().end())
+        << receiver_header_map.stringify();
+    EXPECT_EQ(receiver_type_entry->at("typeId").string(), receiver_type_id)
+        << receiver_type_entry->stringify();
+    std::ifstream receiver_header_file{receiver_header_path, std::ios::binary};
+    ASSERT_TRUE(receiver_header_file.is_open()) << receiver_header_path.string();
+    const std::string receiver_header_text{std::istreambuf_iterator<char>{receiver_header_file},
+                                           std::istreambuf_iterator<char>{}};
+    std::vector<std::string_view> receiver_header_lines;
+    for (std::size_t line_start{}; line_start <= receiver_header_text.size();) {
+        const auto line_end = receiver_header_text.find('\n', line_start);
+        receiver_header_lines.emplace_back(receiver_header_text.data() + line_start,
+                                           (line_end == std::string::npos ? receiver_header_text.size() : line_end) -
+                                               line_start);
+        if (line_end == std::string::npos)
+            break;
+        line_start = line_end + 1U;
+    }
+    const auto& receiver_range = receiver_type_entry->at("range");
+    const auto receiver_line = static_cast<std::size_t>(receiver_range.at("startLine").integer());
+    ASSERT_LT(receiver_line, receiver_header_lines.size()) << receiver_header_text;
+    const auto receiver_start = static_cast<std::size_t>(receiver_range.at("startCharacter").integer());
+    const auto receiver_end = static_cast<std::size_t>(receiver_range.at("endCharacter").integer());
+    ASSERT_LE(receiver_end, receiver_header_lines[receiver_line].size()) << receiver_header_lines[receiver_line];
+    EXPECT_EQ(receiver_header_lines[receiver_line].substr(receiver_start, receiver_end - receiver_start), "Ped_");
+    const auto resolved_receiver_type = migration_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", receiver_header_path.string()},
+                {"functionId", std::string{receiver_function_id}},
+                {"line", receiver_range.at("startLine")},
+                {"character", receiver_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_receiver_type.is_null()) << receiver_type_entry->stringify();
+    EXPECT_EQ(resolved_receiver_type.at("editTarget").string(), "type") << resolved_receiver_type.stringify();
+    EXPECT_EQ(resolved_receiver_type.at("fieldId").string(), receiver_parameter_id)
+        << resolved_receiver_type.stringify();
+
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = decompiler_get_when_ready(
         migration_service, first_function_result->at("id").string());

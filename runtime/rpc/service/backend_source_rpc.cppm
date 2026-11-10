@@ -12259,11 +12259,12 @@ public:
         if (is_header) {
             const auto header = generated_function_header(function, artifact->source, artifact->signature);
             source_for_line_map = header;
-            // Source rendering can preserve imported spellings whose canonical analyzer type is opaque. Resolve
-            // the actual declaration first so F12 targets match the tokens the editor sees in the generated header.
-            auto signature = function_signature_for_source(function, artifact->source, {}, nullptr, true);
+            // Use the canonical ABI that generated the declaration before trying to reconstruct it from C++ text.
+            // Re-parsing a collision-safe source alias such as `engine::Ped_*` can produce a transient type ID that
+            // has no SQLite descriptor, leaving the declaration's type token without an editable source-map entry.
+            auto signature = artifact->signature ? artifact->signature : function.signature;
             if (!signature)
-                signature = artifact->signature ? artifact->signature : function.signature;
+                signature = function_signature_for_source(function, artifact->source, {}, nullptr, true);
             if (!signature)
                 signature = recovered_parameter_signature(artifact->entries, function.key.entity.value());
             const auto comments = artifact->signature ? function_comment_text(*artifact->signature) : std::string{};
