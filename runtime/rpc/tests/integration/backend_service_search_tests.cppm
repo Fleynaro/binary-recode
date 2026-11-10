@@ -743,6 +743,14 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
                                             [&](const auto& result) {
                 return result.at("id").string() == selected_type->at("id").string();
             })) << partial_qualified_type_search.stringify();
+            const auto case_insensitive_qualified_type_search = service().handle(
+                "search/global", object({{"query", "ENGINE::eNT"}, {"filter", "types"},
+                                          {"requestId", "rpc-case-insensitive-qualified-type"},
+                                          {"limit", std::int64_t{30}}}));
+            EXPECT_TRUE(std::ranges::any_of(case_insensitive_qualified_type_search.at("results").array(),
+                                            [&](const auto& result) {
+                return result.at("id").string() == selected_type->at("id").string();
+            })) << case_insensitive_qualified_type_search.stringify();
             const auto qualified_function_search = service().handle(
                 "search/global", object({{"query", qualified_type_name}, {"filter", "functions"},
                                           {"requestId", "rpc-qualified-function-namespace-search"},
@@ -752,6 +760,24 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
                 return result.at("id").string() == function_id &&
                        result.at("name").string() == function_symbol;
             })) << qualified_function_search.stringify();
+            const auto case_insensitive_function_search = service().handle(
+                "search/global", object({{"query", "ENGINE::eNTITY::eNTITY"}, {"filter", "functions"},
+                                          {"requestId", "rpc-case-insensitive-qualified-function"},
+                                          {"limit", std::int64_t{30}}}));
+            EXPECT_TRUE(std::ranges::any_of(case_insensitive_function_search.at("results").array(),
+                                            [&](const auto& result) {
+                return result.at("id").string() == function_id &&
+                       result.at("name").string() == function_symbol;
+            })) << case_insensitive_function_search.stringify();
+            const auto case_insensitive_namespace_prefix_search = service().handle(
+                "search/global", object({{"query", "ENGINE::eNTITY::"}, {"filter", "functions"},
+                                          {"requestId", "rpc-case-insensitive-qualified-namespace-prefix"},
+                                          {"limit", std::int64_t{30}}}));
+            EXPECT_TRUE(std::ranges::any_of(case_insensitive_namespace_prefix_search.at("results").array(),
+                                            [&](const auto& result) {
+                return result.at("id").string() == function_id &&
+                       result.at("name").string() == function_symbol;
+            })) << case_insensitive_namespace_prefix_search.stringify();
         }
 
         const auto [type_contains_function, type_coverage, type_display_name] =

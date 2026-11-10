@@ -1272,18 +1272,8 @@ public:
         const bool qualified_name_fragment = qualified_query.has_value() &&
                                              !qualified_query->name_fragment.empty();
         std::string function_name_query = request.query;
-        std::string function_namespace_id;
         std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> function_prefix_namespace;
         if (qualified_query) {
-            if (qualified_name_fragment) {
-                const auto namespace_id = namespace_id_by_current_path(qualified_query->namespace_path);
-                if (!namespace_id) {
-                    span.fail(namespace_id.error(), "resolve_qualified_namespace");
-                    return std::unexpected(namespace_id.error());
-                }
-                if (*namespace_id)
-                    function_namespace_id = (**namespace_id).value();
-            }
             function_prefix_namespace =
                 sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
             function_name_query = std::string{qualified_query->name_fragment};
@@ -1305,22 +1295,18 @@ public:
         const bool use_trigram_index = !query_all && fts_match.has_value();
         const std::string qualified_direct_predicate = !qualified_query
             ? std::string{}
-            : function_namespace_id.empty()
+            : !qualified_name_fragment
                   ? " AND 0"
-                  : " AND n.namespace_id<>'' AND n.namespace_id=? AND "
+                  : " AND n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) AND "
                     "(CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')";
         const std::string exact_name_predicate = qualified_query
-            ? (function_namespace_id.empty() && !function_prefix_namespace
-                   ? " AND 0"
-                   : " AND (" + (function_namespace_id.empty()
-                                     ? std::string{}
-                                     : "(n.namespace_id<>'' AND n.namespace_id=? AND "
-                                       "(CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
-                                       "LIKE ? ESCAPE '\\'))") +
-                         (function_namespace_id.empty() || !function_prefix_namespace ? "" : " OR ") +
-                         (!function_prefix_namespace ? std::string{}
-                          : "(n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id "
-                            "FROM matching_namespace_ids))") + ")")
+            ? " AND (" +
+                  (qualified_name_fragment
+                       ? std::string{"(n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM "
+                                     "direct_namespace_ids) AND "
+                                     "(CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')) OR "}
+                       : std::string{}) +
+                  "(n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM matching_namespace_ids)))"
             : " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
               "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
               "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
@@ -1329,15 +1315,21 @@ public:
         const auto namespace_subtree_cte = [&]() {
             if (!function_prefix_namespace)
                 return std::string{};
-            return std::string{"WITH matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+            return std::string{"WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
                                "SELECT namespace_id FROM project_namespaces INDEXED BY "
-                               "project_namespaces_by_current_path WHERE project_id=? AND "
-                               "(current_path=? OR (current_path>=? AND current_path<?))) "};
+                               "project_namespaces_by_search_path WHERE project_id=? AND "
+                               "current_path COLLATE NOCASE=?), "
+                               "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                               "SELECT namespace_id FROM project_namespaces INDEXED BY "
+                               "project_namespaces_by_search_path WHERE project_id=? AND "
+                               "(current_path COLLATE NOCASE=? OR (current_path COLLATE NOCASE>=? AND "
+                               "current_path COLLATE NOCASE<?))) "};
         };
         const auto namespace_subtree_values = [&]() {
             if (!function_prefix_namespace)
                 return std::vector<std::string>{};
-            return std::vector<std::string>{project_.value(), function_prefix_namespace->exact_path,
+            return std::vector<std::string>{project_.value(), std::string{qualified_query->namespace_path},
+                                            project_.value(), function_prefix_namespace->exact_path,
                                             function_prefix_namespace->lower_bound,
                                             function_prefix_namespace->upper_bound};
         };
@@ -1346,10 +1338,8 @@ public:
             values.push_back(project_.value());
             if (!query_all) {
                 if (qualified_query) {
-                    if (!function_namespace_id.empty()) {
-                        values.push_back(function_namespace_id);
+                    if (qualified_name_fragment)
                         values.push_back(pattern);
-                    }
                 } else {
                     values.push_back(pattern);
                     values.push_back(pattern);
@@ -1393,10 +1383,8 @@ public:
             auto values = namespace_subtree_values();
             const auto append_direct_values = [&] {
                 if (qualified_query) {
-                    if (!function_namespace_id.empty()) {
-                        values.push_back(function_namespace_id);
+                    if (qualified_name_fragment)
                         values.push_back(pattern);
-                    }
                 } else {
                     values.push_back(pattern);
                     values.push_back(pattern);
@@ -1566,18 +1554,8 @@ public:
         const auto qualified_query = sqlite_entity_query_detail::parse_qualified_name_query(request.query);
         const bool is_qualified_query = qualified_query.has_value();
         const auto name_fragment = qualified_query ? qualified_query->name_fragment : std::string_view{request.query};
-        std::string direct_namespace_id;
         std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> prefix_namespace;
         if (qualified_query) {
-            if (!name_fragment.empty()) {
-                const auto namespace_id = namespace_id_by_current_path(qualified_query->namespace_path);
-                if (!namespace_id) {
-                    span.fail(namespace_id.error(), "resolve_qualified_symbol_namespace");
-                    return std::unexpected(namespace_id.error());
-                }
-                if (*namespace_id)
-                    direct_namespace_id = (**namespace_id).value();
-            }
             prefix_namespace = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
         }
 
@@ -1599,26 +1577,32 @@ public:
         if (is_qualified_query) {
             const auto prefix = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
             qualified_candidate_cte =
-                "WITH matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
-                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_current_path "
-                "WHERE project_id=? AND (current_path=? OR (current_path>=? AND current_path<?))), "
+                "WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND current_path COLLATE NOCASE=?), "
+                "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND (current_path COLLATE NOCASE=? OR "
+                "(current_path COLLATE NOCASE>=? AND current_path COLLATE NOCASE<?))), "
                 "matching_symbols(rowid) AS MATERIALIZED (";
-            qualified_candidate_values = {project_.value(), prefix.exact_path, prefix.lower_bound, prefix.upper_bound};
+            qualified_candidate_values = {project_.value(), std::string{qualified_query->namespace_path},
+                                          project_.value(), prefix.exact_path, prefix.lower_bound, prefix.upper_bound};
             std::string candidate_selects;
-            if (!direct_namespace_id.empty() && !name_fragment.empty()) {
+            if (!name_fragment.empty()) {
                 if (use_qualified_name_trigram) {
                     candidate_selects =
                         "SELECT s.rowid FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid "
                         "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\' AND s.namespace_id<>'' "
-                        "AND s.namespace_id=?";
+                        "AND s.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids)";
                     qualified_candidate_values.insert(qualified_candidate_values.end(),
-                                                      {fts_pattern, exact_pattern, direct_namespace_id});
+                                                      {fts_pattern, exact_pattern});
                 } else {
                     candidate_selects =
                         "SELECT s.rowid FROM symbols s INDEXED BY symbols_by_namespace_name "
-                        "WHERE s.namespace_id<>'' AND s.namespace_id=? AND s.name LIKE ? ESCAPE '\\'";
+                        "WHERE s.namespace_id<>'' AND s.namespace_id IN (SELECT namespace_id FROM "
+                        "direct_namespace_ids) AND s.name LIKE ? ESCAPE '\\'";
                     qualified_candidate_values.insert(qualified_candidate_values.end(),
-                                                      {direct_namespace_id, exact_pattern});
+                                                      {exact_pattern});
                 }
             }
             if (prefix_namespace) {
@@ -2151,18 +2135,8 @@ public:
         const auto qualified_query = sqlite_entity_query_detail::parse_qualified_name_query(request.query);
         const bool is_qualified_query = qualified_query.has_value();
         const auto name_fragment = qualified_query ? qualified_query->name_fragment : std::string_view{request.query};
-        std::string direct_namespace_id;
         std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> prefix_namespace;
         if (qualified_query) {
-            if (!name_fragment.empty()) {
-                const auto namespace_id = namespace_id_by_current_path(qualified_query->namespace_path);
-                if (!namespace_id) {
-                    span.fail(namespace_id.error(), "resolve_qualified_type_namespace");
-                    return std::unexpected(namespace_id.error());
-                }
-                if (*namespace_id)
-                    direct_namespace_id = (**namespace_id).value();
-            }
             prefix_namespace = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
         }
 
@@ -2187,31 +2161,37 @@ public:
         std::vector<std::string> qualified_type_candidate_values;
         if (is_qualified_query) {
             qualified_type_candidate_cte =
-                "WITH matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
-                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_current_path "
-                "WHERE project_id=? AND (current_path=? OR (current_path>=? AND current_path<?))), ";
+                "WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND current_path COLLATE NOCASE=?), "
+                "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND (current_path COLLATE NOCASE=? OR "
+                "(current_path COLLATE NOCASE>=? AND current_path COLLATE NOCASE<?))), ";
             qualified_type_candidate_values = {
-                project_.value(), prefix_namespace->exact_path, prefix_namespace->lower_bound,
-                prefix_namespace->upper_bound};
+                project_.value(), std::string{qualified_query->namespace_path}, project_.value(),
+                prefix_namespace->exact_path, prefix_namespace->lower_bound, prefix_namespace->upper_bound};
             std::string matched_type_selects;
-            if (!direct_namespace_id.empty() && !name_fragment.empty()) {
+            if (!name_fragment.empty()) {
                 if (fts_match) {
                     matched_type_selects =
                         "SELECT d.result_id FROM data_type_search_fts f "
                         "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
                         "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field' "
-                        "AND d.namespace_id=? AND d.name LIKE ? ESCAPE '\\'";
+                        "AND d.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) "
+                        "AND d.name LIKE ? ESCAPE '\\'";
                     qualified_type_candidate_values.insert(
                         qualified_type_candidate_values.end(),
-                        {*fts_match, project_.value(), direct_namespace_id, exact_pattern});
+                        {*fts_match, project_.value(), exact_pattern});
                 } else {
                     matched_type_selects =
                         "SELECT d.result_id FROM data_type_search_documents d "
                         "INDEXED BY data_type_search_by_namespace_id "
-                        "WHERE d.project_id=? AND d.namespace_id=? AND d.category<>'field' "
+                        "WHERE d.project_id=? AND d.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) "
+                        "AND d.category<>'field' "
                         "AND d.name LIKE ? ESCAPE '\\'";
                     qualified_type_candidate_values.insert(qualified_type_candidate_values.end(),
-                                                           {project_.value(), direct_namespace_id, exact_pattern});
+                                                           {project_.value(), exact_pattern});
                 }
             }
             if (prefix_namespace) {

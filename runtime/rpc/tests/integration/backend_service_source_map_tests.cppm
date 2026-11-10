@@ -355,6 +355,14 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
         return result.at("id").string() == global_id &&
                result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested::engine_state";
     })) << renamed_qualified_global.stringify();
+    const auto case_insensitive_renamed_global = service().handle(
+        "search/global", object({{"query", "RPC_NAMESPACE_AFTER_" + suffix + "::NESTED::ENGINE_STATE"},
+                                  {"filter", "globals"},
+                                  {"requestId", "rpc-case-insensitive-global-after-namespace-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(case_insensitive_renamed_global.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested::engine_state";
+    })) << case_insensitive_renamed_global.stringify();
     const auto renamed_namespace_search = service().handle(
         "search/global", object({{"query", "rpc_namespace_after_" + suffix + "::Nested"},
                                   {"filter", "namespaces"},
@@ -370,7 +378,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
         return result.at("id").string() == global_id;
     })) << stale_qualified_global.stringify();
     const auto type_picker_namespace_search = service().handle(
-        "search/global", object({{"query", "rpc_namespace_after_" + suffix + "::Nested"}, {"filter", "types"},
+        "search/global", object({{"query", "RPC_NAMESPACE_AFTER_" + suffix + "::NESTED"}, {"filter", "types"},
                                   {"typePicker", true}, {"requestId", "rpc-qualified-type-picker-namespace"},
                                   {"limit", std::int64_t{30}}}));
     EXPECT_TRUE(std::ranges::any_of(type_picker_namespace_search.at("results").array(), [&](const auto& result) {
