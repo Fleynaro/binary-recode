@@ -8097,17 +8097,23 @@ public:
                     member.role == core::GeneratedSourceEntityRole::declaration &&
                     effective_symbols.contains(member.entity_id))
                     member_ids.push_back(member.entity_id);
-            constexpr std::size_t name_batch_size = core::contracts::maximum_project_model_symbol_name_lookup_count;
-            for (std::size_t offset{}; offset < member_ids.size(); offset += name_batch_size) {
-                const auto count = std::min(name_batch_size, member_ids.size() - offset);
-                const auto current_names = query->symbol_names_checked(
+            // Cached artifact metadata can lag behind namespace moves. Refresh the durable snapshots for only this
+            // file's members in one bounded set query before rendering their current names and namespace paths.
+            constexpr auto symbol_batch_size = core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+            for (std::size_t offset{}; offset < member_ids.size(); offset += symbol_batch_size) {
+                const auto count = std::min(symbol_batch_size, member_ids.size() - offset);
+                const auto current_symbols = query->symbols_by_identity_checked(
                     std::span<const std::string>{member_ids}.subspan(offset, count));
-                if (!current_names)
-                    throw RpcError{-32001, "Unable to resolve current generated global names: " +
-                                               current_names.error().message};
-                for (const auto& name : *current_names)
-                    if (auto symbol = effective_symbols.find(name.symbol_id); symbol != effective_symbols.end())
-                        symbol->second.name = name.name;
+                if (!current_symbols)
+                    throw RpcError{-32001, "Unable to resolve current generated global symbols: " +
+                                               current_symbols.error().message};
+                for (const auto& current : *current_symbols) {
+                    if (auto symbol = effective_symbols.find(current.id.value()); symbol != effective_symbols.end()) {
+                        symbol->second.name = current.name;
+                        symbol->second.namespace_name = current.namespace_name;
+                        symbol->second.namespace_id = current.namespace_id;
+                    }
+                }
             }
         }
         apply_global_symbol_overlays(effective_symbols);
