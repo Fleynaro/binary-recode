@@ -850,7 +850,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
         return dependency.entity_kind == core::SourceDependencyEntityKind::memory_region &&
                dependency.entity_id == "ram:0x5000";
     })) << "A generated global declaration must be indexed by its address-backed dependency identity";
-    ASSERT_EQ(file.source_map.size(), 8U);
+    ASSERT_EQ(file.source_map.size(), 9U);
     EXPECT_EQ(std::ranges::count_if(file.source_map, [](const auto& entry) {
                   return entry.entity_id == "game" && entry.edit_target == "name";
               }),
@@ -859,6 +859,10 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     EXPECT_TRUE(std::ranges::any_of(file.source_map, [](const auto& entry) {
         return entry.entity_id == "type.i32" && entry.edit_target == "type";
     })) << "A mapped field type use must resolve to its materialized type declaration";
+    EXPECT_EQ(std::ranges::count_if(file.source_map, [](const auto& entry) {
+                  return entry.entity_id == "function.main" && entry.edit_target == "prototype";
+              }),
+              1U) << "The generated function declaration must retain its prototype mapping";
     const auto field_comment = std::ranges::find_if(file.source_map, [](const auto& entry) {
         return entry.entity_id == "field.player.health" && entry.edit_target == "comment";
     });

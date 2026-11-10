@@ -752,10 +752,11 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
     function.namespace_name = "engine::Ped";
     core::FunctionSignature signature;
     signature.this_call = true;
-    signature.calling_convention.name = "__thiscall";
+    // The renderer prefixes common ABI aliases; source-map lookup must use the emitted `__thiscall` spelling.
+    signature.calling_convention.name = "thiscall";
     signature.return_type = core::DataTypeId{"type.void"};
     signature.parameters = {
-        core::FunctionParameter{.name = "this_", .type = core::DataTypeId{"type.ped_pointer"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.ped_pointer"}, .ordinal = 0U},
     };
     function.signature = signature;
     constexpr std::string_view source_text =
@@ -820,6 +821,29 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
                   implementation_convention->start_column,
                   implementation_convention->end_column - implementation_convention->start_column),
               "__thiscall");
+    const auto parameter = [&](const auto& entries) {
+        return std::ranges::find_if(entries, [&](const auto& entry) {
+            return entry.entity_id == function.key.entity.value() + ".parameter.0" && entry.name == "this";
+        });
+    };
+    const auto declaration_parameter = parameter(*declaration_mapping);
+    const auto implementation_parameter = parameter(*implementation_mapping);
+    ASSERT_NE(declaration_parameter, declaration_mapping->end());
+    ASSERT_NE(implementation_parameter, implementation_mapping->end());
+    const auto declaration_parameter_line = source_line_at(source_text, declaration_parameter->start_line);
+    const auto implementation_parameter_line = source_line_at(implementation_text, implementation_parameter->start_line);
+    EXPECT_EQ(declaration_parameter_line.substr(
+                  declaration_parameter->start_column,
+                  declaration_parameter->end_column - declaration_parameter->start_column),
+              "this_");
+    EXPECT_EQ(implementation_parameter_line.substr(
+                  implementation_parameter->start_column,
+                  implementation_parameter->end_column - implementation_parameter->start_column),
+              "this_");
+    EXPECT_TRUE(declaration_convention->end_column <= declaration_parameter->start_column ||
+                declaration_parameter->end_column <= declaration_convention->start_column);
+    EXPECT_TRUE(implementation_convention->end_column <= implementation_parameter->start_column ||
+                implementation_parameter->end_column <= implementation_convention->start_column);
 }
 
 TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAndStatementRanges) {
@@ -872,13 +896,39 @@ TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAn
               "void update_state() {");
 }
 
+TEST(SourceMaterializationSourceMap, DoesNotMapIdentifierMarkupInsideAnotherIdentifier) {
+    constexpr std::string_view source_text = "void_t __thiscall engine::Ped_1::damage(engine::Ped* this_)\n";
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 1U, .element = "var", .emitted_text = "this", .varnode_ref = 1U},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 2U, .element = "var", .emitted_text = "this_", .varnode_ref = 2U},
+    };
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    EXPECT_FALSE(mapped->node_locations.contains(1U))
+        << "A `this` markup node must not bind to the `this` substring inside `__thiscall` or `this_`";
+    const auto parameter = mapped->node_locations.find(2U);
+    ASSERT_NE(parameter, mapped->node_locations.end());
+    EXPECT_EQ(source_text.substr(parameter->second.first, parameter->second.second - parameter->second.first), "this_");
+}
+
 TEST(SourceMaterializationSourceMap, MapsNestedStatementTokensBeyondANarrowParentRange) {
-    constexpr std::string_view source_text =
-        "void select_value() {\n"
-        "    if (ready) {\n"
-        "        perform_work();\n"
-        "    }\n"
-        "}\n";
+    constexpr std::string_view source_text = "void select_value() {\n"
+                                             "    if (ready) {\n"
+                                             "        perform_work();\n"
+                                             "    }\n"
+                                             "}\n";
     constexpr std::array<std::uint64_t, 1> addresses{0x140001010U};
     const std::array nodes{
         core::SourceMaterializationFunctionMarkupText{.node_id = 1U,

@@ -195,18 +195,35 @@ public:
         const auto find_markup_text = [&](std::string_view text, std::size_t start, std::size_t end) {
             if (start > end || end > request.source.size())
                 return std::pair{std::string_view::npos, false};
+            if (text.empty())
+                return std::pair{std::string_view::npos, false};
             const auto bounded_source = request.source.substr(start, end - start);
-            const auto relative_match = bounded_source.find(text);
-            const auto match =
-                relative_match == std::string_view::npos ? std::string_view::npos : start + relative_match;
-            const auto searched_bytes =
-                relative_match == std::string_view::npos
-                    ? bounded_source.size()
-                    : relative_match + std::min(text.size(), bounded_source.size() - relative_match);
-            if (searched_bytes > request.maximum_search_work_bytes - search_work_bytes)
-                return std::pair{match, true};
-            search_work_bytes += searched_bytes;
-            return std::pair{match, false};
+            const auto identifier_character = [](char value) {
+                return std::isalnum(static_cast<unsigned char>(value)) != 0 || value == '_';
+            };
+            const bool identifier_token = std::isdigit(static_cast<unsigned char>(text.front())) == 0 &&
+                                          std::ranges::all_of(text, identifier_character);
+            std::size_t search_offset{};
+            while (search_offset <= bounded_source.size()) {
+                const auto relative_match = bounded_source.find(text, search_offset);
+                const auto searched_end =
+                    relative_match == std::string_view::npos
+                        ? bounded_source.size()
+                        : relative_match + std::min(text.size(), bounded_source.size() - relative_match);
+                const auto searched_bytes = searched_end - search_offset;
+                if (searched_bytes > request.maximum_search_work_bytes - search_work_bytes)
+                    return std::pair{std::string_view::npos, true};
+                search_work_bytes += searched_bytes;
+                if (relative_match == std::string_view::npos)
+                    return std::pair{std::string_view::npos, false};
+                if (!identifier_token ||
+                    ((relative_match == 0U || !identifier_character(bounded_source[relative_match - 1U])) &&
+                     (relative_match + text.size() == bounded_source.size() ||
+                      !identifier_character(bounded_source[relative_match + text.size()]))))
+                    return std::pair{start + relative_match, false};
+                search_offset = relative_match + 1U;
+            }
+            return std::pair{std::string_view::npos, false};
         };
         /// Finds one field spelling as a complete C++ identifier token outside comments and literals.
         /// @param text Field spelling supplied by native markup.
@@ -2413,23 +2430,68 @@ public:
             return std::unexpected(
                 core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
 
-        if (signature && !signature->calling_convention.name.empty()) {
+        if (signature) {
             const auto declaration_prefix = source.substr(declaration_start, name_offset - declaration_start);
-            const auto convention = std::string_view{signature->calling_convention.name};
-            for (auto offset = declaration_prefix.find(convention); offset != std::string_view::npos;
-                 offset = declaration_prefix.find(convention, offset + 1U)) {
-                const auto end = offset + convention.size();
-                const bool identifier_before = offset != 0U && is_identifier_character(declaration_prefix[offset - 1U]);
-                const bool identifier_after =
-                    end < declaration_prefix.size() && is_identifier_character(declaration_prefix[end]);
-                if (identifier_before || identifier_after)
-                    continue;
-                if (!append_entity(function_id, core::SourceMaterializationEntityKind::function,
-                                   core::SourceMaterializationRangeRole::declaration, declaration_start + offset,
-                                   declaration_start + end, {}, {}, {}, function.name, "calling-convention"))
+            static constexpr std::array<std::string_view, 5> rendered_conventions{"__cdecl", "__stdcall", "__fastcall",
+                                                                                  "__thiscall", "__vectorcall"};
+            const auto source_convention = std::string_view{signature->calling_convention.name};
+            const auto find_last_convention = [&](std::string_view token) -> std::optional<std::size_t> {
+                if (token.empty())
+                    return std::nullopt;
+                std::optional<std::size_t> matched_offset;
+                for (auto offset = declaration_prefix.find(token); offset != std::string_view::npos;
+                     offset = declaration_prefix.find(token, offset + 1U)) {
+                    const auto end = offset + token.size();
+                    const bool identifier_before =
+                        offset != 0U && is_identifier_character(declaration_prefix[offset - 1U]);
+                    const bool identifier_after =
+                        end < declaration_prefix.size() && is_identifier_character(declaration_prefix[end]);
+                    if (!identifier_before && !identifier_after)
+                        matched_offset = offset;
+                }
+                return matched_offset;
+            };
+            const bool infer_convention_from_source = source_convention.empty() || source_convention == "unknown" ||
+                                                      source_convention == "default" ||
+                                                      source_convention == "windows-x64";
+            std::string convention;
+            if (infer_convention_from_source) {
+                // The renderer recovers a known convention from source text when prototype metadata is unspecified.
+                // Choose the final convention token so a function-pointer return type cannot shadow the function's.
+                std::optional<std::size_t> matched_offset;
+                std::size_t matched_size{};
+                for (const auto candidate : rendered_conventions) {
+                    const auto offset = find_last_convention(candidate);
+                    if (offset && (!matched_offset || *offset > *matched_offset)) {
+                        matched_offset = *offset;
+                        matched_size = candidate.size();
+                    }
+                }
+                if (matched_offset && !append_entity(function_id, core::SourceMaterializationEntityKind::function,
+                                                     core::SourceMaterializationRangeRole::declaration,
+                                                     declaration_start + *matched_offset,
+                                                     declaration_start + *matched_offset + matched_size, {}, {}, {},
+                                                     function.name, "calling-convention"))
                     return std::unexpected(
                         core::Error{core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
-                break;
+            } else {
+                if (source_convention.starts_with("__")) {
+                    convention = source_convention;
+                } else if (source_convention == "cdecl" || source_convention == "stdcall" ||
+                           source_convention == "fastcall" || source_convention == "thiscall" ||
+                           source_convention == "vectorcall") {
+                    // text_builder emits common unprefixed ABI aliases with the C++ `__` prefix.
+                    convention = "__" + std::string{source_convention};
+                }
+                if (const auto matched_offset = find_last_convention(convention)) {
+                    if (!append_entity(function_id, core::SourceMaterializationEntityKind::function,
+                                       core::SourceMaterializationRangeRole::declaration,
+                                       declaration_start + *matched_offset,
+                                       declaration_start + *matched_offset + convention.size(), {}, {}, {},
+                                       function.name, "calling-convention"))
+                        return std::unexpected(core::Error{
+                            core::DiagnosticCode::invalid_argument, "Source-map entry budget exceeded", {}});
+                }
             }
         }
 
