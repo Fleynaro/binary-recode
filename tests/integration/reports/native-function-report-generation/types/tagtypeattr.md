@@ -21,7 +21,7 @@
 | 2 | `0x14` | `dwReserved` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 3 | `0x18` | `memidConstructor` | [`int4`](int4.md) | `4 bytes` |  |
 | 4 | `0x1C` | `memidDestructor` | [`int4`](int4.md) | `4 bytes` |  |
-| 5 | `0x20` | `lpstrSchema` | `PdbSimplePointer` | `8 bytes` |  |
+| 5 | `0x20` | `lpstrSchema` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 6 | `0x28` | `cbSizeInstance` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 7 | `0x2C` | `typekind` | [`tagTYPEKIND`](tagtypekind.md) | `4 bytes` |  |
 | 8 | `0x30` | `cFuncs` | [`uint2`](uint2.md) | `2 bytes` |  |

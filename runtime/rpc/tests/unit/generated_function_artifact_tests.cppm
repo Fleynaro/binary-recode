@@ -380,14 +380,14 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesFunctionNamesWithoutSynthetic
     EXPECT_EQ(artifact.source.find("void $fun("), std::string::npos) << artifact.source;
 }
 
-/// Replaces archive-era function namespace wrappers with the collision-resolved namespace while preserving the body.
+/// Replaces archive-era function namespace wrappers with the resolved namespace while preserving the body.
 TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesArchivedNamespaceWrappersAgainstResolvedFunctionNamespace) {
     const core::AddressSpaceId ram{"ram"};
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"archived-namespace-function"},
                                      core::Address{ram, 0x140001080U}};
     function.name = "guarded_call_fixture";
-    function.namespace_name = "recode_scope___crt_seh_guarded_call_void_1";
+    function.namespace_name = "crt_seh_guarded_call_void_";
 
     core::FunctionSignature signature;
     signature.return_type = core::DataTypeId{"void_t"};
@@ -409,8 +409,9 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesArchivedNamespaceWrappersAga
 
     const auto artifact = build_named_function_artifact(function, decompilation);
 
-    EXPECT_NE(artifact.source.find("recode_scope___crt_seh_guarded_call_void_1"), std::string::npos)
+    EXPECT_NE(artifact.source.find("crt_seh_guarded_call_void_::guarded_call_fixture(void)"), std::string::npos)
         << artifact.source;
+    EXPECT_EQ(artifact.source.find("namespace crt_seh_guarded_call_void_ {"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("namespace __crt_seh_guarded_call_void {"), std::string::npos)
         << artifact.source;
     EXPECT_NE(artifact.source.find("int body_marker = 17;\n  (void)body_marker;\n  return;"), std::string::npos)
@@ -446,16 +447,16 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, RewritesNativeFreeFunctionQualificatio
         "} // namespace __FrameHandler3\n";
 
     const auto render_namespace = [](std::string_view name_space) {
-        return name_space == "__FrameHandler3" ? std::string{"recode_scope___FrameHandler3_1"}
+        return name_space == "__FrameHandler3" ? std::string{"FrameHandler3_ns"}
                                                 : std::string{name_space};
     };
     const auto artifact = build_named_function_artifact(
         function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
         source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
 
-    EXPECT_NE(artifact.source.find("namespace recode_scope___FrameHandler3_1"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("namespace FrameHandler3_ns"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << artifact.source;
-    EXPECT_EQ(artifact.source.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos)
+    EXPECT_EQ(artifact.source.find("FrameHandler3_ns::GetRangeOfTrysToCheck"), std::string::npos)
         << artifact.source;
     EXPECT_NE(artifact.source.find("__cdecl GetRangeOfTrysToCheck("), std::string::npos) << artifact.source;
     EXPECT_NE(artifact.source.find("return rehidden;"), std::string::npos) << artifact.source;
@@ -721,7 +722,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, QualifiesUnmarkedNamespacedConstantGlo
         return space == "ram" && offset == global_address ? std::addressof(global_symbol) : nullptr;
     };
     const auto render_namespace = [](std::string_view name_space) {
-        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_"} : std::string{name_space};
     };
     const auto artifact = build_named_function_artifact(
         function, decompilation, {}, nullptr, {}, find_global, {},
@@ -733,7 +734,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, QualifiesUnmarkedNamespacedConstantGlo
 
     ASSERT_EQ(artifact.globals.size(), 1U);
     EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
-    EXPECT_NE(artifact.source.find("engine::Asset_1::vftable"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("engine::Asset_::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("{ vftable = 0; }"), std::string::npos) << artifact.source;
 }
 
@@ -1258,14 +1259,14 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesScopedMsvcGlobalNames) {
                              "(void)engine::Asset::`vftable'; }\n";
 
     const auto render_namespace = [](std::string_view name_space) {
-        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_"} : std::string{name_space};
     };
     const auto artifact = build_named_function_artifact(
         function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
         source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
 
     EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
-    EXPECT_NE(artifact.source.find("engine::Asset_1::vftable"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("engine::Asset_::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::`vftable'"), std::string::npos) << artifact.source;
 }

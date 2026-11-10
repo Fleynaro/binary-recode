@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _ldiv_t_1;
+struct _ldiv_t_;
 
 #include "types/builtins.h"
 
@@ -36,16 +36,16 @@ struct _ldiv_t_1;
 #ifndef RECODE_TYPE_DECL_9854c8643f6b4c00
 #define RECODE_TYPE_DECL_9854c8643f6b4c00
 #pragma pack(push, 1)
-struct alignas(4) _ldiv_t_1 {
+struct alignas(4) _ldiv_t_ {
     int4 quot; // offset 0 | No comment
     int4 rem; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_ldiv_t_1) == 8, "ReCode type size mismatch: _ldiv_t_1");
-static_assert(alignof(_ldiv_t_1) == 4, "ReCode type alignment mismatch: _ldiv_t_1");
-static_assert(offsetof(_ldiv_t_1, quot) == 0, "ReCode field offset mismatch: quot");
-static_assert(offsetof(_ldiv_t_1, rem) == 4, "ReCode field offset mismatch: rem");
+static_assert(sizeof(_ldiv_t_) == 8, "ReCode type size mismatch: _ldiv_t_");
+static_assert(alignof(_ldiv_t_) == 4, "ReCode type alignment mismatch: _ldiv_t_");
+static_assert(offsetof(_ldiv_t_, quot) == 0, "ReCode field offset mismatch: quot");
+static_assert(offsetof(_ldiv_t_, rem) == 4, "ReCode field offset mismatch: rem");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

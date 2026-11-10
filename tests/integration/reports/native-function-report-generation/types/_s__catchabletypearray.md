@@ -27,7 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _s__CatchableTypeArray_1;
+struct _s__CatchableTypeArray_;
 
 #include "types/builtins.h"
 
@@ -35,14 +35,14 @@ struct _s__CatchableTypeArray_1;
 #ifndef RECODE_TYPE_DECL_32ad687032df0548
 #define RECODE_TYPE_DECL_32ad687032df0548
 #pragma pack(push, 1)
-struct alignas(4) _s__CatchableTypeArray_1 {
+struct alignas(4) _s__CatchableTypeArray_ {
     int4 nCatchableTypes; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_s__CatchableTypeArray_1) == 4, "ReCode type size mismatch: _s__CatchableTypeArray_1");
-static_assert(alignof(_s__CatchableTypeArray_1) == 4, "ReCode type alignment mismatch: _s__CatchableTypeArray_1");
-static_assert(offsetof(_s__CatchableTypeArray_1, nCatchableTypes) == 0, "ReCode field offset mismatch: nCatchableTypes");
+static_assert(sizeof(_s__CatchableTypeArray_) == 4, "ReCode type size mismatch: _s__CatchableTypeArray_");
+static_assert(alignof(_s__CatchableTypeArray_) == 4, "ReCode type alignment mismatch: _s__CatchableTypeArray_");
+static_assert(offsetof(_s__CatchableTypeArray_, nCatchableTypes) == 0, "ReCode field offset mismatch: nCatchableTypes");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

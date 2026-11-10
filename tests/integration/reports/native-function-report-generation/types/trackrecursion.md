@@ -21,16 +21,16 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace UnDecorator_1 {
+namespace UnDecorator {
 namespace getDecoratedName {
 namespace __l2 {
 struct TrackRecursion;
 } // namespace __l2
 } // namespace getDecoratedName
-} // namespace UnDecorator_1
+} // namespace UnDecorator
 
 
-namespace UnDecorator_1 {
+namespace UnDecorator {
 namespace getDecoratedName {
 namespace __l2 {
 // <recode-type id="type.pdb.named.5c111b727771957eca330ad4cb42cd40498a4d9b5f3f1345fb5821b9fc63fe28">
@@ -51,6 +51,6 @@ static_assert(alignof(TrackRecursion) == 1, "ReCode type alignment mismatch: Tra
 
 } // namespace __l2
 } // namespace getDecoratedName
-} // namespace UnDecorator_1
+} // namespace UnDecorator
 
 ```

@@ -1,9 +1,9 @@
-# Type `EHExceptionRecord`
+# Type `EHExceptionRecord_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.40b21038494dc0c70a5af5224d46995661ffc019835714917e58f4cd699f3520`
-- **Name:** `EHExceptionRecord`
+- **Name:** `EHExceptionRecord_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -32,10 +32,10 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct EHExceptionRecord;
-namespace EHExceptionRecord_1 {
+namespace EHExceptionRecord {
 struct EHParameters;
-} // namespace EHExceptionRecord_1
+} // namespace EHExceptionRecord
+struct EHExceptionRecord_;
 struct _EXCEPTION_RECORD;
 
 #include "types/builtins.h"
@@ -44,7 +44,7 @@ struct _EXCEPTION_RECORD;
 #ifndef RECODE_TYPE_DECL_5b53a6a8f3d14315
 #define RECODE_TYPE_DECL_5b53a6a8f3d14315
 #pragma pack(push, 1)
-struct alignas(8) EHExceptionRecord {
+struct alignas(8) EHExceptionRecord_ {
     uint4 ExceptionCode; // offset 0 | No comment
     uint4 ExceptionFlags; // offset 4 | No comment
     _EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment

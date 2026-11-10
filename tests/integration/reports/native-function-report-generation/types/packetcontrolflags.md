@@ -59,12 +59,12 @@ static_assert(alignof(PacketControlFlags) == 4, "ReCode type alignment mismatch:
 
 ---
 
-# Type `PacketControlFlags`
+# Type `PacketControlFlags_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e3073878a651dec1acfc78835129a51045a8a514934f84a6098d1e361dbc5ddc`
-- **Name:** `PacketControlFlags`
+- **Name:** `PacketControlFlags_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -91,7 +91,7 @@ static_assert(alignof(PacketControlFlags) == 4, "ReCode type alignment mismatch:
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct PacketControlFlags;
+struct PacketControlFlags_;
 
 #include "types/builtins.h"
 
@@ -99,7 +99,7 @@ struct PacketControlFlags;
 #ifndef RECODE_TYPE_DECL_73ebae8af0b706f4
 #define RECODE_TYPE_DECL_73ebae8af0b706f4
 #pragma pack(push, 1)
-struct alignas(4) PacketControlFlags {
+struct alignas(4) PacketControlFlags_ {
     ::std::uint32_t enabled : 1; // offset 0 | bit offset 0 | No comment
     ::std::uint32_t mode : 3; // offset 0 | bit offset 1 | No comment
     ::std::uint32_t retry_count : 4; // offset 0 | bit offset 4 | No comment
@@ -108,8 +108,8 @@ struct alignas(4) PacketControlFlags {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(PacketControlFlags) == 4, "ReCode type size mismatch: PacketControlFlags");
-static_assert(alignof(PacketControlFlags) == 4, "ReCode type alignment mismatch: PacketControlFlags");
+static_assert(sizeof(PacketControlFlags_) == 4, "ReCode type size mismatch: PacketControlFlags_");
+static_assert(alignof(PacketControlFlags_) == 4, "ReCode type alignment mismatch: PacketControlFlags_");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

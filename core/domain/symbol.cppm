@@ -57,6 +57,16 @@ export namespace recode::core {
     return identifier;
 }
 
+/// Returns the canonical source identifier for a one-based collision suffix.
+/// The first collision uses a bare underscore; later collisions use _2, _3, and so on.
+[[nodiscard]] inline std::string source_symbol_collision_identifier(std::string_view base, std::uint32_t suffix) {
+    if (suffix == 0U)
+        return std::string{base};
+    if (suffix == 1U)
+        return std::string{base} + "_";
+    return std::string{base} + "_" + std::to_string(suffix);
+}
+
 /// Identifies the origin and trust level of a symbol.
 enum class SymbolSource : std::uint8_t { default_name, import, pdb, analysis, user, fid };
 
@@ -93,7 +103,7 @@ struct Symbol {
     std::string source_name;
     /// Source-safe leaf shared by symbols in one collision group.
     std::string source_name_base;
-    /// Stable one-based collision suffix; zero means the name has not collided.
+    /// Stable collision suffix; zero means no collision, one means a bare underscore, and later values are numeric.
     std::uint32_t source_name_suffix{};
     /// Stable namespace identity; empty denotes a legacy path-only snapshot or global scope.
     NamespaceId namespace_id;

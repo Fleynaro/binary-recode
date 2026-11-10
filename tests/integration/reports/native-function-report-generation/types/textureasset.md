@@ -65,12 +65,12 @@ static_assert(offsetof(TextureAsset, height) == 20, "ReCode field offset mismatc
 
 ---
 
-# Type `TextureAsset`
+# Type `TextureAsset_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.280c552b1055f07104010ca4c8a0665dd45654471c4fede799eeb71df9524540`
-- **Name:** `TextureAsset`
+- **Name:** `TextureAsset_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -97,7 +97,7 @@ static_assert(offsetof(TextureAsset, height) == 20, "ReCode field offset mismatc
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace engine {
-struct TextureAsset;
+struct TextureAsset_;
 } // namespace engine
 
 #include "types/builtins.h"
@@ -107,7 +107,7 @@ namespace engine {
 #ifndef RECODE_TYPE_DECL_a79459525597feaf
 #define RECODE_TYPE_DECL_a79459525597feaf
 #pragma pack(push, 1)
-struct alignas(4) TextureAsset {
+struct alignas(4) TextureAsset_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     uint4 id; // offset 8 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
@@ -116,11 +116,11 @@ struct alignas(4) TextureAsset {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(TextureAsset) == 24, "ReCode type size mismatch: TextureAsset");
-static_assert(alignof(TextureAsset) == 4, "ReCode type alignment mismatch: TextureAsset");
-static_assert(offsetof(TextureAsset, id) == 8, "ReCode field offset mismatch: id");
-static_assert(offsetof(TextureAsset, width) == 16, "ReCode field offset mismatch: width");
-static_assert(offsetof(TextureAsset, height) == 20, "ReCode field offset mismatch: height");
+static_assert(sizeof(TextureAsset_) == 24, "ReCode type size mismatch: TextureAsset_");
+static_assert(alignof(TextureAsset_) == 4, "ReCode type alignment mismatch: TextureAsset_");
+static_assert(offsetof(TextureAsset_, id) == 8, "ReCode field offset mismatch: id");
+static_assert(offsetof(TextureAsset_, width) == 16, "ReCode field offset mismatch: width");
+static_assert(offsetof(TextureAsset_, height) == 20, "ReCode field offset mismatch: height");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

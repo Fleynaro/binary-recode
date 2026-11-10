@@ -598,7 +598,7 @@ TEST_F(BackendServiceIntegrationTest, RetypingFieldToUint8UsesTrailingGapWithout
     EXPECT_EQ(header.find("union {"), std::string::npos) << header;
     EXPECT_NE(header.find("fuel; // offset 24 | No comment"), std::string::npos) << header;
     EXPECT_EQ(header.find("trailing layout gap (synthetic)"), std::string::npos) << header;
-    EXPECT_NE(header.find("sizeof(Vehicle) == 32"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(Vehicle_) == 32"), std::string::npos) << header;
 }
 
 /// Verifies rename, type assignment, enum-value, comment, refresh, and optimistic source mutations.

@@ -19,6 +19,7 @@ import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
@@ -809,6 +810,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     const auto function = std::ranges::find_if(
         functions, [&](const auto& candidate) { return candidate.at("id").string() == function_id; });
     ASSERT_NE(function, functions.end());
+    // This suite shares one project between cases; wait for older source refreshes to release their listing scopes.
+    wait_for_background_decompilation_to_drain();
     const auto instructions = service().handle("instructions/get", object({{"imageId", image_id()},
                                                                            {"startAddress", function->at("entry")},
                                                                            {"endAddress", function->at("end")},
@@ -819,7 +822,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
                entry.at("operands").string().find(target_entry) != std::string::npos;
     });
     ASSERT_NE(call_instruction, instructions.at("instructions").array().end())
-        << "fixture caller no longer contains the expected direct CALL";
+        << "fixture caller no longer contains the expected direct CALL; function=" << function->stringify()
+        << "; listing=" << instructions.stringify();
     std::string callee_resolution_diagnostics;
     for (const auto& span : captured_callee_resolution.spans()) {
         callee_resolution_diagnostics += "\ncalled_functions outcome=" + span.outcome;
@@ -1781,6 +1785,187 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAn
     const auto type = service().handle("type/get", object({{"typeId", type_id}}));
     EXPECT_EQ(type.at("name").string(), "MovedType");
     EXPECT_EQ(type.at("namespaceName").string(), "qualified_edit_test::types");
+}
+
+/// Verifies commit-time scoped uniqueness keeps namespace children canonical and stores allocated entity suffixes.
+TEST_F(BackendServiceIntegrationTest, ScopedEntityNamesAreNormalizedAtCreationWithNamespacePriority) {
+    const auto reset_project = [this](int*) noexcept {
+        try {
+            if (service().handle("project/status", object({})).at("state").string() == "open")
+                static_cast<void>(service().handle("project/close", object({})));
+            reopen_after_close();
+        } catch (...) {
+        }
+    };
+    int reset_project_token{};
+    const std::unique_ptr<int, decltype(reset_project)> project_reset{&reset_project_token, reset_project};
+    if (service().handle("project/status", object({})).at("state").string() == "open")
+        static_cast<void>(service().handle("project/close", object({})));
+    reopen_after_close();
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto create_structure = [this](std::string id, std::string name, std::string namespace_name) {
+        return service().handle(
+            "type/create",
+            object({{"type", object({{"id", id},
+                                     {"name", name},
+                                     {"namespaceName", namespace_name},
+                                     {"kind", "struct"},
+                                     {"size", std::int64_t{1}},
+                                     {"alignment", std::int64_t{1}},
+                                     {"fileId", "type-file." + id}})},
+                    {"relativePath", "types/" + id + ".h"}}));
+    };
+
+    // A later child namespace keeps its path and moves a pre-existing same-scope type to Name_.
+    const auto namespace_owner_name = std::string{"ScopedNamespaceOwner"};
+    const auto namespace_owner_parent = std::string{"rpc_name_uniqueness_namespace_priority_scope"};
+    const auto namespace_owner_id = "type.rpc.name_unique_namespace_owner";
+    const auto namespace_collision_type_id = "type.rpc.name_unique_namespace_child";
+    static_cast<void>(create_structure(namespace_owner_id, namespace_owner_name, namespace_owner_parent));
+    const auto child_namespace = namespace_owner_parent + "::" + namespace_owner_name;
+    static_cast<void>(create_structure(namespace_collision_type_id, "NamespaceChildType", child_namespace));
+    const auto namespace_owner_after = service().handle("type/get", object({{"typeId", namespace_owner_id}}));
+    EXPECT_EQ(namespace_owner_after.at("name").string(), namespace_owner_name + "_");
+    EXPECT_EQ(namespace_owner_after.at("namespaceName").string(), namespace_owner_parent);
+    const auto namespace_child_type =
+        service().handle("type/get", object({{"typeId", namespace_collision_type_id}}));
+    EXPECT_EQ(namespace_child_type.at("namespaceName").string(), child_namespace);
+
+    // A type colliding with an existing function is normalized before SQLite projects the new snapshot.
+    const auto function_owner_id = function_id_for_export("update_entity_pointer");
+    const auto function_owner = service().handle("function/get", object({{"functionId", function_owner_id}}));
+    const auto function_name = function_owner.at("name").string();
+    const auto function_namespace = function_owner.at("namespace").string();
+    const auto function_collision_type_id = "type.rpc.name_unique_function_collision";
+    static_cast<void>(create_structure(function_collision_type_id, function_name, function_namespace));
+    const auto function_collision_type =
+        service().handle("type/get", object({{"typeId", function_collision_type_id}}));
+    EXPECT_EQ(function_collision_type.at("name").string(), function_name + "_");
+    EXPECT_EQ(function_collision_type.at("namespaceName").string(), function_namespace);
+    EXPECT_EQ(service().handle("function/get", object({{"functionId", function_owner_id}})).at("name").string(),
+              function_name);
+
+    // Give the existing function a unique test name, then create a child namespace with that exact spelling.
+    // This exercises the corrective FunctionStateChanged path with a guaranteed new namespace path.
+    const std::string namespace_priority_function_name{"ScopedFunctionNamespacePriorityOwner"};
+    const auto namespace_priority_function_path = function_namespace.empty()
+                                                      ? namespace_priority_function_name
+                                                      : function_namespace + "::" + namespace_priority_function_name;
+    static_cast<void>(service().handle("source/renameSymbol",
+                                       object({{"symbolId", function_owner_id},
+                                               {"newName", namespace_priority_function_path}})));
+    EXPECT_EQ(service().handle("function/get", object({{"functionId", function_owner_id}})).at("name").string(),
+              namespace_priority_function_name);
+    static_cast<void>(wait_for_function_source_files(function_owner_id));
+    const auto function_child_namespace = namespace_priority_function_path;
+    const auto function_namespace_child_type_id = "type.rpc.name_unique_function_namespace_child";
+    static_cast<void>(create_structure(function_namespace_child_type_id, "FunctionNamespaceChildType",
+                                       function_child_namespace));
+    const auto function_after_namespace = service().handle("function/get", object({{"functionId", function_owner_id}}));
+    const auto function_namespace_child_type =
+        service().handle("type/get", object({{"typeId", function_namespace_child_type_id}}));
+    EXPECT_EQ(function_after_namespace.at("name").string(), namespace_priority_function_name + "_")
+        << "parent namespace=" << function_namespace << ", child namespace=" << function_child_namespace
+        << ", function=" << function_after_namespace.stringify()
+        << ", namespace child type=" << function_namespace_child_type.stringify();
+    EXPECT_EQ(function_after_namespace.at("namespace").string(), function_namespace);
+    EXPECT_EQ(function_namespace_child_type.at("namespaceName").string(), function_child_namespace);
+
+    // A global variable keeps its spelling owner slot; the incoming rename is recorded with the next suffix.
+    const auto global_id = global_id_for_export("engine_state");
+    const auto global_before = service().handle("global/get", object({{"globalId", global_id}}));
+    const auto global_namespace = global_before.at("namespaceName").string();
+    const auto global_collision_type_id = "type.rpc.name_unique_global_collision";
+    static_cast<void>(create_structure(global_collision_type_id, "ScopedGlobalCollision", global_namespace));
+    const auto qualified_global_name =
+        global_namespace.empty() ? std::string{"ScopedGlobalCollision"}
+                                : global_namespace + "::ScopedGlobalCollision";
+    const auto global_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
+    static_cast<void>(service().handle("source/renameSymbol",
+                                       object({{"symbolId", global_id}, {"newName", qualified_global_name}})));
+    const auto global_after = service().handle("global/get", object({{"globalId", global_id}}));
+    EXPECT_EQ(global_after.at("name").string(), "ScopedGlobalCollision_");
+    EXPECT_EQ(global_after.at("namespaceName").string(), global_namespace);
+    const auto global_header_relative_path = global_after.at("relativePath").string();
+    const auto global_header_before_namespace =
+        service().handle("source/file/get", object({{"relativePath", global_header_relative_path}}));
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_header_before_namespace.at("fileId").string(), global_rename_requested_unix_ms));
+    const auto nested_namespace_name = global_namespace.empty()
+                                           ? std::string{"ScopedGlobalCollision_"}
+                                           : global_namespace + "::ScopedGlobalCollision_";
+    const auto namespace_global_collision_type_id = "type.rpc.name_unique_namespace_global_collision";
+    const auto namespace_collision_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::system_clock::now().time_since_epoch())
+                                                           .count();
+    static_cast<void>(create_structure(namespace_global_collision_type_id, "NestedNamespaceType",
+                                       nested_namespace_name));
+    const auto global_after_namespace = service().handle("global/get", object({{"globalId", global_id}}));
+    EXPECT_EQ(global_after_namespace.at("name").string(), "ScopedGlobalCollision_2")
+        << "global=" << global_after_namespace.stringify() << ", parent namespace=" << global_namespace
+        << ", created child namespace=" << nested_namespace_name;
+    const auto projection = recode::runtime::storage::SqliteConnection::open_readonly(
+        project_root_ / ".recode" / "runtime" / "projection.sqlite");
+    ASSERT_TRUE(projection.has_value()) << (projection ? "" : projection.error().message);
+    const std::array<std::string, 1U> global_key{global_id};
+    const auto projected_global = (*projection)->query_text_rows(
+        "SELECT name,namespace_id,source_name_base,source_name_suffix FROM symbols WHERE entity_id=?;", global_key);
+    ASSERT_TRUE(projected_global.has_value()) << (projected_global ? "" : projected_global.error().message);
+    ASSERT_EQ(projected_global->size(), 1U);
+    EXPECT_EQ(projected_global->front()[0], "ScopedGlobalCollision_2")
+        << "projected name=" << projected_global->front()[0]
+        << ", namespace_id=" << projected_global->front()[1]
+        << ", source base=" << projected_global->front()[2]
+        << ", source suffix=" << projected_global->front()[3];
+    EXPECT_EQ(projected_global->front()[2], "ScopedGlobalCollision");
+    EXPECT_EQ(projected_global->front()[3], "2");
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", namespace_global_collision_type_id}}))
+                  .at("namespaceName")
+                  .string(),
+              nested_namespace_name);
+    const auto global_header_layout =
+        service().handle("source/file/get", object({{"relativePath", global_after_namespace.at("relativePath")}}));
+    static_cast<void>(wait_for_source_file_regeneration(service(), global_header_layout.at("fileId").string(),
+                                                        namespace_collision_requested_unix_ms));
+    EXPECT_TRUE(std::ranges::any_of(global_header_layout.at("members").array(), [&](const auto& member) {
+        return member.at("entityKind").string() == "global" && member.at("entityId").string() == global_id;
+    })) << global_header_layout.stringify();
+    std::ifstream global_header(project_root_ / "recode" / global_after_namespace.at("relativePath").string(),
+                                std::ios::binary);
+    ASSERT_TRUE(global_header);
+    const std::string global_header_text((std::istreambuf_iterator<char>(global_header)),
+                                         std::istreambuf_iterator<char>());
+    EXPECT_NE(global_header_text.find("ScopedGlobalCollision_2"), std::string::npos) << global_header_text;
+
+    // Suffix allocation reserves natural spellings, so repeated base names use _, _2, and then continue.
+    const auto repeated_namespace = "rpc_name_uniqueness_scope";
+    const std::string repeated_base = "RepeatedEntityName";
+    const auto first_id = "type.rpc.name_unique_repeat_1";
+    const auto second_id = "type.rpc.name_unique_repeat_2";
+    const auto third_id = "type.rpc.name_unique_repeat_3";
+    static_cast<void>(create_structure(first_id, repeated_base, repeated_namespace));
+    static_cast<void>(create_structure(second_id, repeated_base, repeated_namespace));
+    static_cast<void>(create_structure(third_id, repeated_base, repeated_namespace));
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", first_id}})).at("name").string(), repeated_base);
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", second_id}})).at("name").string(), repeated_base + "_");
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", third_id}})).at("name").string(), repeated_base + "_2");
+
+    const auto natural_suffix_namespace = "rpc_name_uniqueness_natural_suffix_scope";
+    const auto natural_suffix_id = "type.rpc.name_unique_natural_suffix";
+    const auto natural_base_first_id = "type.rpc.name_unique_natural_base_first";
+    const auto natural_base_second_id = "type.rpc.name_unique_natural_base_second";
+    static_cast<void>(create_structure(natural_suffix_id, "NaturalSuffixName_", natural_suffix_namespace));
+    static_cast<void>(create_structure(natural_base_first_id, "NaturalSuffixName", natural_suffix_namespace));
+    static_cast<void>(create_structure(natural_base_second_id, "NaturalSuffixName", natural_suffix_namespace));
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", natural_suffix_id}})).at("name").string(),
+              "NaturalSuffixName_");
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", natural_base_first_id}})).at("name").string(),
+              "NaturalSuffixName");
+    EXPECT_EQ(service().handle("type/get", object({{"typeId", natural_base_second_id}})).at("name").string(),
+              "NaturalSuffixName_2");
 }
 
 /// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.

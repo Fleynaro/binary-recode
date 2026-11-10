@@ -1,9 +1,9 @@
-# Type `type_info`
+# Type `type_info_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.90ac11b28214e7252215c0cadf179cb0d045f55bd8cfdc7f39e6f0bdd615e229`
-- **Name:** `type_info`
+- **Name:** `type_info_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -28,7 +28,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_type_info_data;
-struct type_info;
+struct type_info_;
 
 #include "types/pdb/__std_type_info_data_293bc337a133.h"
 
@@ -36,15 +36,15 @@ struct type_info;
 #ifndef RECODE_TYPE_DECL_7167694acf96ac35
 #define RECODE_TYPE_DECL_7167694acf96ac35
 #pragma pack(push, 1)
-struct alignas(1) type_info {
+struct alignas(1) type_info_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_type_info_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(type_info) == 24, "ReCode type size mismatch: type_info");
-static_assert(alignof(type_info) == 1, "ReCode type alignment mismatch: type_info");
-static_assert(offsetof(type_info, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(type_info_) == 24, "ReCode type size mismatch: type_info_");
+static_assert(alignof(type_info_) == 1, "ReCode type alignment mismatch: type_info_");
+static_assert(offsetof(type_info_, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

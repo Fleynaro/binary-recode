@@ -18,7 +18,7 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `sign` | [`int4`](int4.md) | `4 bytes` |  |
 | 1 | `0x4` | `decpt` | [`int4`](int4.md) | `4 bytes` |  |
-| 2 | `0x8` | `mantissa` | `PdbSimplePointer` | `8 bytes` |  |
+| 2 | `0x8` | `mantissa` | `PdbSimplePointer_9` | `8 bytes` |  |
 
 ## Generated C++
 

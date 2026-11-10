@@ -21,12 +21,12 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct nullopt_t;
-} // namespace std_1
+} // namespace std_
 
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.cf4f2c7f935d7ec2b7514dfdc99e1adfd1e91c004c54b87931b0587ed1d8c456">
 #ifndef RECODE_TYPE_DECL_b2b6c902ff8b4abb
 #define RECODE_TYPE_DECL_b2b6c902ff8b4abb
@@ -43,6 +43,6 @@ static_assert(alignof(nullopt_t) == 1, "ReCode type alignment mismatch: nullopt_
 
 #endif // RECODE_TYPE_DECL_b2b6c902ff8b4abb
 
-} // namespace std_1
+} // namespace std_
 
 ```

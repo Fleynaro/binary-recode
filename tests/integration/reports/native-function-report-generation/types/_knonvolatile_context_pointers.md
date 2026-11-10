@@ -34,22 +34,22 @@
 | 15 | `0x70` | `Xmm14` | `PdbFunctionType_4619` | `8 bytes` |  |
 | 16 | `0x78` | `Xmm15` | `PdbFunctionType_4619` | `8 bytes` |  |
 | 17 | `0x80` | `IntegerContext` | `PdbFunctionType_4622` | `128 bytes` |  |
-| 18 | `0x80` | `Rax` | `PdbSimplePointer` | `8 bytes` |  |
-| 19 | `0x88` | `Rcx` | `PdbSimplePointer` | `8 bytes` |  |
-| 20 | `0x90` | `Rdx` | `PdbSimplePointer` | `8 bytes` |  |
-| 21 | `0x98` | `Rbx` | `PdbSimplePointer` | `8 bytes` |  |
-| 22 | `0xA0` | `Rsp` | `PdbSimplePointer` | `8 bytes` |  |
-| 23 | `0xA8` | `Rbp` | `PdbSimplePointer` | `8 bytes` |  |
-| 24 | `0xB0` | `Rsi` | `PdbSimplePointer` | `8 bytes` |  |
-| 25 | `0xB8` | `Rdi` | `PdbSimplePointer` | `8 bytes` |  |
-| 26 | `0xC0` | `R8` | `PdbSimplePointer` | `8 bytes` |  |
-| 27 | `0xC8` | `R9` | `PdbSimplePointer` | `8 bytes` |  |
-| 28 | `0xD0` | `R10` | `PdbSimplePointer` | `8 bytes` |  |
-| 29 | `0xD8` | `R11` | `PdbSimplePointer` | `8 bytes` |  |
-| 30 | `0xE0` | `R12` | `PdbSimplePointer` | `8 bytes` |  |
-| 31 | `0xE8` | `R13` | `PdbSimplePointer` | `8 bytes` |  |
-| 32 | `0xF0` | `R14` | `PdbSimplePointer` | `8 bytes` |  |
-| 33 | `0xF8` | `R15` | `PdbSimplePointer` | `8 bytes` |  |
+| 18 | `0x80` | `Rax` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 19 | `0x88` | `Rcx` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 20 | `0x90` | `Rdx` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 21 | `0x98` | `Rbx` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 22 | `0xA0` | `Rsp` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 23 | `0xA8` | `Rbp` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 24 | `0xB0` | `Rsi` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 25 | `0xB8` | `Rdi` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 26 | `0xC0` | `R8` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 27 | `0xC8` | `R9` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 28 | `0xD0` | `R10` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 29 | `0xD8` | `R11` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 30 | `0xE0` | `R12` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 31 | `0xE8` | `R13` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 32 | `0xF0` | `R14` | `PdbSimplePointer_6` | `8 bytes` |  |
+| 33 | `0xF8` | `R15` | `PdbSimplePointer_6` | `8 bytes` |  |
 
 ## Generated C++
 

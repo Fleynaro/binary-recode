@@ -17,8 +17,8 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_numTryBlocks` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `_buffer` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `_bufferStart` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `_buffer` | `PdbSimplePointer_3` | `8 bytes` |  |
+| 2 | `0x10` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 3 | `0x18` | `_tryBlock` | [`TryBlockMapEntry4`](tryblockmapentry4.md) | `16 bytes` |  |
 
 ## Generated C++

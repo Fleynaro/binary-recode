@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `cbSize` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `pBlobData` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `pBlobData` | `PdbSimplePointer_3` | `8 bytes` |  |
 
 ## Generated C++
 

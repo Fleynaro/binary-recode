@@ -21,9 +21,9 @@
 | 2 | `0x70` | `month_abbr` | `PdbFunctionType_4640` | `96 bytes` |  |
 | 3 | `0xD0` | `month` | `PdbFunctionType_4640` | `96 bytes` |  |
 | 4 | `0x130` | `ampm` | `PdbFunctionType_4641` | `16 bytes` |  |
-| 5 | `0x140` | `ww_sdatefmt` | `PdbSimplePointer` | `8 bytes` |  |
-| 6 | `0x148` | `ww_ldatefmt` | `PdbSimplePointer` | `8 bytes` |  |
-| 7 | `0x150` | `ww_timefmt` | `PdbSimplePointer` | `8 bytes` |  |
+| 5 | `0x140` | `ww_sdatefmt` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 6 | `0x148` | `ww_ldatefmt` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 7 | `0x150` | `ww_timefmt` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 8 | `0x158` | `ww_caltype` | [`int4`](int4.md) | `4 bytes` |  |
 | 9 | `0x15C` | `refcount` | [`int4`](int4.md) | `4 bytes` |  |
 | 10 | `0x160` | `_W_wday_abbr` | `PdbFunctionType_4642` | `56 bytes` |  |
@@ -31,10 +31,10 @@
 | 12 | `0x1D0` | `_W_month_abbr` | `PdbFunctionType_4643` | `96 bytes` |  |
 | 13 | `0x230` | `_W_month` | `PdbFunctionType_4643` | `96 bytes` |  |
 | 14 | `0x290` | `_W_ampm` | `PdbFunctionType_4644` | `16 bytes` |  |
-| 15 | `0x2A0` | `_W_ww_sdatefmt` | `PdbSimplePointer` | `8 bytes` |  |
-| 16 | `0x2A8` | `_W_ww_ldatefmt` | `PdbSimplePointer` | `8 bytes` |  |
-| 17 | `0x2B0` | `_W_ww_timefmt` | `PdbSimplePointer` | `8 bytes` |  |
-| 18 | `0x2B8` | `_W_ww_locale_name` | `PdbSimplePointer` | `8 bytes` |  |
+| 15 | `0x2A0` | `_W_ww_sdatefmt` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 16 | `0x2A8` | `_W_ww_ldatefmt` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 17 | `0x2B0` | `_W_ww_timefmt` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 18 | `0x2B8` | `_W_ww_locale_name` | `PdbSimplePointer_10` | `8 bytes` |  |
 
 ## Generated C++
 

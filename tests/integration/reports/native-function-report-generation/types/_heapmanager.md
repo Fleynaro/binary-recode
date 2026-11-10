@@ -1,9 +1,9 @@
-# Type `_HeapManager`
+# Type `_HeapManager_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.500255897432f55cf8e440d234833975388146ca4c62eb909ac263e6363a018a`
-- **Name:** `_HeapManager`
+- **Name:** `_HeapManager_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -31,10 +31,10 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _HeapManager;
-namespace recode_scope__HeapManager_1 {
+namespace _HeapManager {
 struct Block;
-} // namespace recode_scope__HeapManager_1
+} // namespace _HeapManager
+struct _HeapManager_;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
@@ -44,22 +44,22 @@ struct Block;
 #ifndef RECODE_TYPE_DECL_dc912782fec46e71
 #define RECODE_TYPE_DECL_dc912782fec46e71
 #pragma pack(push, 1)
-struct alignas(8) _HeapManager {
+struct alignas(8) _HeapManager_ {
     PdbFunctionType_5473 pOpNew; // offset 0 | No comment
     PdbFunctionType_4722 pOpDelete; // offset 8 | No comment
-    recode_scope__HeapManager_1::Block *head; // offset 16 | No comment
-    recode_scope__HeapManager_1::Block *tail; // offset 24 | No comment
+    _HeapManager::Block *head; // offset 16 | No comment
+    _HeapManager::Block *tail; // offset 24 | No comment
     uint8 blockLeft; // offset 32 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_HeapManager) == 40, "ReCode type size mismatch: _HeapManager");
-static_assert(alignof(_HeapManager) == 8, "ReCode type alignment mismatch: _HeapManager");
-static_assert(offsetof(_HeapManager, pOpNew) == 0, "ReCode field offset mismatch: pOpNew");
-static_assert(offsetof(_HeapManager, pOpDelete) == 8, "ReCode field offset mismatch: pOpDelete");
-static_assert(offsetof(_HeapManager, head) == 16, "ReCode field offset mismatch: head");
-static_assert(offsetof(_HeapManager, tail) == 24, "ReCode field offset mismatch: tail");
-static_assert(offsetof(_HeapManager, blockLeft) == 32, "ReCode field offset mismatch: blockLeft");
+static_assert(sizeof(_HeapManager_) == 40, "ReCode type size mismatch: _HeapManager_");
+static_assert(alignof(_HeapManager_) == 8, "ReCode type alignment mismatch: _HeapManager_");
+static_assert(offsetof(_HeapManager_, pOpNew) == 0, "ReCode field offset mismatch: pOpNew");
+static_assert(offsetof(_HeapManager_, pOpDelete) == 8, "ReCode field offset mismatch: pOpDelete");
+static_assert(offsetof(_HeapManager_, head) == 16, "ReCode field offset mismatch: head");
+static_assert(offsetof(_HeapManager_, tail) == 24, "ReCode field offset mismatch: tail");
+static_assert(offsetof(_HeapManager_, blockLeft) == 32, "ReCode field offset mismatch: blockLeft");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

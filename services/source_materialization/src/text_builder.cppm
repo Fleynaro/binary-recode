@@ -1632,6 +1632,41 @@ public:
                 include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
+        // Imported function prototypes can retain a source spelling that has no stable type ID, even when the
+        // function snapshot contains other typed parameters. Scan only pointer declarators in the bounded prototype
+        // as a final include fallback so an unresolved pointee still gets its owning header.
+        if (context.find_type_file_path_by_source_name) {
+            std::set<std::string> checked_pointer_names;
+            for (auto pointer = source_declaration.find('*'); pointer != std::string_view::npos;
+                 pointer = source_declaration.find('*', pointer + 1U)) {
+                auto type_end = pointer;
+                while (type_end > 0U && std::isspace(static_cast<unsigned char>(source_declaration[type_end - 1U])) != 0)
+                    --type_end;
+                auto type_begin = type_end;
+                while (type_begin > 0U) {
+                    const auto character = source_declaration[type_begin - 1U];
+                    const auto value = static_cast<unsigned char>(character);
+                    if (std::isalnum(value) != 0 || character == '_') {
+                        --type_begin;
+                        continue;
+                    }
+                    if (character == ':' && type_begin >= 2U && source_declaration[type_begin - 2U] == ':') {
+                        type_begin -= 2U;
+                        continue;
+                    }
+                    break;
+                }
+                if (type_begin == type_end)
+                    continue;
+                const auto pointer_spelling = source_declaration.substr(type_begin, pointer - type_begin + 1U);
+                const auto pointee_name = unresolved_pointer_pointee_name(pointer_spelling);
+                if (!pointee_name || !checked_pointer_names.emplace(*pointee_name).second)
+                    continue;
+                if (const auto path = context.find_type_file_path_by_source_name(*pointee_name))
+                    include_paths.insert(std::filesystem::path{*path}.generic_string());
+            }
+        }
+
         const auto primitive_binding =
             std::ranges::find(bindings, "type-file.primitives", &core::DataTypeFileBinding::id);
         if (primitive_binding != bindings.end()) {

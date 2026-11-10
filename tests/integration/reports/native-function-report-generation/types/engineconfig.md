@@ -66,12 +66,12 @@ static_assert(offsetof(EngineConfig, difficulty_count) == 24, "ReCode field offs
 
 ---
 
-# Type `EngineConfig`
+# Type `EngineConfig_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e0295a7ae3bd3d1d9961d0557e60e5e53acbe200b422af711f21a1f43b04a1ec`
-- **Name:** `EngineConfig`
+- **Name:** `EngineConfig_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -98,7 +98,7 @@ static_assert(offsetof(EngineConfig, difficulty_count) == 24, "ReCode field offs
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct EngineConfig;
+struct EngineConfig_;
 
 #include "types/builtins.h"
 
@@ -106,7 +106,7 @@ struct EngineConfig;
 #ifndef RECODE_TYPE_DECL_3dc4fe10a0b54737
 #define RECODE_TYPE_DECL_3dc4fe10a0b54737
 #pragma pack(push, 1)
-struct alignas(4) EngineConfig {
+struct alignas(4) EngineConfig_ {
     uint4 world_id; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *display_name; // offset 8 | No comment
@@ -116,12 +116,12 @@ struct alignas(4) EngineConfig {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(EngineConfig) == 32, "ReCode type size mismatch: EngineConfig");
-static_assert(alignof(EngineConfig) == 4, "ReCode type alignment mismatch: EngineConfig");
-static_assert(offsetof(EngineConfig, world_id) == 0, "ReCode field offset mismatch: world_id");
-static_assert(offsetof(EngineConfig, display_name) == 8, "ReCode field offset mismatch: display_name");
-static_assert(offsetof(EngineConfig, difficulty_levels) == 16, "ReCode field offset mismatch: difficulty_levels");
-static_assert(offsetof(EngineConfig, difficulty_count) == 24, "ReCode field offset mismatch: difficulty_count");
+static_assert(sizeof(EngineConfig_) == 32, "ReCode type size mismatch: EngineConfig_");
+static_assert(alignof(EngineConfig_) == 4, "ReCode type alignment mismatch: EngineConfig_");
+static_assert(offsetof(EngineConfig_, world_id) == 0, "ReCode field offset mismatch: world_id");
+static_assert(offsetof(EngineConfig_, display_name) == 8, "ReCode field offset mismatch: display_name");
+static_assert(offsetof(EngineConfig_, difficulty_levels) == 16, "ReCode field offset mismatch: difficulty_levels");
+static_assert(offsetof(EngineConfig_, difficulty_count) == 24, "ReCode field offset mismatch: difficulty_count");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

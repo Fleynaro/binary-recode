@@ -62,12 +62,12 @@ static_assert(offsetof(Entity, name) == 16, "ReCode field offset mismatch: name"
 
 ---
 
-# Type `Entity`
+# Type `Entity_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.62cf01caba4381c1f350605df123ab8442ec84000ecf8ad56dd8d138f283d317`
-- **Name:** `Entity`
+- **Name:** `Entity_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -93,7 +93,7 @@ static_assert(offsetof(Entity, name) == 16, "ReCode field offset mismatch: name"
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace engine {
-struct Entity;
+struct Entity_;
 } // namespace engine
 
 #include "types/builtins.h"
@@ -103,7 +103,7 @@ namespace engine {
 #ifndef RECODE_TYPE_DECL_48088db6d9f38edb
 #define RECODE_TYPE_DECL_48088db6d9f38edb
 #pragma pack(push, 1)
-struct alignas(4) Entity {
+struct alignas(4) Entity_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
@@ -111,10 +111,10 @@ struct alignas(4) Entity {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(Entity) == 24, "ReCode type size mismatch: Entity");
-static_assert(alignof(Entity) == 4, "ReCode type alignment mismatch: Entity");
-static_assert(offsetof(Entity, id) == 8, "ReCode field offset mismatch: id");
-static_assert(offsetof(Entity, name) == 16, "ReCode field offset mismatch: name");
+static_assert(sizeof(Entity_) == 24, "ReCode type size mismatch: Entity_");
+static_assert(alignof(Entity_) == 4, "ReCode type alignment mismatch: Entity_");
+static_assert(offsetof(Entity_, id) == 8, "ReCode field offset mismatch: id");
+static_assert(offsetof(Entity_, name) == 16, "ReCode field offset mismatch: name");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

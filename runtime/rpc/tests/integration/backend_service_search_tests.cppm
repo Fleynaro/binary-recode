@@ -705,15 +705,19 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         std::optional<JsonValue> selected_type;
         for (const auto& result : type_search.at("results").array()) {
             const auto& result_name = result.at("name").string();
-            const bool exact_name = result_name == type_name;
-            const bool qualified_name = result_name.size() > type_name.size() &&
-                                        result_name.ends_with("::" + std::string{type_name});
+            const auto qualified_base = std::string{"engine::"} + std::string{type_name};
+            const bool exact_name = result_name == type_name || result_name == qualified_base;
+            const bool qualified_name = result_name.starts_with(qualified_base + "_");
             if ((!exact_name && !qualified_name) || result.at("category").string() != "struct")
                 continue;
             const auto detail = service().handle("type/get", object({{"typeId", result.at("id").string()}}));
             const auto* namespace_name = detail.find("namespaceName");
             // Search names can collide across PDB archives; the namespace is the canonical discriminator here.
             if (namespace_name != nullptr && namespace_name->string() == "engine") {
+                const auto separator = result_name.rfind("::");
+                EXPECT_EQ(detail.at("name").string(),
+                          separator == std::string::npos ? result_name : result_name.substr(separator + 2U))
+                    << "Search should return the same canonical type spelling persisted by type/get";
                 selected_type = detail;
                 break;
             }

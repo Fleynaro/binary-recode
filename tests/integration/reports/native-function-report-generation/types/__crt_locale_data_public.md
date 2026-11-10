@@ -29,7 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_data_public_1;
+struct __crt_locale_data_public_;
 
 #include "types/builtins.h"
 
@@ -37,18 +37,18 @@ struct __crt_locale_data_public_1;
 #ifndef RECODE_TYPE_DECL_1f67b9d16f5726b9
 #define RECODE_TYPE_DECL_1f67b9d16f5726b9
 #pragma pack(push, 1)
-struct alignas(4) __crt_locale_data_public_1 {
+struct alignas(4) __crt_locale_data_public_ {
     uint2 *_locale_pctype; // offset 0 | No comment
     int4 _locale_mb_cur_max; // offset 8 | No comment
     uint4 _locale_lc_codepage; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_data_public_1) == 16, "ReCode type size mismatch: __crt_locale_data_public_1");
-static_assert(alignof(__crt_locale_data_public_1) == 4, "ReCode type alignment mismatch: __crt_locale_data_public_1");
-static_assert(offsetof(__crt_locale_data_public_1, _locale_pctype) == 0, "ReCode field offset mismatch: _locale_pctype");
-static_assert(offsetof(__crt_locale_data_public_1, _locale_mb_cur_max) == 8, "ReCode field offset mismatch: _locale_mb_cur_max");
-static_assert(offsetof(__crt_locale_data_public_1, _locale_lc_codepage) == 12, "ReCode field offset mismatch: _locale_lc_codepage");
+static_assert(sizeof(__crt_locale_data_public_) == 16, "ReCode type size mismatch: __crt_locale_data_public_");
+static_assert(alignof(__crt_locale_data_public_) == 4, "ReCode type alignment mismatch: __crt_locale_data_public_");
+static_assert(offsetof(__crt_locale_data_public_, _locale_pctype) == 0, "ReCode field offset mismatch: _locale_pctype");
+static_assert(offsetof(__crt_locale_data_public_, _locale_mb_cur_max) == 8, "ReCode field offset mismatch: _locale_mb_cur_max");
+static_assert(offsetof(__crt_locale_data_public_, _locale_lc_codepage) == 12, "ReCode field offset mismatch: _locale_lc_codepage");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

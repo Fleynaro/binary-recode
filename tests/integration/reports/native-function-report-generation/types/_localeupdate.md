@@ -1,9 +1,9 @@
-# Type `_LocaleUpdate`
+# Type `_LocaleUpdate_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7192084118c84b72b98cf2872c6bbe68df7ccbdccff757f8acab49b31ad18a0e`
-- **Name:** `_LocaleUpdate`
+- **Name:** `_LocaleUpdate_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -29,9 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _LocaleUpdate_1;
+struct _LocaleUpdate_;
 struct __acrt_ptd;
-struct __crt_locale_pointers_1;
+struct __crt_locale_pointers_;
 
 #include "types/pdb/__crt_locale_pointers_bffd217d7736.h"
 
@@ -39,19 +39,19 @@ struct __crt_locale_pointers_1;
 #ifndef RECODE_TYPE_DECL_c044bba3526418b2
 #define RECODE_TYPE_DECL_c044bba3526418b2
 #pragma pack(push, 1)
-struct alignas(8) _LocaleUpdate_1 {
+struct alignas(8) _LocaleUpdate_ {
     __acrt_ptd *_ptd; // offset 0 | No comment
-    __crt_locale_pointers_1 _locale_pointers; // offset 8 | No comment
+    __crt_locale_pointers_ _locale_pointers; // offset 8 | No comment
     bool _updated; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_LocaleUpdate_1) == 32, "ReCode type size mismatch: _LocaleUpdate_1");
-static_assert(alignof(_LocaleUpdate_1) == 8, "ReCode type alignment mismatch: _LocaleUpdate_1");
-static_assert(offsetof(_LocaleUpdate_1, _ptd) == 0, "ReCode field offset mismatch: _ptd");
-static_assert(offsetof(_LocaleUpdate_1, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
-static_assert(offsetof(_LocaleUpdate_1, _updated) == 24, "ReCode field offset mismatch: _updated");
+static_assert(sizeof(_LocaleUpdate_) == 32, "ReCode type size mismatch: _LocaleUpdate_");
+static_assert(alignof(_LocaleUpdate_) == 8, "ReCode type alignment mismatch: _LocaleUpdate_");
+static_assert(offsetof(_LocaleUpdate_, _ptd) == 0, "ReCode field offset mismatch: _ptd");
+static_assert(offsetof(_LocaleUpdate_, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
+static_assert(offsetof(_LocaleUpdate_, _updated) == 24, "ReCode field offset mismatch: _updated");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

@@ -1,9 +1,9 @@
-# Type `bad_exception`
+# Type `bad_exception_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c`
-- **Name:** `bad_exception`
+- **Name:** `bad_exception_`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -28,31 +28,31 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
-namespace std_1 {
-struct bad_exception;
-} // namespace std_1
+namespace std_ {
+struct bad_exception_;
+} // namespace std_
 
 #include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c">
 #ifndef RECODE_TYPE_DECL_264639bdc11c30b7
 #define RECODE_TYPE_DECL_264639bdc11c30b7
 #pragma pack(push, 1)
-struct alignas(1) bad_exception {
+struct alignas(1) bad_exception_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(bad_exception) == 24, "ReCode type size mismatch: bad_exception");
-static_assert(alignof(bad_exception) == 1, "ReCode type alignment mismatch: bad_exception");
-static_assert(offsetof(bad_exception, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(bad_exception_) == 24, "ReCode type size mismatch: bad_exception_");
+static_assert(alignof(bad_exception_) == 1, "ReCode type alignment mismatch: bad_exception_");
+static_assert(offsetof(bad_exception_, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_264639bdc11c30b7
 
-} // namespace std_1
+} // namespace std_
 
 ```

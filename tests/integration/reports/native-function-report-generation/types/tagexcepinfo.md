@@ -18,9 +18,9 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `wCode` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 1 | `0x2` | `wReserved` | [`uint2`](uint2.md) | `2 bytes` |  |
-| 2 | `0x8` | `bstrSource` | `PdbSimplePointer` | `8 bytes` |  |
-| 3 | `0x10` | `bstrDescription` | `PdbSimplePointer` | `8 bytes` |  |
-| 4 | `0x18` | `bstrHelpFile` | `PdbSimplePointer` | `8 bytes` |  |
+| 2 | `0x8` | `bstrSource` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 3 | `0x10` | `bstrDescription` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 4 | `0x18` | `bstrHelpFile` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 5 | `0x20` | `dwHelpContext` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 6 | `0x28` | `pvReserved` | `PdbVoidPointer` | `8 bytes` |  |
 | 7 | `0x30` | `pfnDeferredFillIn` | `PdbFunctionType_8199` | `8 bytes` |  |

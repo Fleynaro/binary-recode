@@ -179,7 +179,8 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
     const auto safe_name = symbol.kind == SymbolKind::data && symbol.address
                                ? (symbol.source_name_suffix == 0U
                                       ? source_name_base
-                                      : source_name_base + "_" + std::to_string(symbol.source_name_suffix))
+                                      : source_symbol_collision_identifier(source_name_base,
+                                                                           symbol.source_name_suffix))
                                : source_symbol_identifier(source_name);
     return EventDraft{project,
                       "symbol",

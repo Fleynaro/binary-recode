@@ -294,6 +294,53 @@ public:
         return result;
     }
 
+    /// Resolves source-safe namespace aliases through the projection's dedicated indexed path key.
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_ids_by_source_paths(std::span<const std::string> source_paths) const {
+        constexpr std::size_t maximum_paths{50'000U};
+        constexpr std::size_t chunk_size{400U};
+        if (!connection_ || source_paths.size() > maximum_paths)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source namespace path batch exceeds its 50,000-path bound"));
+        std::vector<std::string> paths;
+        paths.reserve(source_paths.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& path : source_paths) {
+            if (path.empty() || path.size() > 4096U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "Source namespace path batch contains an invalid path"));
+            if (seen.insert(path).second)
+                paths.push_back(path);
+        }
+        std::vector<core::NamespacePathMapping> result;
+        result.reserve(paths.size());
+        for (std::size_t offset{}; offset < paths.size(); offset += chunk_size) {
+            const auto count = std::min(chunk_size, paths.size() - offset);
+            std::string sql{"SELECT namespace_id,original_path,current_path FROM project_namespaces INDEXED BY "
+                            "project_namespaces_by_source_path WHERE project_id=? AND source_path IN ("};
+            std::vector<std::string> parameters{project_.value()};
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+                parameters.push_back(paths[offset + index]);
+            }
+            sql += ") ORDER BY source_path,namespace_id;";
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() != 3U || row[0].empty() || row[1].empty() || row[2].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Source namespace alias index returned an invalid identity row"));
+                result.push_back({row[1], row[2], core::NamespaceId{row[0]}});
+            }
+        }
+        return result;
+    }
+
     /// Returns the checkpoint watermark for symbols or types from this exact pinned SQLite view.
     /// @param family Direct model family whose last changed event sequence is requested.
     /// @return Stable unsigned watermark read by checkpoint primary key.
@@ -3437,6 +3484,132 @@ public:
         span.attribute("recode.storage.sqlite.symbol_name_owner.result_count",
                        static_cast<std::int64_t>(result.size()));
         span.result("indexed_symbol_name_owners_loaded");
+        return result;
+    }
+
+    /// Resolves exact scoped owners across current functions, data types, and address-backed global symbols.
+    /// Candidate rows are supplied in bounded batches; each family uses its existing namespace/name index.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelEntityNameOwner>>
+    project_entity_name_owners(
+        std::span<const contracts::ProjectModelEntityNameOwnerCandidate> names) const {
+        telemetry::Span span{"storage.sqlite_entity_query.project_entity_name_owners", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.entity_name_owner.input_count",
+                       static_cast<std::int64_t>(names.size()));
+        if (!connection_ || !event_store_ ||
+            names.size() > contracts::maximum_project_model_entity_name_owner_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Scoped entity-name lookup exceeds its supported bounds");
+            span.fail(error, "validate_entity_name_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<contracts::ProjectModelEntityNameOwnerCandidate> unique_names;
+        unique_names.reserve(names.size());
+        std::set<std::pair<std::string, std::string>> seen;
+        for (const auto& candidate : names) {
+            if (candidate.name.empty() || candidate.name.size() > 4096U ||
+                candidate.namespace_id.value().size() > 256U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Scoped entity-name lookup contains an invalid candidate");
+                span.fail(error, "validate_entity_name_candidate");
+                return std::unexpected(error);
+            }
+            if (seen.emplace(candidate.namespace_id.value(), candidate.name).second)
+                unique_names.push_back(candidate);
+        }
+
+        constexpr std::size_t candidate_chunk_size{400U};
+        constexpr std::size_t maximum_owner_rows{16'384U};
+        std::vector<contracts::ProjectModelEntityNameOwner> result;
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_names.size(); offset += candidate_chunk_size) {
+            const auto count = std::min(candidate_chunk_size, unique_names.size() - offset);
+            std::string sql{"WITH requested(request_index,name,namespace_id) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 2U + 3U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?,?)";
+                parameters.push_back(unique_names[offset + index].name);
+                parameters.push_back(unique_names[offset + index].namespace_id.value());
+            }
+            sql += ") "
+                   "SELECT requested.request_index,'function',requested.name,requested.namespace_id,f.entity_id,'','0' "
+                   "FROM requested JOIN function_current_by_name f INDEXED BY function_current_by_name_namespace "
+                   "ON f.project_id=? AND f.name=requested.name AND f.namespace_id=requested.namespace_id "
+                   "UNION ALL "
+                   "SELECT DISTINCT requested.request_index,'data_type',requested.name,requested.namespace_id,d.type_id,'','0' "
+                   "FROM requested JOIN data_type_search_documents d INDEXED BY data_type_search_by_namespace_id "
+                   "ON d.project_id=? AND d.namespace_id=requested.namespace_id AND d.name=requested.name "
+                   "JOIN current_entity_events current ON current.project_id=d.project_id "
+                   "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+                   "WHERE d.category<>'field' "
+                   "UNION ALL "
+                   "SELECT requested.request_index,'global_symbol',requested.name,requested.namespace_id,s.entity_id,"
+                   "s.source_name_base,CAST(s.source_name_suffix AS TEXT) "
+                   "FROM requested JOIN symbols s INDEXED BY symbols_by_current_name "
+                   "ON s.name=requested.name AND s.namespace_id=requested.namespace_id "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=s.entity_id "
+                   "WHERE s.kind='data' AND s.address IS NOT NULL "
+                   "ORDER BY 1,2,5 LIMIT ?;";
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(project_.value());
+            parameters.push_back(std::to_string(maximum_owner_rows - std::min(maximum_owner_rows, result.size()) + 1U));
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "read_scoped_entity_name_owners");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 7U || row[0].empty() || row[2].empty() || row[4].empty() || row[6].empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Scoped entity-name index returned a malformed row");
+                    span.fail(error, "validate_scoped_entity_name_owner_row");
+                    return std::unexpected(error);
+                }
+                std::size_t request_index{};
+                const auto [end, parse_error] =
+                    std::from_chars(row[0].data(), row[0].data() + row[0].size(), request_index);
+                if (parse_error != std::errc{} || end != row[0].data() + row[0].size() || request_index >= count) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Scoped entity-name index returned an invalid candidate");
+                    span.fail(error, "validate_scoped_entity_name_candidate_index");
+                    return std::unexpected(error);
+                }
+                std::uint32_t source_name_suffix{};
+                const auto [suffix_end, suffix_error] =
+                    std::from_chars(row[6].data(), row[6].data() + row[6].size(), source_name_suffix);
+                if (suffix_error != std::errc{} || suffix_end != row[6].data() + row[6].size()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Scoped entity-name index returned an invalid suffix");
+                    span.fail(error, "validate_scoped_entity_name_owner_suffix");
+                    return std::unexpected(error);
+                }
+                const auto kind = row[1] == "function" ? contracts::ProjectModelEntityNameKind::function
+                                  : row[1] == "data_type" ? contracts::ProjectModelEntityNameKind::data_type
+                                                          : contracts::ProjectModelEntityNameKind::global_symbol;
+                result.push_back({row[2], core::NamespaceId{row[3]}, kind, row[4], row[5], source_name_suffix});
+                if (result.size() > maximum_owner_rows) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "The scoped entity-name owner set exceeds its supported bounded size");
+                    span.fail(error, "bound_scoped_entity_name_owners");
+                    return std::unexpected(error);
+                }
+            }
+        }
+        span.attribute("recode.storage.sqlite.entity_name_owner.query_count",
+                       static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.entity_name_owner.result_count",
+                       static_cast<std::int64_t>(result.size()));
+        span.result("indexed_scoped_entity_name_owners_loaded");
         return result;
     }
 

@@ -1720,7 +1720,10 @@ private:
         const core::DataTypeFileBinding& target_binding, const std::vector<std::string>& detached_type_ids = {}) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
-        const auto query = context_.facade->query();
+        const auto live_query = context_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to capture the current generic type-file ownership snapshot"};
         std::set<core::GeneratedSourceFileMember> moved_members;
         std::set<core::GeneratedSourceFileMember> detached_members;
         std::map<std::string, core::GeneratedSourceFile, std::less<>> previous_owners;

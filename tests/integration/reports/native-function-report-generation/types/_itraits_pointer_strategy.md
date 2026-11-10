@@ -30,13 +30,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 enum class _Itraits_pointer_strategy : ::std::int32_t;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.161c7b6241a582238e0685e8e302f8265ec44017a46bcd811b504a618ab18181">
 #ifndef RECODE_TYPE_DECL_d97095dd37c561d3
 #define RECODE_TYPE_DECL_d97095dd37c561d3
@@ -53,6 +53,6 @@ static_assert(alignof(_Itraits_pointer_strategy) == 4, "ReCode enum alignment mi
 
 #endif // RECODE_TYPE_DECL_d97095dd37c561d3
 
-} // namespace std_1
+} // namespace std_
 
 ```

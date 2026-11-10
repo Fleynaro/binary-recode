@@ -16,15 +16,15 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `_ptr` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `_ptr` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 1 | `0x0` | `_public_file` | [`_iobuf`](_iobuf.md) | `8 bytes` |  |
-| 2 | `0x8` | `_base` | `PdbSimplePointer` | `8 bytes` |  |
+| 2 | `0x8` | `_base` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 3 | `0x10` | `_cnt` | [`int4`](int4.md) | `4 bytes` |  |
 | 4 | `0x14` | `_flags` | [`int4`](int4.md) | `4 bytes` |  |
 | 5 | `0x18` | `_file` | [`int4`](int4.md) | `4 bytes` |  |
 | 6 | `0x1C` | `_charbuf` | [`int4`](int4.md) | `4 bytes` |  |
 | 7 | `0x20` | `_bufsiz` | [`int4`](int4.md) | `4 bytes` |  |
-| 8 | `0x28` | `_tmpfname` | `PdbSimplePointer` | `8 bytes` |  |
+| 8 | `0x28` | `_tmpfname` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 9 | `0x30` | `_lock` | [`_RTL_CRITICAL_SECTION`](_rtl_critical_section.md) | `40 bytes` |  |
 
 ## Generated C++

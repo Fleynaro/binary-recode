@@ -181,10 +181,16 @@ using recode::runtime::rpc::object;
          "__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,param_5)"},
     }};
     std::string normalized = normalize_boolean_report_return_aliases(report);
-    constexpr std::string_view recovered_frame_handler_scope{"recode_scope___FrameHandler3_1::"};
+    constexpr std::string_view recovered_frame_handler_scope{"FrameHandler3_::"};
     for (std::size_t position{};
          (position = normalized.find(recovered_frame_handler_scope, position)) != std::string::npos;) {
         normalized.replace(position, recovered_frame_handler_scope.size(), "__FrameHandler3::");
+        position += std::string_view{"__FrameHandler3::"}.size();
+    }
+    constexpr std::string_view recovered_frame_handler_namespace{"FrameHandler3_ns::"};
+    for (std::size_t position{};
+         (position = normalized.find(recovered_frame_handler_namespace, position)) != std::string::npos;) {
+        normalized.replace(position, recovered_frame_handler_namespace.size(), "__FrameHandler3::");
         position += std::string_view{"__FrameHandler3::"}.size();
     }
     for (const auto& [cast_call, uncast_call] : call_spellings) {
@@ -758,9 +764,9 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
   uint8 uVar8;
   int4 *piVar9;
 
-  uVar6 = recode_scope___FrameHandler3_1::GetHandlerSearchState(param_2,param_4,param_5);
+  uVar6 = FrameHandler3_::GetHandlerSearchState(param_2,param_4,param_5);
   iVar3 = (int4)uVar6;
-  recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,uVar6 & 0xffffffff,param_4);
+  FrameHandler3_::GetRangeOfTrysToCheck(&xStack_90,&p_Stack_b0,uVar6 & 0xffffffff,param_4);
   uVar6 = 0;
   p_Var7 = __vcrt_getptd();
   uVar8 = _GetThrowImageBase();
@@ -784,16 +790,16 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
   undefined8 xVar2;
   int8 iVar3;
 
-  xVar2 = recode_scope___FrameHandler3_1::GetEstablisherFrame();
-  xVar1 = recode_scope___FrameHandler3_1::StateFromControlPc(param_3,param_2);
-  iVar3 = recode_scope___FrameHandler3_1::CatchTryBlock(param_3,xVar1);
+  xVar2 = FrameHandler3_ns::GetEstablisherFrame();
+  xVar1 = FrameHandler3_ns::StateFromControlPc(param_3,param_2);
+  iVar3 = FrameHandler3_ns::CatchTryBlock(param_3,xVar1);
   if (iVar3 == 0) {
     xVar1 = 0xffffffff;
   }
   else {
     xVar1 = *(undefined4 *)(iVar3 + 4);
   }
-  recode_scope___FrameHandler3_1::FrameUnwindToState(xVar2,param_2,param_3,xVar1);
+  FrameHandler3_ns::FrameUnwindToState(xVar2,param_2,param_3,xVar1);
 )"};
     constexpr std::string_view canonical_temporary_order{R"(  undefined4 xVar1;
   int8 iVar2;

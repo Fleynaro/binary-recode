@@ -936,8 +936,12 @@ public:
                     }
                 }
                 if (global) {
+                    const auto current_global_name =
+                        data_symbol != nullptr ? std::string_view{data_symbol->name}
+                        : named_global_symbol != nullptr ? std::string_view{named_global_symbol->name}
+                                                         : std::string_view{varnode.high_variable_name};
                     if (const auto* rename = global_rename_for(context, *symbol_id, varnode.space,
-                                                               global_offset))
+                                                               global_offset, current_global_name))
                         symbol_name = rename->second;
                     else if (data_symbol != nullptr)
                         symbol_name = data_symbol->name;
@@ -1244,10 +1248,14 @@ public:
         for (const auto& [native_name, selected_name] : committed_name_corrections)
             initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                             native_name, selected_name, {}});
-        for (const auto& [global_id, rename] : context.global_renames) {
-            static_cast<void>(global_id);
-            initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
-                                            rename.first, rename.second, {}});
+        for (const auto& symbol : context.symbols) {
+            if (!symbol.address)
+                continue;
+            const auto* rename = global_rename_for(context, symbol.id.value(), symbol.address->space.name(),
+                                                   symbol.address->offset, symbol.name);
+            if (rename != nullptr)
+                initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
+                                                rename->first, rename->second, {}});
         }
         if (const auto rename = context.function_renames.find(function.key.entity.value());
             rename != context.function_renames.end())
@@ -1384,7 +1392,11 @@ public:
                 return std::nullopt;
             const auto id = resolved_global_symbol_id(global_space, global_offset, data_symbol,
                                                        named_global_symbol);
-            const auto* rename = global_rename_for(context, id, global_space, global_offset);
+            const auto canonical_name =
+                data_symbol != nullptr ? std::string_view{data_symbol->name}
+                : named_global_symbol != nullptr ? std::string_view{named_global_symbol->name}
+                                                 : std::string_view{varnode.high_variable_name};
+            const auto* rename = global_rename_for(context, id, global_space, global_offset, canonical_name);
             const auto original_name = !varnode.high_variable_name.empty()
                                            ? varnode.high_variable_name
                                        : rename != nullptr ? rename->first
@@ -2218,9 +2230,13 @@ public:
                 if (committed_variable != nullptr)
                     symbol_id = committed_variable->id.value();
             }
-            const auto* global_rename = global ? global_rename_for(context, symbol_id, varnode->space,
-                                                                   global_offset)
-                                               : nullptr;
+            const auto canonical_global_name =
+                data_symbol != nullptr ? std::string_view{data_symbol->name}
+                : named_global_symbol != nullptr ? std::string_view{named_global_symbol->name}
+                                                 : std::string_view{varnode->high_variable_name};
+            const auto* global_rename =
+                global ? global_rename_for(context, symbol_id, varnode->space, global_offset, canonical_global_name)
+                       : nullptr;
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
             auto symbol_name = varnode->high_variable_name;
@@ -2758,15 +2774,19 @@ private:
     /// Looks up a global rename under its stable identity, retaining compatibility with old address-keyed overlays.
     [[nodiscard]] static const std::pair<std::string, std::string>*
     global_rename_for(const GeneratedFunctionArtifactBuildContext& context, const std::string& symbol_id,
-                      std::string_view space, std::uint64_t offset) {
+                      std::string_view space, std::uint64_t offset, std::string_view current_name) {
         if (context.global_renames.empty())
             return nullptr;
-        if (const auto rename = context.global_renames.find(symbol_id); rename != context.global_renames.end())
+        if (const auto rename = context.global_renames.find(symbol_id);
+            rename != context.global_renames.end() && !current_name.empty() &&
+            (current_name == rename->second.first || current_name == rename->second.second))
             return std::addressof(rename->second);
         const auto address_id = global_symbol_id(space, offset);
         if (symbol_id != address_id)
             if (const auto rename = context.global_renames.find(address_id); rename != context.global_renames.end())
-                return std::addressof(rename->second);
+                if (!current_name.empty() &&
+                    (current_name == rename->second.first || current_name == rename->second.second))
+                    return std::addressof(rename->second);
         return nullptr;
     }
 

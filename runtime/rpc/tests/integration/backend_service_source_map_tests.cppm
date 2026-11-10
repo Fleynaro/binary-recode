@@ -225,8 +225,8 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
     const auto type_name_owner_spans = std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.data_type_name_owners";
     });
-    EXPECT_EQ(type_name_owner_spans, 1U)
-        << "Type-name collision resolution should use one selected-header batch instead of per-type event reads";
+    EXPECT_EQ(type_name_owner_spans, 0U)
+        << "Source mapping should render persisted type names without a materialization-time collision lookup";
     const auto type_name_owner_span = std::ranges::find(captured_type_map.spans(),
                                                         "storage.sqlite_entity_query.data_type_name_owners",
                                                         &telemetry::CapturedSpanRecord::name);

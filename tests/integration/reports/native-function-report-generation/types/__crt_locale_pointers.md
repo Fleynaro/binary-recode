@@ -29,7 +29,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_locale_data;
-struct __crt_locale_pointers_1;
+struct __crt_locale_pointers_;
 struct __crt_multibyte_data;
 
 
@@ -37,16 +37,16 @@ struct __crt_multibyte_data;
 #ifndef RECODE_TYPE_DECL_b4707ad97f663d3d
 #define RECODE_TYPE_DECL_b4707ad97f663d3d
 #pragma pack(push, 1)
-struct alignas(8) __crt_locale_pointers_1 {
+struct alignas(8) __crt_locale_pointers_ {
     __crt_locale_data *locinfo; // offset 0 | No comment
     __crt_multibyte_data *mbcinfo; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_pointers_1) == 16, "ReCode type size mismatch: __crt_locale_pointers_1");
-static_assert(alignof(__crt_locale_pointers_1) == 8, "ReCode type alignment mismatch: __crt_locale_pointers_1");
-static_assert(offsetof(__crt_locale_pointers_1, locinfo) == 0, "ReCode field offset mismatch: locinfo");
-static_assert(offsetof(__crt_locale_pointers_1, mbcinfo) == 8, "ReCode field offset mismatch: mbcinfo");
+static_assert(sizeof(__crt_locale_pointers_) == 16, "ReCode type size mismatch: __crt_locale_pointers_");
+static_assert(alignof(__crt_locale_pointers_) == 8, "ReCode type alignment mismatch: __crt_locale_pointers_");
+static_assert(offsetof(__crt_locale_pointers_, locinfo) == 0, "ReCode field offset mismatch: locinfo");
+static_assert(offsetof(__crt_locale_pointers_, mbcinfo) == 8, "ReCode field offset mismatch: mbcinfo");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

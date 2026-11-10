@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `header` | [`HandlerTypeHeader`](handlertypeheader.md) | `1 bytes` |  |
+| 0 | `0x0` | `header` | [`HandlerTypeHeader_`](handlertypeheader.md) | `1 bytes` |  |
 | 1 | `0x4` | `adjectives` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 2 | `0x8` | `dispType` | [`int4`](int4.md) | `4 bytes` |  |
 | 3 | `0xC` | `dispCatchObj` | [`uint4`](uint4.md) | `4 bytes` |  |
@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 struct HandlerType4;
-struct HandlerTypeHeader;
+struct HandlerTypeHeader_;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -46,7 +46,7 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_2a8addcd72ed6585
 #pragma pack(push, 1)
 struct alignas(8) HandlerType4 {
-    FH4::HandlerTypeHeader header; // offset 0 | No comment
+    FH4::HandlerTypeHeader_ header; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
     uint4 adjectives; // offset 4 | No comment
     int4 dispType; // offset 8 | No comment

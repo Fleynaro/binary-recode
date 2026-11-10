@@ -27,13 +27,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct exception_ptr;
 struct nested_exception;
-} // namespace std_1
+} // namespace std_
 
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.e4f55487f3e176435f52f72206a603fb5efdaff1aae9b925b9ab77123ec0ba36">
 #ifndef RECODE_TYPE_DECL_21b76d6516076568
 #define RECODE_TYPE_DECL_21b76d6516076568
@@ -47,6 +47,6 @@ struct alignas(8) nested_exception {
 
 #endif // RECODE_TYPE_DECL_21b76d6516076568
 
-} // namespace std_1
+} // namespace std_
 
 ```

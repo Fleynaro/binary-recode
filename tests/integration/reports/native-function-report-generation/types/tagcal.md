@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `cElems` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `pElems` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `pElems` | `PdbSimplePointer_` | `8 bytes` |  |
 
 ## Generated C++
 

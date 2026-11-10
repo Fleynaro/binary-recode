@@ -1,9 +1,9 @@
-# Type `UnDecorator`
+# Type `UnDecorator_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8dcee88fb19ac04272b921fb4c6ffadb9d15f0fb25b4b37253803a5da6cdaa2a`
-- **Name:** `UnDecorator`
+- **Name:** `UnDecorator_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -29,7 +29,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Replicator;
-struct UnDecorator;
+struct UnDecorator_;
 
 #include "types/pdb/Replicator_d2494c544cff.h"
 
@@ -37,16 +37,16 @@ struct UnDecorator;
 #ifndef RECODE_TYPE_DECL_ac32fa441aabd720
 #define RECODE_TYPE_DECL_ac32fa441aabd720
 #pragma pack(push, 1)
-struct alignas(4) UnDecorator {
+struct alignas(4) UnDecorator_ {
     Replicator ArgList; // offset 0 | No comment
     Replicator ZNameList; // offset 88 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(UnDecorator) == 176, "ReCode type size mismatch: UnDecorator");
-static_assert(alignof(UnDecorator) == 4, "ReCode type alignment mismatch: UnDecorator");
-static_assert(offsetof(UnDecorator, ArgList) == 0, "ReCode field offset mismatch: ArgList");
-static_assert(offsetof(UnDecorator, ZNameList) == 88, "ReCode field offset mismatch: ZNameList");
+static_assert(sizeof(UnDecorator_) == 176, "ReCode type size mismatch: UnDecorator_");
+static_assert(alignof(UnDecorator_) == 4, "ReCode type alignment mismatch: UnDecorator_");
+static_assert(offsetof(UnDecorator_, ArgList) == 0, "ReCode field offset mismatch: ArgList");
+static_assert(offsetof(UnDecorator_, ZNameList) == 88, "ReCode field offset mismatch: ZNameList");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

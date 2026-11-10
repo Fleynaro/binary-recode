@@ -3570,15 +3570,12 @@ private:
     }
     /// Finds a function by its stable projected ID.
     /// @param id Stable identity of the item to look up or change.
-    [[nodiscard]] const core::FunctionSnapshot& find_function(std::string_view id) const {
-        const auto iterator = std::ranges::find(query_state_.functions, id,
-                                                [](const auto& function) { return function.key.entity.value(); });
-        if (iterator != query_state_.functions.end())
-            return *iterator;
-        if (const auto cached = function_snapshot_cache_.find(std::string{id});
-            cached != function_snapshot_cache_.end())
-            return cached->second;
-        const auto query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+    [[nodiscard]] const core::FunctionSnapshot& find_function(std::string_view id) {
+        // Name uniqueness may correct an already projected function as part of an unrelated type, global, or
+        // namespace creation. Refresh this one identity through SQLite so point reads and generated-source work
+        // observe the persisted spelling instead of an older bounded RPC snapshot.
+        const auto live_query = project_state_.facade ? project_state_.facade->query() : query_state_.project_query;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "Project function query is unavailable"};
         auto projected = query->function_by_identity(id);
@@ -3588,10 +3585,21 @@ private:
             throw RpcError{-32602, "Unknown function: " + std::string(id)};
         auto function = std::move(projected->value());
         apply_function_source_overlays(function);
+        const auto resident = std::ranges::find(query_state_.functions, id,
+                                                [](const auto& candidate) { return candidate.key.entity.value(); });
+        if (resident != query_state_.functions.end()) {
+            // The normalizer only changes symbol spelling; retain the resident CFG/instruction working set and
+            // update these metadata fields in place so listing indexes remain valid without a project-wide refresh.
+            resident->name = std::move(function.name);
+            resident->source_name = std::move(function.source_name);
+            resident->namespace_name = std::move(function.namespace_name);
+            resident->namespace_id = std::move(function.namespace_id);
+            return *resident;
+        }
         constexpr std::size_t maximum_cached_function_snapshots{256U};
         if (function_snapshot_cache_.size() >= maximum_cached_function_snapshots)
             function_snapshot_cache_.erase(function_snapshot_cache_.begin());
-        return function_snapshot_cache_.emplace(std::string{id}, std::move(function)).first->second;
+        return function_snapshot_cache_.insert_or_assign(std::string{id}, std::move(function)).first->second;
     }
 
     /// Builds the function endpoint collaborator with canonical snapshots and narrow mutation callbacks.

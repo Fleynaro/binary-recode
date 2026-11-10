@@ -51,7 +51,7 @@
 | 32 | `0x40C` | `LoaderThreads` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 33 | `0x410` | `RedirectionDllName` | [`_UNICODE_STRING`](_unicode_string.md) | `16 bytes` |  |
 | 34 | `0x420` | `HeapPartitionName` | [`_UNICODE_STRING`](_unicode_string.md) | `16 bytes` |  |
-| 35 | `0x430` | `DefaultThreadpoolCpuSetMasks` | `PdbSimplePointer` | `8 bytes` |  |
+| 35 | `0x430` | `DefaultThreadpoolCpuSetMasks` | `PdbSimplePointer_6` | `8 bytes` |  |
 | 36 | `0x438` | `DefaultThreadpoolCpuSetMaskCount` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 37 | `0x43C` | `DefaultThreadpoolThreadMaximum` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 38 | `0x440` | `HeapMemoryTypeMask` | [`uint4`](uint4.md) | `4 bytes` |  |

@@ -139,25 +139,25 @@ TEST(SourceMaterializationTextRewrite, ReconcilesFunctionDeclarationAndPreserves
 TEST(SourceMaterializationTextRewrite, RewritesOnlyTheFunctionDeclarationInsideNamespaceWrappers) {
     const source::SourceMaterializationService materializer;
     const std::string original =
-        "namespace recode_scope___FrameHandler3_1 {\n"
+        "namespace FrameHandler3_ns {\n"
         "// <recode-function id=\"FUN_140006550\">\n"
         "int4 __FrameHandler3::GetRangeOfTrysToCheck(int4 value)\n"
         "{\n"
         "    return value;\n"
         "}\n"
-        "} // namespace recode_scope___FrameHandler3_1\n";
+        "} // namespace FrameHandler3_ns\n";
 
     auto rewritten = materializer.rewrite_function_declaration(
-        original, "std::int32_t recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(std::int32_t value)", 1024U);
+        original, "std::int32_t FrameHandler3_ns::GetRangeOfTrysToCheck(std::int32_t value)", 1024U);
 
     ASSERT_TRUE(rewritten.has_value());
     ASSERT_TRUE(rewritten->changed);
-    EXPECT_NE(rewritten->source.find("namespace recode_scope___FrameHandler3_1 {\n"), std::string::npos)
+    EXPECT_NE(rewritten->source.find("namespace FrameHandler3_ns {\n"), std::string::npos)
         << rewritten->source;
     EXPECT_NE(rewritten->source.find("// <recode-function id=\"FUN_140006550\">\n"), std::string::npos)
         << rewritten->source;
     EXPECT_NE(rewritten->source.find(
-                  "std::int32_t recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck(std::int32_t value)"),
+                  "std::int32_t FrameHandler3_ns::GetRangeOfTrysToCheck(std::int32_t value)"),
               std::string::npos)
         << rewritten->source;
     EXPECT_EQ(rewritten->source.find("int4 __FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos)
@@ -168,7 +168,7 @@ TEST(SourceMaterializationTextRewrite, RewritesOnlyTheFunctionDeclarationInsideN
 TEST(SourceMaterializationTextRewrite, KeepsWrappedPointerDeclaratorsInsideMultilineFunctionDeclarations) {
     const source::SourceMaterializationService materializer;
     const std::string original =
-        "namespace recode_scope___FrameHandler3_1 {\n"
+        "namespace FrameHandler3_ns {\n"
         "// <recode-function id=\"FUN_140006550\">\n"
         "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
         "__FrameHandler3::GetRangeOfTrysToCheck\n"
@@ -177,7 +177,7 @@ TEST(SourceMaterializationTextRewrite, KeepsWrappedPointerDeclaratorsInsideMulti
         "{\n"
         "    return rehidden;\n"
         "}\n"
-        "} // namespace recode_scope___FrameHandler3_1\n";
+        "} // namespace FrameHandler3_ns\n";
 
     auto rewritten = materializer.rewrite_function_declaration(
         original,
@@ -218,7 +218,7 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     core::SourceMaterializationFunctionTextRewriteRequest request;
     request.source = "int f(int this) { engine::Asset::`vftable'; return this; }";
     request.render_source_namespace = [](std::string_view name_space) {
-        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_"} : std::string{name_space};
     };
     request.edits = {
         {core::SourceMaterializationFunctionTextEditKind::identifier, "this", "this", {}},
@@ -231,7 +231,7 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     ASSERT_TRUE(rewritten.has_value());
     EXPECT_NE(rewritten->source.find("int this_"), std::string::npos);
     EXPECT_NE(rewritten->source.find("return this_;"), std::string::npos);
-    EXPECT_NE(rewritten->source.find("engine::Asset_1::vftable"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("engine::Asset_::vftable"), std::string::npos);
     EXPECT_EQ(rewritten->source.find("engine::Asset::vftable"), std::string::npos);
     EXPECT_TRUE(rewritten->has_scoped_msvc_global_names);
 }

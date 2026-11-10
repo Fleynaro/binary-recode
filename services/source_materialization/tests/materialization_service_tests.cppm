@@ -129,6 +129,37 @@ TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSource
                                                          "namespace.engine.types", {}}));
 }
 
+TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeFileAndDemangledNamespace) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto& function = input.functions.front();
+    function.name = "filt0";
+    function.namespace_name = "`__FrameHandler3::CxxCallCatchBlock'::__l1";
+    function.namespace_id = core::NamespaceId{"namespace.frame-handler-filter"};
+    input.decompilations.front().c_source = "void filt0(_EXCEPTION_POINTERS* param_1) { return; }\n";
+
+    core::DataTypeDescriptor exception_pointers;
+    exception_pointers.id = "type.exception-pointers";
+    exception_pointers.name = "_EXCEPTION_POINTERS";
+    exception_pointers.kind = core::DataTypeKind::structure;
+    exception_pointers.size = 16U;
+    exception_pointers.alignment = 8U;
+    exception_pointers.file_id = "types.exception-pointers";
+    input.types.push_back(exception_pointers);
+    input.type_files.push_back(core::DataTypeFileBinding{"types.exception-pointers",
+                                                          "types/ghidra/_root/composite_data_types.h",
+                                                          {exception_pointers.id}, true, 1U});
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("#include \"types/ghidra/_root/composite_data_types.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace FrameHandler3_ns"), std::string::npos) << header;
+    EXPECT_EQ(header.find("namespace __FrameHandler3"), std::string::npos) << header;
+}
+
 TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncludeIdentity) {
     const service::SourceMaterializationService renderer;
     const auto input = make_type_file_input();
@@ -175,13 +206,12 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_EQ(field->referenced_type_id, "type.i32");
 }
 
-/// A bounded render input can include an indexed type-name owner outside the selected header's member list.
-/// Its presence keeps namespace collision suffixes identical across separately materialized type headers.
-TEST(SourceMaterializationService, UsesExternalTypeOwnerToKeepNamespaceSpellingStable) {
+/// A bounded render input preserves the namespace spelling after creation-time normalization renamed its type owner.
+TEST(SourceMaterializationService, PreservesNamespaceSpellingFromNormalizedTypeOwner) {
     const service::SourceMaterializationService renderer;
     core::DataTypeDescriptor owner;
     owner.id = "type.game.container-owner";
-    owner.name = "Container";
+    owner.name = "Container_";
     owner.namespace_name = "game";
     owner.kind = core::DataTypeKind::structure;
     owner.size = 1U;
@@ -210,9 +240,9 @@ TEST(SourceMaterializationService, UsesExternalTypeOwnerToKeepNamespaceSpellingS
 
     ASSERT_TRUE(output.has_value());
     ASSERT_EQ(output->files.size(), 1U);
-    EXPECT_NE(output->files.front().content.find("namespace Container_1"), std::string::npos)
+    EXPECT_NE(output->files.front().content.find("namespace Container"), std::string::npos)
         << output->files.front().content;
-    EXPECT_EQ(output->files.front().content.find("namespace Container\n"), std::string::npos)
+    EXPECT_EQ(output->files.front().content.find("namespace Container_1"), std::string::npos)
         << output->files.front().content;
 }
 
@@ -425,11 +455,11 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
 
     std::string collision_scoped = "void f() { engine::Asset::`vftable'; }\n";
     const auto render_namespace = [](std::string_view name_space) {
-        return name_space == "engine::Asset" ? std::string{"engine::Asset_1"} : std::string{name_space};
+        return name_space == "engine::Asset" ? std::string{"engine::Asset_"} : std::string{name_space};
     };
     EXPECT_TRUE(renderer.sanitize_scoped_msvc_global_names(collision_scoped, render_namespace));
     EXPECT_EQ(collision_scoped.find("::`"), std::string::npos);
-    EXPECT_NE(collision_scoped.find("engine::Asset_1::vftable"), std::string::npos);
+    EXPECT_NE(collision_scoped.find("engine::Asset_::vftable"), std::string::npos);
     EXPECT_EQ(collision_scoped.find("engine::Asset::vftable"), std::string::npos);
 }
 
@@ -610,7 +640,7 @@ TEST(SourceMaterializationService, RemovesPaddingAroundEveryFunctionDefinition) 
     EXPECT_NE(content.find("    int value = 1;\n\n    return;"), std::string::npos);
 }
 
-TEST(SourceMaterializationService, QualifiesComposedFunctionNamespaceAgainstTypeCollision) {
+TEST(SourceMaterializationService, PreservesComposedFunctionNamespaceSpelling) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
     input.include_paired_header = false;
@@ -623,7 +653,7 @@ TEST(SourceMaterializationService, QualifiesComposedFunctionNamespaceAgainstType
 
     core::DataTypeDescriptor colliding_type;
     colliding_type.id = "type.game-namespace-collision";
-    colliding_type.name = "game";
+    colliding_type.name = "game_";
     colliding_type.kind = core::DataTypeKind::structure;
     input.types = {colliding_type};
 
@@ -632,13 +662,13 @@ TEST(SourceMaterializationService, QualifiesComposedFunctionNamespaceAgainstType
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->files.size(), 1U);
     const auto& content = result->files.front().content;
-    EXPECT_NE(content.find("namespace game_1 {"), std::string::npos) << content;
-    EXPECT_EQ(content.find("namespace game {"), std::string::npos) << content;
+    EXPECT_NE(content.find("namespace game {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace game_1 {"), std::string::npos) << content;
     EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
 
-TEST(SourceMaterializationService, StripsArchivedNamespaceBeforeApplyingCollisionResolvedNamespace) {
+TEST(SourceMaterializationService, StripsArchivedNamespaceWithoutAddingProjectCollisionSuffix) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
     input.include_paired_header = false;
@@ -652,7 +682,7 @@ TEST(SourceMaterializationService, StripsArchivedNamespaceBeforeApplyingCollisio
 
     core::DataTypeDescriptor colliding_type;
     colliding_type.id = "type.seh-namespace-collision";
-    colliding_type.name = "__crt_seh_guarded_call_void";
+    colliding_type.name = "__crt_seh_guarded_call_void_";
     colliding_type.kind = core::DataTypeKind::structure;
     input.types = {colliding_type};
 
@@ -661,9 +691,9 @@ TEST(SourceMaterializationService, StripsArchivedNamespaceBeforeApplyingCollisio
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->files.size(), 1U);
     const auto& content = result->files.front().content;
-    EXPECT_NE(content.find("namespace recode_scope___crt_seh_guarded_call_void_1 {"), std::string::npos)
+    EXPECT_NE(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void_1 {"), std::string::npos)
         << content;
-    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
     EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
@@ -677,7 +707,7 @@ TEST(SourceMaterializationService, PreservesProjectResolvedNamespaceFromFunction
     input.function_artifacts = {
         {"function.main",
          "namespace __crt_seh_guarded_call_void {\nvoid update(void)\n{\n    return;\n}\n} // namespace __crt_seh_guarded_call_void\n",
-         std::nullopt, "recode_scope___crt_seh_guarded_call_void_1"},
+         std::nullopt, "__crt_seh_guarded_call_void"},
     };
 
     const auto result = renderer.materialize(input, {});
@@ -685,9 +715,9 @@ TEST(SourceMaterializationService, PreservesProjectResolvedNamespaceFromFunction
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->files.size(), 1U);
     const auto& content = result->files.front().content;
-    EXPECT_NE(content.find("namespace recode_scope___crt_seh_guarded_call_void_1 {"), std::string::npos)
+    EXPECT_NE(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void_1 {"), std::string::npos)
         << content;
-    EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
     EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
@@ -708,7 +738,7 @@ TEST(SourceMaterializationService, ReplacesAStaleLeadingNamespaceWrapperWithFunc
 
     core::DataTypeDescriptor colliding_type;
     colliding_type.id = "type.current-namespace-collision";
-    colliding_type.name = "current_scope";
+    colliding_type.name = "current_scope_";
     colliding_type.kind = core::DataTypeKind::structure;
     input.types = {colliding_type};
 
@@ -717,7 +747,8 @@ TEST(SourceMaterializationService, ReplacesAStaleLeadingNamespaceWrapperWithFunc
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->files.size(), 1U);
     const auto& content = result->files.front().content;
-    EXPECT_NE(content.find("namespace current_scope_1 {"), std::string::npos) << content;
+    EXPECT_NE(content.find("namespace current_scope {"), std::string::npos) << content;
+    EXPECT_EQ(content.find("namespace current_scope_1 {"), std::string::npos) << content;
     EXPECT_EQ(content.find("namespace __crt_seh_guarded_call_void {"), std::string::npos) << content;
     EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
@@ -960,6 +991,9 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
 TEST(SourceMaterializationService, GroupsMovedStructureAndAdjacentMemberDeclarationsByTheirRenderedNamespaces) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_file_input();
+    auto player_type = std::ranges::find(input.types, "type.player", &core::DataTypeDescriptor::id);
+    ASSERT_NE(player_type, input.types.end());
+    player_type->name = "Player_";
     auto make_method = [](std::string id, std::string name, std::uint64_t offset) {
         auto function = make_function();
         function.key.entity = core::EntityId{std::move(id)};
@@ -1013,8 +1047,8 @@ TEST(SourceMaterializationService, GroupsMovedStructureAndAdjacentMemberDeclarat
     EXPECT_LT(type_marker, std::min({update_marker, reset_marker, snapshot_marker})) << content;
     EXPECT_LT(std::min(update_marker, reset_marker), snapshot_marker) << content;
     EXPECT_EQ(grouped_members.find("namespace game {"), grouped_members.rfind("namespace game {")) << content;
-    EXPECT_EQ(grouped_members.find("namespace Player_1 {"), grouped_members.rfind("namespace Player_1 {")) << content;
-    EXPECT_NE(content.find("struct alignas(4) Player {"), std::string::npos) << content;
+    EXPECT_EQ(grouped_members.find("namespace Player {"), grouped_members.rfind("namespace Player {")) << content;
+    EXPECT_NE(content.find("struct alignas(4) Player_ {"), std::string::npos) << content;
     EXPECT_TRUE(std::ranges::any_of(result->files.front().source_map, [](const auto& entry) {
         return entry.entity_id == "field.player.health" && entry.edit_target == "name" &&
                entry.role == core::SourceMaterializationRangeRole::field_name;

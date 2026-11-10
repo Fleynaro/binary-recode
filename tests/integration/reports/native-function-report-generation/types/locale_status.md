@@ -30,13 +30,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace recode_scope___crt_cached_ptd_host_1 {
+namespace crt_cached_ptd_host_ns {
 enum class locale_status : ::std::uint8_t;
-} // namespace recode_scope___crt_cached_ptd_host_1
+} // namespace crt_cached_ptd_host_ns
 
 #include "types/builtins.h"
 
-namespace recode_scope___crt_cached_ptd_host_1 {
+namespace crt_cached_ptd_host_ns {
 // <recode-type id="type.pdb.named.14a49bef068d4875c1ef65227c272e9bccc795af491a6f0d815f466bebd3c871">
 #ifndef RECODE_TYPE_DECL_856d673b7a478ac8
 #define RECODE_TYPE_DECL_856d673b7a478ac8
@@ -53,6 +53,6 @@ static_assert(alignof(locale_status) == 1, "ReCode enum alignment mismatch: loca
 
 #endif // RECODE_TYPE_DECL_856d673b7a478ac8
 
-} // namespace recode_scope___crt_cached_ptd_host_1
+} // namespace crt_cached_ptd_host_ns
 
 ```

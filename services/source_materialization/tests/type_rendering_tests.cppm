@@ -220,8 +220,8 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     EXPECT_EQ(outer_pointer.find("inner_parameter"), std::string::npos) << outer_pointer;
 }
 
-/// Verifies colliding recovered type names and MSVC/Windows SDK names receive stable numeric suffixes.
-TEST(SourceMaterializationTypeRendering, AssignsNumericSuffixesToDuplicateAndHostReservedTypeNames) {
+/// Verifies project collisions are left to creation-time normalization while host-reserved aliases use `_` suffixes.
+TEST(SourceMaterializationTypeRendering, PreservesProjectTypeNamesAndSanitizesHostReservedTypeNames) {
     core::DataTypeDescriptor first;
     first.id = "type.duplicate.a";
     first.name = "DuplicateType";
@@ -253,23 +253,22 @@ TEST(SourceMaterializationTypeRendering, AssignsNumericSuffixesToDuplicateAndHos
                            invalid_parameter_handler};
     const auto names = source::TypeRendering::index_source_type_names(types);
     EXPECT_FALSE(names.contains(first.id));
-    ASSERT_TRUE(names.contains(second.id));
-    EXPECT_EQ(names.at(second.id), "DuplicateType_2");
+    EXPECT_FALSE(names.contains(second.id));
     EXPECT_FALSE(names.contains(natural_suffix.id));
     ASSERT_TRUE(names.contains(guid.id));
-    EXPECT_EQ(names.at(guid.id), "GUID_1");
+    EXPECT_EQ(names.at(guid.id), "GUID_");
     ASSERT_TRUE(names.contains(ldiv.id));
-    EXPECT_EQ(names.at(ldiv.id), "ldiv_t_1");
+    EXPECT_EQ(names.at(ldiv.id), "ldiv_t_");
     ASSERT_TRUE(names.contains(lldiv.id));
-    EXPECT_EQ(names.at(lldiv.id), "lldiv_t_1");
+    EXPECT_EQ(names.at(lldiv.id), "lldiv_t_");
     ASSERT_TRUE(names.contains(search_compare.id));
-    EXPECT_EQ(names.at(search_compare.id), "_CoreCrtNonSecureSearchSortCompareFunction_1");
+    EXPECT_EQ(names.at(search_compare.id), "_CoreCrtNonSecureSearchSortCompareFunction_");
     ASSERT_TRUE(names.contains(invalid_parameter_handler.id));
-    EXPECT_EQ(names.at(invalid_parameter_handler.id), "_invalid_parameter_handler_1");
+    EXPECT_EQ(names.at(invalid_parameter_handler.id), "_invalid_parameter_handler_");
 }
 
-/// Verifies canonical primitive spellings stay available to native decompiler bodies when imported aliases collide.
-TEST(SourceMaterializationTypeRendering, KeepsCanonicalPrimitiveNamesBeforeImportedDuplicateTypes) {
+/// Verifies duplicate project primitive spellings are preserved for creation-time name normalization.
+TEST(SourceMaterializationTypeRendering, PreservesCanonicalPrimitiveNamesForImportedDuplicateTypes) {
     core::DataTypeDescriptor imported;
     imported.id = "ghidra.type.100";
     imported.name = "int4";
@@ -281,8 +280,7 @@ TEST(SourceMaterializationTypeRendering, KeepsCanonicalPrimitiveNamesBeforeImpor
     const std::array types{imported, builtin};
     const auto names = source::TypeRendering::index_source_type_names(types);
     EXPECT_FALSE(names.contains(builtin.id));
-    ASSERT_TRUE(names.contains(imported.id));
-    EXPECT_EQ(names.at(imported.id), "int4_1");
+    EXPECT_FALSE(names.contains(imported.id));
 }
 
 /// Verifies fallback collision checks query the emitted GZF scalar alias rather than its archive display name.
@@ -365,9 +363,10 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     EXPECT_EQ(source::TypeRendering::source_namespace_name("tagVARIANT"), "tagVARIANT");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("_CONTEXT"), "_CONTEXT");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("__crt_cached_ptd_host"),
-              "recode_scope___crt_cached_ptd_host_1");
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("type_info"), "type_info");
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("std::runtime"), "std_1::runtime");
+              "crt_cached_ptd_host_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("__FrameHandler3"), "FrameHandler3_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("type_info"), "type_info_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("std::runtime"), "std_::runtime");
     EXPECT_EQ(source::TypeRendering::source_qualified_name("$global", "engine"), "engine::global");
     EXPECT_EQ(source::TypeRendering::source_identifier("recode_type_namespace_engine"), "recode_type_namespace_engine");
     EXPECT_EQ(source::TypeRendering::source_global_qualified_name("global", "engine", "symbol.global"),
@@ -377,42 +376,18 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
     EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"), "internal_state");
 }
 
-/// Verifies namespace collisions with declarations get readable numeric suffixes, skipping occupied candidates.
-TEST(SourceMaterializationTypeRendering, AddsNumericSuffixesForNamespaceDeclarationCollisions) {
-    const auto has_type = [](std::string_view parent, std::string_view, std::string_view emitted_identifier) {
-        return (parent.empty() && (emitted_identifier == "DName" || emitted_identifier == "DName_1")) ||
-               (parent == "engine" && (emitted_identifier == "Asset" || emitted_identifier == "Entity"));
-    };
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("DName", has_type), "DName_2");
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Asset::detail", has_type),
-              "engine::Asset_1::detail");
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Entity", has_type), "engine::Entity_1");
-    const auto has_underscored_type = [](std::string_view parent, std::string_view,
-                                         std::string_view emitted_identifier) {
-        return parent.empty() && emitted_identifier == "_CONTEXT";
-    };
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("_CONTEXT", has_underscored_type),
-              "recode_scope__CONTEXT_1");
-    const auto has_function = [](std::string_view parent, std::string_view name, std::string_view) {
-        return parent.empty() && name == "_commit";
-    };
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("_commit", has_function), "recode_scope__commit_1");
-
-    const auto has_sanitized_type = [](std::string_view parent, std::string_view original_component,
-                                       std::string_view emitted_identifier) {
-        return parent == "__crt_cached_ptd_host" && original_component == "cached<int>" &&
-               emitted_identifier == "cached_int";
-    };
-    EXPECT_EQ(source::TypeRendering::source_namespace_name(
-                  "__crt_cached_ptd_host::cached<int>", has_sanitized_type),
-              "recode_scope___crt_cached_ptd_host_1::cached_int_1");
+/// Verifies project declarations keep canonical namespace paths instead of acquiring materialization suffixes.
+TEST(SourceMaterializationTypeRendering, PreservesProjectNamespaceNamesWithoutDeclarationLookups) {
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("DName"), "DName");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Asset::detail"), "engine::Asset::detail");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::Entity"), "engine::Entity");
 }
 
-/// Verifies template type namespaces cannot reuse an identifier already occupied by a sibling type.
-TEST(SourceMaterializationTypeRendering, DisambiguatesSanitizedTemplateNamespaceAgainstTypeName) {
+/// Verifies normalized type names and sanitized template namespaces render without project collision suffixes.
+TEST(SourceMaterializationTypeRendering, PreservesSanitizedTemplateNamespaceAfterTypeCollisionNormalization) {
     core::DataTypeDescriptor cached_int;
     cached_int.id = "type.cached_int";
-    cached_int.name = "cached_int";
+    cached_int.name = "cached_int_";
     cached_int.namespace_name = "__crt_cached_ptd_host";
     cached_int.kind = core::DataTypeKind::structure;
     cached_int.size = 1U;
@@ -427,21 +402,16 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesSanitizedTemplateNamespace
     guard.alignment = 1U;
 
     const auto render_namespace = [](std::string_view name_space) {
-        return source::TypeRendering::source_namespace_name(
-            name_space, [](std::string_view parent, std::string_view original_component,
-                           std::string_view emitted_identifier) {
-                return parent == "__crt_cached_ptd_host" && original_component == "cached<int>" &&
-                       emitted_identifier == "cached_int";
-            });
+        return source::TypeRendering::source_namespace_name(name_space);
     };
     const source::GeneratedSourceTextContext context{.source_namespace_name = render_namespace};
     const std::array declarations{cached_int, guard};
     const auto header = source::GeneratedSourceTextBuilder::render_type_file(
         declarations, "types/ghidra/__crt_cached_ptd_host.h", context);
 
-    EXPECT_NE(header.find("namespace cached_int_1 {"), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace cached_int {"), std::string::npos) << header;
     EXPECT_NE(header.find("guard {"), std::string::npos) << header;
-    EXPECT_EQ(header.find("namespace cached_int {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("namespace cached_int_1 {"), std::string::npos) << header;
 }
 
 /// Verifies type and global namespaces come from stored metadata rather than synthetic function wrappers.
@@ -1170,7 +1140,7 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     const auto scoped_header = source::GeneratedSourceTextBuilder::render_function_header(
         scoped_function, wrapped_source, std::nullopt, context);
     EXPECT_NE(scoped_header.find(
-                  "namespace std_1 {\nnamespace error_category {\nundefined8 __thiscall vfunction2(void);"),
+                  "namespace std_ {\nnamespace error_category {\nundefined8 __thiscall vfunction2(void);"),
               std::string::npos)
         << scoped_header;
     EXPECT_EQ(scoped_header.find("namespace std;"), std::string::npos) << scoped_header;
@@ -1182,13 +1152,13 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
     function.name = "GetRangeOfTrysToCheck";
     function.namespace_name = "__FrameHandler3";
     const auto render_namespace = [](std::string_view name_space) {
-        return name_space == "__FrameHandler3" ? std::string{"recode_scope___FrameHandler3_1"}
+        return name_space == "__FrameHandler3" ? std::string{"FrameHandler3_ns"}
                                                 : source::TypeRendering::source_namespace_name(name_space);
     };
     const source::GeneratedSourceTextContext context{.source_namespace_name = render_namespace};
     const std::string unmarked_source{
         "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
-        "namespace recode_scope___FrameHandler3_1\n"
+        "namespace FrameHandler3_ns\n"
         "{\n"
         "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
         "__FrameHandler3::GetRangeOfTrysToCheck\n"
@@ -1209,9 +1179,9 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
     EXPECT_NE(header.find('(', function_name), std::string::npos) << header;
     EXPECT_NE(header.find("param_1"), std::string::npos) << header;
     EXPECT_EQ(header.find("void GetRangeOfTrysToCheck();"), std::string::npos) << header;
-    EXPECT_NE(header.find("namespace recode_scope___FrameHandler3_1"), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace FrameHandler3_ns"), std::string::npos) << header;
     EXPECT_EQ(header.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << header;
-    EXPECT_EQ(header.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos) << header;
+    EXPECT_EQ(header.find("FrameHandler3_ns::GetRangeOfTrysToCheck"), std::string::npos) << header;
     EXPECT_NE(header.find("__cdecl GetRangeOfTrysToCheck"), std::string::npos) << header;
 
     const source::GeneratedSourceTextContext unchanged_namespace_context{
@@ -1230,7 +1200,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
         function, unmarked_source, std::nullopt, context);
     ASSERT_FALSE(definition.empty());
     EXPECT_EQ(definition.find("__FrameHandler3::GetRangeOfTrysToCheck"), std::string::npos) << definition;
-    EXPECT_EQ(definition.find("recode_scope___FrameHandler3_1::GetRangeOfTrysToCheck"), std::string::npos)
+    EXPECT_EQ(definition.find("FrameHandler3_ns::GetRangeOfTrysToCheck"), std::string::npos)
         << definition;
     const auto original_namespace_close = unmarked_source.rfind('}');
     ASSERT_NE(original_namespace_close, std::string::npos) << unmarked_source;
@@ -1250,7 +1220,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
     const std::string marked_source{
         "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
         "// <recode-function id=\"FUN_140006550\">\n"
-        "namespace recode_scope___FrameHandler3_1\n"
+        "namespace FrameHandler3_ns\n"
         "{\n"
         "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
         "__FrameHandler3::GetRangeOfTrysToCheck\n"
@@ -1268,7 +1238,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
     const std::string materialized_source{
         "// Generated by ReCode C++23 source projection.\n"
         "#include \"functions/FUN_140006550/FUN_140006550.h\"\n"
-        "namespace recode_scope___FrameHandler3_1 {\n"
+        "namespace FrameHandler3_ns {\n"
         "// <recode-function id=\"FUN_140006550\">\n"
         "std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator * __cdecl\n"
         "__FrameHandler3::GetRangeOfTrysToCheck\n"
@@ -1276,7 +1246,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
         "           *rethidden,__FrameHandler3::TryBlockMap* param_1,int param_2,\n"
         "          _xDISPATCHER_CONTEXT* param_3,_s_FuncInfo* param_4,int param_5)\n"
         "{ return rethidden; }\n"
-        "} // namespace recode_scope___FrameHandler3_1\n"};
+        "} // namespace FrameHandler3_ns\n"};
     const auto materialized_body_start =
         source::GeneratedSourceTextBuilder::function_body_start(materialized_source);
     ASSERT_EQ(materialized_source.substr(materialized_body_start, 9U), "std::pair") << materialized_source;
@@ -1306,7 +1276,7 @@ TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirE
 
     core::DataTypeDescriptor calculator;
     calculator.id = "type.calculator";
-    calculator.name = "Calculator";
+    calculator.name = "Calculator_";
     calculator.namespace_name = "demangle_fixture";
     calculator.kind = core::DataTypeKind::structure;
     calculator.size = 1U;
@@ -1327,10 +1297,7 @@ TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirE
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const auto render_namespace = [](std::string_view name_space) {
-        return source::TypeRendering::source_namespace_name(
-            name_space, [](std::string_view parent, std::string_view name, std::string_view emitted_identifier) {
-                return parent == "demangle_fixture" && name == "Calculator" && emitted_identifier == "Calculator";
-            });
+        return source::TypeRendering::source_namespace_name(name_space);
     };
     const source::GeneratedSourceTextContext context{
         .source_namespace_name = render_namespace,
@@ -1356,12 +1323,12 @@ TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirE
         core::FunctionParameter{.name = "value", .type = core::DataTypeId{integer.id}, .ordinal = 1U});
     function.signature = signature;
     const std::string body{
-        "int4 __thiscall demangle_fixture::Calculator::add(demangle_fixture::Calculator* this_, int4 value) "
+        "int4 __thiscall demangle_fixture::Calculator::add(demangle_fixture::Calculator_* this_, int4 value) "
         "{ return value; }"};
 
     const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, signature, context);
-    EXPECT_NE(header.find("namespace demangle_fixture {\nnamespace Calculator_1 {"), std::string::npos) << header;
-    EXPECT_NE(header.find("int4 __thiscall add(demangle_fixture::Calculator* this_, int4 value);"),
+    EXPECT_NE(header.find("namespace demangle_fixture {\nnamespace Calculator {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 __thiscall add(demangle_fixture::Calculator_* this_, int4 value);"),
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("Calculator_1::add"), std::string::npos) << header;
@@ -1393,11 +1360,7 @@ TEST(SourceMaterializationTypeRendering, QualifiesStandardTypesInsideRecoveredSt
         return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const source::TypeRendering::SourceNamespaceNameRenderer render_namespace = [](std::string_view name_space) {
-        return source::TypeRendering::source_namespace_name(
-            name_space,
-            [](std::string_view parent, std::string_view name, std::string_view emitted_identifier) {
-                return parent.empty() && name == "ClassDataTypes" && emitted_identifier == "ClassDataTypes";
-            });
+        return source::TypeRendering::source_namespace_name(name_space);
     };
     const source::GeneratedSourceTextContext context{
         .source_namespace_name = render_namespace,
@@ -1521,9 +1484,15 @@ TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesUnknownPointerTyp
 
     core::FunctionSnapshot function;
     function.name = "filt0";
+    function.namespace_name = "`__FrameHandler3::CxxCallCatchBlock'::__l1";
 
     const auto header = source::GeneratedSourceTextBuilder::render_function_header(
-        function, "void filt0(_EXCEPTION_POINTERS* param_1) { return; }", std::nullopt, context);
+        function,
+        "\nvoid `__FrameHandler3::CxxCallCatchBlock'::__l1::filt0(_EXCEPTION_POINTERS* param_1,int8 param_2)\n"
+        "{\n"
+        "  return;\n"
+        "}\n",
+        std::nullopt, context);
     EXPECT_NE(header.find("#include \"types/ghidra/_root/composite_data_types.h\""), std::string::npos)
         << header;
 }

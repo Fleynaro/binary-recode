@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `pwcsName` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `pwcsName` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 1 | `0x8` | `type` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 2 | `0x10` | `cbSize` | [`_ULARGE_INTEGER`](_ularge_integer.md) | `8 bytes` |  |
 | 3 | `0x18` | `mtime` | [`_FILETIME`](_filetime.md) | `8 bytes` |  |

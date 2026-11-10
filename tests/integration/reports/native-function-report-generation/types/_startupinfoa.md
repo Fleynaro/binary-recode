@@ -17,9 +17,9 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `cb` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `lpReserved` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `lpDesktop` | `PdbSimplePointer` | `8 bytes` |  |
-| 3 | `0x18` | `lpTitle` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `lpReserved` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 2 | `0x10` | `lpDesktop` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 3 | `0x18` | `lpTitle` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 4 | `0x20` | `dwX` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 5 | `0x24` | `dwY` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 6 | `0x28` | `dwXSize` | [`uint4`](uint4.md) | `4 bytes` |  |
@@ -30,7 +30,7 @@
 | 11 | `0x3C` | `dwFlags` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 12 | `0x40` | `wShowWindow` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 13 | `0x42` | `cbReserved2` | [`uint2`](uint2.md) | `2 bytes` |  |
-| 14 | `0x48` | `lpReserved2` | `PdbSimplePointer` | `8 bytes` |  |
+| 14 | `0x48` | `lpReserved2` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 15 | `0x50` | `hStdInput` | `PdbVoidPointer` | `8 bytes` |  |
 | 16 | `0x58` | `hStdOutput` | `PdbVoidPointer` | `8 bytes` |  |
 | 17 | `0x60` | `hStdError` | `PdbVoidPointer` | `8 bytes` |  |

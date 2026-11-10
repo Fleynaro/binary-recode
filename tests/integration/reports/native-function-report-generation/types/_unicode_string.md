@@ -18,7 +18,7 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `Length` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 1 | `0x2` | `MaximumLength` | [`uint2`](uint2.md) | `2 bytes` |  |
-| 2 | `0x8` | `Buffer` | `PdbSimplePointer` | `8 bytes` |  |
+| 2 | `0x8` | `Buffer` | `PdbSimplePointer_10` | `8 bytes` |  |
 
 ## Generated C++
 

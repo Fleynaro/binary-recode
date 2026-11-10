@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_numEntries` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `_bufferStart` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 2 | `0x10` | `_imageBase` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 3 | `0x18` | `_funcStart` | [`uint4`](uint4.md) | `4 bytes` |  |
 

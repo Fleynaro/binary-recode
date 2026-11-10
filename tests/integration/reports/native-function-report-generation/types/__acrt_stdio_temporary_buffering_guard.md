@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __acrt_stdio_temporary_buffering_guard;
-struct __crt_cached_ptd_host_1;
+struct __crt_cached_ptd_host_;
 struct _iobuf;
 
 
@@ -40,7 +40,7 @@ struct _iobuf;
 #pragma pack(push, 1)
 struct alignas(8) __acrt_stdio_temporary_buffering_guard {
     _iobuf *_stream; // offset 0 | No comment
-    __crt_cached_ptd_host_1 *_ptd; // offset 8 | No comment
+    __crt_cached_ptd_host_ *_ptd; // offset 8 | No comment
     bool _flag; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };

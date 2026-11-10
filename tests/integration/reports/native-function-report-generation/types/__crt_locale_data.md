@@ -22,12 +22,12 @@
 | 3 | `0x18` | `lc_time_cp` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 4 | `0x1C` | `lc_clike` | [`int4`](int4.md) | `4 bytes` |  |
 | 5 | `0x20` | `lc_category` | `PdbFunctionType_4659` | `192 bytes` |  |
-| 6 | `0xE0` | `lconv_intl_refcount` | `PdbSimplePointer` | `8 bytes` |  |
-| 7 | `0xE8` | `lconv_num_refcount` | `PdbSimplePointer` | `8 bytes` |  |
-| 8 | `0xF0` | `lconv_mon_refcount` | `PdbSimplePointer` | `8 bytes` |  |
+| 6 | `0xE0` | `lconv_intl_refcount` | `PdbSimplePointer_` | `8 bytes` |  |
+| 7 | `0xE8` | `lconv_num_refcount` | `PdbSimplePointer_` | `8 bytes` |  |
+| 8 | `0xF0` | `lconv_mon_refcount` | `PdbSimplePointer_` | `8 bytes` |  |
 | 9 | `0xF8` | `lconv` | `PdbFunctionType_4661` | `8 bytes` |  |
-| 10 | `0x100` | `ctype1_refcount` | `PdbSimplePointer` | `8 bytes` |  |
-| 11 | `0x108` | `ctype1` | `PdbSimplePointer` | `8 bytes` |  |
+| 10 | `0x100` | `ctype1_refcount` | `PdbSimplePointer_` | `8 bytes` |  |
+| 11 | `0x108` | `ctype1` | `PdbSimplePointer_4` | `8 bytes` |  |
 | 12 | `0x110` | `pclmap` | `PdbFunctionType_4662` | `8 bytes` |  |
 | 13 | `0x118` | `pcumap` | `PdbFunctionType_4662` | `8 bytes` |  |
 | 14 | `0x120` | `lc_time_curr` | `PdbFunctionType_4665` | `8 bytes` |  |
@@ -44,7 +44,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_lc_time_data;
 struct __crt_locale_data;
-struct __crt_locale_data_public_1;
+struct __crt_locale_data_public_;
 struct __crt_locale_refcount;
 struct lconv;
 
@@ -57,7 +57,7 @@ struct lconv;
 #define RECODE_TYPE_DECL_3d8c84b842deeb2d
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_data {
-    __crt_locale_data_public_1 _public; // offset 0 | No comment
+    __crt_locale_data_public_ _public; // offset 0 | No comment
     int4 refcount; // offset 16 | No comment
     uint4 lc_collate_cp; // offset 20 | No comment
     uint4 lc_time_cp; // offset 24 | No comment

@@ -374,17 +374,23 @@ protected:
             last_page = backend.handle(
                 "taskQueue/list", object({{"taskKind", "regenerate_source_file"}, {"status", "all"},
                                           {"query", std::string{source_file_id}}, {"limit", std::int64_t{100}}}));
-            const auto task = std::ranges::find_if(last_page.at("tasks").array(), [&](const auto& row) {
-                return row.at("taskName").string() == task_name &&
-                       row.at("updatedAtMs").integer() >= minimum_updated_at_ms;
-            });
-            if (task != last_page.at("tasks").array().end()) {
-                const auto status = task->at("status").string();
+            const JsonValue* latest_task{};
+            for (const auto& row : last_page.at("tasks").array()) {
+                if (row.at("taskName").string() != task_name ||
+                    row.at("updatedAtMs").integer() < minimum_updated_at_ms)
+                    continue;
+                if (latest_task == nullptr || row.at("updatedAtMs").integer() > latest_task->at("updatedAtMs").integer() ||
+                    (row.at("updatedAtMs").integer() == latest_task->at("updatedAtMs").integer() &&
+                     row.at("taskId").integer() > latest_task->at("taskId").integer()))
+                    latest_task = std::addressof(row);
+            }
+            if (latest_task != nullptr) {
+                const auto status = latest_task->at("status").string();
                 if (status == "completed")
-                    return *task;
+                    return *latest_task;
                 if (status == "failed" || status == "cancelled" || status == "superseded")
                     throw std::runtime_error("Source-file regeneration ended as " + status + ": " +
-                                             task->stringify());
+                                             latest_task->stringify());
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
@@ -1236,10 +1242,14 @@ protected:
                                      {"filter", "globals"},
                                      {"requestId", "test-global-search-" + std::string{name}}}));
         const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
-            return entry.at("kind").string() == "globals" && entry.at("name").string() == name;
+            const auto& qualified_name = entry.at("name").string();
+            const auto qualified_suffix = "::" + std::string{name};
+            return entry.at("kind").string() == "globals" &&
+                   (qualified_name == name || std::string_view{qualified_name}.ends_with(qualified_suffix));
         });
         if (result == search.at("results").array().end())
-            throw std::runtime_error("Analyzer fixture global '" + std::string{name} + "' is not searchable");
+            throw std::runtime_error("Analyzer fixture global '" + std::string{name} +
+                                     "' is not searchable: " + search.stringify());
         return result->at("id").string();
     }
 
@@ -1252,10 +1262,14 @@ protected:
                                      {"filter", "globals"},
                                      {"requestId", "test-global-search-" + std::string{name}}}));
         const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
-            return entry.at("kind").string() == "globals" && entry.at("name").string() == name;
+            const auto& qualified_name = entry.at("name").string();
+            const auto qualified_suffix = "::" + std::string{name};
+            return entry.at("kind").string() == "globals" &&
+                   (qualified_name == name || std::string_view{qualified_name}.ends_with(qualified_suffix));
         });
         if (result == search.at("results").array().end())
-            throw std::runtime_error("Analyzer fixture global '" + std::string{name} + "' is not searchable");
+            throw std::runtime_error("Analyzer fixture global '" + std::string{name} +
+                                     "' is not searchable: " + search.stringify());
         const auto* dependency_id = result->find("dependencyEntityId");
         return dependency_id != nullptr && dependency_id->is_string() ? dependency_id->string()
                                                                        : result->at("id").string();

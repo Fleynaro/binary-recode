@@ -33,7 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct EHExceptionRecord;
+struct EHExceptionRecord_;
 
 #include "types/builtins.h"
 
@@ -42,7 +42,7 @@ struct EHExceptionRecord;
 // Parameter param_2: No comment
 #ifndef RECODE_TYPE_DECL_d2d93d3d402ba35b
 #define RECODE_TYPE_DECL_d2d93d3d402ba35b
-using PdbFunctionType_7582 = void_t(*) (EHExceptionRecord *param_1, uint1 param_2);
+using PdbFunctionType_7582 = void_t(*) (EHExceptionRecord_ *param_1, uint1 param_2);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_d2d93d3d402ba35b

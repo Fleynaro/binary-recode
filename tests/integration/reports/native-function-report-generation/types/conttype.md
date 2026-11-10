@@ -32,15 +32,15 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-namespace HandlerTypeHeader_1 {
+namespace HandlerTypeHeader {
 enum class contType : ::std::int32_t;
-} // namespace HandlerTypeHeader_1
+} // namespace HandlerTypeHeader
 } // namespace FH4
 
 #include "types/builtins.h"
 
 namespace FH4 {
-namespace HandlerTypeHeader_1 {
+namespace HandlerTypeHeader {
 // <recode-type id="type.pdb.named.fa0205681d870af9092d4c68125848afc6ebb9d48a3bf071035a4f334c620bf0">
 #ifndef RECODE_TYPE_DECL_ba8c59f6d1eec242
 #define RECODE_TYPE_DECL_ba8c59f6d1eec242
@@ -58,7 +58,7 @@ static_assert(alignof(contType) == 4, "ReCode enum alignment mismatch: contType"
 
 #endif // RECODE_TYPE_DECL_ba8c59f6d1eec242
 
-} // namespace HandlerTypeHeader_1
+} // namespace HandlerTypeHeader
 } // namespace FH4
 
 ```

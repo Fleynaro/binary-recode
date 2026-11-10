@@ -177,16 +177,16 @@ TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath
     auto type = make_player_type();
     const std::vector<core::DataTypeDescriptor> types{type};
     constexpr std::string_view source_text =
-        "namespace recode_scope_game {\n"
+        "namespace game_ {\n"
         "// <recode-type id=\"type.player\">\n"
         "struct Player {};\n"
         "// </recode-type>\n"
-        "} // namespace recode_scope_game\n";
+        "} // namespace game_\n";
     const core::SourceMaterializationSourceMapContext context{
         .file_id = "generated.type.player",
         .relative_path = "types/player.h",
         .file_generation = 43U,
-        .source_namespace_name = [](std::string_view) { return std::string{"recode_scope_game"}; },
+        .source_namespace_name = [](std::string_view) { return std::string{"game_"}; },
         .current_namespace_path = [](std::string_view) { return std::string{"renamed_game"}; },
     };
 
@@ -199,12 +199,12 @@ TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath
     ASSERT_NE(namespace_entry, mapped->end());
     EXPECT_EQ(namespace_entry->entity_id, "renamed_game");
     EXPECT_EQ(namespace_entry->namespace_path, "renamed_game");
-    EXPECT_EQ(namespace_entry->name, "recode_scope_game");
+    EXPECT_EQ(namespace_entry->name, "game_");
     EXPECT_EQ(namespace_entry->edit_target, "name");
     EXPECT_EQ(namespace_entry->start_line, 0U);
     EXPECT_EQ(source_text.substr(namespace_entry->start_column,
                                  namespace_entry->end_column - namespace_entry->start_column),
-              "recode_scope_game");
+              "game_");
     const auto selected = source::SourceMapBuilder::resolve_source_cursor(
         *mapped, namespace_entry->start_line, namespace_entry->start_column + 4U);
     ASSERT_TRUE(selected.has_value());
@@ -212,15 +212,15 @@ TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath
     EXPECT_EQ((*mapped)[**selected].entity_kind, core::SourceMaterializationEntityKind::name_space);
 }
 
-/// Verifies grouped function wrappers map sanitized namespace tokens back to their canonical nested path.
+/// Verifies grouped function wrappers map unchanged namespace tokens back to their canonical nested path.
 TEST(SourceMaterializationSourceMap, MapsGroupedFunctionNamespaceWrappersToCanonicalPrefixes) {
     constexpr std::string_view source_text =
         "namespace engine {\n"
         "} // namespace engine\n"
         "namespace engine {\n"
-        "namespace Ped_1 {\n"
+        "namespace Ped {\n"
         "void damage();\n"
-        "} // namespace Ped_1\n"
+        "} // namespace Ped\n"
         "} // namespace engine\n";
     const core::SourceMaterializationSourceMapContext context{
         .file_id = "generated.classes.Ped.header",
@@ -230,7 +230,7 @@ TEST(SourceMaterializationSourceMap, MapsGroupedFunctionNamespaceWrappersToCanon
     const core::SourceMaterializationNamespaceMapRequest request{
         .source = source_text,
         .current_namespace_path = "engine::Ped",
-        .emitted_namespace_path = "engine::Ped_1",
+        .emitted_namespace_path = "engine::Ped",
         .context = context,
     };
 
@@ -247,20 +247,20 @@ TEST(SourceMaterializationSourceMap, MapsGroupedFunctionNamespaceWrappersToCanon
                entry.namespace_path == "engine::Ped";
     });
     ASSERT_NE(nested, mapped->end());
-    EXPECT_EQ(nested->name, "Ped_1");
+    EXPECT_EQ(nested->name, "Ped");
     EXPECT_EQ(nested->edit_target, "name");
-    const auto nested_declaration = source_text.find("namespace Ped_1");
+    const auto nested_declaration = source_text.find("namespace Ped");
     ASSERT_NE(nested_declaration, std::string_view::npos);
     const auto preceding_newline = source_text.rfind('\n', nested_declaration);
     ASSERT_NE(preceding_newline, std::string_view::npos);
     const auto nested_line_start = preceding_newline + 1U;
     EXPECT_EQ(source_text.substr(nested_line_start + nested->start_column,
                                  nested->end_column - nested->start_column),
-              "Ped_1");
+              "Ped");
 }
 
-/// Verifies a caret on a collision-suffixed field type token resolves to the editable field-type facet.
-TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTheCaret) {
+/// Verifies a caret on the canonical GZF field type token resolves to the editable field-type facet.
+TEST(SourceMaterializationSourceMap, MapsCanonicalGzfFieldTypeTokensAtTheCaret) {
     core::DataTypeDescriptor entity;
     entity.id = "type.entity";
     entity.name = "Entity";
@@ -284,11 +284,11 @@ TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTh
 
     const std::vector types{entity, imported_integer, builtin_integer};
     const auto source_type_names = source::TypeRendering::index_source_type_names(types);
-    ASSERT_EQ(source_type_names.at(imported_integer.id), "int4_1");
+    EXPECT_FALSE(source_type_names.contains(imported_integer.id));
     constexpr std::string_view source_text =
         "// <recode-type id=\"type.entity\">\n"
         "struct Entity {\n"
-        "    int4_1 id; // offset 8\n"
+        "    int4 id; // offset 8\n"
         "};\n"
         "// </recode-type>\n";
     const core::SourceMaterializationSourceMapContext context{
@@ -310,9 +310,9 @@ TEST(SourceMaterializationSourceMap, MapsCollisionSuffixedGzfFieldTypeTokensAtTh
     });
     ASSERT_NE(type_use, mapped->end());
     EXPECT_EQ(type_use->referenced_type_id, "ghidra.type.115");
-    const auto type_token_start = source_text.find("int4_1");
+    const auto type_token_start = source_text.find("int4");
     ASSERT_NE(type_token_start, std::string_view::npos);
-    EXPECT_EQ(source_text.substr(type_token_start, type_use->end_column - type_use->start_column), "int4_1");
+    EXPECT_EQ(source_text.substr(type_token_start, type_use->end_column - type_use->start_column), "int4");
 
     const auto selected = source::SourceMapBuilder::resolve_source_cursor(
         *mapped, type_use->start_line, type_use->start_column + 2U);
@@ -744,7 +744,7 @@ TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAnd
     EXPECT_EQ(parameter_comment->comment_value, "Input entity");
 }
 
-TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedCollisionResolvedNamespace) {
+TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheCanonicalNamespaceAndStoredNames) {
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"function.engine.ped_ctor"},
                                      core::Address{core::AddressSpaceId{"ram"}, 0x140001000U}};
@@ -761,27 +761,27 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
     function.signature = signature;
     constexpr std::string_view source_text =
         "namespace engine {\n"
-        "namespace Ped_1 {\n"
+        "namespace Ped {\n"
         "// <recode-function id=\"function.engine.ped_ctor\">\n"
-        "void_t __thiscall Ped(engine::Ped* this_);\n"
+        "void_t __thiscall Ped(engine::Ped_* this_);\n"
         "// </recode-function>\n"
-        "} // namespace Ped_1\n"
+        "} // namespace Ped\n"
         "} // namespace engine\n";
     constexpr std::string_view implementation_text =
         "namespace engine {\n"
-        "namespace Ped_1 {\n"
+        "namespace Ped {\n"
         "// <recode-function id=\"function.engine.ped_ctor\">\n"
-        "engine::Ped* __thiscall engine::Ped_1::Ped(engine::Ped* this_) {\n"
+        "engine::Ped_* __thiscall engine::Ped::Ped(engine::Ped_* this_) {\n"
         "    return this_;\n"
         "}\n"
         "// </recode-function>\n"
-        "} // namespace Ped_1\n"
+        "} // namespace Ped\n"
         "} // namespace engine\n";
     const core::SourceMaterializationSourceMapContext context{
         .file_id = "classes.Ped.header",
         .relative_path = "classes/Ped/Ped.h",
         .file_generation = 12U,
-        .source_namespace_name = [](std::string_view) { return std::string{"engine::Ped_1"}; },
+        .source_namespace_name = [](std::string_view) { return std::string{"engine::Ped"}; },
     };
 
     const auto header_mapping = source::SourceMapBuilder::map_function_header(
@@ -796,13 +796,13 @@ TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheRenderedColli
     ASSERT_TRUE(implementation_mapping.has_value());
     EXPECT_TRUE(std::ranges::any_of(*header_mapping, [&](const auto& entry) {
         return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
-    })) << "Grouped member declarations must map after their namespace receives a collision suffix";
+    })) << "Grouped member declarations must map using their persisted namespace spelling";
     EXPECT_TRUE(std::ranges::any_of(*declaration_mapping, [&](const auto& entry) {
         return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
     })) << "Runtime declaration mapping must use the same namespace spelling as generated source";
     EXPECT_TRUE(std::ranges::any_of(*implementation_mapping, [&](const auto& entry) {
         return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype";
-    })) << "Grouped implementation mapping must use the collision-resolved qualified method spelling";
+    })) << "Grouped implementation mapping must use the canonical qualified method spelling";
     const auto convention = [&](const auto& entries) {
         return std::ranges::find_if(entries, [&](const auto& entry) {
             return entry.entity_id == function.key.entity.value() && entry.edit_target == "calling-convention";
@@ -897,7 +897,7 @@ TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAn
 }
 
 TEST(SourceMaterializationSourceMap, DoesNotMapIdentifierMarkupInsideAnotherIdentifier) {
-    constexpr std::string_view source_text = "void_t __thiscall engine::Ped_1::damage(engine::Ped* this_)\n";
+    constexpr std::string_view source_text = "void_t __thiscall engine::Ped::damage(engine::Ped_* this_)\n";
     const std::array nodes{
         core::SourceMaterializationFunctionMarkupText{
             .node_id = 1U, .element = "var", .emitted_text = "this", .varnode_ref = 1U},

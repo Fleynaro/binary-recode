@@ -16,10 +16,10 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `locale` | `PdbSimplePointer` | `8 bytes` |  |
-| 1 | `0x8` | `wlocale` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `refcount` | `PdbSimplePointer` | `8 bytes` |  |
-| 3 | `0x18` | `wrefcount` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `locale` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 1 | `0x8` | `wlocale` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 2 | `0x10` | `refcount` | `PdbSimplePointer_` | `8 bytes` |  |
+| 3 | `0x18` | `wrefcount` | `PdbSimplePointer_` | `8 bytes` |  |
 
 ## Generated C++
 

@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `type` | [`int4`](int4.md) | `4 bytes` |  |
-| 1 | `0x8` | `name` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `name` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 2 | `0x10` | `arg1` | [`double`](double.md) | `8 bytes` |  |
 | 3 | `0x18` | `arg2` | [`double`](double.md) | `8 bytes` |  |
 | 4 | `0x20` | `retval` | [`double`](double.md) | `8 bytes` |  |
@@ -31,7 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _exception_1;
+struct _exception_;
 
 #include "types/builtins.h"
 
@@ -39,7 +39,7 @@ struct _exception_1;
 #ifndef RECODE_TYPE_DECL_8b4cbc458ac3f4f2
 #define RECODE_TYPE_DECL_8b4cbc458ac3f4f2
 #pragma pack(push, 1)
-struct alignas(8) _exception_1 {
+struct alignas(8) _exception_ {
     int4 type; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *name; // offset 8 | No comment
@@ -49,13 +49,13 @@ struct alignas(8) _exception_1 {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_exception_1) == 40, "ReCode type size mismatch: _exception_1");
-static_assert(alignof(_exception_1) == 8, "ReCode type alignment mismatch: _exception_1");
-static_assert(offsetof(_exception_1, type) == 0, "ReCode field offset mismatch: type");
-static_assert(offsetof(_exception_1, name) == 8, "ReCode field offset mismatch: name");
-static_assert(offsetof(_exception_1, arg1) == 16, "ReCode field offset mismatch: arg1");
-static_assert(offsetof(_exception_1, arg2) == 24, "ReCode field offset mismatch: arg2");
-static_assert(offsetof(_exception_1, retval) == 32, "ReCode field offset mismatch: retval");
+static_assert(sizeof(_exception_) == 40, "ReCode type size mismatch: _exception_");
+static_assert(alignof(_exception_) == 8, "ReCode type alignment mismatch: _exception_");
+static_assert(offsetof(_exception_, type) == 0, "ReCode field offset mismatch: type");
+static_assert(offsetof(_exception_, name) == 8, "ReCode field offset mismatch: name");
+static_assert(offsetof(_exception_, arg1) == 16, "ReCode field offset mismatch: arg1");
+static_assert(offsetof(_exception_, arg2) == 24, "ReCode field offset mismatch: arg2");
+static_assert(offsetof(_exception_, retval) == 32, "ReCode field offset mismatch: retval");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _TypeDescriptor_1;
+struct _TypeDescriptor_;
 
 #include "types/builtins.h"
 
@@ -36,16 +36,16 @@ struct _TypeDescriptor_1;
 #ifndef RECODE_TYPE_DECL_b74849da25c00dc9
 #define RECODE_TYPE_DECL_b74849da25c00dc9
 #pragma pack(push, 1)
-struct alignas(8) _TypeDescriptor_1 {
+struct alignas(8) _TypeDescriptor_ {
     void_t *pVFTable; // offset 0 | No comment
     void_t *spare; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_TypeDescriptor_1) == 16, "ReCode type size mismatch: _TypeDescriptor_1");
-static_assert(alignof(_TypeDescriptor_1) == 8, "ReCode type alignment mismatch: _TypeDescriptor_1");
-static_assert(offsetof(_TypeDescriptor_1, pVFTable) == 0, "ReCode field offset mismatch: pVFTable");
-static_assert(offsetof(_TypeDescriptor_1, spare) == 8, "ReCode field offset mismatch: spare");
+static_assert(sizeof(_TypeDescriptor_) == 16, "ReCode type size mismatch: _TypeDescriptor_");
+static_assert(alignof(_TypeDescriptor_) == 8, "ReCode type alignment mismatch: _TypeDescriptor_");
+static_assert(offsetof(_TypeDescriptor_, pVFTable) == 0, "ReCode field offset mismatch: pVFTable");
+static_assert(offsetof(_TypeDescriptor_, spare) == 8, "ReCode field offset mismatch: spare");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `rgvarg` | `PdbFunctionType_7843` | `8 bytes` |  |
-| 1 | `0x8` | `rgdispidNamedArgs` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `rgdispidNamedArgs` | `PdbSimplePointer_` | `8 bytes` |  |
 | 2 | `0x10` | `cArgs` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 3 | `0x14` | `cNamedArgs` | [`uint4`](uint4.md) | `4 bytes` |  |
 

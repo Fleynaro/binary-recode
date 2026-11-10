@@ -47,12 +47,12 @@ static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calcula
 
 ---
 
-# Type `Calculator`
+# Type `Calculator_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d536af2ea5799a7ea5b2123aaa43d8c471679944687e8fbe7c35e06304c58924`
-- **Name:** `Calculator`
+- **Name:** `Calculator_`
 - **Namespace:** `demangle_fixture`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -71,7 +71,7 @@ static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calcula
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace demangle_fixture {
-struct Calculator;
+struct Calculator_;
 } // namespace demangle_fixture
 
 
@@ -80,13 +80,13 @@ namespace demangle_fixture {
 #ifndef RECODE_TYPE_DECL_aa15c1ccbc17a028
 #define RECODE_TYPE_DECL_aa15c1ccbc17a028
 #pragma pack(push, 1)
-struct alignas(1) Calculator {
+struct alignas(1) Calculator_ {
     ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(Calculator) == 1, "ReCode type size mismatch: Calculator");
-static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calculator");
+static_assert(sizeof(Calculator_) == 1, "ReCode type size mismatch: Calculator_");
+static_assert(alignof(Calculator_) == 1, "ReCode type alignment mismatch: Calculator_");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

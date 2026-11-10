@@ -1,9 +1,9 @@
-# Type `__crt_cached_ptd_host`
+# Type `__crt_cached_ptd_host_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354`
-- **Name:** `__crt_cached_ptd_host`
+- **Name:** `__crt_cached_ptd_host_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -36,11 +36,11 @@
 struct PdbNestedType_4565;
 struct PdbNestedType_4607;
 struct __acrt_ptd;
-struct __crt_cached_ptd_host_1;
-struct __crt_locale_pointers_1;
-namespace recode_scope___crt_cached_ptd_host_1 {
+struct __crt_cached_ptd_host_;
+struct __crt_locale_pointers_;
+namespace crt_cached_ptd_host_ns {
 enum class locale_status : ::std::uint8_t;
-} // namespace recode_scope___crt_cached_ptd_host_1
+} // namespace crt_cached_ptd_host_ns
 
 #include "types/builtins.h"
 #include "types/pdb/PdbNestedType_4565_a972ea539229.h"
@@ -51,12 +51,12 @@ enum class locale_status : ::std::uint8_t;
 #ifndef RECODE_TYPE_DECL_3743bb1ae55e803f
 #define RECODE_TYPE_DECL_3743bb1ae55e803f
 #pragma pack(push, 1)
-struct alignas(8) __crt_cached_ptd_host_1 {
+struct alignas(8) __crt_cached_ptd_host_ {
     __acrt_ptd *_ptd; // offset 0 | No comment
     uint8 _current_global_state_index; // offset 8 | No comment
     bool _current_global_state_index_valid; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
-    __crt_locale_pointers_1 _locale_pointers; // offset 24 | No comment
+    __crt_locale_pointers_ _locale_pointers; // offset 24 | No comment
     ::std::uint8_t _locale_status[1]; // offset 40 | No comment
     ::std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
     PdbNestedType_4607 _current_errno; // offset 44 | No comment

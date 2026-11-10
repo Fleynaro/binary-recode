@@ -66,12 +66,12 @@ static_assert(offsetof(Vehicle, fuel) == 24, "ReCode field offset mismatch: fuel
 
 ---
 
-# Type `Vehicle`
+# Type `Vehicle_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.682b9fe7ef699af3494e5797072600c6ac355870d7e2da65c0f48b6aebc8665a`
-- **Name:** `Vehicle`
+- **Name:** `Vehicle_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -98,7 +98,7 @@ static_assert(offsetof(Vehicle, fuel) == 24, "ReCode field offset mismatch: fuel
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace engine {
-struct Vehicle;
+struct Vehicle_;
 } // namespace engine
 
 #include "types/builtins.h"
@@ -108,7 +108,7 @@ namespace engine {
 #ifndef RECODE_TYPE_DECL_9294555e50de1428
 #define RECODE_TYPE_DECL_9294555e50de1428
 #pragma pack(push, 1)
-struct alignas(4) Vehicle {
+struct alignas(4) Vehicle_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
@@ -118,11 +118,11 @@ struct alignas(4) Vehicle {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(Vehicle) == 32, "ReCode type size mismatch: Vehicle");
-static_assert(alignof(Vehicle) == 4, "ReCode type alignment mismatch: Vehicle");
-static_assert(offsetof(Vehicle, id) == 8, "ReCode field offset mismatch: id");
-static_assert(offsetof(Vehicle, name) == 16, "ReCode field offset mismatch: name");
-static_assert(offsetof(Vehicle, fuel) == 24, "ReCode field offset mismatch: fuel");
+static_assert(sizeof(Vehicle_) == 32, "ReCode type size mismatch: Vehicle_");
+static_assert(alignof(Vehicle_) == 4, "ReCode type alignment mismatch: Vehicle_");
+static_assert(offsetof(Vehicle_, id) == 8, "ReCode field offset mismatch: id");
+static_assert(offsetof(Vehicle_, name) == 16, "ReCode field offset mismatch: name");
+static_assert(offsetof(Vehicle_, fuel) == 24, "ReCode field offset mismatch: fuel");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

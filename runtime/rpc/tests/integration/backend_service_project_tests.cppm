@@ -22,6 +22,7 @@ import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.tree;
+import recode.services.source_materialization.source_text_rewriter;
 import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
@@ -255,6 +256,23 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_GE(source_data_type_count, collapsed_builtin_alias_count);
     EXPECT_EQ(*types, source_data_type_count - collapsed_builtin_alias_count)
         << "Five Ghidra primitive aliases must reuse canonical ReCode built-in type identities";
+    const auto source_namespace_alias = (*database)->query_text_rows(
+        "SELECT source_path FROM project_namespaces WHERE current_path=?;",
+        std::array<std::string, 1U>{"_GS_HANDLER_DATA::<unnamed-type-u>"});
+    ASSERT_TRUE(source_namespace_alias.has_value())
+        << (source_namespace_alias ? "" : source_namespace_alias.error().message);
+    ASSERT_EQ(source_namespace_alias->size(), 1U);
+    ASSERT_EQ(source_namespace_alias->front().size(), 1U);
+    EXPECT_EQ(source_namespace_alias->front().front(), "_GS_HANDLER_DATA::_unnamed_type_u");
+    const auto colliding_nested_type = (*database)->query_text_rows(
+        "SELECT name FROM data_types WHERE entity_id=?;",
+        std::array<std::string, 1U>{"ghidra.type.72057594037928499"});
+    ASSERT_TRUE(colliding_nested_type.has_value())
+        << (colliding_nested_type ? "" : colliding_nested_type.error().message);
+    ASSERT_EQ(colliding_nested_type->size(), 1U);
+    ASSERT_EQ(colliding_nested_type->front().size(), 1U);
+    EXPECT_EQ(colliding_nested_type->front().front(), "_unnamed_type_u_")
+        << "The type name must be suffixed in the canonical model when it conflicts with a sanitized child namespace";
     const auto symbols = (*database)->scalar_u64("SELECT COUNT(*) FROM symbols;");
     ASSERT_TRUE(symbols.has_value()) << (symbols ? "" : symbols.error().message);
     EXPECT_GE(*symbols, static_cast<std::uint64_t>(counts.at("symbol").integer()));
@@ -299,8 +317,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_FALSE(suffixed_global->empty())
         << "The GZF fixture must exercise collision suffix assignment for address-backed globals";
     ASSERT_EQ(suffixed_global->front().size(), 7U);
-    EXPECT_EQ(suffixed_global->front()[0],
-              suffixed_global->front()[1] + "_" + suffixed_global->front()[2]);
+    const auto suffix_number = static_cast<std::uint32_t>(std::stoul(suffixed_global->front()[2]));
+    EXPECT_EQ(suffixed_global->front()[0], core::source_symbol_collision_identifier(
+                                                suffixed_global->front()[1], suffix_number));
     const auto expected_search_name = suffixed_global->front()[5].empty()
                                           ? suffixed_global->front()[0]
                                           : suffixed_global->front()[5] + "::" + suffixed_global->front()[0];
@@ -750,10 +769,33 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::string canonical_builtins_text{std::istreambuf_iterator<char>{canonical_builtins_header},
                                         std::istreambuf_iterator<char>{}};
     canonical_builtins_header.close();
-    EXPECT_NE(canonical_builtins_text.find("using int4 ="), std::string::npos)
-        << "The generated built-ins header must own the canonical ReCode integer aliases";
+    const auto canonical_int4 = migration_service.handle("type/get", object({{"typeId", "type.int4"}}));
+    const auto canonical_uint4 = migration_service.handle("type/get", object({{"typeId", "type.uint4"}}));
+    const auto canonical_int4_name = canonical_int4.at("name").string();
+    const auto canonical_uint4_name = canonical_uint4.at("name").string();
+    EXPECT_NE(canonical_builtins_text.find("using " + canonical_int4_name + " ="), std::string::npos)
+        << "The generated built-ins header must use the current persisted ReCode integer alias "
+        << canonical_int4_name;
     EXPECT_NE(canonical_builtins_text.find("using float4 = float;"), std::string::npos)
         << "The generated built-ins header must own the canonical Ghidra floating-point alias";
+    const std::array canonical_integer_builtins{
+        std::pair<std::string_view, std::string_view>{"type.int1", "int1"},
+        std::pair<std::string_view, std::string_view>{"type.int2", "int2"},
+        std::pair<std::string_view, std::string_view>{"type.int4", "int4"},
+        std::pair<std::string_view, std::string_view>{"type.int8", "int8"},
+        std::pair<std::string_view, std::string_view>{"type.uint1", "uint1"},
+        std::pair<std::string_view, std::string_view>{"type.uint2", "uint2"},
+        std::pair<std::string_view, std::string_view>{"type.uint4", "uint4"},
+        std::pair<std::string_view, std::string_view>{"type.uint8", "uint8"},
+    };
+    for (const auto& [type_id, expected_name] : canonical_integer_builtins) {
+        const auto builtin = migration_service.handle("type/get", object({{"typeId", std::string{type_id}}}));
+        ASSERT_TRUE(builtin.is_object()) << "Missing canonical ReCode built-in " << type_id;
+        EXPECT_EQ(builtin.at("name").string(), expected_name)
+            << "Repeated GZF state events must not rename canonical built-in " << type_id;
+        EXPECT_NE(canonical_builtins_text.find("using " + std::string{expected_name} + " ="), std::string::npos)
+            << "The generated built-ins header must preserve alias " << expected_name;
+    }
     const auto imported_builtins_path =
         generated_root / "types" / "ghidra" / "_root" / "built-in_datatypes.h";
     ASSERT_TRUE(std::filesystem::is_regular_file(imported_builtins_path));
@@ -837,8 +879,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_EQ(engine_state_declaration_count, 1U)
         << "One imported Ghidra global identity must produce one generated declaration";
-    EXPECT_NE(engine_state_declaration.find("uint4 engine_state"), std::string::npos)
-        << "The generated declaration must use ReCode's canonical built-in type: " << engine_state_declaration;
+    EXPECT_NE(engine_state_declaration.find(canonical_uint4_name + " engine_state"), std::string::npos)
+        << "The generated declaration must use ReCode's canonical built-in type " << canonical_uint4_name << ": "
+        << engine_state_declaration;
     std::size_t disable_flags_declaration_count{};
     std::string disable_flags_declaration;
     std::istringstream disable_flags_header_lines{generated_global_text};
@@ -1107,7 +1150,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "Function-pointer field type must include its pointer declarator: " << ctrlc_entry->stringify();
     EXPECT_NE(function_pointer_type_name.find("(__cdecl"), std::string::npos)
         << "Function-pointer field type must include its calling convention: " << ctrlc_entry->stringify();
-    EXPECT_NE(function_pointer_type_name.find("(int4)"), std::string::npos)
+    EXPECT_NE(function_pointer_type_name.find("(" + canonical_int4_name + ")"), std::string::npos)
         << "Function-pointer field type must include its complete parameter signature: " << ctrlc_entry->stringify();
     const auto ctrlc_declaration_position = generated_global_text.find("ctrlc_action");
     ASSERT_NE(ctrlc_declaration_position, std::string::npos) << generated_global_text;
@@ -1137,6 +1180,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
     const auto imported_types = migration_service.handle("types/get", object({}));
     EXPECT_EQ(imported_types.array().size(), canonical_type_count);
+    // The archived Ghidra reports use the pre-normalization spelling when a datatype collides with a child
+    // namespace or another entity. Keep semantic report comparisons independent of the persisted `_`, `_2` names;
+    // tests above and below still assert the emitted names against the current SQLite entity records.
+    std::unordered_set<std::string> collision_type_bases;
+    for (const auto& type : imported_types.array()) {
+        const auto& name = type.at("name").string();
+        const auto separator = name.rfind('_');
+        if (separator == std::string::npos || separator == 0U)
+            continue;
+        const auto suffix = std::string_view{name}.substr(separator + 1U);
+        if (suffix.empty() || std::ranges::all_of(suffix, [](unsigned char value) {
+                return std::isdigit(value) != 0;
+            }))
+            collision_type_bases.insert(name.substr(0U, separator));
+    }
     EXPECT_TRUE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
         return type.at("id").string() == "ghidra.type.127";
     })) << "Listing referenced a Ghidra type ID absent from the migrated datatype catalog";
@@ -1197,7 +1255,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return type_id.string() == "ghidra.type.72057594037927958";
     }));
     const auto migrated_ped = std::ranges::find_if(imported_types.array(), [](const auto& type) {
-        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+        return type.at("name").string() == "Ped_" && type.at("namespaceName").string() == "engine";
     });
     ASSERT_NE(migrated_ped, imported_types.array().end()) << imported_types.stringify();
     const auto migrated_ped_detail =
@@ -1218,8 +1276,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         "// <recode-type id=\"" + migrated_ped->at("id").string() + "\">";
     const auto migrated_ped_marker_position = migrated_engine_header_text.find(migrated_ped_marker);
     ASSERT_NE(migrated_ped_marker_position, std::string::npos) << migrated_ped_marker;
-    const auto migrated_health_field_position = migrated_engine_header_text.find("int4 health;",
-                                                                                migrated_ped_marker_position);
+    const auto migrated_health_field_position = migrated_engine_header_text.find(
+        canonical_int4_name + " health;", migrated_ped_marker_position);
     ASSERT_NE(migrated_health_field_position, std::string::npos) << migrated_ped_marker;
     const auto migrated_health_line_start = migrated_engine_header_text.rfind('\n', migrated_health_field_position);
     const auto migrated_health_text_start = migrated_health_line_start == std::string::npos
@@ -1331,7 +1389,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(searched_type.at("totalCount").integer(), 0) << searched_type.stringify();
     EXPECT_TRUE(std::ranges::any_of(searched_type.at("results").array(), [](const auto& result) {
         const auto& name = result.at("name").string();
-        return (name == "Entity" || name.ends_with("::Entity")) && result.at("category").string() == "struct" &&
+        return (name == "Entity_" || name.ends_with("::Entity_")) &&
+               result.at("category").string() == "struct" &&
                result.at("navigation").at("typeFileRelativePath").string() ==
                    "types/ghidra/engine/engine.h";
     })) << searched_type.stringify();
@@ -1679,10 +1738,6 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // Address-scoped report lookup keeps overloaded names and repeated local names tied to their exact baseline file.
     const auto find_migrated_function_at = [&](std::string_view name, std::string_view address,
                                                std::string_view request_id) {
-        const auto page = checked_migration_rpc(
-            "named migration function search", "search/global",
-            object({{"query", std::string{name}}, {"filter", "functions"}, {"categoryFilter", "all"},
-                    {"limit", std::int64_t{30}}, {"requestId", std::string{request_id}}}));
         std::string normalized_address{address};
         std::ranges::transform(normalized_address, normalized_address.begin(), [](unsigned char character) {
             return static_cast<char>(std::tolower(character));
@@ -1693,11 +1748,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 std::ranges::transform(entry, entry.begin(), [](unsigned char character) {
                     return static_cast<char>(std::tolower(character));
                 });
-                return function.at("name").string() == name && entry == normalized_address;
+                return entry == normalized_address;
             });
         if (model_function == workspace.at("functions").array().end())
             throw std::runtime_error("Migrated workspace function was not found: " + std::string{name} + " at " +
                                      std::string{address});
+        const auto current_name = model_function->at("name").string();
+        const auto page = checked_migration_rpc(
+            "named migration function search", "search/global",
+            object({{"query", current_name}, {"filter", "functions"}, {"categoryFilter", "all"},
+                    {"limit", std::int64_t{30}}, {"requestId", std::string{request_id}}}));
         const auto found = std::ranges::find_if(page.at("results").array(), [&](const auto& item) {
             const auto* entity_kind = item.find("entityKind");
             const auto* navigation = item.find("navigation");
@@ -1741,7 +1801,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     };
     // Compare lexer tokens rather than rendered bytes so the report's indentation, includes, and comments do
     // not hide real signature, expression, call-target, or control-flow differences.
-    const auto canonical_source_tokens = [&migration_float_pool_aliases](std::string_view text) {
+    const auto canonical_source_tokens = [&migration_float_pool_aliases, &collision_type_bases](std::string_view text) {
         std::vector<std::string> tokens;
         bool in_block_comment{};
         bool in_line_comment{};
@@ -1812,17 +1872,22 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                        (std::isalnum(static_cast<unsigned char>(text[cursor])) || text[cursor] == '_'))
                     ++cursor;
                 std::string token{text.substr(begin, cursor - begin)};
-                // Imported GZF primitives that share a canonical built-in spelling receive a numeric suffix in
-                // generated C++. Compare their underlying primitive spelling with the Ghidra report while keeping
-                // the collision-safe emitted name available to source maps and declarations.
+                // Compare collision-suffixed type spellings and the previous materializer's numeric namespace aliases
+                // with their report spelling. Other identifiers such as param_1 are left intact.
                 const auto suffix_separator = token.rfind('_');
                 if (suffix_separator != std::string::npos && suffix_separator + 1U < token.size()) {
                     const auto suffix = std::string_view{token}.substr(suffix_separator + 1U);
                     if (std::ranges::all_of(suffix, [](unsigned char value) { return std::isdigit(value) != 0; })) {
                         const auto primitive_name = std::string_view{token}.substr(0U, suffix_separator);
-                        if (source::TypeRendering::builtin_type_identity_from_source(primitive_name))
+                        if (collision_type_bases.contains(std::string{primitive_name}) ||
+                            source::TypeRendering::builtin_type_identity_from_source(primitive_name))
                             token.resize(suffix_separator);
                     }
+                } else if (suffix_separator != std::string::npos && suffix_separator + 1U == token.size()) {
+                    const auto base_name = std::string_view{token}.substr(0U, suffix_separator);
+                    if (collision_type_bases.contains(std::string{base_name}) ||
+                        source::TypeRendering::builtin_type_identity_from_source(base_name))
+                        token.resize(suffix_separator);
                 }
                 // The source writer suffixes imported C++ keywords when they are used as identifiers.
                 if (token == "this_")
@@ -1955,6 +2020,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                                            "migration-report-sample-search");
         const auto migrated_function = checked_migration_rpc(
             "migrated function namespace", "function/get", object({{"functionId", function_id}}));
+        const auto current_function_name = migrated_function.at("name").string();
+        if (current_function_name != expected_name)
+            comparable_expected_c = recode::services::source_materialization::SourceTextRewriter::replace_identifier(
+                std::move(comparable_expected_c), expected_name, current_function_name);
         EXPECT_EQ(migrated_function.at("namespace").string(),
                   expected_namespace == "Global" ? std::string{} : expected_namespace)
             << report_path.filename().string() << " should preserve the Ghidra namespace in the canonical function";
@@ -1967,13 +2036,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             << report_path.filename().string() << generated_c;
         const bool member_function = expected_signature.find("__thiscall") != std::string::npos;
         auto emitted_function_name = source::TypeRendering::source_function_declaration_name(
-            expected_name, expected_namespace == "Global" ? std::string_view{} : std::string_view{expected_namespace},
-            member_function);
+            current_function_name,
+            expected_namespace == "Global" ? std::string_view{} : std::string_view{expected_namespace}, member_function);
         auto signature_position = generated_c.find(emitted_function_name + "(");
         if (signature_position == std::string::npos && member_function) {
-            // Namespace components that collide with generated type names receive a stable numeric suffix. Locate
+            // Namespace components that collide with generated type names receive a stable source alias. Locate
             // the member by its leaf, then normalize only that emitted qualifier for comparison with the GZF report.
-            const auto method_call = "::" + source::TypeRendering::source_function_identifier(expected_name) + "(";
+            const auto method_call = "::" + source::TypeRendering::source_function_identifier(current_function_name) + "(";
             const auto method_position = generated_c.find(method_call);
             if (method_position != std::string::npos) {
                 auto name_start = method_position;

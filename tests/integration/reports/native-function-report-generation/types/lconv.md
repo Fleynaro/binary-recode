@@ -16,16 +16,16 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `decimal_point` | `PdbSimplePointer` | `8 bytes` |  |
-| 1 | `0x8` | `thousands_sep` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `grouping` | `PdbSimplePointer` | `8 bytes` |  |
-| 3 | `0x18` | `int_curr_symbol` | `PdbSimplePointer` | `8 bytes` |  |
-| 4 | `0x20` | `currency_symbol` | `PdbSimplePointer` | `8 bytes` |  |
-| 5 | `0x28` | `mon_decimal_point` | `PdbSimplePointer` | `8 bytes` |  |
-| 6 | `0x30` | `mon_thousands_sep` | `PdbSimplePointer` | `8 bytes` |  |
-| 7 | `0x38` | `mon_grouping` | `PdbSimplePointer` | `8 bytes` |  |
-| 8 | `0x40` | `positive_sign` | `PdbSimplePointer` | `8 bytes` |  |
-| 9 | `0x48` | `negative_sign` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `decimal_point` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 1 | `0x8` | `thousands_sep` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 2 | `0x10` | `grouping` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 3 | `0x18` | `int_curr_symbol` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 4 | `0x20` | `currency_symbol` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 5 | `0x28` | `mon_decimal_point` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 6 | `0x30` | `mon_thousands_sep` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 7 | `0x38` | `mon_grouping` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 8 | `0x40` | `positive_sign` | `PdbSimplePointer_9` | `8 bytes` |  |
+| 9 | `0x48` | `negative_sign` | `PdbSimplePointer_9` | `8 bytes` |  |
 | 10 | `0x50` | `int_frac_digits` | [`int1`](int1.md) | `1 bytes` |  |
 | 11 | `0x51` | `frac_digits` | [`int1`](int1.md) | `1 bytes` |  |
 | 12 | `0x52` | `p_cs_precedes` | [`int1`](int1.md) | `1 bytes` |  |
@@ -34,14 +34,14 @@
 | 15 | `0x55` | `n_sep_by_space` | [`int1`](int1.md) | `1 bytes` |  |
 | 16 | `0x56` | `p_sign_posn` | [`int1`](int1.md) | `1 bytes` |  |
 | 17 | `0x57` | `n_sign_posn` | [`int1`](int1.md) | `1 bytes` |  |
-| 18 | `0x58` | `_W_decimal_point` | `PdbSimplePointer` | `8 bytes` |  |
-| 19 | `0x60` | `_W_thousands_sep` | `PdbSimplePointer` | `8 bytes` |  |
-| 20 | `0x68` | `_W_int_curr_symbol` | `PdbSimplePointer` | `8 bytes` |  |
-| 21 | `0x70` | `_W_currency_symbol` | `PdbSimplePointer` | `8 bytes` |  |
-| 22 | `0x78` | `_W_mon_decimal_point` | `PdbSimplePointer` | `8 bytes` |  |
-| 23 | `0x80` | `_W_mon_thousands_sep` | `PdbSimplePointer` | `8 bytes` |  |
-| 24 | `0x88` | `_W_positive_sign` | `PdbSimplePointer` | `8 bytes` |  |
-| 25 | `0x90` | `_W_negative_sign` | `PdbSimplePointer` | `8 bytes` |  |
+| 18 | `0x58` | `_W_decimal_point` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 19 | `0x60` | `_W_thousands_sep` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 20 | `0x68` | `_W_int_curr_symbol` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 21 | `0x70` | `_W_currency_symbol` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 22 | `0x78` | `_W_mon_decimal_point` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 23 | `0x80` | `_W_mon_thousands_sep` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 24 | `0x88` | `_W_positive_sign` | `PdbSimplePointer_10` | `8 bytes` |  |
+| 25 | `0x90` | `_W_negative_sign` | `PdbSimplePointer_10` | `8 bytes` |  |
 
 ## Generated C++
 

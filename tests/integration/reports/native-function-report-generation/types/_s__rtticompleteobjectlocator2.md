@@ -32,9 +32,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _TypeDescriptor_1;
-struct _s__RTTIClassHierarchyDescriptor_1;
-struct _s__RTTICompleteObjectLocator2_1;
+struct _TypeDescriptor_;
+struct _s__RTTIClassHierarchyDescriptor_;
+struct _s__RTTICompleteObjectLocator2_;
 
 #include "types/builtins.h"
 
@@ -42,22 +42,22 @@ struct _s__RTTICompleteObjectLocator2_1;
 #ifndef RECODE_TYPE_DECL_da7db3fe03f84c09
 #define RECODE_TYPE_DECL_da7db3fe03f84c09
 #pragma pack(push, 1)
-struct alignas(8) _s__RTTICompleteObjectLocator2_1 {
+struct alignas(8) _s__RTTICompleteObjectLocator2_ {
     uint4 signature; // offset 0 | No comment
     uint4 offset; // offset 4 | No comment
     uint4 cdOffset; // offset 8 | No comment
-    _TypeDescriptor_1 *pTypeDescriptor; // offset 12 | No comment
-    _s__RTTIClassHierarchyDescriptor_1 *pClassDescriptor; // offset 20 | No comment
-    _s__RTTICompleteObjectLocator2_1 *pSelf; // offset 28 | No comment
+    _TypeDescriptor_ *pTypeDescriptor; // offset 12 | No comment
+    _s__RTTIClassHierarchyDescriptor_ *pClassDescriptor; // offset 20 | No comment
+    _s__RTTICompleteObjectLocator2_ *pSelf; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, signature) == 0, "ReCode field offset mismatch: signature");
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, offset) == 4, "ReCode field offset mismatch: offset");
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, cdOffset) == 8, "ReCode field offset mismatch: cdOffset");
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, pTypeDescriptor) == 12, "ReCode field offset mismatch: pTypeDescriptor");
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, pClassDescriptor) == 20, "ReCode field offset mismatch: pClassDescriptor");
-static_assert(offsetof(_s__RTTICompleteObjectLocator2_1, pSelf) == 28, "ReCode field offset mismatch: pSelf");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, signature) == 0, "ReCode field offset mismatch: signature");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, offset) == 4, "ReCode field offset mismatch: offset");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, cdOffset) == 8, "ReCode field offset mismatch: cdOffset");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, pTypeDescriptor) == 12, "ReCode field offset mismatch: pTypeDescriptor");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, pClassDescriptor) == 20, "ReCode field offset mismatch: pClassDescriptor");
+static_assert(offsetof(_s__RTTICompleteObjectLocator2_, pSelf) == 28, "ReCode field offset mismatch: pSelf");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

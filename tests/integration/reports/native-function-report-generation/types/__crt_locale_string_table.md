@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `szName` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `szName` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 1 | `0x8` | `chAbbrev` | `PdbFunctionType_6775` | `8 bytes` |  |
 
 ## Generated C++

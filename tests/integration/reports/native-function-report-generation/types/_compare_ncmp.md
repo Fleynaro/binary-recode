@@ -28,13 +28,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 enum class _Compare_ncmp : ::std::int8_t;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.f68c58e5bee68a0abe5e20efd4292188a0777e87d81f3d5b9813fea6646e999f">
 #ifndef RECODE_TYPE_DECL_5c743f2f3a6c1a22
 #define RECODE_TYPE_DECL_5c743f2f3a6c1a22
@@ -49,6 +49,6 @@ static_assert(alignof(_Compare_ncmp) == 1, "ReCode enum alignment mismatch: _Com
 
 #endif // RECODE_TYPE_DECL_5c743f2f3a6c1a22
 
-} // namespace std_1
+} // namespace std_
 
 ```

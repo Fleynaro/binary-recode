@@ -27,13 +27,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct partial_ordering;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.208355c231204a29c7149e283758b0406a46ff9dc2f36566e97fbb4ae084559f">
 #ifndef RECODE_TYPE_DECL_b9151fc5b8d2ae53
 #define RECODE_TYPE_DECL_b9151fc5b8d2ae53
@@ -51,6 +51,6 @@ static_assert(offsetof(partial_ordering, _Value) == 0, "ReCode field offset mism
 
 #endif // RECODE_TYPE_DECL_b9151fc5b8d2ae53
 
-} // namespace std_1
+} // namespace std_
 
 ```

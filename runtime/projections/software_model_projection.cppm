@@ -3866,6 +3866,14 @@ public:
         return (*query)->namespace_ids_by_current_paths(current_paths);
     }
 
+    [[nodiscard]] core::Result<std::vector<core::NamespacePathMapping>>
+    namespace_ids_by_source_paths_checked(std::span<const std::string> source_paths) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->namespace_ids_by_source_paths(source_paths);
+    }
+
     /// Returns one canonical data type by stable identity.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
@@ -4145,6 +4153,26 @@ public:
         auto owners = (*entity_query)->symbol_name_owners(names);
         if (!owners)
             log_entity_query_failure("symbol_name_owners", owners.error());
+        return owners;
+    }
+
+    /// Resolves exact current entity-name owners from one bounded SQLite query over the existing name indexes.
+    /// @param names Exact source names scoped by stable namespace identity.
+    /// @return Current functions, data types, and address-backed global symbols that own those names.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelEntityNameOwner>>
+    project_entity_name_owners_checked(
+        std::span<const core::contracts::ProjectModelEntityNameOwnerCandidate> names) const override {
+        if (names.size() > core::contracts::maximum_project_model_entity_name_owner_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Scoped entity-name lookup exceeds its supported bounds"));
+        auto entity_query = entity_query_handle();
+        if (!entity_query) {
+            log_entity_query_failure("project_entity_name_owners", entity_query.error());
+            return std::unexpected(entity_query.error());
+        }
+        auto owners = (*entity_query)->project_entity_name_owners(names);
+        if (!owners)
+            log_entity_query_failure("project_entity_name_owners", owners.error());
         return owners;
     }
 

@@ -17,8 +17,8 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_numEntries` | [`int4`](int4.md) | `4 bytes` |  |
-| 1 | `0x8` | `_bufferStart` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `_UWEntry` | [`UnwindMapEntry4`](unwindmapentry4.md) | `16 bytes` |  |
+| 1 | `0x8` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
+| 2 | `0x10` | `_UWEntry` | [`UnwindMapEntry4_`](unwindmapentry4.md) | `16 bytes` |  |
 
 ## Generated C++
 
@@ -31,7 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 struct UWMap4;
-struct UnwindMapEntry4;
+struct UnwindMapEntry4_;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -46,7 +46,7 @@ struct alignas(8) UWMap4 {
     int4 _numEntries; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
-    FH4::UnwindMapEntry4 _UWEntry; // offset 16 | No comment
+    FH4::UnwindMapEntry4_ _UWEntry; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

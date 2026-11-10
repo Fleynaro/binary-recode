@@ -28,13 +28,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct exception_ptr;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.57beb24ed10e6c79000aa31def41d00114d912ae5a0fb4aabc2164f972402d1b">
 #ifndef RECODE_TYPE_DECL_58897cb8829b5d8a
 #define RECODE_TYPE_DECL_58897cb8829b5d8a
@@ -54,6 +54,6 @@ static_assert(offsetof(exception_ptr, _Data2) == 8, "ReCode field offset mismatc
 
 #endif // RECODE_TYPE_DECL_58897cb8829b5d8a
 
-} // namespace std_1
+} // namespace std_
 
 ```

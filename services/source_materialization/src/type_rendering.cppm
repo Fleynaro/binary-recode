@@ -49,11 +49,11 @@ public:
         return owner_id.has_value() && *owner_id != type.id;
     }
 
-    /// Assigns stable numeric suffixes to duplicate recovered names and identifiers reserved by the host toolchain.
+    /// Assigns a source alias only when a project-global type name is reserved by the host toolchain.
     ///
-    /// The returned map contains only renamed IDs; ordinary names remain implicit and do not add one retained string
-    /// per type. Group ordering is stable by canonical type identity, and natural names such as `Thing_1` are reserved
-    /// before suffixes are assigned so they cannot be shadowed by a duplicate `Thing`.
+    /// Duplicate ReCode entity names are normalized before they reach this renderer and are never renamed here.
+    /// The returned map contains only host-name aliases; ordinary names remain implicit and do not add one retained
+    /// string per type. Natural names are reserved before an alias is chosen so the alias cannot shadow a project type.
     /// @param types Canonical descriptors visible to the same source project.
     /// @return Sparse identity-to-source-name overrides for declarations and all references to those declarations.
     [[nodiscard]] static std::unordered_map<std::string, std::string>
@@ -92,66 +92,22 @@ public:
                     return left_builtin;
                 return left->id < right->id;
             });
-            const bool host_name_collision = scope.empty() && is_host_global_type_name(base_name);
-            for (std::size_t index{}; index < members.size(); ++index) {
-                if (index == 0U && !host_name_collision)
-                    continue;
-                std::size_t suffix{1U};
-                std::string candidate;
-                do {
-                    candidate = base_name + "_" + std::to_string(suffix++);
-                } while (occupied_names[scope].contains(candidate));
-                occupied_names[scope].emplace(candidate);
-                renamed.emplace(members[index]->id, std::move(candidate));
-            }
+            if (!scope.empty() || !is_host_global_type_name(base_name) || members.empty())
+                continue;
+            std::uint32_t suffix{1U};
+            std::string candidate;
+            do {
+                candidate = core::source_symbol_collision_identifier(base_name, suffix++);
+            } while (occupied_names[scope].contains(candidate));
+            occupied_names[scope].emplace(candidate);
+            renamed.emplace(members.front()->id, std::move(candidate));
         }
         return renamed;
     }
 
     /// Checks names known to the MSVC CRT and Windows SDK before those headers can be included by a caller.
     [[nodiscard]] static bool is_host_global_type_name(std::string_view name) {
-        static const std::set<std::string, std::less<>> names{
-            "std",
-            "GUID",
-            "CLIENT_ID",
-            "va_list",
-            "_CRT_DOUBLE",
-            "_CatchableType",
-            "_CatchableTypeArray",
-            "_exception",
-            "_ldiv_t",
-            "_lldiv_t",
-            "ldiv_t",
-            "lldiv_t",
-            "_locale_t",
-            "_Mbstatet",
-            "mbstate_t",
-            "_CoreCrtNonSecureSearchSortCompareFunction",
-            "_invalid_parameter_handler",
-            "_PMD",
-            "_ThrowInfo",
-            "_TypeDescriptor",
-            "__RTTIBaseClassArray",
-            "__RTTIBaseClassDescriptor",
-            "__RTTIClassHierarchyDescriptor",
-            "__crt_locale_data_public",
-            "__crt_cached_ptd_host",
-            "__crt_seh_guarded_call_int_",
-            "__crt_seh_guarded_call_void_",
-            "__crt_seh_guarded_call_void____cdecl_int_",
-            "__FrameHandler3",
-            "_LocaleUpdate",
-            "setmbcp_internal",
-            "__crt_locale_pointers",
-            "_s__CatchableType",
-            "_s__CatchableTypeArray",
-            "_s__RTTIBaseClassArray",
-            "_s__RTTIBaseClassDescriptor",
-            "_s__RTTIClassHierarchyDescriptor",
-            "_s__RTTICompleteObjectLocator2",
-            "_s__ThrowInfo",
-        };
-        return names.contains(name);
+        return core::is_host_global_source_type_name(name);
     }
 
     /// Resolves an explicit stable type identity written as a source type token.
@@ -588,67 +544,7 @@ public:
     /// @param name_space Source category or namespace path joined with `::`.
     /// @return Sanitized namespace path, or an empty string for global scope.
     [[nodiscard]] static std::string source_namespace_name(std::string_view name_space) {
-        return source_namespace_name(name_space,
-                                    [](std::string_view, std::string_view, std::string_view) { return false; });
-    }
-
-    /// Disambiguates namespace components that collide with a declaration in the same enclosing C++ scope.
-    ///
-    /// The resolver is expected to use exact, indexed name lookups. Candidate spellings follow the same
-    /// readable `_1`, `_2`, ... convention as project globals; a leading underscore is moved behind a safe prefix.
-    /// @param name_space Original namespace path from the project model.
-    /// @param declaration_exists_in_scope Exact `(parent namespace, original component, emitted identifier)` lookup.
-    /// @return The source namespace path with only actual type collisions renamed.
-    template <typename CollisionResolver>
-    [[nodiscard]] static std::string source_namespace_name(std::string_view name_space,
-                                                           const CollisionResolver& declaration_exists_in_scope) {
-        std::string result;
-        std::string original_parent;
-        const auto append_component = [&](std::size_t begin, std::size_t end) {
-            const auto component = name_space.substr(begin, end - begin);
-            if (!component.empty()) {
-                if (!result.empty())
-                    result += "::";
-                auto identifier = source_identifier(component);
-                const bool collides_with_host_namespace = original_parent.empty() && component == "std";
-                const bool collides_with_host_type = original_parent.empty() && is_host_global_type_name(component);
-                if (collides_with_host_namespace || collides_with_host_type ||
-                    declaration_exists_in_scope(original_parent, component, identifier)) {
-                    auto base = identifier;
-                    if (!base.empty() && base.front() == '_')
-                        base = "recode_scope_" + base;
-                    for (std::size_t suffix{1U}; suffix <= 10000U; ++suffix) {
-                        auto candidate = base + "_" + std::to_string(suffix);
-                        const bool candidate_is_host_type =
-                            original_parent.empty() && is_host_global_type_name(candidate);
-                        if (candidate != "std" && !candidate_is_host_type &&
-                            !declaration_exists_in_scope(original_parent, candidate, candidate)) {
-                            identifier = std::move(candidate);
-                            break;
-                        }
-                    }
-                }
-                result += identifier;
-                if (!original_parent.empty())
-                    original_parent += "::";
-                original_parent.append(component);
-            }
-        };
-        std::size_t begin{};
-        std::size_t template_depth{};
-        for (std::size_t cursor{}; cursor + 1U < name_space.size(); ++cursor) {
-            if (name_space[cursor] == '<') {
-                ++template_depth;
-            } else if (name_space[cursor] == '>' && template_depth != 0U) {
-                --template_depth;
-            } else if (template_depth == 0U && name_space[cursor] == ':' && name_space[cursor + 1U] == ':') {
-                append_component(begin, cursor);
-                cursor += 1U;
-                begin = cursor + 1U;
-            }
-        }
-        append_component(begin, name_space.size());
-        return result;
+        return core::source_namespace_identifier_path(name_space);
     }
 
     /// Returns the display name shared by type-report titles and uses when an imported descriptor is unnamed.

@@ -21,14 +21,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 namespace ranges {
 struct dangling;
 } // namespace ranges
-} // namespace std_1
+} // namespace std_
 
 
-namespace std_1 {
+namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.d38068e56b750c3f3d2111e4083ec5eab91add813eaf6de0a6edf172e97db364">
 #ifndef RECODE_TYPE_DECL_51c4021082405674
@@ -47,6 +47,6 @@ static_assert(alignof(dangling) == 1, "ReCode type alignment mismatch: dangling"
 #endif // RECODE_TYPE_DECL_51c4021082405674
 
 } // namespace ranges
-} // namespace std_1
+} // namespace std_
 
 ```

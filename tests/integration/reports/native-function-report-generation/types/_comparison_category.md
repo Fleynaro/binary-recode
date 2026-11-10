@@ -31,13 +31,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 enum class _Comparison_category : ::std::uint8_t;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.2b1a33c9f0d9bdb6c832d53f065533e65b57169b5246576a6ceca4c8c47c6e26">
 #ifndef RECODE_TYPE_DECL_808dd5e3721c9934
 #define RECODE_TYPE_DECL_808dd5e3721c9934
@@ -55,6 +55,6 @@ static_assert(alignof(_Comparison_category) == 1, "ReCode enum alignment mismatc
 
 #endif // RECODE_TYPE_DECL_808dd5e3721c9934
 
-} // namespace std_1
+} // namespace std_
 
 ```

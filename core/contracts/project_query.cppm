@@ -47,6 +47,7 @@ inline constexpr std::size_t maximum_project_model_symbol_collision_member_count
 
 /// Maximum exact names checked for conflicts while assigning global-symbol suffixes.
 inline constexpr std::size_t maximum_project_model_symbol_name_owner_lookup_count{16'384U};
+inline constexpr std::size_t maximum_project_model_entity_name_owner_lookup_count{2'048U};
 
 /// Maximum number of distinct type identities accepted by one batched canonical type-descriptor lookup.
 inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{4096U};
@@ -230,6 +231,44 @@ struct ProjectModelSymbolNameOwnerCandidate final {
     /// Supports deterministic provider and query comparisons.
     friend bool operator==(const ProjectModelSymbolNameOwnerCandidate&,
                            const ProjectModelSymbolNameOwnerCandidate&) = default;
+};
+
+/// Identifies a current entity family that reserves a source name inside one namespace.
+enum class ProjectModelEntityNameKind : std::uint8_t {
+    function,
+    data_type,
+    global_symbol
+};
+
+/// Selects one exact current source name within a stable namespace scope.
+struct ProjectModelEntityNameOwnerCandidate final {
+    /// Exact canonical source name to check.
+    std::string name;
+    /// Stable namespace scope; empty denotes global scope.
+    NamespaceId namespace_id;
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelEntityNameOwnerCandidate&,
+                           const ProjectModelEntityNameOwnerCandidate&) = default;
+};
+
+/// Carries the stable identity and family of one current owner of a scoped source name.
+struct ProjectModelEntityNameOwner final {
+    /// Exact canonical source name selected from the current SQLite projection.
+    std::string name;
+    /// Stable namespace scope; empty denotes global scope.
+    NamespaceId namespace_id;
+    /// Entity family that owns the name.
+    ProjectModelEntityNameKind kind{ProjectModelEntityNameKind::function};
+    /// Stable function, data-type, or global-symbol identity.
+    std::string entity_id;
+    /// Original spelling used by the global-symbol suffix allocator, empty for other families.
+    std::string source_name_base;
+    /// Existing global-symbol suffix index, zero for other families.
+    std::uint32_t source_name_suffix{};
+
+    /// Supports deterministic provider and query comparisons.
+    friend bool operator==(const ProjectModelEntityNameOwner&, const ProjectModelEntityNameOwner&) = default;
 };
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
@@ -2581,6 +2620,16 @@ public:
             DiagnosticCode::unsupported, "This project query provider cannot check indexed symbol-name owners"));
     }
 
+    /// Resolves current function, type, and address-backed global owners for exact names in stable namespace scopes.
+    /// @param names Names whose owners are needed by one bounded entity-creation commit.
+    /// @return Only current matching owners in deterministic scope/name/family/identity order.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelEntityNameOwner>>
+    project_entity_name_owners_checked(std::span<const ProjectModelEntityNameOwnerCandidate> names) const {
+        static_cast<void>(names);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot resolve scoped entity-name owners"));
+    }
+
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;
 
@@ -2641,6 +2690,13 @@ public:
     [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>>
     namespace_ids_by_current_paths_checked(std::span<const std::string> current_paths) const {
         static_cast<void>(current_paths);
+        return std::vector<NamespacePathMapping>{};
+    }
+
+    /// Resolves a bounded set of source-safe namespace spellings through the namespace projection's indexed alias key.
+    [[nodiscard]] virtual Result<std::vector<NamespacePathMapping>>
+    namespace_ids_by_source_paths_checked(std::span<const std::string> source_paths) const {
+        static_cast<void>(source_paths);
         return std::vector<NamespacePathMapping>{};
     }
 

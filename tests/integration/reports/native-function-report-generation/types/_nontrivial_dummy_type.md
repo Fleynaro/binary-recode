@@ -21,12 +21,12 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct _Nontrivial_dummy_type;
-} // namespace std_1
+} // namespace std_
 
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.5525d0faa3c89d06b397fcc98db9a6a3dd9447438b43958bc101b8c3a03bf453">
 #ifndef RECODE_TYPE_DECL_c1953acae4cd6bef
 #define RECODE_TYPE_DECL_c1953acae4cd6bef
@@ -43,6 +43,6 @@ static_assert(alignof(_Nontrivial_dummy_type) == 1, "ReCode type alignment misma
 
 #endif // RECODE_TYPE_DECL_c1953acae4cd6bef
 
-} // namespace std_1
+} // namespace std_
 
 ```

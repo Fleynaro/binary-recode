@@ -28,20 +28,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 struct _Container_proxy;
 struct _Iterator_base12;
-} // namespace std_1
+} // namespace std_
 
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.163e7411a2177c7108de689bc59e8c9b907a000803890fe2a11c1bf12f5ba2a0">
 #ifndef RECODE_TYPE_DECL_42b99e8c73735e82
 #define RECODE_TYPE_DECL_42b99e8c73735e82
 #pragma pack(push, 1)
 struct alignas(1) _Iterator_base12 {
-    std_1::_Container_proxy *_Myproxy; // offset 0 | No comment
-    std_1::_Iterator_base12 *_Mynextiter; // offset 8 | No comment
+    std_::_Container_proxy *_Myproxy; // offset 0 | No comment
+    std_::_Iterator_base12 *_Mynextiter; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -54,6 +54,6 @@ static_assert(offsetof(_Iterator_base12, _Mynextiter) == 8, "ReCode field offset
 
 #endif // RECODE_TYPE_DECL_42b99e8c73735e82
 
-} // namespace std_1
+} // namespace std_
 
 ```

@@ -18,7 +18,7 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `cbSize` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 1 | `0x4` | `ulClipFmt` | [`int4`](int4.md) | `4 bytes` |  |
-| 2 | `0x8` | `pClipData` | `PdbSimplePointer` | `8 bytes` |  |
+| 2 | `0x8` | `pClipData` | `PdbSimplePointer_3` | `8 bytes` |  |
 
 ## Generated C++
 

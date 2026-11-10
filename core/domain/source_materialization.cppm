@@ -4,6 +4,7 @@ export module recode.core.source_materialization;
 
 import std;
 import recode.core.identifiers;
+import recode.core.symbol;
 
 export namespace recode::core {
 
@@ -145,6 +146,80 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
             return result;
         component_start = separator + 2U;
     }
+}
+
+/// Reports names reserved in the global C++ scope by the host SDK and runtime headers.
+/// These names cannot also be used for a generated namespace component at global scope.
+[[nodiscard]] inline bool is_host_global_source_type_name(std::string_view name) {
+    static const std::set<std::string, std::less<>> names{
+        "GUID", "CLIENT_ID", "va_list", "_CRT_DOUBLE", "_CatchableType", "_CatchableTypeArray", "_exception",
+        "_ldiv_t", "_lldiv_t", "ldiv_t", "lldiv_t", "_locale_t", "_Mbstatet", "mbstate_t",
+        "_CoreCrtNonSecureSearchSortCompareFunction", "_invalid_parameter_handler", "_PMD", "_ThrowInfo",
+        "_TypeDescriptor", "__RTTIBaseClassArray", "__RTTIBaseClassDescriptor", "__RTTIClassHierarchyDescriptor",
+        "__crt_locale_data_public", "__crt_cached_ptd_host", "__crt_seh_guarded_call_int_",
+        "__crt_seh_guarded_call_void_", "__crt_seh_guarded_call_void____cdecl_int_", "__FrameHandler3",
+        "_LocaleUpdate", "setmbcp_internal", "__crt_locale_pointers", "_s__CatchableType",
+        "_s__CatchableTypeArray", "_s__RTTIBaseClassArray", "_s__RTTIBaseClassDescriptor",
+        "_s__RTTIClassHierarchyDescriptor", "_s__RTTICompleteObjectLocator2", "_s__ThrowInfo", "type_info"};
+    return names.contains(name);
+}
+
+/// Maps an imported namespace path to the C++ identifier path used by generated source.
+/// Namespace aliases for host-global type names remain short and deterministic; ordinary components use the shared
+/// identifier sanitizer so entity-name allocation can detect collisions before materialization.
+[[nodiscard]] inline std::string source_namespace_identifier_path(std::string_view path) {
+    std::string result;
+    std::string original_parent;
+    const auto append_component = [&](std::size_t begin, std::size_t end) {
+        const auto component = path.substr(begin, end - begin);
+        if (component.empty())
+            return;
+        if (!result.empty())
+            result += "::";
+        auto identifier = source_symbol_identifier(component);
+        // Demangled namespace components can carry leading backticks or trailing apostrophes. Test the C++
+        // identifier that will actually be emitted, otherwise a quoted `__FrameHandler3` bypasses the same host
+        // collision rule used for the ordinary spelling and declarations diverge between generated files.
+        const bool host_namespace = original_parent.empty() && identifier == "std";
+        const bool host_type = original_parent.empty() && is_host_global_source_type_name(identifier);
+        if (host_namespace || host_type) {
+            auto base = identifier;
+            if (!base.empty() && base.front() == '_') {
+                const auto first_non_underscore = base.find_first_not_of('_');
+                base.erase(0U, first_non_underscore);
+                if (base.empty())
+                    base = "namespace";
+            }
+            for (std::uint32_t suffix{1U}; suffix <= 10000U; ++suffix) {
+                auto candidate = host_namespace
+                                     ? source_symbol_collision_identifier(base, suffix)
+                                     : base + "_ns" + (suffix == 1U ? std::string{} : std::to_string(suffix));
+                if (candidate != "std" && !is_host_global_source_type_name(candidate)) {
+                    identifier = std::move(candidate);
+                    break;
+                }
+            }
+        }
+        result += identifier;
+        if (!original_parent.empty())
+            original_parent += "::";
+        original_parent.append(component);
+    };
+    std::size_t begin{};
+    std::size_t template_depth{};
+    for (std::size_t cursor{}; cursor + 1U < path.size(); ++cursor) {
+        if (path[cursor] == '<') {
+            ++template_depth;
+        } else if (path[cursor] == '>' && template_depth != 0U) {
+            --template_depth;
+        } else if (template_depth == 0U && path[cursor] == ':' && path[cursor + 1U] == ':') {
+            append_component(begin, cursor);
+            cursor += 1U;
+            begin = cursor + 1U;
+        }
+    }
+    append_component(begin, path.size());
+    return result;
 }
 
 /// Resolves a qualified source name to the namespace path its renderer will emit.

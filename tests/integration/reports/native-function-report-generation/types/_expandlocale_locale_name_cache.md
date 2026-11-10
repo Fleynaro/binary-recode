@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `_localeNameOutput` | `PdbSimplePointer` | `8 bytes` |  |
+| 0 | `0x0` | `_localeNameOutput` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 1 | `0x8` | `_localeNameSizeInChars` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 2 | `0x10` | `_psetloc_data` | `PdbFunctionType_5130` | `8 bytes` |  |
 | 3 | `0x18` | `_committed` | [`bool`](bool.md) | `1 bytes` |  |

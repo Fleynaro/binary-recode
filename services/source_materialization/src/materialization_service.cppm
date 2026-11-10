@@ -639,6 +639,18 @@ public:
         // Legacy and migrated projects can have duplicate type-to-header memberships. Keep them intact and use the
         // same deterministic first-binding path choice as GeneratedSourceTextBuilder::index_type_file_paths.
         const auto type_file_paths = GeneratedSourceTextBuilder::index_type_file_paths(type_files);
+        // Function headers can contain native pointer spellings whose type ID was not recovered (for example,
+        // `_EXCEPTION_POINTERS*`). Build a compact name index from this materialization's bounded type closure so
+        // the header can include the declaring type file without querying or scanning project state per function.
+        std::vector<const core::DataTypeDescriptor*> source_name_types;
+        source_name_types.reserve(input.types.size());
+        for (const auto& type : input.types)
+            if (type_file_paths.contains(type.id))
+                source_name_types.push_back(std::addressof(type));
+        std::ranges::sort(source_name_types, [](const auto* left, const auto* right) {
+            return std::tie(left->name, left->namespace_name, left->id) <
+                   std::tie(right->name, right->namespace_name, right->id);
+        });
         const auto dependency_plan =
             GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(type_files, input.types, type_file_paths);
         const auto find_type = [&types_by_id](std::string_view id) -> const core::DataTypeDescriptor* {
@@ -649,31 +661,16 @@ public:
             const auto found = type_file_paths.find(std::string{id});
             return found == type_file_paths.end() ? std::nullopt : std::optional<std::string>{found->second};
         };
-        std::unordered_set<std::string> exact_source_type_names;
-        exact_source_type_names.reserve(input.types.size());
-        for (const auto& type : input.types) {
-            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
-                continue;
-            auto key = type.namespace_name;
-            key.push_back('\0');
-            key += TypeRendering::source_name(type);
-            exact_source_type_names.emplace(std::move(key));
-        }
-        const auto render_namespace = [&exact_source_type_names](std::string_view name_space) {
-            return TypeRendering::source_namespace_name(
-                name_space, [&exact_source_type_names](std::string_view parent, std::string_view,
-                                                        std::string_view source_name) {
-                    std::string key{parent};
-                    key.push_back('\0');
-                    key.append(source_name);
-                    return exact_source_type_names.contains(key);
-                });
-        };
-        const auto source_type_names = TypeRendering::index_source_type_names(input.types);
+        // Names are assigned and de-duplicated when project entities are committed. Materialization must render
+        // those persisted spellings directly so generated declarations and SQLite remain in lockstep.
+        const TypeRendering::SourceNamespaceNameRenderer render_namespace =
+            [](std::string_view name_space) { return TypeRendering::source_namespace_name(name_space); };
+        auto source_type_names = std::make_shared<std::unordered_map<std::string, std::string>>(
+            TypeRendering::index_source_type_names(input.types));
         const TypeRendering::SourceTypeNameRenderer render_type_name =
-            [&source_type_names](const core::DataTypeDescriptor& type) {
-                const auto found = source_type_names.find(type.id);
-                return found == source_type_names.end() ? TypeRendering::source_name(type) : found->second;
+            [source_type_names](const core::DataTypeDescriptor& type) {
+                const auto found = source_type_names->find(type.id);
+                return found == source_type_names->end() ? TypeRendering::source_name(type) : found->second;
             };
         std::set<std::pair<std::string, std::uint64_t>> string_addresses;
         for (const auto& address : input.string_data_addresses)
@@ -699,6 +696,47 @@ public:
                                                              render_type_name);
                 },
             .find_type_file_path = find_type_file,
+            .find_type_file_path_by_source_name = [&source_name_types, &type_file_paths](std::string_view spelling)
+                -> std::optional<std::string> {
+                const auto separator = spelling.rfind("::");
+                const auto name_space = separator == std::string_view::npos ? std::string_view{}
+                                                                            : spelling.substr(0U, separator);
+                const auto name = separator == std::string_view::npos ? spelling : spelling.substr(separator + 2U);
+                if (name.empty())
+                    return std::nullopt;
+                const auto exact = std::lower_bound(
+                    source_name_types.begin(), source_name_types.end(), std::pair{name, name_space},
+                    [](const core::DataTypeDescriptor* type, const auto& key) {
+                        return std::tuple{std::string_view{type->name}, std::string_view{type->namespace_name}} <
+                               std::tuple{key.first, key.second};
+                    });
+                if (exact != source_name_types.end() && (*exact)->name == name &&
+                    (*exact)->namespace_name == name_space) {
+                    const auto duplicate = std::next(exact);
+                    if (duplicate != source_name_types.end() && (*duplicate)->name == name &&
+                        (*duplicate)->namespace_name == name_space)
+                        return std::nullopt;
+                    const auto path = type_file_paths.find((*exact)->id);
+                    return path == type_file_paths.end() ? std::nullopt
+                                                         : std::optional<std::string>{path->second};
+                }
+                if (!name_space.empty())
+                    return std::nullopt;
+
+                // Preserve the backend's exact-global-first lookup. If there is no global declaration, an
+                // unqualified fallback is safe only when one file-backed type owns that source spelling.
+                const auto by_name = std::ranges::lower_bound(
+                    source_name_types, name, {}, [](const core::DataTypeDescriptor* type) -> std::string_view {
+                        return type->name;
+                    });
+                if (by_name == source_name_types.end() || (*by_name)->name != name)
+                    return std::nullopt;
+                const auto next = std::next(by_name);
+                if (next != source_name_types.end() && (*next)->name == name)
+                    return std::nullopt;
+                const auto path = type_file_paths.find((*by_name)->id);
+                return path == type_file_paths.end() ? std::nullopt : std::optional<std::string>{path->second};
+            },
             .is_string_data_at_address =
                 [&string_addresses](std::string_view space, std::uint64_t address) {
                     return string_addresses.contains(std::pair{std::string{space}, address});
@@ -1039,8 +1077,6 @@ private:
     [[nodiscard]] static core::SourceMaterializationSourceMapContext
     map_context(const core::SourceMaterializationInput& input,
                 const TypeRendering::SourceNamespaceNameRenderer& render_namespace = {}) {
-        auto source_type_names = std::make_shared<std::unordered_map<std::string, std::string>>(
-            TypeRendering::index_source_type_names(input.types));
         return core::SourceMaterializationSourceMapContext{
             .file_id = input.file.id,
             .relative_path = input.file.relative_path,
@@ -1049,11 +1085,11 @@ private:
                 std::min<std::uint64_t>(input.maximum_output_bytes, std::numeric_limits<std::size_t>::max())),
             .maximum_entries = static_cast<std::size_t>(
                 std::min<std::uint64_t>(input.maximum_map_entries, std::numeric_limits<std::size_t>::max())),
-            .source_type_name =
-                [source_type_names](const core::DataTypeDescriptor& type) {
-                    const auto found = source_type_names->find(type.id);
-                    return found == source_type_names->end() ? TypeRendering::source_name(type) : found->second;
-                },
+            .source_type_name = [types = TypeRendering::index_source_type_names(input.types)](
+                                    const core::DataTypeDescriptor& type) {
+                const auto found = types.find(type.id);
+                return found == types.end() ? TypeRendering::source_name(type) : found->second;
+            },
             .source_namespace_name = render_namespace,
         };
     }

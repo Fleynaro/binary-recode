@@ -1,9 +1,9 @@
-# Type `HandlerTypeHeader`
+# Type `HandlerTypeHeader_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.423613f7a51d857f412d0d08720bbc6ead22b8ed91234487cecdc1ce738dec61`
-- **Name:** `HandlerTypeHeader`
+- **Name:** `HandlerTypeHeader_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -34,7 +34,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct HandlerTypeHeader;
+struct HandlerTypeHeader_;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -44,7 +44,7 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_0c37428051071403
 #define RECODE_TYPE_DECL_0c37428051071403
 #pragma pack(push, 1)
-struct alignas(1) HandlerTypeHeader {
+struct alignas(1) HandlerTypeHeader_ {
     union {
         struct {
             ::std::uint8_t adjectives : 1; // offset 0 | bit offset 0 | No comment
@@ -61,9 +61,9 @@ struct alignas(1) HandlerTypeHeader {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(HandlerTypeHeader) == 1, "ReCode type size mismatch: HandlerTypeHeader");
-static_assert(alignof(HandlerTypeHeader) == 1, "ReCode type alignment mismatch: HandlerTypeHeader");
-static_assert(offsetof(HandlerTypeHeader, value) == 0, "ReCode field offset mismatch: value");
+static_assert(sizeof(HandlerTypeHeader_) == 1, "ReCode type size mismatch: HandlerTypeHeader_");
+static_assert(alignof(HandlerTypeHeader_) == 1, "ReCode type alignment mismatch: HandlerTypeHeader_");
+static_assert(offsetof(HandlerTypeHeader_, value) == 0, "ReCode field offset mismatch: value");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

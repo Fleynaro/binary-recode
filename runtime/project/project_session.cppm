@@ -7881,6 +7881,771 @@ public:
     }
 
 private:
+    /// Normalizes names across namespace children and the source entity families that share a C++ scope.
+    /// The work is bounded to one serialized event frame and performs indexed, batched reads for exact names.
+    [[nodiscard]] core::Result<std::optional<std::vector<core::events::EventDraft>>>
+    normalize_project_entity_names(std::span<const core::events::EventDraft> drafts,
+                                   std::vector<decompilation_index::DependencyKey>& affected_keys,
+                                   std::vector<std::string>& direct_functions,
+                                   std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds) {
+        using NameKey = std::pair<std::string, std::string>;
+        using EntityKind = core::contracts::ProjectModelEntityNameKind;
+        struct EntityRef final {
+            std::size_t draft_index{};
+            EntityKind kind{EntityKind::function};
+            std::string id;
+            std::string namespace_id;
+            std::string namespace_path;
+            std::string name;
+            std::map<std::string, std::string> fields;
+        };
+        struct NamespaceRef final {
+            std::size_t draft_index{};
+            std::string id;
+            std::string path;
+            std::string parent_path;
+            std::string name;
+        };
+        struct PendingAssignment final {
+            EntityKind kind{EntityKind::function};
+            std::string id;
+            std::string namespace_id;
+            std::string base_name;
+            std::optional<std::size_t> draft_index;
+            std::uint32_t suffix{1U};
+        };
+        struct AllocationCluster final {
+            NameKey key;
+            std::vector<std::size_t> assignment_indices;
+            std::uint32_t first_suffix{};
+            std::uint32_t latest_first_suffix{};
+            std::uint32_t queried_through{};
+            std::uint32_t next_extension{};
+            std::uint64_t next_query_suffix{};
+        };
+
+        std::vector<EntityRef> entities;
+        std::vector<NamespaceRef> namespaces;
+        entities.reserve(drafts.size());
+        namespaces.reserve(drafts.size() / 8U + 1U);
+        std::map<std::string, std::size_t, std::less<>> incoming_by_identity;
+        for (std::size_t index{}; index < drafts.size(); ++index) {
+            const auto& draft = drafts[index];
+            if (draft.event_type == "NamespaceCreated" || draft.event_type == "NamespaceRenamed") {
+                const auto fields = core::events::decode_fields(draft.payload);
+                const auto id = fields.find("namespace_id");
+                const auto path = fields.find(draft.event_type == "NamespaceCreated" ? "path" : "new_path");
+                if (id == fields.end() || path == fields.end() || id->second.empty() || path->second.empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Namespace name normalization received an invalid event"));
+                const auto separator = path->second.rfind("::");
+                const auto parent_path = separator == std::string::npos ? std::string{} : path->second.substr(0, separator);
+                const auto name = separator == std::string::npos ? path->second : path->second.substr(separator + 2U);
+                namespaces.push_back({index, id->second, path->second, parent_path, name});
+                continue;
+            }
+
+            EntityKind kind{};
+            bool selected{};
+            if (draft.event_type == "FunctionStateChanged") {
+                kind = EntityKind::function;
+                selected = true;
+            } else if (draft.event_type == "TypeStateChanged") {
+                kind = EntityKind::data_type;
+                selected = true;
+            } else if (draft.event_type == "SymbolStateChanged") {
+                kind = EntityKind::global_symbol;
+                selected = true;
+            }
+            if (!selected)
+                continue;
+            auto fields = core::events::decode_fields(draft.payload);
+            if (kind == EntityKind::global_symbol &&
+                (fields["kind"] != "data" || fields["address_space"].empty() || fields["address"].empty()))
+                continue;
+            const auto id = fields.find("id");
+            const auto name = fields.find("name");
+            const auto namespace_id = fields.find("namespace_id");
+            const auto namespace_path = fields.find("namespace");
+            if (id == fields.end() || name == fields.end() || id->second.empty() || name->second.empty())
+                continue;
+            EntityRef entity{index, kind, id->second,
+                             namespace_id == fields.end() ? std::string{} : namespace_id->second,
+                             namespace_path == fields.end() ? std::string{} : namespace_path->second,
+                             name->second, std::move(fields)};
+            const auto identity =
+                (kind == EntityKind::function ? "function" : kind == EntityKind::data_type ? "type" : "global") +
+                std::string{"\x1f"} + entity.id;
+            if (const auto existing = incoming_by_identity.find(identity); existing != incoming_by_identity.end()) {
+                // A serialized commit frame can contain several snapshots for one stable ID. Keep only the final
+                // state for name allocation; earlier snapshots are superseded before the transaction is visible.
+                entities[existing->second] = std::move(entity);
+            } else {
+                incoming_by_identity.emplace(identity, entities.size());
+                entities.push_back(std::move(entity));
+            }
+        }
+        if (entities.empty() && namespaces.empty())
+            return std::optional<std::vector<core::events::EventDraft>>{};
+
+        std::map<std::string, std::string, std::less<>> namespace_path_by_id;
+        std::map<std::string, std::string, std::less<>> namespace_id_by_pending_path;
+        for (const auto& item : namespaces) {
+            namespace_path_by_id.insert_or_assign(item.id, item.path);
+            namespace_id_by_pending_path.insert_or_assign(item.path, item.id);
+        }
+        std::vector<std::string> parent_paths;
+        std::set<std::string, std::less<>> unique_parent_paths;
+        std::vector<core::NamespaceId> scope_ids;
+        std::set<std::string, std::less<>> unique_scope_ids;
+        for (const auto& item : namespaces)
+            if (!item.parent_path.empty() && unique_parent_paths.insert(item.parent_path).second)
+                parent_paths.push_back(item.parent_path);
+        for (const auto& item : entities)
+            if (!item.namespace_id.empty() && unique_scope_ids.insert(item.namespace_id).second)
+                scope_ids.emplace_back(item.namespace_id);
+
+        std::map<std::string, std::string, std::less<>> current_path_by_namespace_path;
+        constexpr std::size_t namespace_batch_size{400U};
+        for (std::size_t offset{}; offset < scope_ids.size(); offset += namespace_batch_size) {
+            const auto count = std::min(namespace_batch_size, scope_ids.size() - offset);
+            const auto mappings = projection_->namespace_paths_by_identity_checked(
+                std::span<const core::NamespaceId>{scope_ids}.subspan(offset, count));
+            if (!mappings)
+                return std::unexpected(mappings.error());
+            for (const auto& mapping : *mappings) {
+                if (!namespace_path_by_id.contains(mapping.namespace_id.value()))
+                    namespace_path_by_id.emplace(mapping.namespace_id.value(), mapping.current_path);
+                current_path_by_namespace_path.insert_or_assign(mapping.current_path, mapping.namespace_id.value());
+            }
+        }
+        for (std::size_t offset{}; offset < parent_paths.size(); offset += namespace_batch_size) {
+            const auto count = std::min(namespace_batch_size, parent_paths.size() - offset);
+            const auto mappings = projection_->namespace_ids_by_current_paths_checked(
+                std::span<const std::string>{parent_paths}.subspan(offset, count));
+            if (!mappings)
+                return std::unexpected(mappings.error());
+            for (const auto& mapping : *mappings)
+                current_path_by_namespace_path.insert_or_assign(mapping.current_path, mapping.namespace_id.value());
+        }
+        for (const auto& item : entities)
+            if (!item.namespace_id.empty() && !namespace_path_by_id.contains(item.namespace_id) &&
+                !item.namespace_path.empty())
+                namespace_path_by_id.emplace(item.namespace_id, item.namespace_path);
+
+        std::map<std::string, std::string, std::less<>> parent_id_by_path;
+        for (const auto& item : namespaces) {
+            if (item.parent_path.empty())
+                continue;
+            if (const auto pending = namespace_id_by_pending_path.find(item.parent_path);
+                pending != namespace_id_by_pending_path.end()) {
+                parent_id_by_path.insert_or_assign(item.parent_path, pending->second);
+            } else if (const auto current = current_path_by_namespace_path.find(item.parent_path);
+                       current != current_path_by_namespace_path.end()) {
+                parent_id_by_path.insert_or_assign(item.parent_path, current->second);
+            } else {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "A namespace name owner lookup could not resolve its parent namespace"));
+            }
+        }
+
+        const auto query_owners = [this](std::span<const NameKey> keys)
+            -> core::Result<std::map<NameKey, std::vector<core::contracts::ProjectModelEntityNameOwner>>> {
+            std::map<NameKey, std::vector<core::contracts::ProjectModelEntityNameOwner>> result;
+            std::vector<core::contracts::ProjectModelEntityNameOwnerCandidate> candidates;
+            candidates.reserve(keys.size());
+            std::set<NameKey> unique;
+            for (const auto& key : keys)
+                if (unique.insert(key).second)
+                    candidates.push_back({key.second, core::NamespaceId{key.first}});
+            constexpr std::size_t batch_size{core::contracts::maximum_project_model_entity_name_owner_lookup_count};
+            for (std::size_t offset{}; offset < candidates.size(); offset += batch_size) {
+                const auto count = std::min(batch_size, candidates.size() - offset);
+                const auto owners = projection_->project_entity_name_owners_checked(
+                    std::span<const core::contracts::ProjectModelEntityNameOwnerCandidate>{candidates}.subspan(
+                        offset, count));
+                if (!owners)
+                    return std::unexpected(owners.error());
+                for (const auto& owner : *owners)
+                    result[{owner.namespace_id.value(), owner.name}].push_back(owner);
+            }
+            return result;
+        };
+        const auto query_namespace_paths = [this, &namespace_id_by_pending_path,
+                                            namespace_batch_size](std::span<const std::string> paths)
+            -> core::Result<std::set<std::string, std::less<>>> {
+            std::set<std::string, std::less<>> result;
+            for (const auto& path : paths)
+                if (namespace_id_by_pending_path.contains(path))
+                    result.insert(path);
+            std::vector<std::string> unique_paths;
+            unique_paths.reserve(paths.size());
+            std::set<std::string, std::less<>> seen;
+            for (const auto& path : paths)
+                if (!path.empty() && seen.insert(path).second)
+                    unique_paths.push_back(path);
+            for (std::size_t offset{}; offset < unique_paths.size(); offset += namespace_batch_size) {
+                const auto count = std::min(namespace_batch_size, unique_paths.size() - offset);
+                const auto mappings = projection_->namespace_ids_by_current_paths_checked(
+                    std::span<const std::string>{unique_paths}.subspan(offset, count));
+                if (!mappings)
+                    return std::unexpected(mappings.error());
+                for (const auto& mapping : *mappings)
+                    result.insert(mapping.current_path);
+            }
+            return result;
+        };
+        const auto query_source_namespace_paths = [this, namespace_batch_size](std::span<const std::string> paths)
+            -> core::Result<std::set<std::string, std::less<>>> {
+            std::set<std::string, std::less<>> result;
+            std::vector<std::string> unique_paths;
+            unique_paths.reserve(paths.size());
+            std::set<std::string, std::less<>> seen;
+            for (const auto& path : paths)
+                if (!path.empty() && seen.insert(path).second)
+                    unique_paths.push_back(path);
+            for (std::size_t offset{}; offset < unique_paths.size(); offset += namespace_batch_size) {
+                const auto count = std::min(namespace_batch_size, unique_paths.size() - offset);
+                const auto mappings = projection_->namespace_ids_by_source_paths_checked(
+                    std::span<const std::string>{unique_paths}.subspan(offset, count));
+                if (!mappings)
+                    return std::unexpected(mappings.error());
+                for (const auto& mapping : *mappings)
+                    result.insert(core::source_namespace_identifier_path(mapping.current_path));
+            }
+            return result;
+        };
+
+        const auto identity_for = [](EntityKind kind, std::string_view id) {
+            const auto prefix = kind == EntityKind::function ? "function"
+                                : kind == EntityKind::data_type ? "type"
+                                                               : "global";
+            return std::string{prefix} + "\x1f" + std::string{id};
+        };
+        const auto namespace_path_for_scope = [&namespace_path_by_id](std::string_view id) {
+            if (id.empty())
+                return std::string{};
+            const auto found = namespace_path_by_id.find(std::string{id});
+            return found == namespace_path_by_id.end() ? std::string{} : found->second;
+        };
+        const auto full_namespace_path = [](std::string_view parent, std::string_view name) {
+            return parent.empty() ? std::string{name} : std::string{parent} + "::" + std::string{name};
+        };
+
+        std::vector<NameKey> base_keys;
+        base_keys.reserve(entities.size() + namespaces.size());
+        for (const auto& item : namespaces) {
+            const auto parent = item.parent_path.empty() ? std::string{} : parent_id_by_path[item.parent_path];
+            base_keys.emplace_back(parent, item.name);
+        }
+        for (const auto& item : entities)
+            base_keys.emplace_back(item.namespace_id, item.name);
+        const auto base_owner_result = query_owners(base_keys);
+        if (!base_owner_result)
+            return std::unexpected(base_owner_result.error());
+        auto owners_by_name = std::move(*base_owner_result);
+
+        std::vector<std::string> base_namespace_paths;
+        base_namespace_paths.reserve(base_keys.size());
+        for (const auto& [scope, name] : base_keys)
+            base_namespace_paths.push_back(full_namespace_path(namespace_path_for_scope(scope), name));
+        const auto base_namespace_path_result = query_namespace_paths(base_namespace_paths);
+        if (!base_namespace_path_result)
+            return std::unexpected(base_namespace_path_result.error());
+        auto existing_namespace_paths = std::move(*base_namespace_path_result);
+
+        std::vector<std::string> base_source_namespace_paths;
+        base_source_namespace_paths.reserve(base_keys.size());
+        for (const auto& item : namespaces)
+            base_source_namespace_paths.push_back(core::source_namespace_identifier_path(item.path));
+        for (const auto& item : entities) {
+            auto source_path = core::source_namespace_identifier_path(namespace_path_for_scope(item.namespace_id));
+            const auto source_name = core::source_symbol_identifier(item.name);
+            if (!source_path.empty())
+                source_path += "::";
+            source_path += source_name;
+            base_source_namespace_paths.push_back(std::move(source_path));
+        }
+        const auto base_source_namespace_path_result = query_source_namespace_paths(base_source_namespace_paths);
+        if (!base_source_namespace_path_result)
+            return std::unexpected(base_source_namespace_path_result.error());
+        auto existing_source_namespace_paths = std::move(*base_source_namespace_path_result);
+        for (const auto& item : namespaces)
+            existing_source_namespace_paths.insert(core::source_namespace_identifier_path(item.path));
+
+        std::map<NameKey, std::string> reserved_names;
+        for (const auto& item : namespaces) {
+            const auto parent = item.parent_path.empty() ? std::string{} : parent_id_by_path[item.parent_path];
+            reserved_names.insert_or_assign(NameKey{parent, item.name}, "namespace\x1f" + item.id);
+        }
+
+        std::vector<PendingAssignment> assignments;
+        std::map<std::string, std::size_t, std::less<>> assignment_by_identity;
+        std::set<std::string, std::less<>> moving_identities;
+        const auto add_assignment = [&](EntityKind kind, const std::string& id, const std::string& scope,
+                                        const std::string& base, std::optional<std::size_t> draft_index,
+                                        std::uint32_t first_suffix = 1U) {
+            const auto identity = identity_for(kind, id);
+            moving_identities.insert(identity);
+            if (const auto existing = assignment_by_identity.find(identity); existing != assignment_by_identity.end()) {
+                if (draft_index) {
+                    assignments[existing->second].draft_index = draft_index;
+                    assignments[existing->second].base_name = base;
+                    assignments[existing->second].suffix = first_suffix;
+                }
+                return;
+            }
+            assignment_by_identity.emplace(identity, assignments.size());
+            assignments.push_back({kind, id, scope, base, draft_index, first_suffix});
+        };
+
+        // Namespace children own their original spellings. Existing lower-priority entities are moved first.
+        for (const auto& item : namespaces) {
+            const auto scope = item.parent_path.empty() ? std::string{} : parent_id_by_path[item.parent_path];
+            const auto found = owners_by_name.find({scope, item.name});
+            if (found == owners_by_name.end())
+                continue;
+            for (const auto& owner : found->second) {
+                const auto identity = identity_for(owner.kind, owner.entity_id);
+                const auto incoming = incoming_by_identity.find(identity);
+                if (incoming != incoming_by_identity.end() && entities[incoming->second].name != owner.name) {
+                    moving_identities.insert(identity);
+                    continue;
+                }
+                auto owner_base = owner.name;
+                std::uint32_t owner_suffix{1U};
+                if (owner.kind == EntityKind::global_symbol) {
+                    if (!owner.source_name_base.empty())
+                        owner_base = owner.source_name_base;
+                    if (owner.source_name_suffix == std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "Scoped global-symbol suffix space is exhausted"));
+                    owner_suffix = owner.source_name_suffix + 1U;
+                }
+                add_assignment(owner.kind, owner.entity_id, scope, owner_base,
+                               incoming == incoming_by_identity.end()
+                                   ? std::nullopt
+                                   : std::optional<std::size_t>{entities[incoming->second].draft_index},
+                               owner_suffix);
+            }
+        }
+
+        for (const auto& entity : entities) {
+            const auto identity = identity_for(entity.kind, entity.id);
+            if (assignment_by_identity.contains(identity))
+                continue;
+            const NameKey key{entity.namespace_id, entity.name};
+            const auto owners = owners_by_name.find(key);
+            const bool owner_conflict = owners != owners_by_name.end() &&
+                                        std::ranges::any_of(owners->second, [&](const auto& owner) {
+                                            return owner.entity_id != entity.id &&
+                                                   !moving_identities.contains(identity_for(owner.kind, owner.entity_id));
+                                        });
+            const auto candidate_path = full_namespace_path(namespace_path_for_scope(entity.namespace_id), entity.name);
+            const bool namespace_conflict = existing_namespace_paths.contains(candidate_path);
+            auto source_candidate_path =
+                core::source_namespace_identifier_path(namespace_path_for_scope(entity.namespace_id));
+            const auto source_candidate_name = core::source_symbol_identifier(entity.name);
+            if (!source_candidate_path.empty())
+                source_candidate_path += "::";
+            source_candidate_path += source_candidate_name;
+            const bool source_namespace_conflict = existing_source_namespace_paths.contains(source_candidate_path);
+            const auto reserved = reserved_names.find(key);
+            const bool reserved_conflict = reserved != reserved_names.end() && reserved->second != identity;
+            if (reserved_conflict || owner_conflict || namespace_conflict || source_namespace_conflict) {
+                auto base = entity.name;
+                std::uint32_t first_suffix{1U};
+                if (entity.kind == EntityKind::global_symbol) {
+                    if (const auto source_base = entity.fields.find("source_name_base");
+                        source_base != entity.fields.end() && !source_base->second.empty())
+                        base = source_base->second;
+                    std::uint32_t existing_suffix{};
+                    if (const auto source_suffix = entity.fields.find("source_name_suffix");
+                        source_suffix != entity.fields.end() && !source_suffix->second.empty()) {
+                        const auto [end, error] = std::from_chars(source_suffix->second.data(),
+                                                                  source_suffix->second.data() + source_suffix->second.size(),
+                                                                  existing_suffix);
+                        if (error != std::errc{} || end != source_suffix->second.data() + source_suffix->second.size())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A global-symbol source-name suffix is invalid during scoped normalization"));
+                    }
+                    if (existing_suffix == std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "Scoped global-symbol suffix space is exhausted"));
+                    first_suffix = existing_suffix + 1U;
+                }
+                add_assignment(entity.kind, entity.id, entity.namespace_id, base, entity.draft_index, first_suffix);
+            } else {
+                reserved_names.emplace(key, identity);
+            }
+        }
+
+        std::map<std::string, std::string, std::less<>> assigned_name_by_identity;
+        std::map<std::string, std::uint32_t, std::less<>> suffix_by_identity;
+        std::vector<AllocationCluster> allocation_clusters;
+        std::map<NameKey, std::vector<std::size_t>> assignments_by_name;
+        for (std::size_t index{}; index < assignments.size(); ++index)
+            assignments_by_name[{assignments[index].namespace_id, assignments[index].base_name}].push_back(index);
+        for (auto& [name_key, indices] : assignments_by_name) {
+            std::ranges::sort(indices, [&](std::size_t left, std::size_t right) {
+                return std::tie(assignments[left].suffix, left) < std::tie(assignments[right].suffix, right);
+            });
+            for (const auto index : indices) {
+                const auto first_suffix = assignments[index].suffix;
+                const bool starts_new_cluster =
+                    allocation_clusters.empty() || allocation_clusters.back().key != name_key ||
+                    static_cast<std::uint64_t>(first_suffix) >
+                        static_cast<std::uint64_t>(allocation_clusters.back().latest_first_suffix) + 1U;
+                if (starts_new_cluster) {
+                    allocation_clusters.push_back(
+                        {name_key, {index}, first_suffix, first_suffix, first_suffix, 1U});
+                } else {
+                    auto& cluster = allocation_clusters.back();
+                    cluster.assignment_indices.push_back(index);
+                    cluster.latest_first_suffix = first_suffix;
+                }
+            }
+        }
+        constexpr std::uint32_t maximum_candidate_query_batch{16'384U};
+        for (auto& cluster : allocation_clusters) {
+            const auto available_suffix_end = static_cast<std::uint64_t>(cluster.latest_first_suffix) +
+                                              cluster.assignment_indices.size();
+            if (available_suffix_end > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "Scoped entity-name suffix space is exhausted"));
+            cluster.queried_through = static_cast<std::uint32_t>(available_suffix_end);
+            cluster.next_extension = static_cast<std::uint32_t>(std::min<std::size_t>(
+                maximum_candidate_query_batch, std::max<std::size_t>(1U, cluster.assignment_indices.size())));
+            cluster.next_query_suffix = cluster.first_suffix;
+        }
+
+        std::map<NameKey, std::vector<core::contracts::ProjectModelEntityNameOwner>> candidate_owners_by_name;
+        std::set<std::string, std::less<>> candidate_namespace_paths;
+        std::size_t unassigned_count = assignments.size();
+        // Each cluster is processed in nondecreasing first-suffix order. Carrying a cursor avoids
+        // rescanning already rejected or locally reserved suffixes for every duplicate in a batch.
+        std::vector<std::uint64_t> next_suffix_by_cluster;
+        next_suffix_by_cluster.reserve(allocation_clusters.size());
+        for (const auto& cluster : allocation_clusters)
+            next_suffix_by_cluster.push_back(cluster.first_suffix);
+        std::size_t expansion_start_cluster{};
+        std::size_t query_start_cluster{};
+        while (unassigned_count != 0U) {
+            const auto has_unassigned = [&assignments, &assigned_name_by_identity, &identity_for](
+                                            const AllocationCluster& cluster) {
+                return std::ranges::any_of(cluster.assignment_indices, [&](std::size_t index) {
+                    const auto identity = identity_for(assignments[index].kind, assignments[index].id);
+                    return !assigned_name_by_identity.contains(identity);
+                });
+            };
+
+            // Expand only a bounded total number of candidates per round. The cap bounds temporary memory,
+            // while repeated windows keep searching until a free uint32 suffix is found or the suffix space ends.
+            std::uint32_t expansion_budget = maximum_candidate_query_batch;
+            for (std::size_t step{}; step < allocation_clusters.size() && expansion_budget != 0U; ++step) {
+                const auto cluster_index = (expansion_start_cluster + step) % allocation_clusters.size();
+                auto& cluster = allocation_clusters[cluster_index];
+                if (!has_unassigned(cluster) || cluster.next_query_suffix <= cluster.queried_through)
+                    continue;
+                if (cluster.queried_through == std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch, "Scoped entity-name suffix space is exhausted"));
+                const auto remaining_suffixes = static_cast<std::uint64_t>(
+                    std::numeric_limits<std::uint32_t>::max() - cluster.queried_through);
+                const auto extension = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>({cluster.next_extension, expansion_budget, remaining_suffixes}));
+                cluster.queried_through += extension;
+                expansion_budget -= extension;
+                cluster.next_extension = std::min<std::uint32_t>(
+                    maximum_candidate_query_batch,
+                    cluster.next_extension > maximum_candidate_query_batch / 2U
+                        ? maximum_candidate_query_batch
+                        : cluster.next_extension * 2U);
+                expansion_start_cluster = (cluster_index + 1U) % allocation_clusters.size();
+            }
+
+            candidate_owners_by_name.clear();
+            candidate_namespace_paths.clear();
+            std::vector<NameKey> new_candidate_keys;
+            std::vector<std::uint64_t> query_start_by_cluster(allocation_clusters.size());
+            std::vector<std::uint64_t> query_end_by_cluster(allocation_clusters.size());
+            std::set<NameKey> batch_candidate_keys;
+            std::uint32_t query_budget = maximum_candidate_query_batch;
+            for (std::size_t step{}; step < allocation_clusters.size() && query_budget != 0U; ++step) {
+                const auto cluster_index = (query_start_cluster + step) % allocation_clusters.size();
+                auto& cluster = allocation_clusters[cluster_index];
+                if (!has_unassigned(cluster) || cluster.next_query_suffix > cluster.queried_through)
+                    continue;
+                const auto query_start = cluster.next_query_suffix;
+                const auto available = static_cast<std::uint64_t>(cluster.queried_through) - query_start + 1U;
+                const auto query_count = std::min<std::uint64_t>(available, query_budget);
+                const auto query_end = query_start + query_count - 1U;
+                query_start_by_cluster[cluster_index] = query_start;
+                query_end_by_cluster[cluster_index] = query_end;
+                for (std::uint64_t suffix = query_start; suffix <= query_end; ++suffix) {
+                    const auto candidate = core::source_symbol_collision_identifier(
+                        assignments[cluster.assignment_indices.front()].base_name,
+                        static_cast<std::uint32_t>(suffix));
+                    NameKey key{cluster.key.first, candidate};
+                    if (batch_candidate_keys.insert(key).second)
+                        new_candidate_keys.push_back(std::move(key));
+                }
+                cluster.next_query_suffix = query_end + 1U;
+                query_budget -= static_cast<std::uint32_t>(query_count);
+                query_start_cluster = (cluster_index + 1U) % allocation_clusters.size();
+            }
+
+            const auto candidate_owners_result = query_owners(new_candidate_keys);
+            if (!candidate_owners_result)
+                return std::unexpected(candidate_owners_result.error());
+            for (const auto& [key, owners] : *candidate_owners_result) {
+                auto& selected_owners = candidate_owners_by_name[key];
+                selected_owners.insert(selected_owners.end(), owners.begin(), owners.end());
+            }
+            std::vector<std::string> new_candidate_paths;
+            std::vector<std::string> new_candidate_source_paths;
+            new_candidate_paths.reserve(new_candidate_keys.size());
+            new_candidate_source_paths.reserve(new_candidate_keys.size());
+            for (const auto& [scope, name] : new_candidate_keys) {
+                new_candidate_paths.push_back(full_namespace_path(namespace_path_for_scope(scope), name));
+                auto source_path = core::source_namespace_identifier_path(namespace_path_for_scope(scope));
+                const auto source_name = core::source_symbol_identifier(name);
+                if (!source_path.empty())
+                    source_path += "::";
+                source_path += source_name;
+                new_candidate_source_paths.push_back(std::move(source_path));
+            }
+            constexpr std::size_t namespace_path_query_batch{400U};
+            for (std::size_t offset{}; offset < new_candidate_paths.size(); offset += namespace_path_query_batch) {
+                const auto count = std::min(namespace_path_query_batch, new_candidate_paths.size() - offset);
+                const auto candidate_paths_result = query_namespace_paths(
+                    std::span<const std::string>{new_candidate_paths}.subspan(offset, count));
+                if (!candidate_paths_result)
+                    return std::unexpected(candidate_paths_result.error());
+                candidate_namespace_paths.insert(candidate_paths_result->begin(), candidate_paths_result->end());
+            }
+            const auto candidate_source_paths_result = query_source_namespace_paths(new_candidate_source_paths);
+            if (!candidate_source_paths_result)
+                return std::unexpected(candidate_source_paths_result.error());
+            candidate_namespace_paths.insert(candidate_source_paths_result->begin(),
+                                             candidate_source_paths_result->end());
+
+            for (std::size_t cluster_index{}; cluster_index < allocation_clusters.size(); ++cluster_index) {
+                const auto& cluster = allocation_clusters[cluster_index];
+                const auto query_start = query_start_by_cluster[cluster_index];
+                const auto query_end = query_end_by_cluster[cluster_index];
+                if (query_end == 0U)
+                    continue;
+                for (const auto assignment_index : cluster.assignment_indices) {
+                    const auto identity = identity_for(assignments[assignment_index].kind,
+                                                       assignments[assignment_index].id);
+                    if (assigned_name_by_identity.contains(identity))
+                        continue;
+                    const auto first_suffix = assignments[assignment_index].suffix;
+                    auto& next_suffix = next_suffix_by_cluster[cluster_index];
+                    next_suffix = std::max({next_suffix, static_cast<std::uint64_t>(first_suffix), query_start});
+                    bool assigned{};
+                    for (std::uint64_t suffix = next_suffix; suffix <= query_end; ++suffix) {
+                        const auto candidate = core::source_symbol_collision_identifier(
+                            assignments[assignment_index].base_name, static_cast<std::uint32_t>(suffix));
+                        const NameKey key{assignments[assignment_index].namespace_id, candidate};
+                        bool conflict{};
+                        if (const auto reserved = reserved_names.find(key);
+                            reserved != reserved_names.end() && reserved->second != identity)
+                            conflict = true;
+                        if (const auto found = candidate_owners_by_name.find(key);
+                            found != candidate_owners_by_name.end())
+                            for (const auto& owner : found->second)
+                                if (owner.entity_id != assignments[assignment_index].id &&
+                                    !moving_identities.contains(identity_for(owner.kind, owner.entity_id))) {
+                                    conflict = true;
+                                    break;
+                                }
+                        const auto candidate_path =
+                            full_namespace_path(namespace_path_for_scope(assignments[assignment_index].namespace_id),
+                                                candidate);
+                        if (candidate_namespace_paths.contains(candidate_path))
+                            conflict = true;
+                        if (conflict)
+                            continue;
+
+                        assignments[assignment_index].suffix = static_cast<std::uint32_t>(suffix);
+                        reserved_names.insert_or_assign(key, identity);
+                        assigned_name_by_identity.insert_or_assign(identity, candidate);
+                        suffix_by_identity.insert_or_assign(identity, static_cast<std::uint32_t>(suffix));
+                        next_suffix = suffix + 1U;
+                        --unassigned_count;
+                        assigned = true;
+                        break;
+                    }
+                    if (!assigned)
+                        next_suffix = std::max(next_suffix, query_end + 1U);
+                }
+            }
+        }
+
+        if (assignments.empty())
+            return std::optional<std::vector<core::events::EventDraft>>{};
+
+        auto normalized = std::vector<core::events::EventDraft>{drafts.begin(), drafts.end()};
+        std::vector<PendingAssignment> corrections;
+        for (const auto& assignment : assignments) {
+            if (assignment.draft_index)
+                continue;
+            corrections.push_back(assignment);
+        }
+        std::vector<core::events::EventDraft> correction_events;
+        correction_events.reserve(corrections.size());
+        const auto stable_key = [&assigned_name_by_identity, &identity_for](const PendingAssignment& assignment) {
+            const auto identity = identity_for(assignment.kind, assignment.id);
+            const auto assigned = assigned_name_by_identity.find(identity);
+            const auto name = assigned == assigned_name_by_identity.end() ? std::string{} : assigned->second;
+            return "entity-name-" + core::sha256_digest_hex(assignment.namespace_id + "\x1f" + assignment.base_name +
+                                                            "\x1f" + assignment.id + "\x1f" + name);
+        };
+        const auto correlation = [&]() { return core::CorrelationId{core::make_identifier("entity-name", next_operation_++)}; };
+
+        std::vector<std::string> function_ids;
+        std::vector<std::string> type_ids;
+        std::vector<std::string> symbol_ids;
+        for (const auto& assignment : corrections) {
+            if (assignment.kind == EntityKind::function)
+                function_ids.push_back(assignment.id);
+            else if (assignment.kind == EntityKind::data_type)
+                type_ids.push_back(assignment.id);
+            else
+                symbol_ids.push_back(assignment.id);
+        }
+        std::map<std::string, core::FunctionSnapshot, std::less<>> functions_by_id;
+        constexpr std::size_t function_snapshot_batch{core::contracts::maximum_function_snapshot_identity_batch_size};
+        for (std::size_t offset{}; offset < function_ids.size(); offset += function_snapshot_batch) {
+            const auto count = std::min(function_snapshot_batch, function_ids.size() - offset);
+            const auto functions = projection_->function_snapshots_by_identity(
+                std::span<const std::string>{function_ids}.subspan(offset, count));
+            if (!functions)
+                return std::unexpected(functions.error());
+            for (const auto& function : *functions)
+                functions_by_id.insert_or_assign(function.key.entity.value(), function);
+        }
+        std::map<std::string, core::DataTypeDescriptor, std::less<>> types_by_id;
+        constexpr std::size_t type_snapshot_batch{core::contracts::maximum_project_model_type_descriptor_lookup_count};
+        for (std::size_t offset{}; offset < type_ids.size(); offset += type_snapshot_batch) {
+            const auto count = std::min(type_snapshot_batch, type_ids.size() - offset);
+            const auto types = projection_->data_types_by_identity_checked(
+                std::span<const std::string>{type_ids}.subspan(offset, count));
+            if (!types)
+                return std::unexpected(types.error());
+            for (const auto& type : *types)
+                types_by_id.insert_or_assign(type.id, type);
+        }
+        std::map<std::string, core::Symbol, std::less<>> symbols_by_id;
+        constexpr std::size_t symbol_snapshot_batch{core::contracts::maximum_project_model_symbol_descriptor_lookup_count};
+        for (std::size_t offset{}; offset < symbol_ids.size(); offset += symbol_snapshot_batch) {
+            const auto count = std::min(symbol_snapshot_batch, symbol_ids.size() - offset);
+            const auto symbols = projection_->symbols_by_identity_checked(
+                std::span<const std::string>{symbol_ids}.subspan(offset, count));
+            if (!symbols)
+                return std::unexpected(symbols.error());
+            for (const auto& symbol : *symbols)
+                symbols_by_id.insert_or_assign(symbol.id.value(), symbol);
+        }
+        constexpr std::size_t source_member_owner_batch_size =
+            core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < symbol_ids.size(); offset += source_member_owner_batch_size) {
+            const auto count = std::min(source_member_owner_batch_size, symbol_ids.size() - offset);
+            std::vector<core::GeneratedSourceFileMember> members;
+            members.reserve(count);
+            for (const auto& symbol_id : std::span<const std::string>{symbol_ids}.subspan(offset, count))
+                members.push_back({core::GeneratedSourceEntityKind::global, symbol_id,
+                                   core::GeneratedSourceEntityRole::declaration});
+            const auto owners = projection_->generated_source_member_owners(members);
+            if (!owners)
+                return std::unexpected(owners.error());
+            for (const auto& owner : *owners)
+                source_file_regeneration_seeds.push_back(
+                    {core::SourceFileIdentityKind::generated_layout, owner.file_id});
+        }
+
+        for (const auto& assignment : assignments) {
+            const auto identity = identity_for(assignment.kind, assignment.id);
+            const auto assigned = assigned_name_by_identity.find(identity);
+            if (assigned == assigned_name_by_identity.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "A scoped entity-name assignment was not materialized"));
+            if (assignment.draft_index) {
+                auto& draft = normalized[*assignment.draft_index];
+                auto fields = core::events::decode_fields(draft.payload);
+                const auto original_idempotency_key = draft.idempotency_key;
+                fields.insert_or_assign("name", assigned->second);
+                if (assignment.kind == EntityKind::function || assignment.kind == EntityKind::data_type)
+                    fields.insert_or_assign("source_name", assigned->second);
+                if (assignment.kind == EntityKind::global_symbol) {
+                    fields.insert_or_assign("source_name_base", assignment.base_name);
+                    fields.insert_or_assign("source_name_suffix", std::to_string(suffix_by_identity[identity]));
+                }
+                draft.payload = core::events::encode_fields(fields);
+                draft.idempotency_key = "entity-name-" + core::sha256_digest_hex(
+                    original_idempotency_key + "\x1f" + identity + "\x1f" + assignment.namespace_id + "\x1f" +
+                    assignment.base_name + "\x1f" + assigned->second);
+                continue;
+            }
+
+            const auto event_correlation = correlation();
+            if (assignment.kind == EntityKind::function) {
+                const auto current = functions_by_id.find(assignment.id);
+                if (current == functions_by_id.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "A conflicting function name owner disappeared"));
+                auto function = current->second;
+                function.name = assigned->second;
+                function.source_name = assigned->second;
+                auto correction = core::events::function_state_changed(
+                    config_.id, function, event_correlation, "name-uniqueness", stable_key(assignment));
+                correction_events.push_back(std::move(correction));
+                direct_functions.push_back(assignment.id);
+                affected_keys.push_back({decompilation_index::DependencyEntityKind::function, assignment.id, {}});
+            } else if (assignment.kind == EntityKind::data_type) {
+                const auto current = types_by_id.find(assignment.id);
+                if (current == types_by_id.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "A conflicting data-type name owner disappeared"));
+                auto type = current->second;
+                type.name = assigned->second;
+                type.source_name = assigned->second;
+                ++type.revision;
+                if (!type.file_id.empty())
+                    source_file_regeneration_seeds.push_back(
+                        {core::SourceFileIdentityKind::data_type_binding, type.file_id});
+                auto type_keys = project_session_detail::type_refresh_keys(&current->second, &type);
+                affected_keys.insert(affected_keys.end(), type_keys.begin(), type_keys.end());
+                auto correction = core::events::type_state_changed(config_.id, type, event_correlation);
+                correction.idempotency_key = stable_key(assignment);
+                correction_events.push_back(std::move(correction));
+            } else {
+                const auto current = symbols_by_id.find(assignment.id);
+                if (current == symbols_by_id.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "A conflicting global-symbol name owner disappeared"));
+                auto symbol = current->second;
+                symbol.name = assigned->second;
+                symbol.source_name_base = assignment.base_name;
+                symbol.source_name_suffix = suffix_by_identity[identity];
+                auto correction = core::events::symbol_state_changed(
+                    config_.id, symbol, event_correlation, stable_key(assignment));
+                correction_events.push_back(std::move(correction));
+                affected_keys.push_back({decompilation_index::DependencyEntityKind::global_symbol, assignment.id, {}});
+            }
+        }
+        for (auto& correction : correction_events)
+            normalized.insert(normalized.begin(), std::move(correction));
+        return std::optional<std::vector<core::events::EventDraft>>{std::move(normalized)};
+    }
+
     /// Assigns one durable project-level name to every member of each affected global-data collision group.
     /// @param drafts One commit frame selected by the serialized coordinator writer lane.
     /// @return A transformed frame only when it contains address-backed data symbols, or the indexed-query diagnostic.
@@ -7975,8 +8740,7 @@ private:
             }
             // A symbol copied for an explicit rename can carry stale collision metadata. Detect that case before
             // retaining its previous source-name group and let the new spelling enter its own indexed group.
-            const auto expected_name =
-                suffix == 0U ? source_name_base : source_name_base + "_" + std::to_string(suffix);
+            const auto expected_name = core::source_symbol_collision_identifier(source_name_base, suffix);
             if (name != expected_name) {
                 source_name = name;
                 source_name_base = core::source_symbol_identifier(source_name);
@@ -8126,7 +8890,7 @@ private:
             for (auto& [location_key, location] : locations) {
                 const auto name = location.suffix == 0U
                                       ? std::string{}
-                                      : source_name_base + "_" + std::to_string(location.suffix);
+                                      : core::source_symbol_collision_identifier(source_name_base, location.suffix);
                 if (location.needs_name_owner_check)
                     plans.push_back({&location, name});
                 for (const auto& symbol_id : location.symbol_ids) {
@@ -8188,8 +8952,8 @@ private:
                     "Global symbol name suffix allocation encountered too many occupied candidates"));
             std::vector<core::contracts::ProjectModelSymbolNameOwnerCandidate> names_to_check;
             for (const auto* plan : pending_plans) {
-                const auto name = plan->location->source_name_base + "_" +
-                                  std::to_string(plan->location->suffix);
+                const auto name = core::source_symbol_collision_identifier(
+                    plan->location->source_name_base, plan->location->suffix);
                 const auto candidate_key = std::pair{plan->location->namespace_name, name};
                 if (checked_names.emplace(candidate_key).second)
                     names_to_check.push_back({name, plan->location->namespace_name});
@@ -8206,8 +8970,8 @@ private:
 
             std::vector<LocationPlan*> retry_plans;
             for (auto* plan : pending_plans) {
-                const auto candidate = plan->location->source_name_base + "_" +
-                                       std::to_string(plan->location->suffix);
+                const auto candidate = core::source_symbol_collision_identifier(
+                    plan->location->source_name_base, plan->location->suffix);
                 const auto location_identity =
                     plan->location->namespace_name + "\x1f" + plan->location->source_name_base + "\x1f" +
                     plan->location->location_key;
@@ -8232,8 +8996,8 @@ private:
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::resource_mismatch, "Global symbol suffix space is exhausted"));
                     ++plan->location->suffix;
-                    plan->name = plan->location->source_name_base + "_" +
-                                 std::to_string(plan->location->suffix);
+                    plan->name = core::source_symbol_collision_identifier(
+                        plan->location->source_name_base, plan->location->suffix);
                     for (const auto& symbol_id : plan->location->symbol_ids)
                         if (auto assignment = assignment_by_id.find(symbol_id); assignment != assignment_by_id.end()) {
                             assignment->second.suffix = plan->location->suffix;
@@ -8392,9 +9156,18 @@ private:
             return std::unexpected(error);
         }
         projections::ProjectionCommitHooks hooks;
-        hooks.transform_drafts = [this](core::Revision current_revision,
+        struct NameRefreshImpact final {
+            std::vector<decompilation_index::DependencyKey> keys;
+            std::vector<std::string> direct_functions;
+            std::vector<core::SourceFileIdentity> source_files;
+        };
+        auto name_refresh = std::make_shared<NameRefreshImpact>();
+        hooks.transform_drafts = [this, name_refresh](core::Revision current_revision,
                                         std::span<const core::events::EventDraft> current_drafts) {
             static_cast<void>(current_revision);
+            name_refresh->keys.clear();
+            name_refresh->direct_functions.clear();
+            name_refresh->source_files.clear();
             auto normalized_namespaces = normalize_event_namespace_ids(current_drafts);
             if (!normalized_namespaces)
                 return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
@@ -8404,41 +9177,82 @@ private:
                                               : current_drafts;
             auto normalized_symbols = normalize_global_symbol_names(namespace_drafts);
             if (!normalized_symbols)
-                return normalized_symbols;
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_symbols.error())};
+            const auto symbol_drafts = normalized_symbols->has_value()
+                                           ? std::span<const core::events::EventDraft>{**normalized_symbols}
+                                           : namespace_drafts;
+            auto normalized_names = normalize_project_entity_names(
+                symbol_drafts, name_refresh->keys, name_refresh->direct_functions, name_refresh->source_files);
+            if (!normalized_names)
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_names.error())};
+            if (normalized_names->has_value())
+                return normalized_names;
             if (normalized_symbols->has_value())
                 return normalized_symbols;
             return normalized_namespaces;
         };
-        if (!refresh_keys.empty() || !direct_refresh_functions.empty() || !include_file_seeds.empty() ||
-            !source_file_regeneration_seeds.empty()) {
-            auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
-            hooks.before_append =
-                [this, gate_batch_id, refresh_keys = std::move(refresh_keys),
-                 direct_refresh_functions = std::move(direct_refresh_functions),
-                 include_file_seeds = std::move(include_file_seeds),
-                 source_file_regeneration_seeds = std::move(source_file_regeneration_seeds),
-                 task_options](
-                    core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
-                    return prepare_mutation_refresh(
-                        current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
-                        task_options, 20, true, {}, false, task_options.source_overlay_revision, include_file_seeds,
-                        source_file_regeneration_seeds);
-                };
-            hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
-                if (!*gate_batch_id)
-                    return {};
-                if (boundary != "append_failed" && boundary != "projection_visible")
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Unknown project refresh gate boundary"));
-                const auto released = task_queue_->release_batch(**gate_batch_id);
-                if (!released)
-                    return std::unexpected(released.error());
-                gate_batch_id->reset();
-                if (task_dispatcher_)
-                    task_dispatcher_->wake();
-                return {};
+        auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
+        hooks.before_append =
+            [this, gate_batch_id, name_refresh, refresh_keys = std::move(refresh_keys),
+             direct_refresh_functions = std::move(direct_refresh_functions),
+             include_file_seeds = std::move(include_file_seeds),
+             source_file_regeneration_seeds = std::move(source_file_regeneration_seeds), task_options](
+                core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
+                auto combined_keys = refresh_keys;
+                combined_keys.insert(combined_keys.end(), name_refresh->keys.begin(), name_refresh->keys.end());
+                auto combined_functions = direct_refresh_functions;
+                combined_functions.insert(combined_functions.end(), name_refresh->direct_functions.begin(),
+                                          name_refresh->direct_functions.end());
+                std::ranges::sort(combined_functions);
+                combined_functions.erase(std::unique(combined_functions.begin(), combined_functions.end()),
+                                         combined_functions.end());
+                auto combined_source_files = source_file_regeneration_seeds;
+                combined_source_files.insert(combined_source_files.end(), name_refresh->source_files.begin(),
+                                             name_refresh->source_files.end());
+                std::ranges::sort(combined_source_files);
+                combined_source_files.erase(std::unique(combined_source_files.begin(), combined_source_files.end()),
+                                            combined_source_files.end());
+                if (combined_keys.empty() && combined_functions.empty() && include_file_seeds.empty() &&
+                    combined_source_files.empty())
+                    return core::Result<void>{};
+                constexpr std::size_t source_seed_page_size{256U};
+                const auto page_count = std::max<std::size_t>(
+                    1U, (combined_source_files.size() + source_seed_page_size - 1U) / source_seed_page_size);
+                for (std::size_t page{}; page < page_count; ++page) {
+                    const auto offset = page * source_seed_page_size;
+                    const auto count = std::min(source_seed_page_size, combined_source_files.size() - offset);
+                    std::vector<core::SourceFileIdentity> source_page;
+                    if (count != 0U)
+                        source_page.insert(source_page.end(), combined_source_files.begin() + offset,
+                                           combined_source_files.begin() + offset + count);
+                    const bool first_page = page == 0U;
+                    const auto prepared = prepare_mutation_refresh(
+                        current_revision, current_drafts,
+                        first_page ? combined_keys : std::vector<decompilation_index::DependencyKey>{},
+                        first_page ? combined_functions : std::vector<std::string>{}, gate_batch_id, task_options, 20,
+                        true, {}, false, task_options.source_overlay_revision,
+                        first_page ? include_file_seeds : std::vector<core::SourceFileIdentity>{}, source_page);
+                    if (!prepared)
+                        return prepared;
+                }
+                return core::Result<void>{};
             };
-        }
+        hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
+            if (!*gate_batch_id)
+                return {};
+            if (boundary != "append_failed" && boundary != "projection_visible")
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Unknown project refresh gate boundary"));
+            const auto released = task_queue_->release_batch(**gate_batch_id);
+            if (!released)
+                return std::unexpected(released.error());
+            gate_batch_id->reset();
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+            return {};
+        };
         auto committed = coordinator_.commit(config_.id, drafts, expected, std::move(hooks));
         if (committed) {
             state_.revision = committed->committed_revision;
@@ -8473,9 +9287,18 @@ private:
             return std::unexpected(error);
         }
         projections::ProjectionCommitHooks hooks;
-        hooks.transform_drafts = [this](core::Revision current_revision,
+        struct NameRefreshImpact final {
+            std::vector<decompilation_index::DependencyKey> keys;
+            std::vector<std::string> direct_functions;
+            std::vector<core::SourceFileIdentity> source_files;
+        };
+        auto name_refresh = std::make_shared<NameRefreshImpact>();
+        hooks.transform_drafts = [this, name_refresh](core::Revision current_revision,
                                         std::span<const core::events::EventDraft> current_drafts) {
             static_cast<void>(current_revision);
+            name_refresh->keys.clear();
+            name_refresh->direct_functions.clear();
+            name_refresh->source_files.clear();
             auto normalized_namespaces = normalize_event_namespace_ids(current_drafts);
             if (!normalized_namespaces)
                 return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
@@ -8485,37 +9308,77 @@ private:
                                               : current_drafts;
             auto normalized_symbols = normalize_global_symbol_names(namespace_drafts);
             if (!normalized_symbols)
-                return normalized_symbols;
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_symbols.error())};
+            const auto symbol_drafts = normalized_symbols->has_value()
+                                           ? std::span<const core::events::EventDraft>{**normalized_symbols}
+                                           : namespace_drafts;
+            auto normalized_names = normalize_project_entity_names(
+                symbol_drafts, name_refresh->keys, name_refresh->direct_functions, name_refresh->source_files);
+            if (!normalized_names)
+                return core::Result<std::optional<std::vector<core::events::EventDraft>>>{
+                    std::unexpected(normalized_names.error())};
+            if (normalized_names->has_value())
+                return normalized_names;
             if (normalized_symbols->has_value())
                 return normalized_symbols;
             return normalized_namespaces;
         };
-        if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
-            auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
-            hooks.before_append =
-                [this, gate_batch_id, refresh_keys = std::move(refresh_keys),
-                 direct_refresh_functions = std::move(direct_refresh_functions)](
-                    core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
-                    return prepare_mutation_refresh(
-                        current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
-                        project_session_detail::DurableTaskOptions{},
-                        20, true);
-                };
-            hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
-                if (!*gate_batch_id)
-                    return {};
-                if (boundary != "append_failed" && boundary != "projection_visible")
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Unknown project refresh gate boundary"));
-                const auto released = task_queue_->release_batch(**gate_batch_id);
-                if (!released)
-                    return std::unexpected(released.error());
-                gate_batch_id->reset();
-                if (task_dispatcher_)
-                    task_dispatcher_->wake();
-                return {};
+        auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
+        hooks.before_append =
+            [this, gate_batch_id, name_refresh, refresh_keys = std::move(refresh_keys),
+             direct_refresh_functions = std::move(direct_refresh_functions)](
+                core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
+                auto combined_keys = refresh_keys;
+                combined_keys.insert(combined_keys.end(), name_refresh->keys.begin(), name_refresh->keys.end());
+                auto combined_functions = direct_refresh_functions;
+                combined_functions.insert(combined_functions.end(), name_refresh->direct_functions.begin(),
+                                          name_refresh->direct_functions.end());
+                std::ranges::sort(combined_functions);
+                combined_functions.erase(std::unique(combined_functions.begin(), combined_functions.end()),
+                                         combined_functions.end());
+                auto combined_source_files = name_refresh->source_files;
+                std::ranges::sort(combined_source_files);
+                combined_source_files.erase(std::unique(combined_source_files.begin(), combined_source_files.end()),
+                                            combined_source_files.end());
+                if (combined_keys.empty() && combined_functions.empty() && combined_source_files.empty())
+                    return core::Result<void>{};
+                constexpr std::size_t source_seed_page_size{256U};
+                const auto page_count = std::max<std::size_t>(
+                    1U, (combined_source_files.size() + source_seed_page_size - 1U) / source_seed_page_size);
+                for (std::size_t page{}; page < page_count; ++page) {
+                    const auto offset = page * source_seed_page_size;
+                    const auto count = std::min(source_seed_page_size, combined_source_files.size() - offset);
+                    std::vector<core::SourceFileIdentity> source_page;
+                    if (count != 0U)
+                        source_page.insert(source_page.end(), combined_source_files.begin() + offset,
+                                           combined_source_files.begin() + offset + count);
+                    const bool first_page = page == 0U;
+                    const auto prepared = prepare_mutation_refresh(
+                        current_revision, current_drafts,
+                        first_page ? combined_keys : std::vector<decompilation_index::DependencyKey>{},
+                        first_page ? combined_functions : std::vector<std::string>{}, gate_batch_id,
+                        project_session_detail::DurableTaskOptions{}, 20, true, {}, false, 0U,
+                        std::vector<core::SourceFileIdentity>{}, source_page);
+                    if (!prepared)
+                        return prepared;
+                }
+                return core::Result<void>{};
             };
-        }
+        hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
+            if (!*gate_batch_id)
+                return {};
+            if (boundary != "append_failed" && boundary != "projection_visible")
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Unknown project refresh gate boundary"));
+            const auto released = task_queue_->release_batch(**gate_batch_id);
+            if (!released)
+                return std::unexpected(released.error());
+            gate_batch_id->reset();
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+            return {};
+        };
         auto committed = coordinator_.commit_chunked(config_.id, drafts, expected, std::move(hooks));
         // A later frame can fail after earlier frames became visible; read the actual projection checkpoint so the
         // lifecycle state keeps the successfully published prefix instead of reporting its pre-operation revision.

@@ -703,10 +703,13 @@ public:
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_types_by_size ON data_types(size DESC);"
             "CREATE TABLE IF NOT EXISTS project_namespaces(project_id TEXT NOT NULL,namespace_id TEXT NOT NULL,"
-            "original_path TEXT NOT NULL,current_path TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,"
+            "original_path TEXT NOT NULL,current_path TEXT NOT NULL,source_path TEXT NOT NULL,"
+            "revision INTEGER NOT NULL DEFAULT 0,"
             "PRIMARY KEY(project_id,namespace_id),UNIQUE(project_id,current_path));"
             "CREATE INDEX IF NOT EXISTS project_namespaces_by_current_path ON "
             "project_namespaces(project_id,current_path,namespace_id);"
+            "CREATE INDEX IF NOT EXISTS project_namespaces_by_source_path ON "
+            "project_namespaces(project_id,source_path,namespace_id);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
@@ -6522,11 +6525,12 @@ private:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol collision suffix is invalid"));
             }
-            row.name = name_suffix == 0U ? row.source_name_base
-                                         : row.source_name_base + "_" + std::to_string(name_suffix);
+            row.name = name_suffix == 0U
+                           ? row.source_name_base
+                           : core::source_symbol_collision_identifier(row.source_name_base, name_suffix);
             if (row.source_name.empty() || row.source_name_base.empty() ||
                 (name_suffix != 0U &&
-                 row.name != row.source_name_base + "_" + std::to_string(name_suffix)))
+                 row.name != core::source_symbol_collision_identifier(row.source_name_base, name_suffix)))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Symbol collision metadata is inconsistent with its name"));
             row.source_name_suffix = std::to_string(name_suffix);
@@ -7779,7 +7783,7 @@ private:
                 }
                 if (source_name.empty() || source_name_base.empty() ||
                     (source_name_suffix != 0U &&
-                     name != source_name_base + "_" + std::to_string(source_name_suffix)))
+                     name != core::source_symbol_collision_identifier(source_name_base, source_name_suffix)))
                     return fail(core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Symbol collision metadata is inconsistent with its name"));
                 const auto comment = field("comment");
@@ -8105,9 +8109,10 @@ private:
             if (!occupant->empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "A namespace already owns this current path"));
-            return execute("INSERT INTO project_namespaces(project_id,namespace_id,original_path,current_path,revision) "
-                           "VALUES(?,?,?,?,?);",
+            return execute("INSERT INTO project_namespaces(project_id,namespace_id,original_path,current_path,source_path,revision) "
+                           "VALUES(?,?,?,?,?,?);",
                            {project_->value(), namespace_id, path, path,
+                            core::source_namespace_identifier_path(path),
                             sqlite_integer_or_text(event.global_sequence)});
         }
         if (event.event_type == "NamespaceRenamed") {
@@ -8177,8 +8182,10 @@ private:
             }
             for (const auto& [id, path] : renamed_paths) {
                 const auto moved = execute(
-                    "UPDATE project_namespaces SET current_path=?,revision=? WHERE project_id=? AND namespace_id=?;",
-                    {path, sqlite_integer_or_text(event.global_sequence), project_->value(), id});
+                    "UPDATE project_namespaces SET current_path=?,source_path=?,revision=? "
+                    "WHERE project_id=? AND namespace_id=?;",
+                    {path, core::source_namespace_identifier_path(path), sqlite_integer_or_text(event.global_sequence),
+                     project_->value(), id});
                 if (!moved)
                     return moved;
             }

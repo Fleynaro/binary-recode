@@ -14,7 +14,7 @@
 
 ## Function signature
 
-- **Return type:** `PdbSimplePointer`
+- **Return type:** `PdbSimplePointer_9`
 - **Calling convention:** `__cdecl`
 - **Variadic:** `false`
 - **No return:** `false`

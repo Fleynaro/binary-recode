@@ -29,8 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _s__CatchableTypeArray_1;
-struct _s__ThrowInfo_1;
+struct _s__CatchableTypeArray_;
+struct _s__ThrowInfo_;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
@@ -39,19 +39,19 @@ struct _s__ThrowInfo_1;
 #ifndef RECODE_TYPE_DECL_c2ec7ed0602b5ea9
 #define RECODE_TYPE_DECL_c2ec7ed0602b5ea9
 #pragma pack(push, 1)
-struct alignas(4) _s__ThrowInfo_1 {
+struct alignas(4) _s__ThrowInfo_ {
     uint4 attributes; // offset 0 | No comment
     PdbFunctionType_4722 pmfnUnwind; // offset 4 | No comment
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    _s__CatchableTypeArray_1 *pCatchableTypeArray; // offset 20 | No comment
+    _s__CatchableTypeArray_ *pCatchableTypeArray; // offset 20 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_s__ThrowInfo_1) == 28, "ReCode type size mismatch: _s__ThrowInfo_1");
-static_assert(alignof(_s__ThrowInfo_1) == 4, "ReCode type alignment mismatch: _s__ThrowInfo_1");
-static_assert(offsetof(_s__ThrowInfo_1, attributes) == 0, "ReCode field offset mismatch: attributes");
-static_assert(offsetof(_s__ThrowInfo_1, pmfnUnwind) == 4, "ReCode field offset mismatch: pmfnUnwind");
-static_assert(offsetof(_s__ThrowInfo_1, pCatchableTypeArray) == 20, "ReCode field offset mismatch: pCatchableTypeArray");
+static_assert(sizeof(_s__ThrowInfo_) == 28, "ReCode type size mismatch: _s__ThrowInfo_");
+static_assert(alignof(_s__ThrowInfo_) == 4, "ReCode type alignment mismatch: _s__ThrowInfo_");
+static_assert(offsetof(_s__ThrowInfo_, attributes) == 0, "ReCode field offset mismatch: attributes");
+static_assert(offsetof(_s__ThrowInfo_, pmfnUnwind) == 4, "ReCode field offset mismatch: pmfnUnwind");
+static_assert(offsetof(_s__ThrowInfo_, pCatchableTypeArray) == 20, "ReCode field offset mismatch: pCatchableTypeArray");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

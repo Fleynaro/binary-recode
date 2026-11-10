@@ -66,12 +66,12 @@ static_assert(offsetof(Ped, health) == 24, "ReCode field offset mismatch: health
 
 ---
 
-# Type `Ped`
+# Type `Ped_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7e43585b3bcf6a62b6ea8243c1eada9b1fff09b13a6b1e7b6257d6849dd83c6b`
-- **Name:** `Ped`
+- **Name:** `Ped_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -98,7 +98,7 @@ static_assert(offsetof(Ped, health) == 24, "ReCode field offset mismatch: health
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace engine {
-struct Ped;
+struct Ped_;
 } // namespace engine
 
 #include "types/builtins.h"
@@ -108,7 +108,7 @@ namespace engine {
 #ifndef RECODE_TYPE_DECL_6645fe8780e0eaee
 #define RECODE_TYPE_DECL_6645fe8780e0eaee
 #pragma pack(push, 1)
-struct alignas(4) Ped {
+struct alignas(4) Ped_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     int4 id; // offset 8 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
@@ -118,11 +118,11 @@ struct alignas(4) Ped {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(Ped) == 32, "ReCode type size mismatch: Ped");
-static_assert(alignof(Ped) == 4, "ReCode type alignment mismatch: Ped");
-static_assert(offsetof(Ped, id) == 8, "ReCode field offset mismatch: id");
-static_assert(offsetof(Ped, name) == 16, "ReCode field offset mismatch: name");
-static_assert(offsetof(Ped, health) == 24, "ReCode field offset mismatch: health");
+static_assert(sizeof(Ped_) == 32, "ReCode type size mismatch: Ped_");
+static_assert(alignof(Ped_) == 4, "ReCode type alignment mismatch: Ped_");
+static_assert(offsetof(Ped_, id) == 8, "ReCode field offset mismatch: id");
+static_assert(offsetof(Ped_, name) == 16, "ReCode field offset mismatch: name");
+static_assert(offsetof(Ped_, health) == 24, "ReCode field offset mismatch: health");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

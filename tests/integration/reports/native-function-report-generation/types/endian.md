@@ -30,13 +30,13 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace std_1 {
+namespace std_ {
 enum class endian : ::std::int32_t;
-} // namespace std_1
+} // namespace std_
 
 #include "types/builtins.h"
 
-namespace std_1 {
+namespace std_ {
 // <recode-type id="type.pdb.named.de906214446b1e01673ef89ec6c9ceb5924b7e0a99155139196e9c20123a90d0">
 #ifndef RECODE_TYPE_DECL_e99068ce19e97a5e
 #define RECODE_TYPE_DECL_e99068ce19e97a5e
@@ -53,6 +53,6 @@ static_assert(alignof(endian) == 4, "ReCode enum alignment mismatch: endian");
 
 #endif // RECODE_TYPE_DECL_e99068ce19e97a5e
 
-} // namespace std_1
+} // namespace std_
 
 ```

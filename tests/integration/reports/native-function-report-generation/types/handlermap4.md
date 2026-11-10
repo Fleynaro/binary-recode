@@ -17,8 +17,8 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_numHandlers` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `_buffer` | `PdbSimplePointer` | `8 bytes` |  |
-| 2 | `0x10` | `_bufferStart` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `_buffer` | `PdbSimplePointer_3` | `8 bytes` |  |
+| 2 | `0x10` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 3 | `0x18` | `_handler` | [`HandlerType4`](handlertype4.md) | `40 bytes` |  |
 | 4 | `0x40` | `_imageBase` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 5 | `0x48` | `_functionStart` | [`int4`](int4.md) | `4 bytes` |  |

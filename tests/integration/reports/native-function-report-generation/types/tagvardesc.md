@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `memid` | [`int4`](int4.md) | `4 bytes` |  |
-| 1 | `0x8` | `lpstrSchema` | `PdbSimplePointer` | `8 bytes` |  |
+| 1 | `0x8` | `lpstrSchema` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 2 | `0x10` | `lpvarValue` | `PdbFunctionType_7843` | `8 bytes` |  |
 | 3 | `0x10` | `oInst` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 4 | `0x18` | `elemdescVar` | [`tagELEMDESC`](tagelemdesc.md) | `32 bytes` |  |

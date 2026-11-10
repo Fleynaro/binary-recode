@@ -115,7 +115,7 @@
 | 18 | `char32_t` | [`char32_t.md`](types/char32_t.md) |
 | 19 | `float` | [`float.md`](types/float.md) |
 | 20 | `double` | [`double.md`](types/double.md) |
-| 21 | `exception` | [`exception.md`](types/exception.md) |
+| 21 | `exception_` | [`exception.md`](types/exception.md) |
 | 22 | `_crt_app_type` | [`_crt_app_type.md`](types/_crt_app_type.md) |
 | 23 | `_cpinfo` | [`_cpinfo.md`](types/_cpinfo.md) |
 | 24 | `__crt_stdio_stream_data` | [`__crt_stdio_stream_data.md`](types/__crt_stdio_stream_data.md) |
@@ -194,7 +194,7 @@
 | 97 | `EHParameters` | [`ehparameters.md`](types/ehparameters.md) |
 | 98 | `_IMAGE_DOS_HEADER` | [`_image_dos_header.md`](types/_image_dos_header.md) |
 | 99 | `_JOBOBJECT_PAGE_PRIORITY_LIMIT_FLAGS` | [`_jobobject_page_priority_limit_flags.md`](types/_jobobject_page_priority_limit_flags.md) |
-| 100 | `TextureAsset` | [`textureasset.md`](types/textureasset.md) |
+| 100 | `TextureAsset_` | [`textureasset.md`](types/textureasset.md) |
 | 101 | `tagTLIBATTR` | [`tagtlibattr.md`](types/tagtlibattr.md) |
 | 102 | `PrefixKind` | [`prefixkind.md`](types/prefixkind.md) |
 | 103 | `Replicator` | [`replicator.md`](types/replicator.md) |
@@ -229,11 +229,11 @@
 | 132 | `_RTL_DRIVE_LETTER_CURDIR` | [`_rtl_drive_letter_curdir.md`](types/_rtl_drive_letter_curdir.md) |
 | 133 | `_LIST_ENTRY` | [`_list_entry.md`](types/_list_entry.md) |
 | 134 | `_Lockit` | [`_lockit.md`](types/_lockit.md) |
-| 135 | `EHExceptionRecord` | [`ehexceptionrecord.md`](types/ehexceptionrecord.md) |
+| 135 | `EHExceptionRecord_` | [`ehexceptionrecord.md`](types/ehexceptionrecord.md) |
 | 136 | `TrustLevel` | [`trustlevel.md`](types/trustlevel.md) |
 | 137 | `tagFUNCKIND` | [`tagfunckind.md`](types/tagfunckind.md) |
-| 138 | `HandlerTypeHeader` | [`handlertypeheader.md`](types/handlertypeheader.md) |
-| 139 | `Player` | [`player.md`](types/player.md) |
+| 138 | `HandlerTypeHeader_` | [`handlertypeheader.md`](types/handlertypeheader.md) |
+| 139 | `Player_` | [`player.md`](types/player.md) |
 | 140 | `tagTYPEATTR` | [`tagtypeattr.md`](types/tagtypeattr.md) |
 | 141 | `PMD` | [`pmd.md`](types/pmd.md) |
 | 142 | `bad_typeid` | [`bad_typeid.md`](types/bad_typeid.md) |
@@ -248,7 +248,7 @@
 | 151 | `SnapshotLinkNode` | [`snapshotlinknode.md`](types/snapshotlinknode.md) |
 | 152 | `character_type` | [`character_type.md`](types/character_type.md) |
 | 153 | `AppPolicyShowDeveloperDiagnostic` | [`apppolicyshowdeveloperdiagnostic.md`](types/apppolicyshowdeveloperdiagnostic.md) |
-| 154 | `_HeapManager` | [`_heapmanager.md`](types/_heapmanager.md) |
+| 154 | `_HeapManager_` | [`_heapmanager.md`](types/_heapmanager.md) |
 | 155 | `_ldiv_t` | [`_ldiv_t.md`](types/_ldiv_t.md) |
 | 156 | `_FP_OPERATION_CODE` | [`_fp_operation_code.md`](types/_fp_operation_code.md) |
 | 157 | `tagEXCEPINFO` | [`tagexcepinfo.md`](types/tagexcepinfo.md) |
@@ -263,7 +263,7 @@
 | 166 | `_SLIST_HEADER` | [`_slist_header.md`](types/_slist_header.md) |
 | 167 | `TrackRecursion` | [`trackrecursion.md`](types/trackrecursion.md) |
 | 168 | `_XSAVE_FORMAT` | [`_xsave_format.md`](types/_xsave_format.md) |
-| 169 | `ScriptAsset` | [`scriptasset.md`](types/scriptasset.md) |
+| 169 | `ScriptAsset_` | [`scriptasset.md`](types/scriptasset.md) |
 | 170 | `tagBSTRBLOB` | [`tagbstrblob.md`](types/tagbstrblob.md) |
 | 171 | `_Find_if_not_fn` | [`_find_if_not_fn.md`](types/_find_if_not_fn.md) |
 | 172 | `tagCAC` | [`tagcac.md`](types/tagcac.md) |
@@ -273,17 +273,17 @@
 | 176 | `_SYSTEM_INFORMATION_CLASS` | [`_system_information_class.md`](types/_system_information_class.md) |
 | 177 | `_LARGE_INTEGER` | [`_large_integer.md`](types/_large_integer.md) |
 | 178 | `_WIN32_FIND_DATAW` | [`_win32_find_dataw.md`](types/_win32_find_dataw.md) |
-| 179 | `Entity` | [`entity.md`](types/entity.md) |
+| 179 | `Entity_` | [`entity.md`](types/entity.md) |
 | 180 | `_EXCEPTION_POINTERS` | [`_exception_pointers.md`](types/_exception_pointers.md) |
 | 181 | `IStorage` | [`istorage.md`](types/istorage.md) |
 | 182 | `AppPolicyThreadInitializationType` | [`apppolicythreadinitializationtype.md`](types/apppolicythreadinitializationtype.md) |
 | 183 | `_RTL_BITMAP` | [`_rtl_bitmap.md`](types/_rtl_bitmap.md) |
 | 184 | `_TP_CALLBACK_PRIORITY` | [`_tp_callback_priority.md`](types/_tp_callback_priority.md) |
-| 185 | `__FrameHandler3` | [`__framehandler3.md`](types/__framehandler3.md) |
+| 185 | `__FrameHandler3_` | [`__framehandler3.md`](types/__framehandler3.md) |
 | 186 | `_JOBOBJECT_IO_PRIORITY_LIMIT_FLAGS` | [`_jobobject_io_priority_limit_flags.md`](types/_jobobject_io_priority_limit_flags.md) |
 | 187 | `_EXCEPTION_REGISTRATION_RECORD` | [`_exception_registration_record.md`](types/_exception_registration_record.md) |
 | 188 | `__crt_locale_strings` | [`__crt_locale_strings.md`](types/__crt_locale_strings.md) |
-| 189 | `Vehicle` | [`vehicle.md`](types/vehicle.md) |
+| 189 | `Vehicle_` | [`vehicle.md`](types/vehicle.md) |
 | 190 | `state_transition_pair` | [`state_transition_pair.md`](types/state_transition_pair.md) |
 | 191 | `_GROUP_AFFINITY` | [`_group_affinity.md`](types/_group_affinity.md) |
 | 192 | `ITypeComp` | [`itypecomp.md`](types/itypecomp.md) |
@@ -295,13 +295,13 @@
 | 198 | `_VRF_TRIAGE_CONTEXT` | [`_vrf_triage_context.md`](types/_vrf_triage_context.md) |
 | 199 | `_FPIEEE_VALUE` | [`_fpieee_value.md`](types/_fpieee_value.md) |
 | 200 | `SLD_STATUS` | [`sld_status.md`](types/sld_status.md) |
-| 201 | `_LocaleUpdate` | [`_localeupdate.md`](types/_localeupdate.md) |
+| 201 | `_LocaleUpdate_` | [`_localeupdate.md`](types/_localeupdate.md) |
 | 202 | `begin_thread_init_policy_properties` | [`begin_thread_init_policy_properties.md`](types/begin_thread_init_policy_properties.md) |
 | 203 | `tagCHANGEKIND` | [`tagchangekind.md`](types/tagchangekind.md) |
 | 204 | `tagCABOOL` | [`tagcabool.md`](types/tagcabool.md) |
 | 205 | `tagSTATSTG` | [`tagstatstg.md`](types/tagstatstg.md) |
 | 206 | `tagTYPEDESC` | [`tagtypedesc.md`](types/tagtypedesc.md) |
-| 207 | `bad_exception` | [`bad_exception.md`](types/bad_exception.md) |
+| 207 | `bad_exception_` | [`bad_exception.md`](types/bad_exception.md) |
 | 208 | `_s_ThrowInfo` | [`_s_throwinfo.md`](types/_s_throwinfo.md) |
 | 209 | `_Leave_proxy_unbound` | [`_leave_proxy_unbound.md`](types/_leave_proxy_unbound.md) |
 | 210 | `_IMAGE_LOAD_CONFIG_CODE_INTEGRITY` | [`_image_load_config_code_integrity.md`](types/_image_load_config_code_integrity.md) |
@@ -327,7 +327,7 @@
 | 230 | `tagARRAYDESC` | [`tagarraydesc.md`](types/tagarraydesc.md) |
 | 231 | `tagCADATE` | [`tagcadate.md`](types/tagcadate.md) |
 | 232 | `_s__RTTIClassHierarchyDescriptor` | [`_s__rtticlasshierarchydescriptor.md`](types/_s__rtticlasshierarchydescriptor.md) |
-| 233 | `Ped` | [`ped.md`](types/ped.md) |
+| 233 | `Ped_` | [`ped.md`](types/ped.md) |
 | 234 | `__acrt_stdio_temporary_buffering_guard` | [`__acrt_stdio_temporary_buffering_guard.md`](types/__acrt_stdio_temporary_buffering_guard.md) |
 | 235 | `tagUSEROBJECTFLAGS` | [`taguserobjectflags.md`](types/taguserobjectflags.md) |
 | 236 | `code_page_info` | [`code_page_info.md`](types/code_page_info.md) |
@@ -345,7 +345,7 @@
 | 248 | `tagSYSKIND` | [`tagsyskind.md`](types/tagsyskind.md) |
 | 249 | `_PS_ATTRIBUTE_NUM` | [`_ps_attribute_num.md`](types/_ps_attribute_num.md) |
 | 250 | `__crt_lowio_handle_data` | [`__crt_lowio_handle_data.md`](types/__crt_lowio_handle_data.md) |
-| 251 | `UnDecorator` | [`undecorator.md`](types/undecorator.md) |
+| 251 | `UnDecorator_` | [`undecorator.md`](types/undecorator.md) |
 | 252 | `SE_WS_APPX_SIGNATURE_ORIGIN` | [`se_ws_appx_signature_origin.md`](types/se_ws_appx_signature_origin.md) |
 | 253 | `tagCY` | [`tagcy.md`](types/tagcy.md) |
 | 254 | `ITypeInfo` | [`itypeinfo.md`](types/itypeinfo.md) |
@@ -354,7 +354,7 @@
 | 257 | `tagVARDESC` | [`tagvardesc.md`](types/tagvardesc.md) |
 | 258 | `_Fill_n_fn` | [`_fill_n_fn.md`](types/_fill_n_fn.md) |
 | 259 | `_OVERLAPPED` | [`_overlapped.md`](types/_overlapped.md) |
-| 260 | `type_info` | [`type_info.md`](types/type_info.md) |
+| 260 | `type_info_` | [`type_info.md`](types/type_info.md) |
 | 261 | `fenv_t` | [`fenv_t.md`](types/fenv_t.md) |
 | 262 | `tagCAFILETIME` | [`tagcafiletime.md`](types/tagcafiletime.md) |
 | 263 | `Type` | [`type.md`](types/type.md) |
@@ -364,7 +364,7 @@
 | 267 | `_tagPSUACTION` | [`_tagpsuaction.md`](types/_tagpsuaction.md) |
 | 268 | `__MIDL_IGetBindHandle_0001` | [`__midl_igetbindhandle_0001.md`](types/__midl_igetbindhandle_0001.md) |
 | 269 | `StringLife` | [`stringlife.md`](types/stringlife.md) |
-| 270 | `__crt_cached_ptd_host` | [`__crt_cached_ptd_host.md`](types/__crt_cached_ptd_host.md) |
+| 270 | `__crt_cached_ptd_host_` | [`__crt_cached_ptd_host.md`](types/__crt_cached_ptd_host.md) |
 | 271 | `_Find_fn` | [`_find_fn.md`](types/_find_fn.md) |
 | 272 | `__crt_locale_pointers` | [`__crt_locale_pointers.md`](types/__crt_locale_pointers.md) |
 | 273 | `tagPARAMDESC` | [`tagparamdesc.md`](types/tagparamdesc.md) |
@@ -451,7 +451,7 @@
 | 354 | `HandlerType4` | [`handlertype4.md`](types/handlertype4.md) |
 | 355 | `PdbNestedType_7004` | [`pdbnestedtype_7004.md`](types/pdbnestedtype_7004.md) |
 | 356 | `_crt_exit_cleanup_mode` | [`_crt_exit_cleanup_mode.md`](types/_crt_exit_cleanup_mode.md) |
-| 357 | `Asset` | [`asset.md`](types/asset.md) |
+| 357 | `Asset_` | [`asset.md`](types/asset.md) |
 | 358 | `_NT_TIB` | [`_nt_tib.md`](types/_nt_tib.md) |
 | 359 | `_Num_float_base` | [`_num_float_base.md`](types/_num_float_base.md) |
 | 360 | `RVAoffsets` | [`rvaoffsets.md`](types/rvaoffsets.md) |
@@ -470,7 +470,7 @@
 | 373 | `developer_information_policy` | [`developer_information_policy.md`](types/developer_information_policy.md) |
 | 374 | `_U64` | [`_u64.md`](types/_u64.md) |
 | 375 | `_expandlocale_locale_name_cache` | [`_expandlocale_locale_name_cache.md`](types/_expandlocale_locale_name_cache.md) |
-| 376 | `UnwindMapEntry4` | [`unwindmapentry4.md`](types/unwindmapentry4.md) |
+| 376 | `UnwindMapEntry4_` | [`unwindmapentry4.md`](types/unwindmapentry4.md) |
 | 377 | `tagDESCKIND` | [`tagdesckind.md`](types/tagdesckind.md) |
 | 378 | `_PS_WAKE_REASON` | [`_ps_wake_reason.md`](types/_ps_wake_reason.md) |
 | 379 | `dangling` | [`dangling.md`](types/dangling.md) |
@@ -480,7 +480,7 @@
 | 383 | `IndirectionKind` | [`indirectionkind.md`](types/indirectionkind.md) |
 | 384 | `_JUMP_BUFFER` | [`_jump_buffer.md`](types/_jump_buffer.md) |
 | 385 | `_MEM_DEDICATED_ATTRIBUTE_TYPE` | [`_mem_dedicated_attribute_type.md`](types/_mem_dedicated_attribute_type.md) |
-| 386 | `Calculator` | [`calculator.md`](types/calculator.md) |
+| 386 | `Calculator_` | [`calculator.md`](types/calculator.md) |
 | 387 | `_s__CatchableTypeArray` | [`_s__catchabletypearray.md`](types/_s__catchabletypearray.md) |
 | 388 | `_bcp47_section` | [`_bcp47_section.md`](types/_bcp47_section.md) |
 | 389 | `_Advance_fn` | [`_advance_fn.md`](types/_advance_fn.md) |
@@ -497,13 +497,13 @@
 | 400 | `_onexit_table_t` | [`_onexit_table_t.md`](types/_onexit_table_t.md) |
 | 401 | `in_place_t` | [`in_place_t.md`](types/in_place_t.md) |
 | 402 | `__m128i` | [`__m128i.md`](types/__m128i.md) |
-| 403 | `EngineConfig` | [`engineconfig.md`](types/engineconfig.md) |
+| 403 | `EngineConfig_` | [`engineconfig.md`](types/engineconfig.md) |
 | 404 | `_RTL_USER_PROCESS_PARAMETERS` | [`_rtl_user_process_parameters.md`](types/_rtl_user_process_parameters.md) |
 | 405 | `_bcp47_section_delimiter` | [`_bcp47_section_delimiter.md`](types/_bcp47_section_delimiter.md) |
 | 406 | `_MACHINE_ATTRIBUTES` | [`_machine_attributes.md`](types/_machine_attributes.md) |
 | 407 | `PdbNestedType_10143` | [`pdbnestedtype_10143.md`](types/pdbnestedtype_10143.md) |
 | 408 | `_Next_fn` | [`_next_fn.md`](types/_next_fn.md) |
-| 409 | `PacketControlFlags` | [`packetcontrolflags.md`](types/packetcontrolflags.md) |
+| 409 | `PacketControlFlags_` | [`packetcontrolflags.md`](types/packetcontrolflags.md) |
 | 410 | `_SYSTEM_POOL_LIMIT_MEM_TYPE` | [`_system_pool_limit_mem_type.md`](types/_system_pool_limit_mem_type.md) |
 | 411 | `__type_info_node` | [`__type_info_node.md`](types/__type_info_node.md) |
 | 412 | `tagCOINITBASE` | [`tagcoinitbase.md`](types/tagcoinitbase.md) |
@@ -608,7 +608,7 @@
 | 5 | `add` | `0x140001070` | 4 | 10 | [`FUN_140001070.md`](FUN_140001070.md) |
 | 6 | `scale` | `0x140001090` | 4 | 10 | [`FUN_140001090.md`](FUN_140001090.md) |
 | 7 | `combine` | `0x1400010B0` | 3 | 16 | [`FUN_1400010B0.md`](FUN_1400010B0.md) |
-| 8 | `combine` | `0x1400010C0` | 4 | 6 | [`FUN_1400010C0.md`](FUN_1400010C0.md) |
+| 8 | `combine_` | `0x1400010C0` | 4 | 6 | [`FUN_1400010C0.md`](FUN_1400010C0.md) |
 | 9 | `callback_add` | `0x1400010E0` | 2 | 6 | [`FUN_1400010E0.md`](FUN_1400010E0.md) |
 | 10 | `callback_rotate` | `0x1400010F0` | 3 | 29 | [`FUN_1400010F0.md`](FUN_1400010F0.md) |
 | 11 | `callback_mask` | `0x140001100` | 4 | 25 | [`FUN_140001100.md`](FUN_140001100.md) |
@@ -763,12 +763,12 @@
 | 160 | `terminate` | `0x140005220` | 8 | 32 | [`FUN_140005220.md`](FUN_140005220.md) |
 | 161 | `__acrt_app_verifier_enabled` | `0x140005240` | 6 | 64 | [`FUN_140005240.md`](FUN_140005240.md) |
 | 162 | `__acrt_is_secure_process` | `0x14000525C` | 6 | 58 | [`FUN_14000525C.md`](FUN_14000525C.md) |
-| 163 | `__acrt_get_process_end_policy` | `0x140005274` | 15 | 76 | [`FUN_140005274.md`](FUN_140005274.md) |
+| 163 | `__acrt_get_process_end_policy_` | `0x140005274` | 15 | 76 | [`FUN_140005274.md`](FUN_140005274.md) |
 | 164 | `_callnewh` | `0x1400052B0` | 17 | 75 | [`FUN_1400052B0.md`](FUN_1400052B0.md) |
 | 165 | `__acrt_initialize_new_handler` | `0x1400052F0` | 2 | 4 | [`FUN_1400052F0.md`](FUN_1400052F0.md) |
 | 166 | `_query_new_handler` | `0x140005300` | 17 | 101 | [`FUN_140005300.md`](FUN_140005300.md) |
 | 167 | `_set_new_handler` | `0x140005340` | 26 | 154 | [`FUN_140005340.md`](FUN_140005340.md) |
-| 168 | `_set_new_handler` | `0x1400053A0` | 2 | 2 | [`FUN_1400053A0.md`](FUN_1400053A0.md) |
+| 168 | `_set_new_handler_` | `0x1400053A0` | 2 | 2 | [`FUN_1400053A0.md`](FUN_1400053A0.md) |
 | 169 | `_query_new_mode` | `0x1400053B0` | 3 | 5 | [`FUN_1400053B0.md`](FUN_1400053B0.md) |
 | 170 | `_set_new_mode` | `0x1400053C0` | 12 | 59 | [`FUN_1400053C0.md`](FUN_1400053C0.md) |
 | 171 | `_get_heap_handle` | `0x1400053F0` | 2 | 4 | [`FUN_1400053F0.md`](FUN_1400053F0.md) |
@@ -836,7 +836,7 @@
 | 233 | `__InternalCxxFrameHandler___FrameHandler3` | `0x140007F20` | 143 | 632 | [`FUN_140007F20.md`](FUN_140007F20.md) |
 | 234 | `__InternalCxxFrameHandlerWrapper___FrameHandler3` | `0x140008158` | 1 | 1 | [`FUN_140008158.md`](FUN_140008158.md) |
 | 235 | `bad_exception` | `0x140008160` | 17 | 50 | [`FUN_140008160.md`](FUN_140008160.md) |
-| 236 | `bad_exception` | `0x14000819C` | 7 | 26 | [`FUN_14000819C.md`](FUN_14000819C.md) |
+| 236 | `bad_exception_` | `0x14000819C` | 7 | 26 | [`FUN_14000819C.md`](FUN_14000819C.md) |
 | 237 | `exception` | `0x1400081BC` | 15 | 47 | [`FUN_1400081BC.md`](FUN_1400081BC.md) |
 | 238 | `_bad_exception` | `0x1400081F0` | 4 | 13 | [`FUN_1400081F0.md`](FUN_1400081F0.md) |
 | 239 | `scalar_deleting_destructor` | `0x140008204` | 19 | 68 | [`FUN_140008204.md`](FUN_140008204.md) |
@@ -871,7 +871,7 @@
 | 268 | `_IsNonwritableInCurrentImage` | `0x140009030` | 24 | 133 | [`FUN_140009030.md`](FUN_140009030.md) |
 | 269 | `_ValidateImageBase` | `0x140009080` | 14 | 79 | [`FUN_140009080.md`](FUN_140009080.md) |
 | 270 | `operator_delete` | `0x1400090AC` | 1 | 1 | [`FUN_1400090AC.md`](FUN_1400090AC.md) |
-| 271 | `operator_delete` | `0x1400090B4` | 1 | 1 | [`FUN_1400090B4.md`](FUN_1400090B4.md) |
+| 271 | `operator_delete_` | `0x1400090B4` | 1 | 1 | [`FUN_1400090B4.md`](FUN_1400090B4.md) |
 | 272 | `calloc` | `0x1400090C0` | 1 | 1 | [`FUN_1400090C0.md`](FUN_1400090C0.md) |
 | 273 | `free` | `0x1400090D0` | 1 | 1 | [`FUN_1400090D0.md`](FUN_1400090D0.md) |
 | 274 | `malloc` | `0x1400090E0` | 1 | 1 | [`FUN_1400090E0.md`](FUN_1400090E0.md) |
@@ -889,8 +889,8 @@
 | 286 | `reset_and_return` | `0x14000989C` | 3 | 18 | [`FUN_14000989C.md`](FUN_14000989C.md) |
 | 287 | `return_illegal_sequence` | `0x1400098A4` | 5 | 32 | [`FUN_1400098A4.md`](FUN_1400098A4.md) |
 | 288 | `_fcloseall` | `0x1400098B8` | 46 | 237 | [`FUN_1400098B8.md`](FUN_1400098B8.md) |
-| 289 | `operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d__` | `0x14000996C` | 56 | 275 | [`FUN_14000996C.md`](FUN_14000996C.md) |
-| 290 | `operator_lambda_886d6c58226a84441f68b9f2b8217b83_lambda_ab61a845afdef5b7c387490eaf3616ee___lambda_f7f22ab5edc0698d5f6905b0d3f44752__` | `0x140009A08` | 64 | 264 | [`FUN_140009A08.md`](FUN_140009A08.md) |
+| 289 | `operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d___` | `0x14000996C` | 56 | 275 | [`FUN_14000996C.md`](FUN_14000996C.md) |
+| 290 | `operator_lambda_886d6c58226a84441f68b9f2b8217b83_lambda_ab61a845afdef5b7c387490eaf3616ee___lambda_f7f22ab5edc0698d5f6905b0d3f44752___` | `0x140009A08` | 64 | 264 | [`FUN_140009A08.md`](FUN_140009A08.md) |
 | 291 | `common_flush_all` | `0x140009AEC` | 26 | 119 | [`FUN_140009AEC.md`](FUN_140009AEC.md) |
 | 292 | `__acrt_stdio_flush_nolock` | `0x140009B4C` | 47 | 268 | [`FUN_140009B4C.md`](FUN_140009B4C.md) |
 | 293 | `_fflush_nolock` | `0x140009BD8` | 62 | 315 | [`FUN_140009BD8.md`](FUN_140009BD8.md) |
@@ -901,10 +901,10 @@
 | 298 | `__acrt_lowio_unlock_fh` | `0x140009D80` | 9 | 64 | [`FUN_140009D80.md`](FUN_140009D80.md) |
 | 299 | `_free_osfhnd` | `0x140009DA8` | 52 | 290 | [`FUN_140009DA8.md`](FUN_140009DA8.md) |
 | 300 | `_get_osfhandle` | `0x140009E64` | 31 | 193 | [`FUN_140009E64.md`](FUN_140009E64.md) |
-| 301 | `_fclose_internal` | `0x140009EE0` | 39 | 195 | [`FUN_140009EE0.md`](FUN_140009EE0.md) |
+| 301 | `_fclose_internal_` | `0x140009EE0` | 39 | 195 | [`FUN_140009EE0.md`](FUN_140009EE0.md) |
 | 302 | `_fclose_nolock_internal` | `0x140009F5C` | 51 | 266 | [`FUN_140009F5C.md`](FUN_140009F5C.md) |
 | 303 | `fclose` | `0x14000A004` | 40 | 182 | [`FUN_14000A004.md`](FUN_14000A004.md) |
-| 304 | `operator_lambda_a37b2b86f63e897a80ea819b0eb08c01_lambda_38ce7e780aa69e748d6df282ebc68efe___lambda_99fb1378e971ab6e7edea83e3a7a83a2__` | `0x14000A09C` | 40 | 186 | [`FUN_14000A09C.md`](FUN_14000A09C.md) |
+| 304 | `operator_lambda_a37b2b86f63e897a80ea819b0eb08c01_lambda_38ce7e780aa69e748d6df282ebc68efe___lambda_99fb1378e971ab6e7edea83e3a7a83a2___` | `0x14000A09C` | 40 | 186 | [`FUN_14000A09C.md`](FUN_14000A09C.md) |
 | 305 | `_commit` | `0x14000A128` | 37 | 180 | [`FUN_14000A128.md`](FUN_14000A128.md) |
 | 306 | `write_double_translated_ansi_nolock` | `0x14000A1BC` | 304 | 1400 | [`FUN_14000A1BC.md`](FUN_14000A1BC.md) |
 | 307 | `write_text_ansi_nolock` | `0x14000A650` | 75 | 382 | [`FUN_14000A650.md`](FUN_14000A650.md) |
@@ -916,7 +916,7 @@
 | 313 | `_lseeki64_nolock_internal` | `0x14000AEE8` | 1 | 1 | [`FUN_14000AEE8.md`](FUN_14000AEE8.md) |
 | 314 | `_query_app_type` | `0x14000AEF0` | 2 | 5 | [`FUN_14000AEF0.md`](FUN_14000AEF0.md) |
 | 315 | `__acrt_initialize_fma3` | `0x14000AF00` | 50 | 522 | [`FUN_14000AF00.md`](FUN_14000AF00.md) |
-| 316 | `operator_lambda_ad8af0d99a0adf03d037d7dffe354bb5_lambda_c9ba49e555ba839a7b07aa3fbecb7617___lambda_2f1ebd5d68526518146ae959c9e734c8__` | `0x14000AFB4` | 34 | 156 | [`FUN_14000AFB4.md`](FUN_14000AFB4.md) |
+| 316 | `operator_lambda_ad8af0d99a0adf03d037d7dffe354bb5_lambda_c9ba49e555ba839a7b07aa3fbecb7617___lambda_2f1ebd5d68526518146ae959c9e734c8___` | `0x14000AFB4` | 34 | 156 | [`FUN_14000AFB4.md`](FUN_14000AFB4.md) |
 | 317 | `_close_internal` | `0x14000B02C` | 48 | 243 | [`FUN_14000B02C.md`](FUN_14000B02C.md) |
 | 318 | `_close_nolock_internal` | `0x14000B0F0` | 59 | 274 | [`FUN_14000B0F0.md`](FUN_14000B0F0.md) |
 | 319 | `__acrt_stdio_free_stream` | `0x14000B1C0` | 9 | 50 | [`FUN_14000B1C0.md`](FUN_14000B1C0.md) |

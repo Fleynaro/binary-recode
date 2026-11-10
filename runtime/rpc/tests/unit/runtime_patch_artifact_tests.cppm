@@ -77,11 +77,15 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
         EXPECT_NE(config_text.find("\"mode\": \"selected\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"pathRules\": ["), std::string::npos) << config_text;
-        EXPECT_NE(config_text.find("\"path\": \"classes\", \"action\": \"include\""), std::string::npos)
-            << config_text;
-        EXPECT_NE(config_text.find("\"path\": \"functions.cpp\", \"action\": \"include\""),
-                  std::string::npos)
-            << config_text;
+        for (const auto path : {"functions/FUN_140001000/FUN_140001000.cpp",
+                                "functions/FUN_140001070/FUN_140001070.cpp",
+                                "functions/FUN_140001090/FUN_140001090.cpp",
+                                "functions/FUN_140001150/FUN_140001150.cpp",
+                                "functions/FUN_140001180/FUN_140001180.cpp",
+                                "functions/FUN_1400011B0/FUN_1400011B0.cpp"})
+            EXPECT_NE(config_text.find("\"path\": \"" + std::string{path} + "\", \"action\": \"include\""),
+                      std::string::npos)
+                << config_text;
         const std::string user_config{
             "{\n  \"mode\": \"types\",\n  \"includeAllHeaders\": true,\n  \"pathRules\": []\n}\n"};
         std::ofstream config_output{selection_config_path, std::ios::binary | std::ios::trunc};

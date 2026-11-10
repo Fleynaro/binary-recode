@@ -63,12 +63,12 @@ static_assert(offsetof(ScriptAsset, bytes) == 16, "ReCode field offset mismatch:
 
 ---
 
-# Type `ScriptAsset`
+# Type `ScriptAsset_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5daa0bcae89383248bedb7b66ca63ad373e0d7b71eb95594a0a265e7ee044231`
-- **Name:** `ScriptAsset`
+- **Name:** `ScriptAsset_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -94,7 +94,7 @@ static_assert(offsetof(ScriptAsset, bytes) == 16, "ReCode field offset mismatch:
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace engine {
-struct ScriptAsset;
+struct ScriptAsset_;
 } // namespace engine
 
 #include "types/builtins.h"
@@ -104,7 +104,7 @@ namespace engine {
 #ifndef RECODE_TYPE_DECL_3825507fda60718c
 #define RECODE_TYPE_DECL_3825507fda60718c
 #pragma pack(push, 1)
-struct alignas(4) ScriptAsset {
+struct alignas(4) ScriptAsset_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     uint4 id; // offset 8 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
@@ -113,10 +113,10 @@ struct alignas(4) ScriptAsset {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(ScriptAsset) == 24, "ReCode type size mismatch: ScriptAsset");
-static_assert(alignof(ScriptAsset) == 4, "ReCode type alignment mismatch: ScriptAsset");
-static_assert(offsetof(ScriptAsset, id) == 8, "ReCode field offset mismatch: id");
-static_assert(offsetof(ScriptAsset, bytes) == 16, "ReCode field offset mismatch: bytes");
+static_assert(sizeof(ScriptAsset_) == 24, "ReCode type size mismatch: ScriptAsset_");
+static_assert(alignof(ScriptAsset_) == 4, "ReCode type alignment mismatch: ScriptAsset_");
+static_assert(offsetof(ScriptAsset_, id) == 8, "ReCode field offset mismatch: id");
+static_assert(offsetof(ScriptAsset_, bytes) == 16, "ReCode field offset mismatch: bytes");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

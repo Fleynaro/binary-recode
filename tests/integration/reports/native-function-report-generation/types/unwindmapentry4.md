@@ -1,9 +1,9 @@
-# Type `UnwindMapEntry4`
+# Type `UnwindMapEntry4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d33de3d48cfea79bb6fae6815f16f0403f8f313fa1394925156aac69fc0a12aa`
-- **Name:** `UnwindMapEntry4`
+- **Name:** `UnwindMapEntry4_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -31,10 +31,10 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct UnwindMapEntry4;
-namespace UnwindMapEntry4_1 {
+namespace UnwindMapEntry4 {
 enum class Type : ::std::int32_t;
-} // namespace UnwindMapEntry4_1
+} // namespace UnwindMapEntry4
+struct UnwindMapEntry4_;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -44,7 +44,7 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_a9044449d9bce0b7
 #define RECODE_TYPE_DECL_a9044449d9bce0b7
 #pragma pack(push, 1)
-struct alignas(4) UnwindMapEntry4 {
+struct alignas(4) UnwindMapEntry4_ {
     uint4 nextOffset; // offset 0 | No comment
     ::std::uint8_t type[4]; // offset 4 | No comment
     int4 action; // offset 8 | No comment

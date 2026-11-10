@@ -168,7 +168,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << "Global named PDB declarations without generated type files: " << unbound_global_pdb_type_names;
 
     const auto ped_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
-        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+        return type.at("name").string() == "Ped_" && type.at("namespaceName").string() == "engine";
     });
     ASSERT_NE(ped_type, type_summaries.array().end()) << type_summaries.stringify();
     EXPECT_TRUE(ped_type->at("fileId").string().starts_with("type-file.pdb.")) << ped_type->stringify();
@@ -196,7 +196,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
 
     // The CRT host type uses a reserved-looking global spelling, but its complete PDB layout must remain navigable.
     const auto crt_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
-        return type.at("name").string() == "__crt_cached_ptd_host" && type.at("namespaceName").string().empty();
+        return type.at("name").string() == "__crt_cached_ptd_host_" &&
+               type.at("namespaceName").string().empty();
     });
     ASSERT_NE(crt_type, type_summaries.array().end()) << type_summaries.stringify();
     EXPECT_TRUE(crt_type->at("fileId").string().starts_with("type-file.pdb.")) << crt_type->stringify();
@@ -272,7 +273,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto fclose_workspace = pdb_service.handle("workspace/load", object({}));
     const auto fclose_function = std::ranges::find_if(
         fclose_workspace.at("functions").array(), [](const JsonValue& function) {
-            return function.at("name").string() == "_fclose_internal";
+            return function.at("name").string() == "_fclose_internal_";
         });
     ASSERT_NE(fclose_function, fclose_workspace.at("functions").array().end()) << fclose_workspace.stringify();
     // Prime the selected artifact so the later source-tree pass renders its declaration from the PDB-backed signature.
@@ -301,7 +302,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         object({{"functionIds", JsonValue::Array{damage_function->at("id")}}}));
     ASSERT_EQ(damage_reports.at("generatedFunctionCount").integer(), 1) << damage_reports.stringify();
     const auto& damage_markdown = damage_reports.at("reports").array().front().at("markdown").string();
-    EXPECT_NE(damage_markdown.find("engine::Ped* param_1"), std::string::npos) << damage_markdown;
+    EXPECT_NE(damage_markdown.find("engine::Ped_* param_1"), std::string::npos) << damage_markdown;
     EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
     const auto exception_spec_function = std::ranges::find_if(
         fclose_workspace.at("functions").array(), [](const JsonValue& function) {
@@ -722,7 +723,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     // Group a namespaced PDB method, then exercise F2's grouped-header path through a successful namespace rename.
     // The mixed-header publisher must render the current sparse namespace override, not the imported spelling.
     const auto entity_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
-        return type.at("name").string() == "Entity" && type.at("namespaceName").string() == "engine";
+        return type.at("name").string() == "Entity_" && type.at("namespaceName").string() == "engine";
     });
     ASSERT_NE(entity_type, type_summaries.array().end()) << type_summaries.stringify();
     const auto entity_type_id = entity_type->at("id").string();
@@ -758,13 +759,14 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
               renamed_engine + "::Entity")
         << entity_dependency_page.stringify();
 
-    constexpr std::string_view entity_group_header{"classes/Entity/Entity.h"};
+    const auto entity_type_name = entity_type->at("name").string();
+    const auto entity_group_header = "classes/" + entity_type_name + "/" + entity_type_name + ".h";
     const auto grouped_entity = pdb_service.handle(
         "source/collectStructureMethods",
-        object({{"typeId", entity_type_id}, {"relativePath", std::string{entity_group_header}}}));
+        object({{"typeId", entity_type_id}, {"relativePath", entity_group_header}}));
     ASSERT_GT(grouped_entity.at("functionCount").integer(), 0) << grouped_entity.stringify();
     const auto grouped_entity_layout = pdb_service.handle(
-        "source/file/get", object({{"relativePath", std::string{entity_group_header}}}));
+        "source/file/get", object({{"relativePath", entity_group_header}}));
     ASSERT_TRUE(std::ranges::any_of(grouped_entity_layout.at("members").array(), [&](const auto& member) {
         return member.at("entityKind").string() == "function" &&
                member.at("entityId").string() == entity_function_id && member.at("role").string() == "declaration";
@@ -794,7 +796,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                 {"documentPath", grouped_entity_path},
                 {"functionId", entity_function_id}}));
     EXPECT_TRUE(std::ranges::find(group_namespace_rename.at("invalidatedFiles").array(),
-                                  std::string{entity_group_header},
+                                  entity_group_header,
                                   [](const auto& value) { return value.string(); }) !=
                 group_namespace_rename.at("invalidatedFiles").array().end())
         << group_namespace_rename.stringify();
