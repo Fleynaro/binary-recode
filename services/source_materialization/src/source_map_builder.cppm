@@ -2522,9 +2522,11 @@ public:
             const auto position = TypeRendering::find_identifier(search_text, *token);
             if (!position)
                 return true;
+            const auto leaf_start = search_base + *position;
+            const auto qualified_start = TypeRendering::qualified_source_name_start(source, leaf_start);
             return append_entity(std::string{type_id}, core::SourceMaterializationEntityKind::data_type,
-                                 core::SourceMaterializationRangeRole::use, search_base + *position,
-                                 search_base + *position + token->size(), std::string{owner_id},
+                                 core::SourceMaterializationRangeRole::use, qualified_start,
+                                 leaf_start + token->size(), std::string{owner_id},
                                  std::string{related_id}, std::string{type_id},
                                  symbol_name.empty() ? *token : std::string{symbol_name}, "type");
         };
@@ -3083,8 +3085,9 @@ private:
         const auto position = TypeRendering::find_identifier(lines[line_index], name, cursor);
         if (!position)
             return std::nullopt;
+        const auto qualified_start = TypeRendering::qualified_source_name_start(lines[line_index], *position);
         return core::SourceMapEntry{.start_line = static_cast<std::uint32_t>(line_index),
-                                    .start_column = static_cast<std::uint32_t>(*position),
+                                    .start_column = static_cast<std::uint32_t>(qualified_start),
                                     .end_line = static_cast<std::uint32_t>(line_index),
                                     .end_column = static_cast<std::uint32_t>(*position + name.size())};
     }

@@ -9215,11 +9215,13 @@ public:
                                     const auto type_position =
                                         find_identifier(declaration.substr(0, *name_position), emitted_type_name);
                                     if (type_position) {
+                                        const auto qualified_type_start =
+                                            TypeRendering::qualified_source_name_start(declaration, *type_position);
+                                        const auto qualified_type_end = *type_position + emitted_type_name.size();
                                         entries.push_back(object(
                                             {{"range",
-                                              source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                                           static_cast<std::uint32_t>(*type_position +
-                                                                                      emitted_type_name.size()))},
+                                              source_range(line, static_cast<std::uint32_t>(qualified_type_start), line,
+                                                           static_cast<std::uint32_t>(qualified_type_end))},
                                              {"entityType", "global"},
                                              {"entityId", id},
                                              {"name", symbol.name},
@@ -9230,9 +9232,8 @@ public:
                                         // token for navigation.
                                         entries.push_back(object(
                                             {{"range",
-                                              source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                                           static_cast<std::uint32_t>(*type_position +
-                                                                                      emitted_type_name.size()))},
+                                              source_range(line, static_cast<std::uint32_t>(qualified_type_start), line,
+                                                           static_cast<std::uint32_t>(qualified_type_end))},
                                              {"entityType", "type"},
                                              {"entityId", type->id},
                                              {"name", type->name},
@@ -12720,6 +12721,9 @@ public:
                 const auto type_position =
                     find_identifier(std::string_view{declaration->second}.substr(0U, name_position), type_token);
                 if (type_position) {
+                    const auto qualified_type_start =
+                        TypeRendering::qualified_source_name_start(declaration->second, *type_position);
+                    const auto qualified_type_end = *type_position + type_token.size();
                     std::string definition_type_path;
                     const std::array requested_type_ids{concrete_type->id};
                     const auto memberships = query->data_type_file_paths_for_types(requested_type_ids);
@@ -12730,9 +12734,10 @@ public:
                             definition_type_path = membership->relative_path;
                     }
                     auto type_edit =
-                        object({{"range", source_range(declaration->first, static_cast<std::uint32_t>(*type_position),
+                        object({{"range", source_range(declaration->first,
+                                                       static_cast<std::uint32_t>(qualified_type_start),
                                                        declaration->first,
-                                                       static_cast<std::uint32_t>(*type_position + type_token.size()))},
+                                                       static_cast<std::uint32_t>(qualified_type_end))},
                                 {"entityType", "global"},
                                 {"entityId", declaration_id},
                                 {"name", effective_name},
@@ -12745,9 +12750,10 @@ public:
                     selected_entries.push_back(std::move(type_edit));
 
                     auto type_reference =
-                        object({{"range", source_range(declaration->first, static_cast<std::uint32_t>(*type_position),
+                        object({{"range", source_range(declaration->first,
+                                                       static_cast<std::uint32_t>(qualified_type_start),
                                                        declaration->first,
-                                                       static_cast<std::uint32_t>(*type_position + type_token.size()))},
+                                                       static_cast<std::uint32_t>(qualified_type_end))},
                                 {"entityType", "type"},
                                 {"entityId", concrete_type->id},
                                 {"name", type_token},

@@ -264,6 +264,7 @@ TEST(SourceMaterializationSourceMap, MapsCanonicalGzfFieldTypeTokensAtTheCaret) 
     core::DataTypeDescriptor entity;
     entity.id = "type.entity";
     entity.name = "Entity";
+    entity.namespace_name = "engine::entities";
     entity.kind = core::DataTypeKind::structure;
     entity.size = 12U;
     entity.fields = {core::DataTypeField{.id = "field.entity.id", .name = "id", .type_id = "ghidra.type.115",
@@ -705,7 +706,7 @@ TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAnd
         "// Function comment: Updates an entity\n"
         "// Parameter comment (entity): Input entity\n"
         "namespace game {\n"
-        "int32 __cdecl update_entity(Entity* entity, int32 flags);\n"
+        "int32 __cdecl update_entity(engine::entities::Entity* entity, int32 flags);\n"
         "}\n";
     const core::SourceMaterializationSourceMapContext context{
         .file_id = "functions.update.header",
@@ -733,6 +734,20 @@ TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAnd
     ASSERT_NE(parameter_type, mapped->end());
     EXPECT_EQ(parameter_type->related_entity_id, "function.update_entity.parameter.0");
     EXPECT_EQ(parameter_type->referenced_type_id, "type.entity_ptr");
+    const auto parameter_type_line = source_line_at(text, parameter_type->start_line);
+    const auto parameter_type_spelling = parameter_type_line.substr(
+        parameter_type->start_column, parameter_type->end_column - parameter_type->start_column);
+    EXPECT_EQ(parameter_type_spelling, "engine::entities::Entity");
+    for (const auto component_offset : {std::size_t{1U}, std::string_view{"engine::"}.size() + 1U,
+                                        std::string_view{"engine::entities::"}.size() + 1U}) {
+        const auto selected_type = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, parameter_type->start_line,
+            parameter_type->start_column + static_cast<std::uint32_t>(component_offset));
+        ASSERT_TRUE(selected_type.has_value());
+        ASSERT_TRUE(selected_type->has_value());
+        EXPECT_EQ((*mapped)[**selected_type].entity_id, "type.entity_ptr");
+        EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+    }
     const auto return_type = find("type.i32", "type");
     ASSERT_NE(return_type, mapped->end());
     EXPECT_EQ(return_type->related_entity_id, "");
@@ -742,6 +757,125 @@ TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAnd
     const auto parameter_comment = find("function.update_entity.parameter.0", "comment");
     ASSERT_NE(parameter_comment, mapped->end());
     EXPECT_EQ(parameter_comment->comment_value, "Input entity");
+}
+
+/// Verifies qualified parameter types in implementation definitions resolve through namespace components.
+TEST(SourceMaterializationSourceMap, MapsQualifiedParameterTypesInFunctionDefinitions) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"FUN_140002080"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140002080U}};
+    function.name = "damage";
+    function.namespace_name = "engine::Ped";
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.this_call = true;
+    signature.parameters = {
+        core::FunctionParameter{.name = "this_", .type = core::DataTypeId{"type.ped_ptr"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U},
+    };
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.name = "Ped_";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.ped_ptr";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped.id;
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    const std::vector<core::DataTypeDescriptor> types{ped, ped_pointer, int4};
+    constexpr std::string_view source_text =
+        "void_t __thiscall engine::Ped::damage(engine::Ped_* this_, int4 param_1) {\n"
+        "    return;\n"
+        "}\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "function.damage.source",
+        .relative_path = "functions/FUN_140002080/FUN_140002080.cpp",
+        .file_generation = 1U,
+    };
+
+    const auto mapped =
+        source::SourceMapBuilder::map_function_declaration(source_text, function, signature, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto receiver_type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "type.ped_ptr" && entry.related_entity_id == "FUN_140002080.parameter.0" &&
+               entry.edit_target == "type";
+    });
+    ASSERT_NE(receiver_type, mapped->end());
+    EXPECT_EQ(source_line_at(source_text, receiver_type->start_line)
+                  .substr(receiver_type->start_column, receiver_type->end_column - receiver_type->start_column),
+              "engine::Ped_");
+    for (const auto component_offset : {std::size_t{1U}, std::string_view{"engine::"}.size() + 1U}) {
+        const auto selected_type = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, receiver_type->start_line,
+            receiver_type->start_column + static_cast<std::uint32_t>(component_offset));
+        ASSERT_TRUE(selected_type.has_value());
+        ASSERT_TRUE(selected_type->has_value());
+        EXPECT_EQ((*mapped)[**selected_type].entity_id, "type.ped_ptr");
+        EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+    }
+}
+
+/// Verifies structure field type ranges include every namespace component of a qualified emitted type.
+TEST(SourceMaterializationSourceMap, MapsQualifiedFieldTypesAcrossNestedNamespaces) {
+    core::DataTypeDescriptor holder;
+    holder.id = "type.holder";
+    holder.name = "Holder";
+    holder.kind = core::DataTypeKind::structure;
+    holder.fields = {core::DataTypeField{.id = "field.holder.actor", .name = "actor", .type_id = "type.ped_ptr",
+                                         .offset = 0U, .length = 8U, .ordinal = 0U}};
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.name = "Ped_";
+    ped.namespace_name = "engine::entities";
+    ped.kind = core::DataTypeKind::structure;
+
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.ped_ptr";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped.id;
+
+    const std::vector<core::DataTypeDescriptor> types{holder, ped, ped_pointer};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.holder\">\n"
+        "struct Holder {\n"
+        "    engine::entities::Ped_* actor; // offset 0\n"
+        "};\n"
+        "// </recode-type>\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.holder",
+        .relative_path = "types/holder.h",
+        .file_generation = 10U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto field_type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.related_entity_id == "field.holder.actor" && entry.edit_target == "type";
+    });
+    ASSERT_NE(field_type, mapped->end());
+    EXPECT_EQ(source_line_at(source_text, field_type->start_line)
+                  .substr(field_type->start_column, field_type->end_column - field_type->start_column),
+              "engine::entities::Ped_");
+    for (const auto component_offset : {std::size_t{1U}, std::string_view{"engine::"}.size() + 1U,
+                                        std::string_view{"engine::entities::"}.size() + 1U}) {
+        const auto selected_type = source::SourceMapBuilder::resolve_source_cursor(
+            *mapped, field_type->start_line,
+            field_type->start_column + static_cast<std::uint32_t>(component_offset));
+        ASSERT_TRUE(selected_type.has_value());
+        ASSERT_TRUE(selected_type->has_value());
+        EXPECT_EQ((*mapped)[**selected_type].entity_id, "type.ped");
+        EXPECT_EQ((*mapped)[**selected_type].related_entity_id, "field.holder.actor");
+        EXPECT_EQ((*mapped)[**selected_type].edit_target, "type");
+    }
 }
 
 TEST(SourceMaterializationSourceMap, MapsMemberDeclarationsUsingTheCanonicalNamespaceAndStoredNames) {
@@ -1840,6 +1974,35 @@ TEST(SourceMaterializationSourceMap, MapsLocalDeclarationAndDeclaratorTypeTokens
     }
     std::ranges::sort(type_tokens);
     EXPECT_EQ(type_tokens, (std::vector<std::string_view>{"[2][3]", "int"}));
+}
+
+/// Verifies namespaced type spellings remain one editable local declaration range.
+TEST(SourceMaterializationSourceMap, MapsQualifiedLocalDeclarationTypesAcrossNestedNamespaces) {
+    constexpr std::string_view text =
+        "void inspect() {\n"
+        "    engine::entities::Ped_* actor;\n"
+        "    consume(actor);\n"
+        "}\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "actor",
+         .entity_id = "function.inspect.local.actor",
+         .entity_kind = core::SourceMaterializationEntityKind::local,
+         .name = "actor",
+         .map_local_declaration = true,
+         .type_id = "type.ped_ptr"},
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{
+            .source = text, .function_name = "inspect", .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "function.inspect.local.actor" && entry.edit_target == "type";
+    });
+    ASSERT_NE(type, mapped->end());
+    EXPECT_EQ(text.substr(type->range.first, type->range.second - type->range.first),
+              "engine::entities::Ped_*");
 }
 
 TEST(SourceMaterializationSourceMap, MapsTypedMemberAccessesAndSkipsCommentsAndLiterals) {

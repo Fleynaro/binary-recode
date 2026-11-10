@@ -1736,17 +1736,24 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto receiver_start = static_cast<std::size_t>(receiver_range.at("startCharacter").integer());
     const auto receiver_end = static_cast<std::size_t>(receiver_range.at("endCharacter").integer());
     ASSERT_LE(receiver_end, receiver_header_lines[receiver_line].size()) << receiver_header_lines[receiver_line];
-    EXPECT_EQ(receiver_header_lines[receiver_line].substr(receiver_start, receiver_end - receiver_start), "Ped_");
-    const auto resolved_receiver_type = migration_service.handle(
-        "source/resolveSymbol",
-        object({{"documentPath", receiver_header_path.string()},
-                {"functionId", std::string{receiver_function_id}},
-                {"line", receiver_range.at("startLine")},
-                {"character", receiver_range.at("startCharacter")}}));
-    ASSERT_FALSE(resolved_receiver_type.is_null()) << receiver_type_entry->stringify();
-    EXPECT_EQ(resolved_receiver_type.at("editTarget").string(), "type") << resolved_receiver_type.stringify();
-    EXPECT_EQ(resolved_receiver_type.at("fieldId").string(), receiver_parameter_id)
-        << resolved_receiver_type.stringify();
+    EXPECT_EQ(receiver_header_lines[receiver_line].substr(receiver_start, receiver_end - receiver_start),
+              "engine::Ped_");
+    const auto resolve_receiver_type_at = [&](std::size_t character) {
+        return migration_service.handle(
+            "source/resolveSymbol",
+            object({{"documentPath", receiver_header_path.string()},
+                    {"functionId", std::string{receiver_function_id}},
+                    {"line", receiver_range.at("startLine")},
+                    {"character", static_cast<std::int64_t>(character)}}));
+    };
+    for (const auto character : {receiver_start + 1U,
+                                 receiver_start + std::string_view{"engine::"}.size() + 1U}) {
+        const auto resolved_receiver_type = resolve_receiver_type_at(character);
+        ASSERT_FALSE(resolved_receiver_type.is_null()) << receiver_type_entry->stringify();
+        EXPECT_EQ(resolved_receiver_type.at("editTarget").string(), "type") << resolved_receiver_type.stringify();
+        EXPECT_EQ(resolved_receiver_type.at("fieldId").string(), receiver_parameter_id)
+            << resolved_receiver_type.stringify();
+    }
 
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = decompiler_get_when_ready(

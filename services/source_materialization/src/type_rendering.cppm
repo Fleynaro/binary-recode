@@ -666,6 +666,32 @@ public:
         return std::nullopt;
     }
 
+    /// Finds the first namespace component attached to a source-mapped type-name leaf.
+    /// @param source Exact emitted C++ bytes containing the already-resolved leaf token.
+    /// @param leaf_start Byte offset of that token's first character.
+    /// @return Start of the contiguous `component::` chain, excluding a leading global `::` operator.
+    [[nodiscard]] static std::size_t qualified_source_name_start(std::string_view source,
+                                                                  std::size_t leaf_start) noexcept {
+        if (leaf_start > source.size())
+            return leaf_start;
+        const auto is_identifier_character = [](char character) noexcept {
+            const auto value = static_cast<unsigned char>(character);
+            return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                   (value >= '0' && value <= '9') || character == '_';
+        };
+        auto qualified_start = leaf_start;
+        while (qualified_start >= 2U && source[qualified_start - 2U] == ':' && source[qualified_start - 1U] == ':') {
+            auto component_start = qualified_start - 2U;
+            while (component_start > 0U && is_identifier_character(source[component_start - 1U]))
+                --component_start;
+            if (component_start == qualified_start - 2U ||
+                (source[component_start] >= '0' && source[component_start] <= '9'))
+                break;
+            qualified_start = component_start;
+        }
+        return qualified_start;
+    }
+
     /// Converts an archived name or namespace component into a short, readable C++ identifier.
     /// @param value Original identifier or category component from an external type manager.
     /// @return The original spelling when valid, otherwise a normalized spelling with unsafe punctuation replaced.
