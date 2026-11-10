@@ -429,6 +429,45 @@ public:
             for (const auto& [category, count] : selected->category_counts)
                 category_counts[category] += static_cast<std::int64_t>(count);
 
+            // Search can match any alias at an address, but generated globals publish one preferred data symbol.
+            // Resolve the aliases for this bounded page in one indexed query so the displayed name follows the
+            // same data-type, primary-symbol, source-priority, and stable-ID ordering as generated source.
+            std::vector<core::AddressRange> global_address_ranges;
+            std::set<std::string> queried_global_locations;
+            for (const auto& match : selected->rows) {
+                if (match.category != "global" || !match.address)
+                    continue;
+                const auto location = global_location_key(match.address->space.name(), match.address->offset);
+                if (queried_global_locations.insert(location).second)
+                    global_address_ranges.emplace_back(*match.address, *match.address);
+            }
+            std::vector<core::Symbol> address_symbols;
+            if (!global_address_ranges.empty()) {
+                const auto selected_symbols =
+                    query_view->symbols_of_kind_in_address_ranges(core::SymbolKind::data, global_address_ranges);
+                if (!selected_symbols)
+                    throw RpcError{-32001, "Unable to resolve canonical global search names: " +
+                                               selected_symbols.error().message};
+                address_symbols = std::move(*selected_symbols);
+            }
+            std::unordered_map<std::string, const core::Symbol*> preferred_globals_by_address;
+            preferred_globals_by_address.reserve(address_symbols.size());
+            for (const auto& symbol : address_symbols) {
+                if (!symbol.address || symbol.name.empty())
+                    continue;
+                const auto location = global_location_key(symbol.address->space.name(), symbol.address->offset);
+                const auto [existing, inserted] = preferred_globals_by_address.try_emplace(location, &symbol);
+                if (inserted)
+                    continue;
+                const auto* current = existing->second;
+                const auto candidate_rank =
+                    std::tuple{symbol.data_type.has_value(), symbol.primary, symbol.source_priority};
+                const auto current_rank =
+                    std::tuple{current->data_type.has_value(), current->primary, current->source_priority};
+                if (candidate_rank > current_rank ||
+                    (candidate_rank == current_rank && symbol.id.value() < current->id.value()))
+                    existing->second = &symbol;
+            }
             for (const auto& match : selected->rows) {
                 if (match.category == "global") {
                     if (!match.address)
@@ -437,19 +476,29 @@ public:
                     const auto key = global_location_key(match.address->space.name(), match.address->offset);
                     if (!indexed_global_locations.insert(key).second)
                         continue;
-                    // SQL chooses a bounded recent page; address de-dup preserves one visible identity per global.
+                    // Keep the matched identity for cursor stability, while presenting the same preferred alias as
+                    // generated source and resolving its namespace by stable identity after namespace renames.
+                    const auto preferred = preferred_globals_by_address.find(key);
+                    const auto* display_symbol =
+                        preferred == preferred_globals_by_address.end() ? nullptr : preferred->second;
+                    const auto display_name =
+                        display_symbol == nullptr
+                            ? display_qualified_name({}, match.namespace_name, match.name)
+                            : display_qualified_name(display_symbol->namespace_id, display_symbol->namespace_name,
+                                                     display_symbol->name);
                     auto result = object(
                         {{"id", match.entity_id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
                          {"dependencyEntityId", "global." + match.address->space.name() + "." + address_text},
-                         {"name", display_qualified_name({}, match.namespace_name, match.name)},
+                         {"name", display_name},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                          {"navigation",
                           object({{"kind", "listing"}, {"imageId", context_.image_id}, {"address", address_text}})}});
-                    if (!match.comment.empty())
-                        result.object()["comment"] = match.comment;
+                    if (display_symbol != nullptr ? !display_symbol->comment.empty() : !match.comment.empty())
+                        result.object()["comment"] =
+                            display_symbol != nullptr ? display_symbol->comment : match.comment;
                     add_result(std::move(result), {}, {}, false);
                     continue;
                 }
