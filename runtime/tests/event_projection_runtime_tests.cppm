@@ -2774,13 +2774,19 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
             "'event_history_target_recent','event_history_operation_recent','references_projection_target_key',"
             "'references_projection_owner',"
             "'functions_by_name','functions_by_space_entry','symbols_by_classification',"
-            "'symbols_by_name_namespace','symbols_by_scope_address','symbols_by_address','regions_by_address',"
+                "'symbols_by_name_namespace','symbols_by_namespace_name','symbols_by_scope_address','symbols_by_address',"
+                "'project_namespaces_by_search_path','project_namespaces_by_leaf_name',"
+                "'regions_by_address','function_current_by_namespace_name',"
             "'data_objects_by_range','data_objects_by_string_identity','data_type_files_by_path',"
                 "'data_type_search_by_category','data_type_search_by_unqualified_name');");
     };
     auto secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
-    EXPECT_EQ(*secondary_index_count, 19U);
+    EXPECT_EQ(*secondary_index_count, 23U);
+    const auto field_type_reverse_index_count = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='data_type_search_by_field_type';");
+    ASSERT_TRUE(field_type_reverse_index_count);
+    EXPECT_EQ(*field_type_reverse_index_count, 1U);
     const auto unqualified_type_name_plan = (*connection)->query_text_rows(
         "EXPLAIN QUERY PLAN SELECT d.event_id,d.type_id FROM data_type_search_documents d "
         "INDEXED BY data_type_search_by_unqualified_name JOIN current_entity_events current "
@@ -2792,6 +2798,15 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     ASSERT_TRUE(unqualified_type_name_plan);
     EXPECT_TRUE(std::ranges::any_of(*unqualified_type_name_plan, [](const auto& row) {
         return row.size() > 3U && row[3].find("data_type_search_by_unqualified_name") != std::string::npos;
+    }));
+    const auto qualified_type_field_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT result_id FROM data_type_search_documents "
+        "INDEXED BY data_type_search_by_field_type WHERE project_id=? AND category='field' "
+        "AND field_type_id IN ('sample-type');",
+        std::array<std::string, 1>{project.value()});
+    ASSERT_TRUE(qualified_type_field_plan);
+    EXPECT_TRUE(std::ranges::any_of(*qualified_type_field_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("data_type_search_by_field_type") != std::string::npos;
     }));
     connection->reset();
     const auto bulk_started = projection_store.begin_bulk_projection_build();
@@ -2818,6 +2833,10 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
     EXPECT_EQ(*secondary_index_count, 0U);
+    const auto deferred_field_type_index_count = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='data_type_search_by_field_type';");
+    ASSERT_TRUE(deferred_field_type_index_count);
+    EXPECT_EQ(*deferred_field_type_index_count, 0U);
     const auto canonical_symbol_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbols;");
     ASSERT_TRUE(canonical_symbol_rows);
     EXPECT_EQ(*canonical_symbol_rows, events.size());
@@ -2841,7 +2860,57 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     EXPECT_EQ(*restored_rank_insert_trigger_count, 2U);
     secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
-    EXPECT_EQ(*secondary_index_count, 19U);
+    EXPECT_EQ(*secondary_index_count, 23U);
+    const auto restored_field_type_index_count = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='data_type_search_by_field_type';");
+    ASSERT_TRUE(restored_field_type_index_count);
+    EXPECT_EQ(*restored_field_type_index_count, 1U);
+    const auto qualified_symbol_name_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM symbols INDEXED BY symbols_by_namespace_name "
+        "WHERE namespace_id=? AND namespace_id<>'' AND name LIKE ? ESCAPE '\\';",
+        std::array<std::string, 2>{"sample-namespace", "%fixture%"});
+    ASSERT_TRUE(qualified_symbol_name_plan);
+    EXPECT_TRUE(std::ranges::any_of(*qualified_symbol_name_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("symbols_by_namespace_name") != std::string::npos;
+    }));
+    const auto qualified_function_name_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM function_current_by_name "
+        "INDEXED BY function_current_by_namespace_name WHERE project_id=? AND namespace_id<>'' "
+        "AND namespace_id=? AND name LIKE ? ESCAPE '\\';",
+        std::array<std::string, 3>{project.value(), "sample-namespace", "%fixture%"});
+    ASSERT_TRUE(qualified_function_name_plan);
+    EXPECT_TRUE(std::ranges::any_of(*qualified_function_name_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("function_current_by_namespace_name") != std::string::npos;
+    }));
+    const auto current_namespace_subtree_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT namespace_id FROM project_namespaces INDEXED BY "
+        "project_namespaces_by_current_path WHERE project_id=? AND "
+        "(current_path=? OR (current_path>=? AND current_path<?));",
+        std::array<std::string, 4>{project.value(), "sample-namespace", "sample-namespace::",
+                                   "sample-namespace::\xF4\x8F\xBF\xBF"});
+    ASSERT_TRUE(current_namespace_subtree_plan);
+    EXPECT_TRUE(std::ranges::any_of(*current_namespace_subtree_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("project_namespaces_by_current_path") != std::string::npos;
+    }));
+    const auto current_namespace_prefix_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT namespace_id,current_path FROM project_namespaces INDEXED BY "
+        "project_namespaces_by_search_path WHERE project_id=? AND current_path COLLATE NOCASE>=? "
+        "AND current_path COLLATE NOCASE<? ORDER BY current_path COLLATE NOCASE,namespace_id LIMIT 30;",
+        std::array<std::string, 3>{project.value(), "engine::Ped", "engine::Ped\xF4\x8F\xBF\xBF"});
+    ASSERT_TRUE(current_namespace_prefix_plan);
+    EXPECT_TRUE(std::ranges::any_of(*current_namespace_prefix_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("project_namespaces_by_search_path") != std::string::npos;
+    }));
+    const auto current_namespace_leaf_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT namespace_id,current_path FROM project_namespaces INDEXED BY "
+        "project_namespaces_by_leaf_name WHERE project_id=? AND leaf_name COLLATE NOCASE>=? "
+        "AND leaf_name COLLATE NOCASE<? ORDER BY leaf_name COLLATE NOCASE,current_path COLLATE NOCASE,"
+        "namespace_id LIMIT 30;",
+        std::array<std::string, 3>{project.value(), "Ped", "Ped\xF4\x8F\xBF\xBF"});
+    ASSERT_TRUE(current_namespace_leaf_plan);
+    EXPECT_TRUE(std::ranges::any_of(*current_namespace_leaf_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("project_namespaces_by_leaf_name") != std::string::npos;
+    }));
     const std::vector<std::string> reference_owner_query_values{
         "project-migrator.ghidra-gzf.references", "sample-project-scope", "active-set"};
     const auto reference_owner_query_plan = (*connection)->query_text_rows(

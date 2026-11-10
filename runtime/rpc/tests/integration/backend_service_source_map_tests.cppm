@@ -270,7 +270,18 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                   {"alignment", std::int64_t{1}},
                                   {"fields", JsonValue::Array{}}})},
                 {"relativePath", relative_path}})));
+    const auto global_id = global_id_for_export("engine_state");
+    static_cast<void>(service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", global_id}, {"newName", initial_path + "::engine_state"}})));
     const auto document_path = (project_root_ / "recode" / relative_path).string();
+    const auto initial_qualified_global = service().handle(
+        "search/global", object({{"query", initial_path + "::engine_state"}, {"filter", "globals"},
+                                  {"requestId", "rpc-qualified-global-before-namespace-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(initial_qualified_global.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id &&
+               result.at("name").string() == initial_path + "::engine_state";
+    })) << initial_qualified_global.stringify();
     const auto source_map = service().handle(
         "source/map", object({{"documentPath", document_path}}));
     const auto& entries = source_map.at("entries").array();
@@ -282,6 +293,19 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     ASSERT_NE(initial_namespace, entries.end()) << source_map.stringify();
     EXPECT_EQ(initial_namespace->at("editTarget").string(), "name");
     const auto nested_namespace_id = initial_namespace->at("namespaceId").string();
+    const auto initial_namespace_search = service().handle(
+        "search/global", object({{"query", initial_path}, {"filter", "namespaces"},
+                                  {"requestId", "rpc-qualified-namespace-before-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(initial_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == nested_namespace_id && result.at("name").string() == initial_path &&
+               result.at("kind").string() == "namespaces";
+    })) << initial_namespace_search.stringify();
+    const auto unqualified_namespace_search = service().handle(
+        "search/global", object({{"query", "Nested"}, {"filter", "namespaces"},
+                                  {"requestId", "rpc-unqualified-namespace-search"}}));
+    EXPECT_TRUE(std::ranges::any_of(unqualified_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == nested_namespace_id && result.at("name").string() == initial_path;
+    })) << unqualified_namespace_search.stringify();
     const auto initial_parent_namespace = std::ranges::find_if(entries, [&](const auto& entry) {
         const auto* path = entry.find("namespacePath");
         return entry.at("entityType").string() == "namespace" && path != nullptr &&
@@ -323,6 +347,44 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
     EXPECT_TRUE(std::ranges::find(outer_rename.at("invalidatedFiles").array(), relative_path,
                                   [](const auto& value) { return value.string(); }) !=
                 outer_rename.at("invalidatedFiles").array().end());
+    const auto renamed_qualified_global = service().handle(
+        "search/global", object({{"query", "rpc_namespace_after_" + suffix + "::Nested::engine_state"},
+                                  {"filter", "globals"},
+                                  {"requestId", "rpc-qualified-global-after-namespace-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_qualified_global.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested::engine_state";
+    })) << renamed_qualified_global.stringify();
+    const auto case_insensitive_renamed_global = service().handle(
+        "search/global", object({{"query", "RPC_NAMESPACE_AFTER_" + suffix + "::NESTED::ENGINE_STATE"},
+                                  {"filter", "globals"},
+                                  {"requestId", "rpc-case-insensitive-global-after-namespace-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(case_insensitive_renamed_global.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested::engine_state";
+    })) << case_insensitive_renamed_global.stringify();
+    const auto renamed_namespace_search = service().handle(
+        "search/global", object({{"query", "rpc_namespace_after_" + suffix + "::Nested"},
+                                  {"filter", "namespaces"},
+                                  {"requestId", "rpc-qualified-namespace-after-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == nested_namespace_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested";
+    })) << renamed_namespace_search.stringify();
+    const auto stale_qualified_global = service().handle(
+        "search/global", object({{"query", initial_path + "::engine_state"}, {"filter", "globals"},
+                                  {"requestId", "rpc-qualified-global-stale-namespace-path"}}));
+    EXPECT_FALSE(std::ranges::any_of(stale_qualified_global.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == global_id;
+    })) << stale_qualified_global.stringify();
+    const auto type_picker_namespace_search = service().handle(
+        "search/global", object({{"query", "RPC_NAMESPACE_AFTER_" + suffix + "::NESTED"}, {"filter", "types"},
+                                  {"typePicker", true}, {"requestId", "rpc-qualified-type-picker-namespace"},
+                                  {"limit", std::int64_t{30}}}));
+    EXPECT_TRUE(std::ranges::any_of(type_picker_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == type_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::Nested::RpcNamespaceRenameFixture";
+    })) << type_picker_namespace_search.stringify();
     const auto namespace_fanouts = service().handle(
         "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
     std::int64_t namespace_coordinator_task_id{};
@@ -388,6 +450,20 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                        "nested rename after parent refresh"));
     static_cast<void>(wait_for_source_file_regeneration(service(), namespace_file_layout.at("fileId").string(),
                                                         nested_rename_requested_unix_ms));
+    const auto nested_namespace_search = service().handle(
+        "search/global", object({{"query", "rpc_namespace_after_" + suffix + "::NestedRenamed"},
+                                  {"filter", "namespaces"},
+                                  {"requestId", "rpc-qualified-namespace-after-nested-rename"}}));
+    EXPECT_TRUE(std::ranges::any_of(nested_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == nested_namespace_id &&
+               result.at("name").string() == "rpc_namespace_after_" + suffix + "::NestedRenamed";
+    })) << nested_namespace_search.stringify();
+    const auto renamed_leaf_namespace_search = service().handle(
+        "search/global", object({{"query", "NestedRenamed"}, {"filter", "namespaces"},
+                                  {"requestId", "rpc-renamed-leaf-namespace-search"}}));
+    EXPECT_TRUE(std::ranges::any_of(renamed_leaf_namespace_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == nested_namespace_id;
+    })) << renamed_leaf_namespace_search.stringify();
     const auto nested_map = service().handle(
         "source/map", object({{"documentPath", document_path}}));
     EXPECT_TRUE(std::ranges::any_of(nested_map.at("entries").array(), [&](const auto& entry) {

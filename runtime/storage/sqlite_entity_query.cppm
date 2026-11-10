@@ -18,6 +18,52 @@ namespace telemetry = recode::observability::telemetry;
 
 namespace sqlite_entity_query_detail {
 
+/// Describes the two useful interpretations of a qualified search prefix.
+/// @param namespace_path Exact namespace before the final name fragment.
+/// @param name_fragment Partial or complete entity name following the final separator.
+/// @param namespace_prefix The complete query when it may itself name a namespace containing matching entities.
+struct QualifiedNameQuery final {
+    /// Exact current namespace path before the final qualified-name segment.
+    std::string_view namespace_path;
+    /// Partial entity name following the final `::`, empty for a trailing namespace separator.
+    std::string_view name_fragment;
+    /// Current query text interpreted as a namespace prefix, excluding a trailing `::` when present.
+    std::string_view namespace_prefix;
+};
+
+/// Prefix bounds for one current namespace path and all of its descendants.
+struct NamespaceSubtreeSearch final {
+    /// Exact current path included in the subtree.
+    std::string exact_path;
+    /// Lexicographic lower bound after the exact path.
+    std::string lower_bound;
+    /// Exclusive lexicographic upper bound for descendant paths.
+    std::string upper_bound;
+};
+
+/// Builds the same UTF-8 lexicographic path range used by the namespace catalog's subtree index.
+[[nodiscard]] inline NamespaceSubtreeSearch namespace_subtree_search(std::string_view current_path) {
+    NamespaceSubtreeSearch result;
+    result.exact_path = current_path;
+    result.lower_bound = result.exact_path + "::";
+    result.upper_bound = result.lower_bound;
+    result.upper_bound.append("\xF4\x8F\xBF\xBF");
+    return result;
+}
+
+/// Splits a qualified C++ name query while preserving a possible namespace-prefix interpretation.
+/// @param query User-entered text to split.
+/// @return Namespace path, name fragment, and optional whole-query namespace prefix; empty for unqualified text.
+[[nodiscard]] inline std::optional<QualifiedNameQuery> parse_qualified_name_query(std::string_view query) {
+    const auto separator = query.rfind("::");
+    if (separator == std::string_view::npos || separator == 0U)
+        return std::nullopt;
+    const bool trailing_separator = separator + 2U == query.size();
+    return QualifiedNameQuery{query.substr(0U, separator),
+                              trailing_separator ? std::string_view{} : query.substr(separator + 2U),
+                              trailing_separator ? query.substr(0U, separator) : query};
+}
+
 /// Builds a safe FTS5 trigram conjunction from ASCII identifier runs in a type-search query.
 /// Punctuation separates indexed runs; the exact LIKE predicate verifies the complete substring.
 [[nodiscard]] inline std::optional<std::string> fts_trigram_conjunction(std::string_view query) {
@@ -1222,27 +1268,15 @@ public:
             return std::unexpected(error);
         }
 
-        const auto namespace_separator = request.query.rfind("::");
-        const bool qualified_namespace_query = namespace_separator != std::string::npos && namespace_separator > 0U &&
-                                               namespace_separator + 2U < request.query.size();
+        const auto qualified_query = sqlite_entity_query_detail::parse_qualified_name_query(request.query);
+        const bool qualified_name_fragment = qualified_query.has_value() &&
+                                             !qualified_query->name_fragment.empty();
         std::string function_name_query = request.query;
-        std::string function_namespace_id;
-        if (qualified_namespace_query) {
-            const auto namespace_path = std::string_view{request.query}.substr(0U, namespace_separator);
-            const auto namespace_id = namespace_id_by_current_path(namespace_path);
-            if (!namespace_id) {
-                span.fail(namespace_id.error(), "resolve_qualified_namespace");
-                return std::unexpected(namespace_id.error());
-            }
-            if (!*namespace_id) {
-                if (request.cursor_last_modified_at)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::invalid_argument,
-                        "Function text-search cursor exceeds its match count"));
-                return SqliteEntityEventPage{contracts::ProjectModelEnumerationKind::functions, 0U, 0U, {}};
-            }
-            function_namespace_id = (**namespace_id).value();
-            function_name_query = request.query.substr(namespace_separator + 2U);
+        std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> function_prefix_namespace;
+        if (qualified_query) {
+            function_prefix_namespace =
+                sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
+            function_name_query = std::string{qualified_query->name_fragment};
         }
 
         std::string pattern{"%"};
@@ -1258,38 +1292,54 @@ public:
         // substring semantics and removes false positives from nonadjacent trigram matches.
         const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(function_name_query);
         const bool query_all = request.query.empty();
-        const bool use_trigram_index = !qualified_namespace_query && fts_match.has_value() &&
-                                       request.query.find("::") == std::string::npos;
-        // Empty queries can walk the recency index directly; qualified-name searches need one SQL predicate because
-        // the event-history text projection stores namespace and basename as separate fields.
-        const std::string from = query_all
-                                     ? " FROM current_entity_events c "
-                                     : use_trigram_index
-                                           ? " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
-                                             "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c "
-                                             "ON c.project_id=n.project_id AND c.aggregate_kind='function' AND "
-                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id "
-                                           : " FROM function_current_by_name n JOIN current_entity_events c ON "
-                                             "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
-                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
-        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
-                                          : " WHERE n.project_id=?";
-        const std::string exact_name_predicate = qualified_namespace_query
-            ? " AND n.namespace_id=? AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')"
-            :
-            " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
-            "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
-            "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
-            "LIKE ? ESCAPE '\\')";
-        if (!query_all) {
-            predicate += exact_name_predicate;
-        }
+        const bool use_trigram_index = !query_all && fts_match.has_value();
+        const std::string qualified_direct_predicate = !qualified_query
+            ? std::string{}
+            : !qualified_name_fragment
+                  ? " AND 0"
+                  : " AND n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) AND "
+                    "(CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')";
+        const std::string exact_name_predicate = qualified_query
+            ? " AND (" +
+                  (qualified_name_fragment
+                       ? std::string{"(n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM "
+                                     "direct_namespace_ids) AND "
+                                     "(CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\')) OR "}
+                       : std::string{}) +
+                  "(n.namespace_id<>'' AND n.namespace_id IN (SELECT namespace_id FROM matching_namespace_ids)))"
+            : " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
+              "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
+              "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
+              "LIKE ? ESCAPE '\\')";
+        const std::string direct_name_predicate = qualified_query ? qualified_direct_predicate : exact_name_predicate;
+        const auto namespace_subtree_cte = [&]() {
+            if (!function_prefix_namespace)
+                return std::string{};
+            return std::string{"WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                               "SELECT namespace_id FROM project_namespaces INDEXED BY "
+                               "project_namespaces_by_search_path WHERE project_id=? AND "
+                               "current_path COLLATE NOCASE=?), "
+                               "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                               "SELECT namespace_id FROM project_namespaces INDEXED BY "
+                               "project_namespaces_by_search_path WHERE project_id=? AND "
+                               "(current_path COLLATE NOCASE=? OR (current_path COLLATE NOCASE>=? AND "
+                               "current_path COLLATE NOCASE<?))) "};
+        };
+        const auto namespace_subtree_values = [&]() {
+            if (!function_prefix_namespace)
+                return std::vector<std::string>{};
+            return std::vector<std::string>{project_.value(), std::string{qualified_query->namespace_path},
+                                            project_.value(), function_prefix_namespace->exact_path,
+                                            function_prefix_namespace->lower_bound,
+                                            function_prefix_namespace->upper_bound};
+        };
         const auto make_values = [&]() {
-            std::vector<std::string> values{project_.value()};
+            auto values = namespace_subtree_values();
+            values.push_back(project_.value());
             if (!query_all) {
-                if (qualified_namespace_query) {
-                    values.push_back(function_namespace_id);
-                    values.push_back(pattern);
+                if (qualified_query) {
+                    if (qualified_name_fragment)
+                        values.push_back(pattern);
                 } else {
                     values.push_back(pattern);
                     values.push_back(pattern);
@@ -1307,19 +1357,72 @@ public:
                 " FROM function_current_by_name n JOIN current_entity_events c ON "
                 "c.project_id=n.project_id AND c.aggregate_kind='function' AND c.entity_id=n.entity_id AND "
                 "c.event_id=n.event_id ";
-            return "WITH function_matches(event_id,entity_id,created_key) AS ("
-                   "SELECT c.event_id,n.entity_id,c.created_key" + named_from + "WHERE n.project_id=? AND "
-                   "n.name<>''" + exact_name_predicate + " AND event_history_fts_v2 MATCH ? UNION ALL "
-                   "SELECT c.event_id,n.entity_id,c.created_key" + unnamed_from + "WHERE n.project_id=? AND "
-                   "n.name=''" + exact_name_predicate + ") ";
+            std::string cte = namespace_subtree_cte();
+            cte += (function_prefix_namespace ? ", " : "WITH ");
+            cte += "function_matches(event_id,entity_id,created_key) AS ("
+                "SELECT c.event_id,n.entity_id,c.created_key" + named_from + "WHERE n.project_id=? AND "
+                "n.name<>''" + direct_name_predicate + " AND event_history_fts_v2 MATCH ? UNION "
+                "SELECT c.event_id,n.entity_id,c.created_key" + unnamed_from + "WHERE n.project_id=? AND "
+                "n.name=''" + direct_name_predicate;
+            if (qualified_query && function_prefix_namespace) {
+                // A query can end at a namespace name, so include the indexed functions declared inside that namespace.
+                const std::string prefix_from =
+                    " FROM matching_namespace_ids qualified_namespace "
+                    "CROSS JOIN function_current_by_name n INDEXED BY function_current_by_namespace_name "
+                    "JOIN current_entity_events c ON c.project_id=n.project_id AND "
+                    "c.aggregate_kind='function' AND c.entity_id=n.entity_id AND c.event_id=n.event_id ";
+                cte += " UNION SELECT c.event_id,n.entity_id,c.created_key" + prefix_from +
+                       "WHERE n.project_id=? AND n.namespace_id<>'' AND "
+                       "n.namespace_id=qualified_namespace.namespace_id";
+            }
+            cte += ")";
+            cte.push_back(' ');
+            return cte;
         };
         const auto function_matches_values = [&]() {
-            return std::vector<std::string>{project_.value(), pattern, pattern, *fts_match,
-                                            project_.value(), pattern, pattern};
+            auto values = namespace_subtree_values();
+            const auto append_direct_values = [&] {
+                if (qualified_query) {
+                    if (qualified_name_fragment)
+                        values.push_back(pattern);
+                } else {
+                    values.push_back(pattern);
+                    values.push_back(pattern);
+                }
+            };
+            values.push_back(project_.value());
+            append_direct_values();
+            values.push_back(*fts_match);
+            values.push_back(project_.value());
+            append_direct_values();
+            if (qualified_query && function_prefix_namespace) {
+                values.push_back(project_.value());
+            }
+            return values;
         };
+        // Non-trigram qualified fallbacks stay bounded to namespace IDs through the namespace-first index.
+        const std::string from = query_all
+                                     ? " FROM current_entity_events c "
+                                     : use_trigram_index
+                                           ? " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
+                                             "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c "
+                                             "ON c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id "
+                                           : qualified_query
+                                           ? " FROM function_current_by_name n INDEXED BY function_current_by_namespace_name "
+                                             "JOIN current_entity_events c ON "
+                                             "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id "
+                                           : " FROM function_current_by_name n JOIN current_entity_events c ON "
+                                             "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
+        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
+                                          : " WHERE n.project_id=?";
+        if (!query_all)
+            predicate += exact_name_predicate;
         const auto count_sql = use_trigram_index
                                    ? function_matches_cte() + "SELECT COUNT(*) FROM function_matches;"
-                                   : "SELECT COUNT(*)" + from + predicate + ";";
+                                   : namespace_subtree_cte() + "SELECT COUNT(*)" + from + predicate + ";";
         const auto count_rows = [&]() {
             telemetry::Span count_span{"storage.sqlite_entity_query.function_text_search.count",
                                        telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
@@ -1357,7 +1460,8 @@ public:
         const auto selected_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
         auto page_sql = use_trigram_index
                             ? function_matches_cte() + "SELECT event_id,entity_id FROM function_matches"
-                            : "SELECT c.event_id," + std::string{selected_entity_id} + from + predicate;
+                            : namespace_subtree_cte() + "SELECT c.event_id," + std::string{selected_entity_id} +
+                                  from + predicate;
         auto page_values = use_trigram_index ? function_matches_values() : make_values();
         const auto ordered_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
         if (request.cursor_last_modified_at) {
@@ -1447,18 +1551,72 @@ public:
             return std::unexpected(error);
         }
 
+        const auto qualified_query = sqlite_entity_query_detail::parse_qualified_name_query(request.query);
+        const bool is_qualified_query = qualified_query.has_value();
+        const auto name_fragment = qualified_query ? qualified_query->name_fragment : std::string_view{request.query};
+        std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> prefix_namespace;
+        if (qualified_query) {
+            prefix_namespace = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
+        }
+
         std::string exact_pattern{"%"};
-        exact_pattern.reserve(request.query.size() + 2U);
-        for (const auto character : request.query) {
+        exact_pattern.reserve(name_fragment.size() + 2U);
+        for (const auto character : name_fragment) {
             // SQL wildcard characters remain literal user text in the final predicate.
             if (character == '%' || character == '_' || character == '\\')
                 exact_pattern.push_back('\\');
             exact_pattern.push_back(character);
         }
         exact_pattern.push_back('%');
-        const auto fts_pattern = "%" + request.query + "%";
+        const auto fts_pattern = "%" + std::string{name_fragment} + "%";
         // FTS5 trigram matching needs at least three characters; shorter text still stays inside SQLite.
-        const bool use_trigram_index = request.query.size() >= 3U;
+        const bool use_trigram_index = !is_qualified_query && request.query.size() >= 3U;
+        const bool use_qualified_name_trigram = is_qualified_query && name_fragment.size() >= 3U;
+        std::string qualified_candidate_cte;
+        std::vector<std::string> qualified_candidate_values;
+        if (is_qualified_query) {
+            const auto prefix = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
+            qualified_candidate_cte =
+                "WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND current_path COLLATE NOCASE=?), "
+                "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND (current_path COLLATE NOCASE=? OR "
+                "(current_path COLLATE NOCASE>=? AND current_path COLLATE NOCASE<?))), "
+                "matching_symbols(rowid) AS MATERIALIZED (";
+            qualified_candidate_values = {project_.value(), std::string{qualified_query->namespace_path},
+                                          project_.value(), prefix.exact_path, prefix.lower_bound, prefix.upper_bound};
+            std::string candidate_selects;
+            if (!name_fragment.empty()) {
+                if (use_qualified_name_trigram) {
+                    candidate_selects =
+                        "SELECT s.rowid FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid "
+                        "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\' AND s.namespace_id<>'' "
+                        "AND s.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids)";
+                    qualified_candidate_values.insert(qualified_candidate_values.end(),
+                                                      {fts_pattern, exact_pattern});
+                } else {
+                    candidate_selects =
+                        "SELECT s.rowid FROM symbols s INDEXED BY symbols_by_namespace_name "
+                        "WHERE s.namespace_id<>'' AND s.namespace_id IN (SELECT namespace_id FROM "
+                        "direct_namespace_ids) AND s.name LIKE ? ESCAPE '\\'";
+                    qualified_candidate_values.insert(qualified_candidate_values.end(),
+                                                      {exact_pattern});
+                }
+            }
+            if (prefix_namespace) {
+                if (!candidate_selects.empty())
+                    candidate_selects += " UNION ";
+                candidate_selects +=
+                    "SELECT s.rowid FROM matching_namespace_ids qualified_namespace "
+                    "CROSS JOIN symbols s INDEXED BY symbols_by_namespace_name "
+                    "WHERE s.namespace_id<>'' AND s.namespace_id=qualified_namespace.namespace_id";
+            }
+            if (candidate_selects.empty())
+                candidate_selects = "SELECT s.rowid FROM symbols s WHERE 0";
+            qualified_candidate_cte += candidate_selects + ") ";
+        }
         // Preserve the current classifier, including PDB provenance for rows with a weak kind discriminator.
         const std::string global_predicate =
             "(s.kind='data' OR s.source='pdb' OR s.entity_id LIKE 'pdb-%')";
@@ -1478,14 +1636,21 @@ public:
         const std::string direct_from =
             " FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
             "AND c.entity_id=s.entity_id ";
-        const std::string from = use_trigram_index ? indexed_from : direct_from;
+        const std::string qualified_from =
+            " FROM matching_symbols candidate CROSS JOIN symbols s ON s.rowid=candidate.rowid "
+            "JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
+            "AND c.entity_id=s.entity_id ";
+        const std::string from = is_qualified_query ? qualified_from : use_trigram_index ? indexed_from : direct_from;
         // `symbols` and its FTS index are current-state projections. Exact category totals do not need one lookup
         // into current_entity_events per symbol; keep that join only on bounded result pages that need timestamps.
         const std::string count_indexed_from = " FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid ";
         const std::string count_direct_from = " FROM symbols s ";
-        const std::string count_from = use_trigram_index ? count_indexed_from : count_direct_from;
+        const std::string qualified_count_from =
+            " FROM matching_symbols candidate CROSS JOIN symbols s ON s.rowid=candidate.rowid ";
+        const std::string count_from = is_qualified_query ? qualified_count_from
+                                             : use_trigram_index ? count_indexed_from : count_direct_from;
         std::string match_predicate;
-        if (!request.query.empty()) {
+        if (!is_qualified_query && !request.query.empty()) {
             if (!use_trigram_index)
                 match_predicate = " AND ((" + global_predicate +
                                   " AND s.global_search_text LIKE ? ESCAPE '\\') OR (NOT " + global_predicate +
@@ -1501,6 +1666,8 @@ public:
             eligible_predicate = " AND (NOT " + global_predicate + " OR "
                                  "(s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''))";
         const auto base_values = [&]() {
+            if (is_qualified_query)
+                return qualified_candidate_values;
             std::vector<std::string> values{project_.value()};
             if (!request.query.empty()) {
                 if (use_trigram_index) {
@@ -1618,8 +1785,12 @@ public:
                 "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + count_from + "WHERE 1=1" +
                 match_predicate + eligible_predicate + " GROUP BY " + bucket_expression + ";";
             auto count_values = base_values();
-            count_values.erase(count_values.begin());
-            if (const auto counted = run_count_query(count_sql, count_values, "current_symbol_projection");
+            if (!is_qualified_query)
+                count_values.erase(count_values.begin());
+            const auto complete_count_sql = is_qualified_query ? qualified_candidate_cte + count_sql : count_sql;
+            if (const auto counted = run_count_query(complete_count_sql, count_values,
+                                                     is_qualified_query ? "qualified_namespace_index"
+                                                                        : "current_symbol_projection");
                 !counted) {
                 span.fail(counted.error(), "count_symbol_text_matches");
                 return std::unexpected(counted.error());
@@ -1650,10 +1821,13 @@ public:
 
         for (const auto& [group, category_predicate] : page_groups) {
             const auto global_group = group == "globals";
-            auto values = use_trigram_index ? std::vector<std::string>{project_.value(), fts_pattern, exact_pattern}
-                              : base_values();
-            std::string page_sql = "SELECT s.entity_id,s.name,s.namespace,s.comment,s.space,CAST(s.address AS TEXT)," +
-                                   category_expression + ",c.created_key" + from;
+            auto values = is_qualified_query ? base_values()
+                          : use_trigram_index ? std::vector<std::string>{project_.value(), fts_pattern, exact_pattern}
+                                               : base_values();
+            if (is_qualified_query)
+                values.push_back(project_.value());
+            std::string page_sql = "SELECT s.entity_id,s.name,s.namespace,s.namespace_id,s.comment,s.space,"
+                                   "CAST(s.address AS TEXT)," + category_expression + ",c.created_key" + from;
             if (use_trigram_index) {
                 page_sql += global_group ? "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\'"
                                 : "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'";
@@ -1671,6 +1845,8 @@ public:
             }
             page_sql += " ORDER BY c.created_key DESC,s.entity_id ASC LIMIT CAST(? AS INTEGER);";
             values.push_back(std::to_string(request.limit));
+            if (is_qualified_query)
+                page_sql = qualified_candidate_cte + page_sql;
             const auto rows = connection_->query_text_rows_without_span(page_sql, values);
             if (!rows) {
                 span.fail(rows.error(), "read_symbol_text_search_page");
@@ -1684,7 +1860,7 @@ public:
                 return std::unexpected(error);
             }
             for (const auto& row : *rows) {
-                if (row.size() != 8U || row[0].empty() || row[6].empty() || row[7].empty()) {
+                if (row.size() != 9U || row[0].empty() || row[7].empty() || row[8].empty()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite symbol-search page contains an incomplete result row");
                     span.fail(error, "validate_symbol_text_search_row");
@@ -1692,16 +1868,16 @@ public:
                 }
                 std::uint64_t timestamp{};
                 const auto [end, parse_error] =
-                    std::from_chars(row[7].data(), row[7].data() + row[7].size(), timestamp);
-                if (parse_error != std::errc{} || end != row[7].data() + row[7].size()) {
+                    std::from_chars(row[8].data(), row[8].data() + row[8].size(), timestamp);
+                if (parse_error != std::errc{} || end != row[8].data() + row[8].size()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite symbol-search row has an invalid event timestamp");
                     span.fail(error, "parse_symbol_text_search_timestamp");
                     return std::unexpected(error);
                 }
                 std::optional<core::Address> address;
-                if (!row[5].empty()) {
-                    if (row[4].empty()) {
+                if (!row[6].empty()) {
+                    if (row[5].empty()) {
                         const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                              "SQLite symbol-search address has no address space");
                         span.fail(error, "validate_symbol_text_search_address");
@@ -1709,20 +1885,20 @@ public:
                     }
                     std::uint64_t offset{};
                     const auto [address_end, address_error] =
-                        std::from_chars(row[5].data(), row[5].data() + row[5].size(), offset);
-                    if (address_error != std::errc{} || address_end != row[5].data() + row[5].size()) {
+                        std::from_chars(row[6].data(), row[6].data() + row[6].size(), offset);
+                    if (address_error != std::errc{} || address_end != row[6].data() + row[6].size()) {
                         const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                              "SQLite symbol-search row has an invalid address");
                         span.fail(error, "parse_symbol_text_search_address");
                         return std::unexpected(error);
                     }
-                    address.emplace(core::Address{core::AddressSpaceId{row[4]}, offset});
+                    address.emplace(core::Address{core::AddressSpaceId{row[5]}, offset});
                 }
                 // Older projection checkpoints may still carry the pre-canonical SQL spelling. Normalize the
                 // selected row at the query boundary; this stays bounded by the requested page and avoids a
                 // project-wide migration on the interactive open path.
-                result.rows.push_back({row[0], core::source_symbol_identifier(row[1]), row[2], row[3],
-                                       std::move(address), row[6], group, timestamp});
+                result.rows.push_back({row[0], core::source_symbol_identifier(row[1]), row[2], row[3], row[4],
+                                       std::move(address), row[7], group, timestamp});
             }
         }
 
@@ -1956,11 +2132,19 @@ public:
             return result;
         }
 
+        const auto qualified_query = sqlite_entity_query_detail::parse_qualified_name_query(request.query);
+        const bool is_qualified_query = qualified_query.has_value();
+        const auto name_fragment = qualified_query ? qualified_query->name_fragment : std::string_view{request.query};
+        std::optional<sqlite_entity_query_detail::NamespaceSubtreeSearch> prefix_namespace;
+        if (qualified_query) {
+            prefix_namespace = sqlite_entity_query_detail::namespace_subtree_search(qualified_query->namespace_prefix);
+        }
+
         std::string exact_pattern{"%"};
-        exact_pattern.reserve(request.query.size() + 2U);
+        exact_pattern.reserve(name_fragment.size() + 2U);
         std::string prefix_pattern;
-        prefix_pattern.reserve(request.query.size() + 1U);
-        for (const auto character : request.query) {
+        prefix_pattern.reserve(name_fragment.size() + 1U);
+        for (const auto character : name_fragment) {
             // Escape SQL LIKE metacharacters so a user-entered percent or underscore remains literal search text.
             if (character == '%' || character == '_' || character == '\\')
                 exact_pattern.push_back('\\');
@@ -1971,10 +2155,83 @@ public:
         }
         exact_pattern.push_back('%');
         prefix_pattern.push_back('%');
-        const auto fts_pattern = "%" + request.query + "%";
-        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(request.query);
+        const auto fts_pattern = "%" + std::string{name_fragment} + "%";
+        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(name_fragment);
+        std::string qualified_type_candidate_cte;
+        std::vector<std::string> qualified_type_candidate_values;
+        if (is_qualified_query) {
+            qualified_type_candidate_cte =
+                "WITH direct_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND current_path COLLATE NOCASE=?), "
+                "matching_namespace_ids(namespace_id) AS NOT MATERIALIZED ("
+                "SELECT namespace_id FROM project_namespaces INDEXED BY project_namespaces_by_search_path "
+                "WHERE project_id=? AND (current_path COLLATE NOCASE=? OR "
+                "(current_path COLLATE NOCASE>=? AND current_path COLLATE NOCASE<?))), ";
+            qualified_type_candidate_values = {
+                project_.value(), std::string{qualified_query->namespace_path}, project_.value(),
+                prefix_namespace->exact_path, prefix_namespace->lower_bound, prefix_namespace->upper_bound};
+            std::string matched_type_selects;
+            if (!name_fragment.empty()) {
+                if (fts_match) {
+                    matched_type_selects =
+                        "SELECT d.result_id FROM data_type_search_fts f "
+                        "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
+                        "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field' "
+                        "AND d.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) "
+                        "AND d.name LIKE ? ESCAPE '\\'";
+                    qualified_type_candidate_values.insert(
+                        qualified_type_candidate_values.end(),
+                        {*fts_match, project_.value(), exact_pattern});
+                } else {
+                    matched_type_selects =
+                        "SELECT d.result_id FROM data_type_search_documents d "
+                        "INDEXED BY data_type_search_by_namespace_id "
+                        "WHERE d.project_id=? AND d.namespace_id IN (SELECT namespace_id FROM direct_namespace_ids) "
+                        "AND d.category<>'field' "
+                        "AND d.name LIKE ? ESCAPE '\\'";
+                    qualified_type_candidate_values.insert(qualified_type_candidate_values.end(),
+                                                           {project_.value(), exact_pattern});
+                }
+            }
+            if (prefix_namespace) {
+                if (!matched_type_selects.empty())
+                    matched_type_selects += " UNION ";
+                matched_type_selects +=
+                    "SELECT d.result_id FROM matching_namespace_ids qualified_namespace "
+                    "CROSS JOIN data_type_search_documents d "
+                    "INDEXED BY data_type_search_by_namespace_id "
+                    "WHERE d.project_id=? AND d.namespace_id=qualified_namespace.namespace_id "
+                    "AND d.category<>'field'";
+                qualified_type_candidate_values.push_back(project_.value());
+            }
+            if (matched_type_selects.empty())
+                matched_type_selects = "SELECT '' AS type_id WHERE 0";
+
+            qualified_type_candidate_cte += "matching_type_ids(type_id) AS MATERIALIZED (" + matched_type_selects +
+                                           "), matching_search_rows(rowid) AS MATERIALIZED (";
+            if (request.type_candidates_only) {
+                qualified_type_candidate_cte +=
+                    "SELECT d.rowid FROM data_type_search_documents d WHERE d.project_id=? "
+                    "AND d.category<>'field' AND d.result_id IN (SELECT type_id FROM matching_type_ids)) ";
+                qualified_type_candidate_values.push_back(project_.value());
+            } else {
+                qualified_type_candidate_cte +=
+                    "SELECT d.rowid FROM data_type_search_documents d WHERE d.project_id=? "
+                    "AND d.category<>'field' AND d.result_id IN (SELECT type_id FROM matching_type_ids) UNION "
+                    "SELECT d.rowid FROM data_type_search_documents d INDEXED BY data_type_search_by_type "
+                    "WHERE d.project_id=? AND d.category='field' AND "
+                    "d.type_id IN (SELECT type_id FROM matching_type_ids) UNION "
+                    "SELECT d.rowid FROM data_type_search_documents d INDEXED BY data_type_search_by_field_type "
+                    "WHERE d.project_id=? AND d.category='field' AND "
+                    "d.field_type_id IN (SELECT type_id FROM matching_type_ids)) ";
+                qualified_type_candidate_values.push_back(project_.value());
+                qualified_type_candidate_values.push_back(project_.value());
+                qualified_type_candidate_values.push_back(project_.value());
+            }
+        }
         bool use_indexed_candidates{};
-        if (fts_match) {
+        if (fts_match && !is_qualified_query) {
             if (request.type_candidates_only) {
                 use_indexed_candidates = true;
             } else {
@@ -1990,13 +2247,14 @@ public:
             }
         }
         const bool use_prefix_candidates =
-            !fts_match && request.query.size() <= 2U &&
+            !is_qualified_query && !fts_match && request.query.size() <= 2U &&
             std::ranges::all_of(request.query, [](unsigned char value) {
                 return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
                        (value >= '0' && value <= '9') || value == '_';
             });
         span.attribute("recode.storage.sqlite.type_search.strategy",
-                       use_indexed_candidates ? "materialized_trigram_candidates"
+                       is_qualified_query ? "qualified_namespace_and_name_indexes"
+                       : use_indexed_candidates ? "materialized_trigram_candidates"
                        : use_prefix_candidates ? "materialized_name_prefix_candidates"
                                                 : "project_document_scan");
         const std::string result_group = request.filter == "types"
@@ -2010,7 +2268,9 @@ public:
             "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
         // Keep the compact file table and FTS-selected type IDs outside the larger membership/document tables.
         // The reverse membership and parent/field indexes then expand only rows related to those selected keys.
-        const std::string candidate_cte = use_indexed_candidates
+        const std::string candidate_cte = is_qualified_query
+            ? qualified_type_candidate_cte
+            : use_indexed_candidates
             ? (request.type_candidates_only
                    ? std::string{"WITH matching_search_rows AS MATERIALIZED ("
                                 "SELECT f.rowid FROM data_type_search_fts f "
@@ -2050,7 +2310,7 @@ public:
             document_predicate += " AND d.category='field'";
         if (request.type_candidates_only)
             document_predicate += " AND d.category<>'field'";
-        if (!request.query.empty()) {
+        if (!is_qualified_query && !request.query.empty()) {
             if (use_indexed_candidates)
                 document_predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
             else if (use_prefix_candidates)
@@ -2067,6 +2327,11 @@ public:
         // canonical document projection directly; the current-event join is needed only to order/hydrate the page.
         const std::string predicate = document_predicate;
         const auto search_parameters = [&]() {
+            if (is_qualified_query) {
+                auto values = qualified_type_candidate_values;
+                values.push_back(project_.value());
+                return values;
+            }
             std::vector<std::string> values;
             if (use_indexed_candidates) {
                 if (request.type_candidates_only)
@@ -2096,7 +2361,7 @@ public:
         // Free-form queries retain substring matching; empty queries use the maintained project/category index.
         // CROSS JOIN is an intentional SQLite join-order barrier: candidate row IDs drive rowid lookups instead of
         // letting the planner scan the project/category index and test membership afterward.
-        const bool materialized_candidates = use_indexed_candidates || use_prefix_candidates;
+        const bool materialized_candidates = is_qualified_query || use_indexed_candidates || use_prefix_candidates;
         const std::string source = materialized_candidates
             ? " FROM matching_search_rows candidate "
               "CROSS JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
@@ -2389,6 +2654,145 @@ public:
         span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_count));
         span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.matches.size()));
         span.result("indexed_string_text_search_loaded");
+        return result;
+    }
+
+    /// Selects current namespaces using the indexed full path or final component, then resolves only one bounded page.
+    /// @param request Prefix text, optional stable namespace cursor, and a page limit within the shared bound.
+    /// @return Exact matching count and current stable identities, or a validation/storage diagnostic.
+    /// @throws No exception; SQLite and row-integrity failures are returned as diagnostics.
+    [[nodiscard]] core::Result<contracts::ProjectModelNamespaceTextSearchPage>
+    namespace_text_search_page(const contracts::ProjectModelNamespaceTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.namespace_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            request.cursor_namespace_id.size() > 256U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed namespace text search is outside its supported bounds");
+            span.fail(error, "validate_namespace_text_search");
+            return std::unexpected(error);
+        }
+        if (request.query.empty()) {
+            span.attribute("recode.storage.sqlite.page.total_rows", std::int64_t{0});
+            span.attribute("recode.storage.sqlite.page.returned_rows", std::int64_t{0});
+            span.result("empty_namespace_text_search");
+            return contracts::ProjectModelNamespaceTextSearchPage{};
+        }
+
+        const bool qualified_prefix = request.query.find("::") != std::string::npos;
+        const std::string_view search_column = qualified_prefix ? "current_path" : "leaf_name";
+        const std::string_view search_index = qualified_prefix ? "project_namespaces_by_search_path"
+                                                               : "project_namespaces_by_leaf_name";
+        std::string upper_bound = request.query;
+        upper_bound.append("\xF4\x8F\xBF\xBF");
+        std::string cursor_leaf;
+        std::string cursor_path;
+        if (!request.cursor_namespace_id.empty()) {
+            const auto cursor_rows = connection_->query_text_rows_without_span(
+                "SELECT leaf_name,current_path FROM project_namespaces WHERE project_id=? AND namespace_id=?;",
+                std::array<std::string, 2U>{project_.value(), request.cursor_namespace_id});
+            if (!cursor_rows) {
+                span.fail(cursor_rows.error(), "resolve_namespace_text_search_cursor");
+                return std::unexpected(cursor_rows.error());
+            }
+            if (cursor_rows->size() != 1U || cursor_rows->front().size() != 2U ||
+                cursor_rows->front()[0].empty() || cursor_rows->front()[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace text-search cursor no longer identifies a current path");
+                span.fail(error, "validate_namespace_text_search_cursor");
+                return std::unexpected(error);
+            }
+            cursor_leaf = cursor_rows->front()[0];
+            cursor_path = cursor_rows->front()[1];
+        }
+
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT COUNT(*) FROM project_namespaces INDEXED BY " + std::string{search_index} +
+                " WHERE project_id=? AND " + std::string{search_column} + " COLLATE NOCASE>=? AND " +
+                std::string{search_column} + " COLLATE NOCASE<?;",
+            std::array<std::string, 3U>{project_.value(), request.query, upper_bound});
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_namespace_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite namespace-search count returned an unexpected row shape");
+            span.fail(error, "validate_namespace_text_match_count");
+            return std::unexpected(error);
+        }
+        std::size_t total_count{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total_count);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite namespace-search count is malformed");
+            span.fail(error, "parse_namespace_text_match_count");
+            return std::unexpected(error);
+        }
+
+        std::string page_predicate = " WHERE project_id=? AND " + std::string{search_column} +
+                                     " COLLATE NOCASE>=? AND " + std::string{search_column} + " COLLATE NOCASE<?";
+        std::vector<std::string> page_values{project_.value(), request.query, upper_bound};
+        if (!request.cursor_namespace_id.empty()) {
+            if (qualified_prefix) {
+                page_predicate +=
+                    " AND (current_path COLLATE NOCASE>? OR (current_path COLLATE NOCASE=? AND namespace_id>?))";
+                page_values.push_back(cursor_path);
+                page_values.push_back(cursor_path);
+                page_values.push_back(request.cursor_namespace_id);
+            } else {
+                page_predicate +=
+                    " AND (leaf_name COLLATE NOCASE>? OR (leaf_name COLLATE NOCASE=? AND "
+                    "(current_path COLLATE NOCASE>? OR (current_path COLLATE NOCASE=? AND namespace_id>?))))";
+                page_values.push_back(cursor_leaf);
+                page_values.push_back(cursor_leaf);
+                page_values.push_back(cursor_path);
+                page_values.push_back(cursor_path);
+                page_values.push_back(request.cursor_namespace_id);
+            }
+        }
+        page_values.push_back(std::to_string(request.limit));
+        const auto order_by = qualified_prefix
+                                  ? " ORDER BY current_path COLLATE NOCASE,namespace_id"
+                                  : " ORDER BY leaf_name COLLATE NOCASE,current_path COLLATE NOCASE,namespace_id";
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT namespace_id,current_path FROM project_namespaces INDEXED BY " + std::string{search_index} +
+                page_predicate + order_by + " LIMIT CAST(? AS INTEGER);",
+            page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_namespace_text_search_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > request.limit) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite namespace-search page exceeded its row bound");
+            span.fail(error, "validate_namespace_text_search_page");
+            return std::unexpected(error);
+        }
+
+        contracts::ProjectModelNamespaceTextSearchPage result;
+        result.total_count = total_count;
+        result.rows.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[0].size() > 256U || row[1].empty() || row[1].size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite namespace-search page contains an invalid path row");
+                span.fail(error, "validate_namespace_text_search_row");
+                return std::unexpected(error);
+            }
+            result.rows.push_back({core::NamespaceId{row[0]}, row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_count));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.rows.size()));
+        span.attribute("recode.search.namespace.prefix_kind", qualified_prefix ? "qualified_path" : "leaf_name");
+        span.result("indexed_namespace_text_search_loaded");
         return result;
     }
 

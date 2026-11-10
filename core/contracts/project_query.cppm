@@ -776,8 +776,10 @@ struct ProjectModelSymbolTextSearchMatch final {
     std::string entity_id;
     /// Current display name stored in the SQLite symbol projection.
     std::string name;
-    /// Current namespace path stored in the SQLite symbol projection.
+    /// Namespace spelling stored with the symbol, retained as a fallback when no stable ID is available.
     std::string namespace_name;
+    /// Stable namespace identity used to resolve the current path after a namespace rename.
+    std::string namespace_id;
     /// Optional user-authored comment stored with the symbol state.
     std::string comment;
     /// Optional address used by global results and symbol navigation.
@@ -953,6 +955,32 @@ struct ProjectModelStringTextSearchPage final {
     std::size_t total_count{};
     /// Newest-first selected rows after the optional keyset cursor.
     std::vector<ProjectModelStringTextSearchMatch> matches;
+};
+
+/// Requests a bounded prefix search over current child namespaces.
+struct ProjectModelNamespaceTextSearchRequest final {
+    /// Case-insensitive prefix matched against a full namespace path or its final component.
+    std::string query;
+    /// Stable namespace identity of the preceding path-ordered result, when requesting another page.
+    std::string cursor_namespace_id;
+    /// Maximum selected rows, capped by the shared search page size.
+    std::size_t limit{};
+};
+
+/// Carries the current path and stable identity of one matching namespace.
+struct ProjectModelNamespaceTextSearchMatch final {
+    /// Stable namespace identity unaffected by renaming.
+    NamespaceId namespace_id;
+    /// Current fully qualified path used for display and path-ordered paging.
+    std::string current_path;
+};
+
+/// Holds a bounded page and exact count for one current namespace-path prefix search.
+struct ProjectModelNamespaceTextSearchPage final {
+    /// Total current namespaces matching the prefix, before the optional cursor.
+    std::size_t total_count{};
+    /// Current matching namespace rows after the path cursor.
+    std::vector<ProjectModelNamespaceTextSearchMatch> rows;
 };
 
 /// Validates the cursor, address, identity, and page-size contract for string search.
@@ -2028,6 +2056,17 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot search current string data with bounded text pages"));
+    }
+
+    /// Returns an indexed, bounded page of current namespace paths matching a case-insensitive prefix.
+    /// @param request Prefix, optional stable namespace cursor, and result limit.
+    /// @return Exact match count and current stable namespace identities, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelNamespaceTextSearchPage>
+    project_model_namespace_text_search_page(const ProjectModelNamespaceTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current namespace paths with bounded pages"));
     }
 
     /// Resolves one generated type-file binding by its exact relative path without enumerating the project catalog.
