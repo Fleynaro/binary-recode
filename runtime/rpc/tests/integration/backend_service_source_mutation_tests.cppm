@@ -1746,8 +1746,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 }
 
-/// Verifies complete-name renames update namespace ownership for all three top-level source entity kinds.
-TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAndTypeNamespaces) {
+/// Verifies complete-name renames update namespace ownership and simple function renames preserve the current path.
+TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameAndSimpleRenamePreserveFunctionNamespace) {
     const auto closed = service().handle("project/close", object({}));
     ASSERT_EQ(closed.at("state").string(), "closed");
     reopen_after_close();
@@ -1762,6 +1762,12 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAn
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     EXPECT_EQ(function.at("name").string(), "filler_engine_a");
     EXPECT_EQ(function.at("namespace").string(), "qualified_edit_test::functions");
+    const auto simple_function_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", function_id}, {"newName", "renamed_filler_engine_a"}}));
+    EXPECT_EQ(simple_function_rename.at("entityId").string(), function_id);
+    const auto function_after_simple_rename = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(function_after_simple_rename.at("name").string(), "renamed_filler_engine_a");
+    EXPECT_EQ(function_after_simple_rename.at("namespace").string(), "qualified_edit_test::functions");
 
     const auto global_id = global_id_for_export("engine_state");
     const auto global_rename = service().handle(

@@ -974,23 +974,50 @@ public:
                 return result;
             }
             if (!found_symbol) {
-                for (const auto& function : context.functions) {
+                if (!context.facade)
+                    throw RpcError{-32001, "No project is open"};
+                const auto qualified_name = split_qualified_name(name);
+                if (!qualified_name)
+                    throw RpcError{-32602, "Generated symbol name must be a valid C++ qualified name"};
+                const auto parameter_separator = id.find(".parameter.");
+                const auto local_separator = id.find(".local.");
+                const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
+                const auto function_id = owner_separator == std::string::npos ? id : id.substr(0U, owner_separator);
+                const auto query = context.facade->query();
+                if (!query)
+                    throw RpcError{-32001, "Generated symbol rename requires a current project query"};
+                // Resolve one function by its indexed identity; parameter/local work is limited to that owner.
+                const auto projected = query->function_by_identity(function_id);
+                if (!projected)
+                    throw RpcError{-32001, "Generated symbol rename target could not be refreshed: " +
+                                               projected.error().message};
+                if (projected->has_value()) {
+                    const auto& function = projected->value();
                     if (function.key.entity.value() == id) {
                         span.attribute("recode.symbol.kind", std::string{"function"});
-                        found_symbol = true;
-                        if (!context.facade)
-                            throw RpcError{-32001, "No project is open"};
-                        const auto qualified_name = split_qualified_name(name);
-                        if (!qualified_name)
-                            throw RpcError{-32602, "Function name must be a valid C++ qualified name"};
+                        const auto& [leaf_name, requested_namespace] = *qualified_name;
+                        auto function_namespace = requested_namespace;
+                        if (function_namespace.empty()) {
+                            // A simple F2 rename keeps the current namespace; a qualified name chooses its destination.
+                            function_namespace = function.namespace_name;
+                            if (!function.namespace_id.empty()) {
+                                // This is one exact namespace-identity index lookup.
+                                const auto namespace_path = query->namespace_path_by_id_checked(function.namespace_id);
+                                if (!namespace_path)
+                                    throw RpcError{-32001, "Unable to resolve the function namespace before rename: " +
+                                                               namespace_path.error().message};
+                                if (!*namespace_path)
+                                    throw RpcError{-32001, "The function namespace is missing from the current project catalog"};
+                                function_namespace = **namespace_path;
+                            }
+                        }
                         const core::contracts::CommandRequest request{
                             core::CommandId{"rpc-rename-" + id + "-" + std::to_string(context.source_version())},
                             core::ProjectId{context.project_id},
                             core::CorrelationId{"rpc-rename-correlation-" + id},
                             std::nullopt,
-                            context.facade->query()->current_revision(),
-                            core::contracts::RenameFunction{function.key, qualified_name->first, "user",
-                                                            qualified_name->second}};
+                            query->current_revision(),
+                            core::contracts::RenameFunction{function.key, leaf_name, "user", function_namespace}};
                         const auto committed = context.facade->execute(request);
                         if (!committed)
                             throw RpcError{-32602, committed.error().message};
@@ -999,57 +1026,59 @@ public:
                         context.function_renames.erase(id);
                         context.refresh_function_snapshot(id);
                         ++context.source_revision;
-                        break;
-                    }
-                    for (const auto& variable : function.variables) {
-                        if (variable.id.value() != id)
-                            continue;
-                        if (!name_is_cpp_identifier)
-                            throw RpcError{-32602, "newName must be a valid C++ identifier for a local variable"};
-                        const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
-                            return candidate.id.value() != id && candidate.name == name;
-                        });
-                        if (duplicate)
-                            throw RpcError{-32602, "A variable with that name already exists in the function"};
-                        auto committed_variable = variable;
-                        committed_variable.name = name;
-                        committed_variable.name_state = core::FactState::present;
-                        committed_variable.committed = true;
-                        const auto owner_function_id = function.key.entity.value();
-                        // Persist the explicit selection before clearing the process-local text overlay.
-                        persist_function_variable(context, function, std::move(committed_variable), "rename");
-                        context.variable_renames.erase(id);
                         found_symbol = true;
-                        ++context.source_revision;
-                        context.refresh_function_snapshot(owner_function_id);
-                        context.invalidate_function_source_artifacts(owner_function_id);
-                        break;
                     }
-                    if (function.signature) {
-                        for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
-                            const auto parameter_id =
-                                function.key.entity.value() + ".parameter." + std::to_string(index);
-                            if (parameter_id != id)
+                    if (!found_symbol) {
+                        for (const auto& variable : function.variables) {
+                            if (variable.id.value() != id)
                                 continue;
                             if (!name_is_cpp_identifier)
-                                throw RpcError{-32602, "newName must be a valid C++ identifier for a parameter"};
-                            const auto duplicate =
-                                std::ranges::any_of(function.signature->parameters,
-                                                    [&](const auto& candidate) { return candidate.name == name; });
+                                throw RpcError{-32602, "newName must be a valid C++ identifier for a local variable"};
+                            const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
+                                return candidate.id.value() != id && candidate.name == name;
+                            });
                             if (duplicate)
-                                throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                            const auto owner_function_id = persist_parameter_name(context, id, name);
-                            // Parameter spelling now lives in the committed signature rather than an overlay.
+                                throw RpcError{-32602, "A variable with that name already exists in the function"};
+                            auto committed_variable = variable;
+                            committed_variable.name = name;
+                            committed_variable.name_state = core::FactState::present;
+                            committed_variable.committed = true;
+                            const auto owner_function_id = function.key.entity.value();
+                            // Persist the explicit selection before clearing the process-local text overlay.
+                            persist_function_variable(context, function, std::move(committed_variable), "rename");
                             context.variable_renames.erase(id);
-                            {
-                                std::unique_lock symbol_names_lock{context.symbol_names_mutex};
-                                context.parameter_symbol_names.insert_or_assign(id, name);
-                            }
                             found_symbol = true;
                             ++context.source_revision;
                             context.refresh_function_snapshot(owner_function_id);
                             context.invalidate_function_source_artifacts(owner_function_id);
                             break;
+                        }
+                        if (!found_symbol && function.signature) {
+                            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                                const auto parameter_id =
+                                    function.key.entity.value() + ".parameter." + std::to_string(index);
+                                if (parameter_id != id)
+                                    continue;
+                                if (!name_is_cpp_identifier)
+                                    throw RpcError{-32602, "newName must be a valid C++ identifier for a parameter"};
+                                const auto duplicate =
+                                    std::ranges::any_of(function.signature->parameters,
+                                                        [&](const auto& candidate) { return candidate.name == name; });
+                                if (duplicate)
+                                    throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                                const auto owner_function_id = persist_parameter_name(context, id, name);
+                                // Parameter spelling now lives in the committed signature rather than an overlay.
+                                context.variable_renames.erase(id);
+                                {
+                                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                                    context.parameter_symbol_names.insert_or_assign(id, name);
+                                }
+                                found_symbol = true;
+                                ++context.source_revision;
+                                context.refresh_function_snapshot(owner_function_id);
+                                context.invalidate_function_source_artifacts(owner_function_id);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1065,10 +1094,18 @@ public:
         const bool scoped_variable_rename = operation == "rename" && owner_separator != std::string::npos;
 
         if (scoped_variable_rename && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-            const auto owner = std::ranges::find(context.functions, owner_id,
-                                                 [](const auto& function) { return function.key.entity.value(); });
-            if (owner != context.functions.end()) {
-                const auto artifact = context.repository.find_artifact(context.source_artifact_cache_key(*owner));
+            const auto query = context.facade ? context.facade->query() : nullptr;
+            const auto owner = [&]() -> std::optional<core::FunctionSnapshot> {
+                if (!query)
+                    return std::nullopt;
+                const auto selected = query->function_by_identity(owner_id);
+                if (!selected || !selected->has_value())
+                    return std::nullopt;
+                return **selected;
+            }();
+            if (owner) {
+                const auto& function = *owner;
+                const auto artifact = context.repository.find_artifact(context.source_artifact_cache_key(function));
                 if (artifact) {
                     // This opt-in snapshot captures the final artifact after process-local rename overlays.
                     const auto& source = artifact->source;
@@ -1090,7 +1127,7 @@ public:
                     if (rename == context.variable_renames.end()) {
                         telemetry::log(telemetry::Severity::warning, "decompiler",
                                        "Final generated source has no matching rename overlay",
-                                       std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                       std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
                                                   telemetry::Field{"recode.symbol.id", id},
                                                   telemetry::Field{"recode.error.code",
                                                                    std::string{"rename_overlay_unavailable"}}});
@@ -1098,13 +1135,13 @@ public:
                     telemetry::log(
                         telemetry::Severity::trace, "decompiler", message,
                         std::array{
-                            telemetry::Field{"recode.function.id", owner->key.entity.value()},
-                            telemetry::Field{"recode.function.name", owner->name},
+                            telemetry::Field{"recode.function.id", function.key.entity.value()},
+                            telemetry::Field{"recode.function.name", function.name},
                             telemetry::Field{"recode.function.address",
-                                             static_cast<std::int64_t>(owner->key.entry.offset)},
+                                             static_cast<std::int64_t>(function.key.entry.offset)},
                             telemetry::Field{"recode.source.path",
                                              function_source_relative_path(
-                                                 context, *owner,
+                                                 context, function,
                                                  core::GeneratedSourceEntityRole::definition).generic_string()},
                             telemetry::Field{"recode.symbol.id", id},
                             telemetry::Field{"recode.symbol.old_name", old_name},
@@ -1118,7 +1155,7 @@ public:
                 } else {
                     telemetry::log(telemetry::Severity::warning, "decompiler",
                                    "Final generated source artifact was unavailable after symbol mutation",
-                                   std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                   std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
                                               telemetry::Field{"recode.symbol.id", id},
                                               telemetry::Field{"recode.error.code",
                                                                std::string{"final_source_artifact_unavailable"}}});
@@ -1127,10 +1164,16 @@ public:
         }
 
         if (scoped_variable_rename) {
-            const auto owner = std::ranges::find(context.functions, owner_id,
-                                                 [](const auto& function) { return function.key.entity.value(); });
-            if (owner == context.functions.end())
+            const auto query = context.facade ? context.facade->query() : nullptr;
+            if (!query)
+                throw RpcError{-32001, "The renamed function variable's owner query is unavailable"};
+            const auto owner_result = query->function_by_identity(owner_id);
+            if (!owner_result)
+                throw RpcError{-32001, "The renamed function variable's owner could not be refreshed: " +
+                                           owner_result.error().message};
+            if (!owner_result->has_value())
                 throw RpcError{-32001, "The renamed function variable's owner is not present in the project snapshot"};
+            const auto& owner = owner_result->value();
 
             // Parameter and local edits invalidate one generated pair; their persisted event already queued the owner.
             telemetry::Span span{"source.function_mutation.response", telemetry::current_operation_id(),
@@ -1139,9 +1182,9 @@ public:
             span.attribute("recode.source.mutation.response_file_count", std::int64_t{2});
             ArtifactChangeSet changes;
             changes.invalidated_files = {
-                function_source_relative_path(context, *owner,
+                function_source_relative_path(context, owner,
                                               core::GeneratedSourceEntityRole::definition).generic_string(),
-                function_source_relative_path(context, *owner,
+                function_source_relative_path(context, owner,
                                               core::GeneratedSourceEntityRole::declaration).generic_string()};
             changes.source_version = context.source_version();
             auto result = changes.to_json().object();
@@ -1151,13 +1194,21 @@ public:
         }
 
         ArtifactChangeSet changes;
-        const auto owner = std::ranges::find(context.functions, id,
-                                             [](const auto& function) { return function.key.entity.value(); });
-        if (owner != context.functions.end()) {
+        const auto query = context.facade ? context.facade->query() : nullptr;
+        const auto owner = [&]() -> std::optional<core::FunctionSnapshot> {
+            if (!query)
+                return std::nullopt;
+            const auto selected = query->function_by_identity(id);
+            if (!selected || !selected->has_value())
+                return std::nullopt;
+            return **selected;
+        }();
+        if (owner) {
+            const auto& function = *owner;
             changes.invalidated_files = {
-                function_source_relative_path(context, *owner,
+                function_source_relative_path(context, function,
                                               core::GeneratedSourceEntityRole::definition).generic_string(),
-                function_source_relative_path(context, *owner,
+                function_source_relative_path(context, function,
                                               core::GeneratedSourceEntityRole::declaration).generic_string()};
         }
         changes.source_version = context.source_version();
