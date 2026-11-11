@@ -879,8 +879,26 @@ public:
                     if (!layout)
                         return std::unexpected(layout.error());
                     if (layout->has_value()) {
+                        const core::SourceFileIdentity layout_identity{
+                            core::SourceFileIdentityKind::generated_layout, layout->value().id};
+                        std::unique_lock path_publication_lock{
+                            source_file_publication_lock_for(layout->value().relative_path)};
+                        if (source_cache_generation_id == 0U &&
+                            source_file_index_covers(layout_identity, layout->value().relative_path,
+                                                     requested_revision)) {
+                            mark_function_file_members_materialized(layout->value());
+                            span.result("already_current");
+                            return {};
+                        }
                         publish_current_generated_source_file(layout->value(), false);
                         span.result("layout_published");
+                        return {};
+                    }
+                    std::unique_lock path_publication_lock{
+                        source_file_publication_lock_for(binding->value().relative_path)};
+                    if (source_cache_generation_id == 0U &&
+                        source_file_index_covers(identity, binding->value().relative_path, requested_revision)) {
+                        span.result("already_current");
                         return {};
                     }
                     auto types = load_data_types_for_source_file(binding->value().type_ids, query);
@@ -907,6 +925,14 @@ public:
             if (stop.stop_requested())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                          "Source-file regeneration was cancelled before rendering"));
+            std::unique_lock path_publication_lock{
+                source_file_publication_lock_for(selected->value().relative_path)};
+            if (source_cache_generation_id == 0U &&
+                source_file_index_covers(identity, selected->value().relative_path, requested_revision)) {
+                mark_function_file_members_materialized(selected->value());
+                span.result("already_current");
+                return {};
+            }
             const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
             publish_current_generated_source_file(selected->value(), false);
             // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
@@ -976,6 +1002,28 @@ private:
     [[nodiscard]] static std::array<std::recursive_mutex, 128>& source_file_publication_stripes() {
         static std::array<std::recursive_mutex, 128> stripes;
         return stripes;
+    }
+
+    /// Returns the fixed publication lock shared by every writer of one physical generated-source path.
+    [[nodiscard]] static std::recursive_mutex& source_file_publication_lock_for(std::string_view relative_path) {
+        auto& stripes = source_file_publication_stripes();
+        return stripes[std::hash<std::string_view>{}(relative_path) % stripes.size()];
+    }
+
+    /// Checks whether a completed indexed publication already covers one queued file revision.
+    /// The caller holds that file's publication lock so a newer writer cannot race the check and render.
+    [[nodiscard]] bool source_file_index_covers(const core::SourceFileIdentity& identity,
+                                                std::string_view relative_path,
+                                                std::uint64_t requested_revision) const {
+        const auto facade = context_.project_state.facade;
+        const auto dependency_index = facade ? facade->dependency_index() : nullptr;
+        if (!dependency_index)
+            throw RpcError{-32001, "The source dependency index is unavailable while checking a queued file."};
+        const auto record = dependency_index->source_file_record(identity);
+        if (!record)
+            throw RpcError{-32001, "Unable to inspect the current source-file publication: " + record.error().message};
+        return record->has_value() && !record->value().pending && record->value().relative_path == relative_path &&
+               record->value().project_revision >= requested_revision;
     }
 
     /// Loads only the type descriptors owned by one selected source file through bounded SQLite batches.
@@ -1079,10 +1127,9 @@ private:
                 return component == "." || component == "..";
             }) || (relative_path.extension() != ".h" && relative_path.extension() != ".cpp"))
             throw RpcError{-32001, "Materialized source-file output has an unsafe or unsupported relative path."};
-        auto& stripes = source_file_publication_stripes();
         const auto path_lock_started_at = std::chrono::steady_clock::now();
         std::unique_lock<std::recursive_mutex> path_publication_lock{
-            stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()], std::defer_lock};
+            source_file_publication_lock_for(file.relative_path), std::defer_lock};
         path_publication_lock.lock();
         publication_span.attribute(
             "recode.source.file.path_lock_wait_us",
@@ -1512,9 +1559,7 @@ private:
         span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
         span.attribute("recode.source.file.extension",
                        std::filesystem::path{file.relative_path}.extension().string());
-        auto& stripes = source_file_publication_stripes();
-        std::scoped_lock path_publication_lock{
-            stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()]};
+        std::scoped_lock path_publication_lock{source_file_publication_lock_for(file.relative_path)};
         const auto has_kind = [&](core::GeneratedSourceEntityKind kind) {
             return std::ranges::any_of(file.members, [kind](const auto& member) {
                 return member.entity_kind == kind;
@@ -2030,6 +2075,123 @@ private:
                 stored_inventory_fingerprint->string() != std::to_string(inventory->first) ||
                 stored_file_count == nullptr || !stored_file_count->is_integer() ||
                 stored_file_count->integer() != static_cast<std::int64_t>(inventory->second))
+                return std::nullopt;
+            return static_cast<std::size_t>(stored_global_count->integer());
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    /// Reuses generated headers when the durable file index proves their per-file publications completed.
+    /// A targeted source edit can advance the file watermark without invalidating unrelated shared headers, so the
+    /// aggregate manifest may be older than the latest indexed file revision. Pending publications still force repair.
+    [[nodiscard]] static std::optional<std::uint64_t>
+    reusable_type_header_fingerprint_from_source_index(const std::filesystem::path& project_root,
+                                                       std::string_view project_id,
+                                                       std::uint64_t latest_source_file_revision,
+                                                       std::uint32_t target_pointer_size,
+                                                       std::uint32_t target_wchar_size) {
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
+        std::error_code error;
+        const auto marker_size = std::filesystem::file_size(marker_path, error);
+        if (error || marker_size > 4U * 1024U * 1024U)
+            return std::nullopt;
+        std::ifstream marker_input(marker_path, std::ios::binary);
+        if (!marker_input)
+            return std::nullopt;
+        const std::string contents{std::istreambuf_iterator<char>{marker_input}, std::istreambuf_iterator<char>{}};
+        try {
+            const auto marker = JsonValue::parse(contents);
+            if (!marker.is_object())
+                return std::nullopt;
+            const auto* schema = marker.find("schemaVersion");
+            const auto* stored_project = marker.find("projectId");
+            const auto* stored_root = marker.find("projectRoot");
+            const auto* stored_source_version = marker.find("sourceVersion");
+            const auto* stored_renderer_version = marker.find("rendererVersion");
+            const auto* stored_pointer_size = marker.find("targetPointerSize");
+            const auto* stored_wchar_size = marker.find("targetWcharSize");
+            const auto* stored_type_fingerprint = marker.find("typeHeaderFingerprint");
+            const auto* stored_file_count = marker.find("fileCount");
+            std::uint64_t marker_source_revision{};
+            if (stored_source_version == nullptr || !stored_source_version->is_string())
+                return std::nullopt;
+            const auto [revision_end, revision_error] = std::from_chars(
+                stored_source_version->string().data(),
+                stored_source_version->string().data() + stored_source_version->string().size(),
+                marker_source_revision);
+            if (revision_error != std::errc{} ||
+                revision_end != stored_source_version->string().data() + stored_source_version->string().size() ||
+                marker_source_revision > latest_source_file_revision || schema == nullptr || !schema->is_integer() ||
+                schema->integer() != 3 || stored_project == nullptr || !stored_project->is_string() ||
+                stored_project->string() != project_id || stored_root == nullptr || !stored_root->is_string() ||
+                stored_root->string() != project_root.generic_string() || stored_renderer_version == nullptr ||
+                !stored_renderer_version->is_integer() ||
+                stored_renderer_version->integer() != current_type_header_renderer_version ||
+                stored_pointer_size == nullptr || !stored_pointer_size->is_integer() ||
+                stored_pointer_size->integer() != target_pointer_size || stored_wchar_size == nullptr ||
+                !stored_wchar_size->is_integer() || stored_wchar_size->integer() != target_wchar_size ||
+                stored_type_fingerprint == nullptr || !stored_type_fingerprint->is_string() ||
+                stored_file_count == nullptr || !stored_file_count->is_integer() || stored_file_count->integer() < 1)
+                return std::nullopt;
+            std::uint64_t type_fingerprint{};
+            const auto [fingerprint_end, fingerprint_error] = std::from_chars(
+                stored_type_fingerprint->string().data(),
+                stored_type_fingerprint->string().data() + stored_type_fingerprint->string().size(), type_fingerprint);
+            if (fingerprint_error != std::errc{} ||
+                fingerprint_end !=
+                    stored_type_fingerprint->string().data() + stored_type_fingerprint->string().size())
+                return std::nullopt;
+            return type_fingerprint;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    /// Reuses global headers from the durable source-file ledger without enumerating every shard on disk.
+    /// The aggregate marker is a lower-bound publication watermark because later renames update only their own shard.
+    [[nodiscard]] static std::optional<std::size_t>
+    reusable_global_header_manifest_from_source_index(const std::filesystem::path& project_root,
+                                                      std::string_view project_id,
+                                                      std::uint64_t latest_source_file_revision) {
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
+        const auto header_path =
+            project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
+        std::error_code error;
+        const auto header_status = std::filesystem::symlink_status(header_path, error);
+        if (error || std::filesystem::is_symlink(header_status) || !std::filesystem::is_regular_file(header_status))
+            return std::nullopt;
+        const auto marker_size = std::filesystem::file_size(marker_path, error);
+        if (error || marker_size > 64U * 1024U)
+            return std::nullopt;
+        std::ifstream marker_input(marker_path, std::ios::binary);
+        if (!marker_input)
+            return std::nullopt;
+        const std::string contents{std::istreambuf_iterator<char>{marker_input}, std::istreambuf_iterator<char>{}};
+        try {
+            const auto marker = JsonValue::parse(contents);
+            if (!marker.is_object())
+                return std::nullopt;
+            const auto* schema = marker.find("schemaVersion");
+            const auto* stored_project = marker.find("projectId");
+            const auto* stored_root = marker.find("projectRoot");
+            const auto* stored_source_version = marker.find("sourceVersion");
+            const auto* stored_global_count = marker.find("globalCount");
+            std::uint64_t marker_source_revision{};
+            if (stored_source_version == nullptr || !stored_source_version->is_string())
+                return std::nullopt;
+            const auto [revision_end, revision_error] = std::from_chars(
+                stored_source_version->string().data(),
+                stored_source_version->string().data() + stored_source_version->string().size(),
+                marker_source_revision);
+            if (revision_error != std::errc{} ||
+                revision_end != stored_source_version->string().data() + stored_source_version->string().size() ||
+                marker_source_revision > latest_source_file_revision || schema == nullptr || !schema->is_integer() ||
+                schema->integer() != generated_global_header_manifest_schema_version || stored_project == nullptr ||
+                !stored_project->is_string() || stored_project->string() != project_id || stored_root == nullptr ||
+                !stored_root->is_string() || stored_root->string() != project_root.generic_string() ||
+                stored_global_count == nullptr || !stored_global_count->is_integer() ||
+                stored_global_count->integer() < 0)
                 return std::nullopt;
             return static_cast<std::size_t>(stored_global_count->integer());
         } catch (...) {
@@ -3536,6 +3698,47 @@ public:
             // then let interactive workspace/search RPCs acquire the backend state lock during that indexed scan.
             if (owns_state_lock)
                 state_lock.unlock();
+            const auto dependency_index = context_.project_state.facade->dependency_index();
+            if (dependency_index) {
+                const auto file_index_summary = dependency_index->source_file_index_summary();
+                const auto latest_file_revision = dependency_index->latest_source_file_project_revision();
+                if (file_index_summary && latest_file_revision && file_index_summary->pending_files == 0U) {
+                    const auto indexed_type_headers = reusable_type_header_fingerprint_from_source_index(
+                        std::filesystem::path{project_root}, project_id, *latest_file_revision,
+                        target_pointer_size(), target_wchar_size());
+                    const auto indexed_global_count = reusable_global_header_manifest_from_source_index(
+                        std::filesystem::path{project_root}, project_id, *latest_file_revision);
+                    if (indexed_type_headers && indexed_global_count) {
+                        if (owns_state_lock) {
+                            state_lock.lock();
+                            if (context_.project_state.descriptor.id != project_id ||
+                                context_.project_state.descriptor.rootPath != project_root ||
+                                source_version() != source_revision) {
+                                const auto diagnostic = core::Error::make(
+                                    core::DiagnosticCode::conflict,
+                                    "The active project changed while its source-file ledger was checked");
+                                span.fail(diagnostic, "project_changed_during_source_index_reuse_check");
+                                return std::unexpected(diagnostic);
+                            }
+                        }
+                        {
+                            const std::scoped_lock fingerprint_lock{
+                                context_.source_state.type_header_fingerprint_mutex};
+                            context_.source_state.type_header_fingerprint = *indexed_type_headers;
+                        }
+                        span.attribute("recode.source.headers.reused_existing", true);
+                        span.attribute("recode.source.headers.reused_from_source_index", true);
+                        span.attribute("recode.source.headers.source_index_latest_revision",
+                                       static_cast<std::int64_t>(*latest_file_revision));
+                        span.attribute("recode.source.headers.type_header_fingerprint",
+                                       static_cast<std::int64_t>(*indexed_type_headers & 0x7fffffffffffffffULL));
+                        span.attribute("recode.source.headers.global_count",
+                                       static_cast<std::int64_t>(*indexed_global_count));
+                        span.result("reused_existing_headers_from_source_index");
+                        return {};
+                    }
+                }
+            }
             const auto reusable_type_headers =
                 reusable_type_header_fingerprint(std::filesystem::path{project_root}, project_id, source_revision,
                                                  target_pointer_size(), target_wchar_size());
@@ -4890,7 +5093,7 @@ public:
                 object({{"typeId", entity_id},
                         {"relativePath", relative_path},
                         {"expectedRevision", static_cast<std::int64_t>(selected_type->revision)}}),
-                false, false);
+                false, false, true, false);
             const auto append_paths = [&result](std::string_view key, const std::vector<std::string>& paths) {
                 auto& destination = result.object().at(std::string{key}).array();
                 for (const auto& path : paths)
@@ -8606,6 +8809,30 @@ public:
                 if (metadata->string_global_addresses.contains(std::pair{symbol.space, symbol.address}))
                     input.string_data_addresses.push_back({symbol.space, symbol.address});
             }
+        } else {
+            // A one-file rewrite must test only its bounded global shard for string roots. Building the full source
+            // metadata snapshot here walks every type and address-backed global after each rename.
+            constexpr auto string_address_batch_size = core::contracts::maximum_listing_query_page_size;
+            for (std::size_t offset{}; offset < input.globals.size(); offset += string_address_batch_size) {
+                const auto count = std::min(string_address_batch_size, input.globals.size() - offset);
+                std::vector<core::Address> addresses;
+                addresses.reserve(count);
+                for (std::size_t index{}; index < count; ++index) {
+                    const auto& global = input.globals[offset + index];
+                    addresses.emplace_back(core::AddressSpaceId{global.space}, global.address);
+                }
+                const auto roots = query->data_objects_starting_at(addresses, true);
+                if (!roots) {
+                    if (roots.error().code == core::DiagnosticCode::unsupported)
+                        break;
+                    throw RpcError{-32001, "Unable to resolve string roots for the selected global header: " +
+                                               roots.error().message};
+                }
+                for (const auto& data_object : *roots)
+                    if (data_object.string_value)
+                        input.string_data_addresses.push_back({data_object.range.start.space.name(),
+                                                               data_object.range.start.offset});
+            }
         }
 
         if (file.relative_path == GeneratedSourceRepository::global_header_relative_path().generic_string()) {
@@ -8761,15 +8988,12 @@ public:
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "Unable to pin project metadata for the global type change."};
-        const auto metadata = source_project_metadata(query);
+        // Global-header rendering already resolves the selected shard's symbols and type closure with bounded
+        // indexed queries. A full project snapshot here made one rename load all 82K types and 44K globals again.
+        const auto metadata = cached_source_project_metadata(query);
         auto symbols = context_.source_state.repository.generated_global_symbols();
-        if (!symbols || symbols->symbols.empty()) {
-            auto collected = collect_generated_global_symbols();
-            const auto global_aliases = merge_project_global_symbols(collected, *metadata);
-            static_cast<void>(global_aliases);
-            context_.source_state.repository.set_generated_global_symbols(std::move(collected));
-            symbols = context_.source_state.repository.generated_global_symbols();
-        }
+        span.attribute("recode.source.global_header.inventory_mode",
+                       symbols && !symbols->symbols.empty() ? "cached_inventory" : "selected_shard_recovery");
         const auto declaration_id = canonical_global_symbol_id(query, symbol_id);
         if (!symbols || !symbols->symbols.contains(std::string{symbol_id})) {
             // A nonempty snapshot can predate a symbol first discovered in a later source artifact. Repair only that
@@ -14120,6 +14344,64 @@ public:
             requested_owner = params.find("entityId");
         if (requested_owner == nullptr)
             requested_owner = params.find("functionId");
+        std::optional<std::unique_lock<std::recursive_mutex>> source_header_publication_lock;
+        if (operation == "rename" && requested_owner != nullptr && requested_owner->is_string() &&
+            context_.project_state.facade) {
+            std::optional<std::string> selected_header_path;
+            {
+                const auto live_query = context_.project_state.facade->query();
+                const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+                if (query) {
+                    const auto requested_id = requested_owner->string();
+                    if (const auto type = query->data_type(requested_id)) {
+                        if (!type->file_id.empty()) {
+                            const auto binding = query->data_type_file(type->file_id);
+                            if (!binding)
+                                throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
+                                                           binding.error().message};
+                            if (binding->has_value())
+                                selected_header_path = binding->value().relative_path;
+                        }
+                        if (!selected_header_path) {
+                            const auto owner = query->generated_source_file_for_member(
+                                core::GeneratedSourceEntityKind::data_type, type->id,
+                                core::GeneratedSourceEntityRole::declaration);
+                            if (!owner)
+                                throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
+                                                           owner.error().message};
+                            if (owner->has_value())
+                                selected_header_path = owner->value().relative_path;
+                        }
+                    } else {
+                        const auto global_id = canonical_global_symbol_id(query, requested_id);
+                        const auto symbol = query->symbol_by_identity(global_id);
+                        if (symbol && (symbol->kind == core::SymbolKind::data ||
+                                       symbol->kind == core::SymbolKind::label) && symbol->address) {
+                            const auto owner = query->generated_source_file_for_member(
+                                core::GeneratedSourceEntityKind::global, global_id,
+                                core::GeneratedSourceEntityRole::declaration);
+                            if (!owner)
+                                throw RpcError{-32001, "Unable to resolve the renamed global's generated header: " +
+                                                           owner.error().message};
+                            if (owner->has_value())
+                                selected_header_path = owner->value().relative_path;
+                        }
+                    }
+                }
+            }
+            if (selected_header_path && std::filesystem::path{*selected_header_path}.extension() == ".h") {
+                telemetry::Span lock_span{"source.mutation.header_path_reservation", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "source"};
+                lock_span.attribute("recode.source.file.relative_path", *selected_header_path);
+                const auto started_at = std::chrono::steady_clock::now();
+                source_header_publication_lock.emplace(source_file_publication_lock_for(*selected_header_path));
+                lock_span.attribute("recode.source.file.path_lock_wait_us",
+                                    std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - started_at)
+                                        .count());
+                lock_span.result("reserved_before_mutation");
+            }
+        }
         if (requested_owner != nullptr && requested_owner->is_string()) {
             source_owner_function_id = requested_owner->string();
             const auto parameter_separator = source_owner_function_id.find(".parameter.");
@@ -14393,7 +14675,18 @@ public:
         return TypeRpcService{TypeRpcContext{
             context_.project_state.facade, context_.project_state.descriptor.rootPath,
             context_.listing_state.marker_sequence, resolve_type_name,
-            [this](std::string_view id) { return invoke_entity_last_modified(id); },
+            [this](std::string_view id) {
+                // Type detail timestamps must include the aggregate kind so SQLite can seek
+                // event_history_target_recent instead of scanning every project event by ID.
+                if (!context_.project_state.facade)
+                    return std::uint64_t{};
+                const auto query = context_.project_state.facade->query();
+                if (!query)
+                    return std::uint64_t{};
+                const std::array<std::string, 1U> identities{std::string{id}};
+                const auto timestamps = query->last_modified_at_batch(identities, "type");
+                return timestamps && timestamps->size() == 1U ? timestamps->front() : std::uint64_t{};
+            },
             [this] { return source_version(); },
             [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); },
             [this](std::string entity_id, std::uint64_t revision, std::string function_id) {

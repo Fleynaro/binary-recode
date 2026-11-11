@@ -709,10 +709,13 @@ public:
                 return std::pair{std::string{leaf_name}, std::string{namespace_name}};
             };
             bool found_symbol = false;
+            std::shared_ptr<const core::contracts::IProjectQuery> query;
             if (context.facade) {
-                const auto query = context.facade->query();
+                query = context.facade->query();
                 if (!query)
                     throw RpcError{-32001, "The project query is unavailable while renaming a symbol"};
+            }
+            if (query) {
                 if (auto type = query->data_type(id)) {
                     span.attribute("recode.symbol.kind", std::string{"type"});
                     const auto qualified_name = split_qualified_name(name);
@@ -744,6 +747,67 @@ public:
                     span.result("renamed");
                     return result;
                 }
+            }
+            std::optional<std::string> known_global_name;
+            {
+                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                if (const auto known = context.global_symbol_names.find(id);
+                    known != context.global_symbol_names.end())
+                    known_global_name = known->second;
+            }
+            const auto resolved_project_global =
+                context.resolve_project_global ? context.resolve_project_global(id) : std::nullopt;
+            if (!known_global_name && resolved_project_global)
+                known_global_name = resolved_project_global->name;
+            if (known_global_name) {
+                span.attribute("recode.symbol.kind", std::string{"global"});
+                if (!context.facade)
+                    throw RpcError{-32001, "No project is open"};
+                const auto project_query = context.facade->query();
+                if (!project_query)
+                    throw RpcError{-32001, "Global rename requires a current project query"};
+                const auto qualified_name = split_qualified_name(name);
+                if (!qualified_name)
+                    throw RpcError{-32602, "Global name must be a valid C++ qualified name"};
+                const core::contracts::CommandRequest request{
+                    core::CommandId{"rpc-rename-global-" + id + "-" + std::to_string(context.source_version())},
+                    core::ProjectId{context.project_id},
+                    core::CorrelationId{"rpc-rename-global-correlation-" + id},
+                    std::nullopt,
+                    project_query->current_revision(),
+                    core::contracts::RenameSymbol{
+                        core::EntityId{resolved_project_global ? resolved_project_global->identity : id},
+                        qualified_name->first,
+                        qualified_name->second}};
+                const auto committed = context.facade->execute(request);
+                if (!committed) {
+                    const auto code = committed.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001;
+                    throw RpcError{code, committed.error().message};
+                }
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Global symbol rename did not complete"};
+                auto persisted_name = name;
+                if (committed->result)
+                    if (const auto selected_name = std::get_if<std::string>(&*committed->result))
+                        persisted_name = *selected_name;
+                const auto current = context.global_renames.find(id);
+                context.global_renames[id] = {
+                    current == context.global_renames.end() ? *known_global_name : current->second.first,
+                    persisted_name};
+                {
+                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                    context.global_symbol_names.insert_or_assign(id, persisted_name);
+                }
+                found_symbol = true;
+                ++context.source_revision;
+                // Publish before fanout invalidates the cached artifact that may be the only source of this global's
+                // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
+                auto result = context.publish_global_header(id);
+                context.enqueue_global_symbol_dependents(id);
+                span.result("renamed");
+                return result;
+            }
+            if (query) {
                 for (auto type : query->data_types()) {
                     const auto field =
                         std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
@@ -913,65 +977,6 @@ public:
                 span.result("applied");
                 telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
-            }
-            std::optional<std::string> known_global_name;
-            {
-                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
-                if (const auto known = context.global_symbol_names.find(id);
-                    known != context.global_symbol_names.end())
-                    known_global_name = known->second;
-            }
-            const auto resolved_project_global =
-                context.resolve_project_global ? context.resolve_project_global(id) : std::nullopt;
-            if (!known_global_name && resolved_project_global)
-                known_global_name = resolved_project_global->name;
-            if (known_global_name) {
-                span.attribute("recode.symbol.kind", std::string{"global"});
-                if (!context.facade)
-                    throw RpcError{-32001, "No project is open"};
-                const auto project_query = context.facade->query();
-                if (!project_query)
-                    throw RpcError{-32001, "Global rename requires a current project query"};
-                const auto qualified_name = split_qualified_name(name);
-                if (!qualified_name)
-                    throw RpcError{-32602, "Global name must be a valid C++ qualified name"};
-                const core::contracts::CommandRequest request{
-                    core::CommandId{"rpc-rename-global-" + id + "-" + std::to_string(context.source_version())},
-                    core::ProjectId{context.project_id},
-                    core::CorrelationId{"rpc-rename-global-correlation-" + id},
-                    std::nullopt,
-                    project_query->current_revision(),
-                    core::contracts::RenameSymbol{
-                        core::EntityId{resolved_project_global ? resolved_project_global->identity : id},
-                        qualified_name->first,
-                        qualified_name->second}};
-                const auto committed = context.facade->execute(request);
-                if (!committed) {
-                    const auto code = committed.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001;
-                    throw RpcError{code, committed.error().message};
-                }
-                if (committed->status != core::contracts::CommandStatus::completed)
-                    throw RpcError{-32001, "Global symbol rename did not complete"};
-                auto persisted_name = name;
-                if (committed->result)
-                    if (const auto selected_name = std::get_if<std::string>(&*committed->result))
-                        persisted_name = *selected_name;
-                const auto current = context.global_renames.find(id);
-                context.global_renames[id] = {
-                    current == context.global_renames.end() ? *known_global_name : current->second.first,
-                    persisted_name};
-                {
-                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
-                    context.global_symbol_names.insert_or_assign(id, persisted_name);
-                }
-                found_symbol = true;
-                ++context.source_revision;
-                // Publish before fanout invalidates the cached artifact that may be the only source of this global's
-                // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
-                auto result = context.publish_global_header(id);
-                context.enqueue_global_symbol_dependents(id);
-                span.result("renamed");
-                return result;
             }
             if (!found_symbol) {
                 for (const auto& function : context.functions) {

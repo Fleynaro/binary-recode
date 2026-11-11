@@ -742,7 +742,7 @@ public:
         if (method == "source/refreshEntity")
             return source_rpc_.refresh_source_entity(params);
         if (method == "types/get")
-            return source_rpc_.type_rpc_service().types_get();
+            return source_rpc_.type_rpc_service().types_get(params);
         if (method == "types/reports/generate")
             return source_rpc_.type_rpc_service().types_reports_generate(params);
         if (method == "type/get")
@@ -750,7 +750,7 @@ public:
         if (method == "type/create")
             return source_rpc_.type_rpc_service().type_create(params);
         if (method == "type/update")
-            return source_rpc_.type_rpc_service().type_update(params);
+            return source_rpc_.type_rpc_service().type_update(params, true, true, false);
         if (method == "type/delete")
             return source_rpc_.type_rpc_service().type_delete(params);
         if (method == "type/file/list")
@@ -2474,6 +2474,34 @@ private:
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
         project_state_.facade = std::move(*opened);
+        {
+            // `source_revision` is a process-local overlay, but source-file project revisions are durable. Restore its
+            // smallest safe offset with one indexed watermark read so a reopened project cannot publish below a newer
+            // source snapshot left by the prior backend process.
+            telemetry::Span revision_span{"source.project_revision.restore", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "source"};
+            const auto dependency_index = project_state_.facade->dependency_index();
+            const auto project_query = project_state_.facade->query();
+            if (!dependency_index || !project_query)
+                throw RpcError{-32001, "Unable to restore the generated-source revision watermark."};
+            const auto latest_file_revision = dependency_index->latest_source_file_project_revision();
+            if (!latest_file_revision) {
+                revision_span.fail(latest_file_revision.error(), "source_file_revision_watermark");
+                throw RpcError{-32001, "Unable to read the generated-source revision watermark: " +
+                                           latest_file_revision.error().message};
+            }
+            const auto canonical_revision = project_query->current_revision().value;
+            source_state_.source_revision = *latest_file_revision > canonical_revision
+                                                ? *latest_file_revision - canonical_revision
+                                                : 0U;
+            revision_span.attribute("recode.source.project_revision.canonical",
+                                    static_cast<std::int64_t>(canonical_revision));
+            revision_span.attribute("recode.source.project_revision.latest_file",
+                                    static_cast<std::int64_t>(*latest_file_revision));
+            revision_span.attribute("recode.source.project_revision.restored_overlay",
+                                    static_cast<std::int64_t>(source_state_.source_revision));
+            revision_span.result("restored");
+        }
         if (!migrated_project) {
             const auto loaded = project_state_.facade->load();
             if (!loaded) {
@@ -3865,6 +3893,21 @@ private:
                     return source_rpc_.source_map(object({{"documentPath", std::string{path}},
                                                          {"typeFileRelativePath", std::string{type_file_path}}}),
                                                   std::move(pinned_query), search_request_id);
+                },
+            .generated_global_reference_map =
+                [this](std::string_view global_id,
+                       std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                    const auto global = source_rpc_.global_get(object({{"globalId", std::string{global_id}}}));
+                    auto relative_path = global.at("relativePath").string();
+                    if (relative_path.empty())
+                        relative_path = "globals/default.h";
+                    const auto document_path =
+                        (std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / relative_path)
+                            .generic_string();
+                    auto mapped = source_rpc_.source_map(
+                        object({{"documentPath", document_path}, {"globalId", std::string{global_id}}}),
+                        std::move(pinned_query));
+                    return std::pair{std::move(relative_path), std::move(mapped)};
                 },
             .current_namespace_path = [this](std::string_view path,
                                              std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {

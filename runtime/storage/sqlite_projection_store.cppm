@@ -1780,11 +1780,15 @@ public:
                              }),
                              pending_events.end());
         const auto& migration_correlation = pending_events.front()->correlation.value();
-        const bool migration_batch = pending_events.size() > 1U &&
-                                     migration_correlation.starts_with(detail::migration_correlation_prefix) &&
-                                     std::ranges::all_of(pending_events, [&](const auto* event) {
-                                         return event->correlation.value() == migration_correlation;
-                                     });
+        // The explicit bulk-build scope is authoritative for migration writes. Import-time corrections can carry
+        // their own correlation IDs, so inferring the bulk operation from one shared event correlation causes the
+        // projection to restore every index between otherwise bounded migration commits.
+        const bool migration_batch =
+            migration_projection_cache_.active ||
+            (pending_events.size() > 1U && migration_correlation.starts_with(detail::migration_correlation_prefix) &&
+             std::ranges::all_of(pending_events, [&](const auto* event) {
+                 return event->correlation.value() == migration_correlation;
+             }));
         const auto sqlite_variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
         const auto search_batch_limit = migration_batch
                                             ? std::max<std::size_t>(
@@ -2019,7 +2023,9 @@ public:
         // ordered write path for such batches; all other event histories can be coalesced without changing reducers.
         std::unordered_set<std::string> type_history_event_ids;
         type_history_event_ids.reserve(pending_events.size());
-        bool defer_event_history_batch = pending_events.size() > 1U;
+        // Keep event-history identity keys and FTS rows deferred throughout an explicit migration build, including
+        // singleton correction commits. Otherwise each such commit writes a key that the final full rebuild drops.
+        bool defer_event_history_batch = migration_batch || pending_events.size() > 1U;
         if (defer_event_history_batch) {
             for (const auto* event : pending_events) {
                 if (event->event_type != "TypeStateChanged" && event->event_type != "TypeRemoved")
@@ -5378,8 +5384,10 @@ private:
             if (event == nullptr)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Migration listing batch contains a null event"));
+            // Namespace creation changes symbol/type path metadata, but cannot alter listing rows or flow edges. Keep
+            // it out of the fallback gate so mixed function imports still publish thousands of chunks set-wise.
             if (event->event_type != "ListingChunkPublished" && event->event_type != "FunctionStateChanged" &&
-                event->event_type != "DataObjectStateChanged")
+                event->event_type != "DataObjectStateChanged" && event->event_type != "NamespaceCreated")
                 return std::optional<std::vector<const core::events::EventEnvelope*>>{};
             if (event->event_type != "ListingChunkPublished")
                 continue;
@@ -9380,9 +9388,12 @@ public:
                 sql.push_back('?');
                 values.push_back(unique_keys[first + index]);
             }
+            // Repeat the partial-index predicate in the correlated MIN subquery. SQLite does not infer that an
+            // equality to the outer non-empty key satisfies the partial-index predicate, so omitting it scans every
+            // event for this project to find the earliest matching idempotency key.
             sql.append(") AND event.sequence_key=(SELECT MIN(previous.sequence_key) FROM event_history AS previous "
                        "WHERE previous.project_id=event.project_id AND "
-                       "previous.idempotency_key=event.idempotency_key); ");
+                       "previous.idempotency_key=event.idempotency_key AND previous.idempotency_key<>''); ");
             const auto rows = connection_->query_text_rows(sql, values);
             if (!rows) {
                 span.fail(rows.error(), "lookup_idempotency_keys");

@@ -49,6 +49,10 @@ struct SearchRpcContext final {
     /// Callback that maps source using an already pinned project revision.
     std::function<JsonValue(std::string_view, std::string_view, std::string_view,
                             std::shared_ptr<const core::contracts::IProjectQuery>)> source_map_with_query;
+    /// Callback that resolves one global's assigned header and maps only its stable declaration identity.
+    std::function<std::pair<std::string, JsonValue>(std::string_view,
+                                                    std::shared_ptr<const core::contracts::IProjectQuery>)>
+        generated_global_reference_map;
     /// Callback that resolves an imported namespace path to its current user-visible path.
     std::function<std::string(std::string_view, std::shared_ptr<const core::contracts::IProjectQuery>)>
         current_namespace_path;
@@ -258,6 +262,8 @@ public:
             std::string source_path;
             /// Text representing the source kind in this search candidate.
             std::string source_kind;
+            /// Whether a generated-global overlay supplied this result and its optional comment must be hydrated.
+            bool generated_global_overlay{};
         };
         const auto candidate_precedes = [](const SearchCandidate& left, const SearchCandidate& right) {
             if (left.bucket == "namespaces" && right.bucket == "namespaces") {
@@ -285,7 +291,8 @@ public:
         std::size_t generated_global_cache_match_count{};
         std::size_t generated_global_timestamp_batch_count{};
         const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
-                                    bool record_category_count = true, bool cursor_applied_in_storage = false) {
+                                    bool record_category_count = true, bool cursor_applied_in_storage = false,
+                                    bool generated_global_overlay = false) {
             const auto& kind = result.at("kind").string();
             const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
             if (record_category_count)
@@ -299,7 +306,8 @@ public:
                 if (timestamp > *cursor_timestamp || (timestamp == *cursor_timestamp && id <= cursor_id))
                     return;
             }
-            SearchCandidate candidate{std::move(result), bucket, std::move(source_path), std::move(source_kind)};
+            SearchCandidate candidate{std::move(result), bucket, std::move(source_path), std::move(source_kind),
+                                      generated_global_overlay};
             auto& page = pages[bucket];
             const auto position = std::ranges::lower_bound(page, candidate, candidate_precedes);
             if (position == page.end() && page.size() >= static_cast<std::size_t>(page_size))
@@ -646,22 +654,6 @@ public:
                                                                    static_cast<std::int64_t>(pending_globals.size())}});
                     }
 
-                    std::unordered_map<std::string, std::string> comments_by_identity;
-                    const auto selected_symbols = query_view->symbols_by_identity_checked(entity_ids);
-                    if (selected_symbols) {
-                        comments_by_identity.reserve(selected_symbols->size());
-                        for (const auto& symbol : *selected_symbols)
-                            if (!symbol.comment.empty())
-                                comments_by_identity.emplace(symbol.id.value(), symbol.comment);
-                    } else {
-                        telemetry::log(telemetry::Severity::warning, "search",
-                                       "Generated global comments could not be loaded as a bounded batch",
-                                       std::array{telemetry::Field{"recode.error.category",
-                                                                   std::string{"generated_global_comments"}},
-                                                  telemetry::Field{"recode.search.generated_global.batch_size",
-                                                                   static_cast<std::int64_t>(pending_globals.size())}});
-                    }
-
                     for (std::size_t index{}; index < pending_globals.size(); ++index) {
                         const auto& global = *pending_globals[index];
                         const auto address_text =
@@ -678,10 +670,7 @@ public:
                                            {"navigation", object({{"kind", "listing"},
                                                                   {"imageId", context_.image_id},
                                                                      {"address", address_text}})}});
-                        if (const auto comment = comments_by_identity.find(global.id);
-                            comment != comments_by_identity.end())
-                            result.object()["comment"] = comment->second;
-                        add_result(std::move(result), {}, {}, false);
+                        add_result(std::move(result), {}, {}, false, false, true);
                     }
                     pending_globals.clear();
                 };
@@ -866,9 +855,10 @@ public:
                 (filter == "all" && (page_category == "types" || page_category == "fields")) ||
                 (filter == "types" && is_type_category(page_category));
             request.page_category = valid_type_page_category ? page_category : std::string{};
-            if (cursor_timestamp && !request.page_category.empty())
+            if (cursor_timestamp && !request.page_category.empty()) {
                 request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
-            request.cursor_entity_id = cursor_id;
+                request.cursor_entity_id = cursor_id;
+            }
             request.limit = static_cast<std::size_t>(page_size);
             auto selected = query_view->project_model_type_text_search_page(request);
             if (selected) {
@@ -1014,6 +1004,43 @@ public:
                            {}, {}, false);
             }
         }
+        // Candidate overlays may contain thousands of matching declarations. Their timestamps are cheap indexed
+        // batches, but decoding every matching Symbol event just to recover optional comments made large searches
+        // scale with all matches and added a full event-history read per 500 rows. Hydrate comments only for the
+        // overlay entries that survived the bounded result-page ranking.
+        std::vector<std::string> selected_overlay_ids;
+        for (const auto& [bucket, page] : pages) {
+            static_cast<void>(bucket);
+            for (const auto& candidate : page)
+                if (candidate.generated_global_overlay)
+                    selected_overlay_ids.push_back(candidate.result.at("id").string());
+        }
+        if (!selected_overlay_ids.empty() && query_view) {
+            span.attribute("recode.search.generated_global_cache.comment_identity_count",
+                           static_cast<std::int64_t>(selected_overlay_ids.size()));
+            const auto selected_symbols = query_view->symbols_by_identity_checked(selected_overlay_ids);
+            if (selected_symbols) {
+                for (const auto& symbol : *selected_symbols) {
+                    if (symbol.comment.empty())
+                        continue;
+                    for (auto& [bucket, page] : pages) {
+                        static_cast<void>(bucket);
+                        for (auto& candidate : page)
+                            if (candidate.generated_global_overlay &&
+                                candidate.result.at("id").string() == symbol.id.value())
+                                candidate.result.object()["comment"] = symbol.comment;
+                    }
+                }
+            } else {
+                telemetry::log(telemetry::Severity::warning, "search",
+                               "Selected generated global comments could not be loaded as a bounded batch",
+                               std::array{telemetry::Field{"recode.error.category",
+                                                           std::string{"generated_global_comments"}},
+                                          telemetry::Field{"recode.search.generated_global.batch_size",
+                                                           static_cast<std::int64_t>(selected_overlay_ids.size())}});
+            }
+        }
+
         for (auto& [bucket, page] : pages) {
             static_cast<void>(bucket);
             for (auto& candidate : page) {
@@ -1257,6 +1284,154 @@ public:
             span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
             span.attribute("recode.rpc.symbol_references.function_target_count", std::int64_t{1});
             span.result("ok");
+            return references;
+        }
+        const auto indexed_symbol = context_.query->symbol_by_identity(symbol_id);
+        const bool indexed_global = indexed_symbol &&
+                                    (indexed_symbol->kind == core::SymbolKind::data ||
+                                     indexed_symbol->kind == core::SymbolKind::label);
+        const bool generated_global = context_.is_generated_global_symbol(symbol_id);
+        if (indexed_global || generated_global) {
+            // A global reference query needs its assigned declaration and any already materialized function bodies.
+            // Enumerating every datatype and type-file binding here scales with the whole project even though a
+            // global variable cannot be declared by, or referenced from, an unrelated type header.
+            telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "search"};
+            function_documents_span.attribute("recode.rpc.symbol_references.function_count",
+                                              static_cast<std::int64_t>(context_.functions.size()));
+            std::size_t function_artifact_count{};
+            std::size_t incoming_reference_count{};
+            std::size_t indexed_reference_count{};
+            std::size_t caller_function_count{};
+            JsonValue::Array references;
+            std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
+            std::set<std::string, std::less<>> visited_function_ids;
+            const auto [relative_path, global_map] =
+                context_.generated_global_reference_map(symbol_id, context_.query);
+            const auto global_path = (std::filesystem::path{context_.project_root} / "recode" / relative_path)
+                                         .generic_string();
+            const auto append_global_entries = [&](std::string_view document_path, const JsonValue::Array& entries,
+                                                   bool declaration) {
+                for (const auto& entry : entries) {
+                    const auto* edit_target = entry.find("editTarget");
+                    if (entry.at("entityType").string() != "global" ||
+                        entry.at("entityId").string() != symbol_id ||
+                        (declaration && (edit_target == nullptr || edit_target->string() != "name")) ||
+                        (!declaration && edit_target != nullptr && edit_target->string() != "name" &&
+                         edit_target->string() != "reference"))
+                        continue;
+                    const auto& range = entry.at("range");
+                    const auto path = std::string{document_path};
+                    const auto key = std::tuple{path, range.at("startLine").integer(),
+                                                range.at("startCharacter").integer(),
+                                                range.at("endLine").integer(), range.at("endCharacter").integer()};
+                    if (!seen_ranges.insert(key).second)
+                        continue;
+                    references.push_back(object({{"documentPath", path},
+                                                 {"range", range},
+                                                 {"entityType", "global"},
+                                                 {"entityId", symbol_id},
+                                                 {"name", entry.at("name")},
+                                                 {"isDeclaration", declaration}}));
+                }
+            };
+            append_global_entries(global_path, global_map.at("entries").array(), true);
+
+            // Keep the already-loaded bounded working set as a cheap cache of candidate functions, then use the
+            // indexed reverse-reference projection to discover callers anywhere in a large project. Restricting the
+            // search to context_.functions alone silently misses uses outside the first loaded function page.
+            const auto process_function = [&](const core::FunctionSnapshot& function) {
+                const auto& function_id = function.key.entity.value();
+                if (!visited_function_ids.emplace(function_id).second)
+                    return;
+                ++caller_function_count;
+                if (!context_.function_source_materialized || !context_.function_source_materialized(function_id) ||
+                    !context_.generated_function_artifact)
+                    return;
+                const auto artifact = context_.generated_function_artifact(function);
+                if (!artifact)
+                    return;
+                ++function_artifact_count;
+                const auto source_path =
+                    (std::filesystem::path{context_.project_root} / "recode" /
+                     function_source_relative_path(function, core::GeneratedSourceEntityRole::definition))
+                        .generic_string();
+                const auto reference_count_before = references.size();
+                append_global_entries(source_path, artifact->entries, false);
+                incoming_reference_count += references.size() - reference_count_before;
+            };
+            for (const auto& function : context_.functions)
+                process_function(function);
+
+            std::optional<core::Address> global_address;
+            if (indexed_symbol && indexed_symbol->address)
+                global_address = indexed_symbol->address;
+            if (!global_address && context_.generated_global_symbols) {
+                const auto globals = context_.generated_global_symbols();
+                if (globals) {
+                    const auto found = globals->symbols.find(std::string{symbol_id});
+                    if (found != globals->symbols.end())
+                        global_address = core::Address{core::AddressSpaceId{found->second.space},
+                                                       found->second.address};
+                }
+            }
+            if (global_address) {
+                constexpr std::size_t reference_page_size{core::contracts::maximum_listing_query_page_size};
+                constexpr std::size_t owner_batch_size{core::contracts::maximum_listing_query_page_size};
+                std::size_t reference_offset{};
+                std::size_t reference_total{};
+                bool first_page{true};
+                while (first_page || reference_offset < reference_total) {
+                    first_page = false;
+                    const auto page =
+                        context_.query->references_to_page_checked(*global_address, reference_offset,
+                                                                   reference_page_size);
+                    if (!page)
+                        throw RpcError{-32001, "Unable to read global references: " + page.error().message};
+                    reference_total = page->total_count;
+                    indexed_reference_count += page->references.size();
+                    if (page->references.empty())
+                        break;
+
+                    std::vector<core::Address> source_addresses;
+                    source_addresses.reserve(page->references.size());
+                    std::set<std::pair<std::string, std::uint64_t>> unique_addresses;
+                    for (const auto& reference : page->references) {
+                        if (unique_addresses.emplace(reference.source.space.name(), reference.source.offset).second)
+                            source_addresses.push_back(reference.source);
+                    }
+                    for (std::size_t address_offset{}; address_offset < source_addresses.size();
+                         address_offset += owner_batch_size) {
+                        const auto batch_count = std::min(owner_batch_size, source_addresses.size() - address_offset);
+                        const auto owners = context_.query->function_candidates_containing_batch(
+                            std::span<const core::Address>{source_addresses}.subspan(address_offset, batch_count));
+                        if (!owners)
+                            throw RpcError{-32001,
+                                           "Unable to resolve global reference owners: " + owners.error().message};
+                        for (const auto& owner : *owners)
+                            process_function(owner.function);
+                    }
+                    reference_offset += page->references.size();
+                }
+            }
+            function_documents_span.attribute("recode.rpc.symbol_references.function_artifact_count",
+                                              static_cast<std::int64_t>(function_artifact_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.caller_function_count",
+                                              static_cast<std::int64_t>(caller_function_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.indexed_reference_count",
+                                              static_cast<std::int64_t>(indexed_reference_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.function_header_map_count",
+                                              std::int64_t{0});
+            function_documents_span.attribute("recode.rpc.symbol_references.incoming_reference_count",
+                                              static_cast<std::int64_t>(incoming_reference_count));
+            function_documents_span.result(global_address ? "indexed_global_candidates" : "bounded_global_candidates");
+            span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
+            span.attribute("recode.rpc.symbol_references.type_count", std::int64_t{0});
+            span.attribute("recode.rpc.symbol_references.type_file_count", std::int64_t{0});
+            span.attribute("recode.rpc.symbol_references.function_count",
+                           static_cast<std::int64_t>(context_.functions.size()));
+            span.result("indexed_global_identity");
             return references;
         }
         // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.

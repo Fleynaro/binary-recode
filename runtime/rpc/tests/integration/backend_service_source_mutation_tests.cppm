@@ -1420,11 +1420,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto type_catalog = service().handle("types/get", object({}));
     JsonValue symbol_references{nullptr};
     std::size_t type_declaration_event_read_count{};
+    std::size_t type_catalog_page_count{};
     std::size_t type_header_map_count{};
     std::size_t global_function_header_map_count{};
     {
         telemetry::SpanCaptureScope captured_references{std::initializer_list<std::string_view>{
-            "event_store.read_event", "rpc.source.map", "rpc.symbol.references.function_documents"}};
+            "event_store.read_event", "rpc.source.map", "rpc.symbol.references",
+            "rpc.symbol.references.function_documents", "storage.sqlite_entity_query.page"}};
         symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
         const auto first_source_map = std::ranges::find(captured_references.spans(), "rpc.source.map",
                                                         &telemetry::CapturedSpanRecord::name);
@@ -1433,6 +1435,25 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
             type_declaration_event_read_count += span->name == "event_store.read_event" ? 1U : 0U;
         type_header_map_count = static_cast<std::size_t>(std::ranges::count_if(
             captured_references.spans(), [](const auto& span) { return span.name == "rpc.source.map"; }));
+        type_catalog_page_count = static_cast<std::size_t>(std::ranges::count_if(
+            captured_references.spans(), [](const auto& span) {
+                if (span.name != "storage.sqlite_entity_query.page")
+                    return false;
+                return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                    return attribute.key == "recode.project.model_enumeration.kind" &&
+                           std::holds_alternative<std::int64_t>(attribute.value) &&
+                           std::get<std::int64_t>(attribute.value) == 5;
+                });
+            }));
+        const auto reference_span = std::ranges::find(captured_references.spans(), "rpc.symbol.references",
+                                                      &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(reference_span, captured_references.spans().end());
+        const auto reference_type_count = std::ranges::find_if(reference_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.rpc.symbol_references.type_count";
+        });
+        ASSERT_NE(reference_type_count, reference_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(reference_type_count->value));
+        EXPECT_EQ(std::get<std::int64_t>(reference_type_count->value), 0);
         const auto function_documents = std::ranges::find(
             captured_references.spans(), "rpc.symbol.references.function_documents",
             &telemetry::CapturedSpanRecord::name);
@@ -1448,6 +1469,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     // Descriptor inventory work is bounded by a few identity checks, not one point read per catalog type.
     EXPECT_LT(type_declaration_event_read_count, type_catalog.array().size())
         << type_declaration_event_read_count << " point reads for " << type_catalog.array().size() << " types";
+    EXPECT_EQ(type_catalog_page_count, 0U)
+        << "A global reference lookup must not enumerate unrelated data types";
     EXPECT_EQ(type_header_map_count, 1U)
         << "A global-symbol lookup should map the global header without rebuilding unrelated type headers";
     bool has_global_declaration = false;
@@ -1604,12 +1627,28 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto rename_started_at = std::chrono::steady_clock::now();
     const std::string raw_renamed_global_name{"lo<l>"};
     const std::string cleaned_renamed_global_name{"lo_l"};
+    telemetry::SpanCaptureScope captured_global_rename;
     const auto renamed = service().handle(
         "source/renameSymbol", object({{"symbolId", global_id}, {"newName", raw_renamed_global_name}}));
     const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
     EXPECT_EQ(renamed.at("entityId").string(), global_id);
-    EXPECT_LT(rename_elapsed, std::chrono::seconds{5})
+    EXPECT_LT(rename_elapsed, std::chrono::seconds{3})
         << "Renaming a global must return after bounded mutation and queue admission";
+    EXPECT_EQ(std::ranges::count_if(captured_global_rename.spans(), [](const auto& span) {
+                  return span.name == "source.project_metadata.snapshot";
+              }),
+              0U) << "A one-shard global rename must not reload project-wide type and symbol catalogs";
+    EXPECT_EQ(std::ranges::count_if(captured_global_rename.spans(), [](const auto& span) {
+                  if (span.name != "storage.sqlite_entity_query.page")
+                      return false;
+                  const auto kind = std::ranges::find_if(span.attributes, [](const auto& attribute) {
+                      return attribute.key == "recode.project.model_enumeration.kind";
+                  });
+                  return kind != span.attributes.end() && std::holds_alternative<std::int64_t>(kind->value) &&
+                         std::get<std::int64_t>(kind->value) ==
+                             static_cast<std::int64_t>(core::contracts::ProjectModelEnumerationKind::data_types);
+              }),
+              0U) << "A global rename must resolve its indexed identity before enumerating data types";
     EXPECT_EQ(renamed.at("changedFiles").array().size(), 1U)
         << "The RPC reports the immediately written global header; dependent function files remain queued";
     /// Confirms clients are told to refresh the shared header after a global rename.
@@ -1805,11 +1844,14 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAn
     const auto moved_global = service().handle("global/get", object({{"globalId", global_id}}));
     EXPECT_EQ(moved_global.at("namespaceName").string(), "qualified_edit_test::renamed_globals");
 
-    const auto types = service().handle("types/get", object({}));
-    const auto selected_type = std::ranges::find_if(types.array(), [](const auto& type) {
-        return type.at("kind").string() == "struct";
+    const auto types = service().handle(
+        "search/global",
+        object({{"query", ""}, {"filter", "types"}, {"categoryFilter", "struct"},
+                {"requestId", "type-rename-fixture"}}));
+    const auto selected_type = std::ranges::find_if(types.at("results").array(), [](const auto& type) {
+        return type.at("kind").string() == "types" && type.at("category").string() == "struct";
     });
-    ASSERT_NE(selected_type, types.array().end()) << "The analyzed fixture must expose a structure type";
+    ASSERT_NE(selected_type, types.at("results").array().end()) << "The analyzed fixture must expose a structure type";
     const auto type_id = selected_type->at("id").string();
     const auto type_rename = service().handle(
         "source/renameSymbol",
