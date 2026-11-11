@@ -9,6 +9,7 @@ import recode.core.instruction;
 import recode.core.generated_global_symbol;
 import recode.core.generated_source;
 import recode.core.function_signature;
+import recode.core.identifiers;
 import recode.core.source_materialization;
 import recode.core.source_map_entry;
 import std;
@@ -302,6 +303,26 @@ struct SourceMaterializationNamespaceMapRequest final {
     std::string current_namespace_path;
     /// Exact sanitized namespace path emitted in the selected generated file.
     std::string emitted_namespace_path;
+    /// File identity, path, generation, and explicit map budgets.
+    SourceMaterializationSourceMapContext context;
+};
+
+/// One canonical namespace prefix and its exact source-safe spelling in a selected generated file.
+struct SourceMaterializationNamespaceMapTarget final {
+    /// Current canonical namespace path resolved from the project namespace catalog.
+    std::string current_namespace_path;
+    /// Exact sanitized namespace path emitted in the selected generated file.
+    std::string emitted_namespace_path;
+    /// Stable identity used by namespace rename operations.
+    NamespaceId namespace_id;
+};
+
+/// Requests one-pass namespace mapping for a bounded generated file with multiple canonical namespace paths.
+struct SourceMaterializationNamespaceBatchMapRequest final {
+    /// Exact UTF-8 source bytes for the selected generated file.
+    std::string_view source;
+    /// Distinct canonical prefixes represented in the file, already resolved to stable IDs.
+    std::span<const SourceMaterializationNamespaceMapTarget> targets;
     /// File identity, path, generation, and explicit map budgets.
     SourceMaterializationSourceMapContext context;
 };

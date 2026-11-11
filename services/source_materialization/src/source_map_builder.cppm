@@ -2172,6 +2172,130 @@ public:
         return entries;
     }
 
+    /// Maps namespace wrappers for several canonical paths in one bounded pass over the generated file.
+    [[nodiscard]] static core::Result<std::vector<core::SourceMapEntry>>
+    map_namespace_declarations_batch(const core::SourceMaterializationNamespaceBatchMapRequest& request) {
+        if (const auto error = validate_context(request.context))
+            return std::unexpected(*error);
+        if (request.source.size() > request.context.maximum_source_bytes)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map input exceeds its byte budget",
+                                               "Map a smaller generated file or raise the explicit source budget"});
+        constexpr std::size_t maximum_namespace_targets{4096U};
+        if (request.targets.size() > maximum_namespace_targets)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Namespace source-map target set exceeds its 4,096-path bound",
+                                               "Map fewer generated namespace paths in one request"});
+
+        std::unordered_map<std::string, const core::SourceMaterializationNamespaceMapTarget*> targets_by_emitted_path;
+        targets_by_emitted_path.reserve(request.targets.size());
+        std::unordered_set<std::string> ambiguous_emitted_paths;
+        for (const auto& target : request.targets) {
+            if (target.current_namespace_path.empty() || target.current_namespace_path.size() > 4096U ||
+                target.emitted_namespace_path.empty() || target.emitted_namespace_path.size() > 4096U ||
+                target.namespace_id.empty())
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Namespace source-map target is invalid", {}});
+            const auto [found, inserted] = targets_by_emitted_path.try_emplace(target.emitted_namespace_path,
+                                                                               std::addressof(target));
+            if (!inserted &&
+                (found->second->current_namespace_path != target.current_namespace_path ||
+                 found->second->namespace_id != target.namespace_id))
+                ambiguous_emitted_paths.emplace(target.emitted_namespace_path);
+        }
+        for (const auto& ambiguous : ambiguous_emitted_paths)
+            targets_by_emitted_path.erase(ambiguous);
+
+        std::vector<core::SourceMapEntry> entries;
+        std::vector<std::string> open_namespaces;
+        open_namespaces.reserve(32U);
+        std::size_t line_start{};
+        std::uint64_t line_index{};
+        while (line_start <= request.source.size()) {
+            const auto line_end = request.source.find('\n', line_start);
+            const auto line = request.source.substr(
+                line_start, line_end == std::string_view::npos ? std::string_view::npos : line_end - line_start);
+            const auto comment = line.find("//");
+            const auto code = line.substr(0U, comment);
+            const auto declaration = code.find("namespace ");
+            if (declaration != std::string_view::npos && line_index <= std::numeric_limits<std::uint32_t>::max()) {
+                const auto name_start = declaration + std::string_view{"namespace "}.size();
+                const auto brace = code.find('{', name_start);
+                if (brace != std::string_view::npos) {
+                    auto name_end = brace;
+                    while (name_end > name_start && (code[name_end - 1U] == ' ' || code[name_end - 1U] == '\t'))
+                        --name_end;
+                    auto component_start = name_start;
+                    while (component_start < name_end) {
+                        while (component_start < name_end && (code[component_start] == ' ' || code[component_start] == '\t'))
+                            ++component_start;
+                        auto component_end = code.find("::", component_start);
+                        if (component_end == std::string_view::npos || component_end > name_end)
+                            component_end = name_end;
+                        auto trimmed_end = component_end;
+                        while (trimmed_end > component_start &&
+                               (code[trimmed_end - 1U] == ' ' || code[trimmed_end - 1U] == '\t'))
+                            --trimmed_end;
+                        const auto component = code.substr(component_start, trimmed_end - component_start);
+                        if (component.empty())
+                            break;
+                        open_namespaces.emplace_back(component);
+
+                        std::string emitted_prefix;
+                        for (const auto& opened : open_namespaces) {
+                            if (!emitted_prefix.empty())
+                                emitted_prefix += "::";
+                            emitted_prefix += opened;
+                        }
+                        if (const auto target = targets_by_emitted_path.find(emitted_prefix);
+                            target != targets_by_emitted_path.end()) {
+                            if (entries.size() >= request.context.maximum_entries)
+                                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                                   "Source-map entry budget exceeded",
+                                                                   "Map a smaller generated file or raise the explicit map budget"});
+                            const auto range = core::SourceMapEntry{
+                                .start_line = static_cast<std::uint32_t>(line_index),
+                                .start_column = static_cast<std::uint32_t>(component_start),
+                                .end_line = static_cast<std::uint32_t>(line_index),
+                                .end_column = static_cast<std::uint32_t>(trimmed_end),
+                            };
+                            auto entry = make_entry(
+                                request.context, target->second->namespace_id.value(),
+                                core::SourceMaterializationEntityKind::name_space,
+                                core::SourceMaterializationRangeRole::declaration, range, {}, std::string{component},
+                                "name");
+                            entry.namespace_path = target->second->current_namespace_path;
+                            entry.namespace_id = target->second->namespace_id;
+                            entries.push_back(std::move(entry));
+                        }
+                        if (component_end == name_end)
+                            break;
+                        component_start = component_end + 2U;
+                    }
+                }
+            }
+
+            const auto namespace_close = line.find("// namespace ");
+            if (namespace_close != std::string_view::npos) {
+                auto close_begin = namespace_close + std::string_view{"// namespace "}.size();
+                while (close_begin < line.size() && (line[close_begin] == ' ' || line[close_begin] == '\t'))
+                    ++close_begin;
+                auto close_end = line.find_first_of(" \t\r", close_begin);
+                if (close_end == std::string_view::npos)
+                    close_end = line.size();
+                if (!open_namespaces.empty() &&
+                    std::string_view{open_namespaces.back()} == line.substr(close_begin, close_end - close_begin))
+                    open_namespaces.pop_back();
+            }
+
+            if (line_end == std::string_view::npos)
+                break;
+            line_start = line_end + 1U;
+            ++line_index;
+        }
+        return entries;
+    }
+
     /// Maps stable global declaration markers in one rendered header.
     /// @param source Exact UTF-8 header text for the supplied generation.
     /// @param globals Canonical symbols assigned to this physical file.

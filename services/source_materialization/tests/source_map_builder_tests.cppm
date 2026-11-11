@@ -259,6 +259,66 @@ TEST(SourceMaterializationSourceMap, MapsGroupedFunctionNamespaceWrappersToCanon
               "Ped");
 }
 
+/// Verifies a global header can map several namespace paths, including safe aliases, in one source pass.
+TEST(SourceMaterializationSourceMap, MapsBatchedGlobalNamespacePrefixesToStableIdentities) {
+    constexpr std::string_view source_text =
+        "namespace std_ {\n"
+        "inline void_t first_global{};\n"
+        "} // namespace std_\n"
+        "namespace std_ {\n"
+        "inline void_t second_global{};\n"
+        "} // namespace std_\n"
+        "namespace std22 {\n"
+        "inline void_t third_global{};\n"
+        "} // namespace std22\n"
+        "namespace engine {\n"
+        "namespace Ped_1 {\n"
+        "inline void_t fourth_global{};\n"
+        "} // namespace Ped_1\n"
+        "} // namespace engine\n";
+    const std::vector<core::SourceMaterializationNamespaceMapTarget> targets{
+        {"std", "std_", core::NamespaceId{"namespace.std"}},
+        {"std22", "std22", core::NamespaceId{"namespace.std22"}},
+        {"engine", "engine", core::NamespaceId{"namespace.engine"}},
+        {"engine::Ped", "engine::Ped_1", core::NamespaceId{"namespace.engine.ped"}},
+    };
+    const core::SourceMaterializationNamespaceBatchMapRequest request{
+        .source = source_text,
+        .targets = targets,
+        .context = core::SourceMaterializationSourceMapContext{
+            .file_id = "generated.globals.default",
+            .relative_path = "globals/default.h",
+            .file_generation = 45U,
+        },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_namespace_declarations_batch(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 5U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& entry) {
+                  return entry.namespace_id == core::NamespaceId{"namespace.std"} &&
+                         entry.namespace_path == "std" && entry.name == "std_";
+              }),
+              2U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& entry) {
+                  return entry.namespace_id == core::NamespaceId{"namespace.std22"} &&
+                         entry.namespace_path == "std22";
+              }),
+              1U);
+    const auto nested = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.namespace_id == core::NamespaceId{"namespace.engine.ped"};
+    });
+    ASSERT_NE(nested, mapped->end());
+    EXPECT_EQ(nested->namespace_path, "engine::Ped");
+    EXPECT_EQ(nested->name, "Ped_1");
+    EXPECT_EQ(nested->start_line, 10U);
+    const auto nested_line_start = source_text.rfind('\n', source_text.find("namespace Ped_1")) + 1U;
+    const auto nested_line_end = source_text.find('\n', nested_line_start);
+    const auto nested_line = source_text.substr(nested_line_start, nested_line_end - nested_line_start);
+    EXPECT_EQ(nested_line.substr(nested->start_column, nested->end_column - nested->start_column), "Ped_1");
+}
+
 /// Verifies a caret on the canonical GZF field type token resolves to the editable field-type facet.
 TEST(SourceMaterializationSourceMap, MapsCanonicalGzfFieldTypeTokensAtTheCaret) {
     core::DataTypeDescriptor entity;

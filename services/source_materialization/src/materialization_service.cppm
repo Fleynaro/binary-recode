@@ -409,6 +409,12 @@ public:
         return SourceMapBuilder::map_namespace_declarations(request);
     }
 
+    /// Maps several generated namespace paths in one source pass through the stable core contract.
+    [[nodiscard]] core::Result<std::vector<core::SourceMapEntry>>
+    map_namespace_declarations_batch(const core::SourceMaterializationNamespaceBatchMapRequest& request) const override {
+        return SourceMapBuilder::map_namespace_declarations_batch(request);
+    }
+
     /// Maps one function declaration and its signature/comment facets through the stable core contract.
     [[nodiscard]] core::Result<std::vector<core::SourceMapEntry>>
     map_function_declaration(const core::SourceMaterializationFunctionDeclarationMapRequest& request) const override {
