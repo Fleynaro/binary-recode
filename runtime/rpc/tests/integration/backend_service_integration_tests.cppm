@@ -6,6 +6,8 @@ module;
 #include <gtest/gtest.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 export module recode.runtime.rpc.backend_service.integration_tests;
@@ -47,7 +49,14 @@ protected:
         fixture_path_for_general_tests_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
         fixture_path_ = fixture_path_for_general_tests_;
         snapshot_fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH);
-        suite_token_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto process_id =
+#ifdef _WIN32
+            static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+            static_cast<std::uint64_t>(::getpid());
+#endif
+        suite_token_ = std::to_string(process_id) + "-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         // Nested MSVC build logs exceed legacy Windows path limits unless the shared integration root stays short.
         project_root_ = std::filesystem::temp_directory_path() / ("rrpc-" + suite_token_);
         std::error_code error;

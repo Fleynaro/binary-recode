@@ -1,0 +1,140 @@
+// Module purpose: Verifies bounded generated-source type dependency traversal and provider response validation.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.type_dependency_closure;
+
+import recode.core;
+import recode.services.source_materialization;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace core = recode::core;
+
+TEST(TypeDependencyClosure, FollowsOwnerDeclarationsAndExternalPointerArrayTypedefWrappers) {
+    std::unordered_map<std::string, core::DataTypeDescriptor> catalog;
+    core::DataTypeDescriptor owner;
+    owner.id = "owner";
+    owner.kind = core::DataTypeKind::structure;
+    owner.element_type = "owner_element";
+    owner.fields.push_back({.id = "field.pointer", .type_id = "pointer"});
+    owner.fields.push_back({.id = "field.missing", .type_id = "missing"});
+    owner.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "return_type",
+        .parameters = {{.id = "parameter", .type_id = "parameter_type"}},
+    };
+    catalog.emplace(owner.id, owner);
+    catalog.emplace("pointer", core::DataTypeDescriptor{.id = "pointer",
+                                                        .kind = core::DataTypeKind::pointer,
+                                                        .element_type = "array"});
+    catalog.emplace("array", core::DataTypeDescriptor{.id = "array",
+                                                      .kind = core::DataTypeKind::array,
+                                                      .element_type = "typedef"});
+    catalog.emplace("typedef", core::DataTypeDescriptor{.id = "typedef",
+                                                        .kind = core::DataTypeKind::typedef_type,
+                                                        .element_type = "scalar"});
+    catalog.emplace("scalar", core::DataTypeDescriptor{.id = "scalar",
+                                                       .kind = core::DataTypeKind::unsigned_integer});
+    catalog.emplace("owner_element", core::DataTypeDescriptor{.id = "owner_element"});
+    catalog.emplace("return_type", core::DataTypeDescriptor{.id = "return_type"});
+    catalog.emplace("parameter_type", core::DataTypeDescriptor{.id = "parameter_type"});
+
+    std::unordered_set<std::string> owners{"owner"};
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    std::vector<std::string> requested;
+    const auto result = TypeDependencyClosure::resolve(
+        owners, {"owner"}, cache,
+        [&](std::span<const std::string> ids) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            std::vector<core::DataTypeDescriptor> selected;
+            for (const auto& id : ids) {
+                requested.push_back(id);
+                if (const auto found = catalog.find(id); found != catalog.end())
+                    selected.push_back(found->second);
+            }
+            return selected;
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->batch_count, 5U);
+    EXPECT_EQ(result->requested_count, 9U);
+    EXPECT_EQ(result->result_count, 8U);
+    EXPECT_EQ(result->fallback_lookup_count, 0U);
+    for (const auto* id : {"owner", "owner_element", "pointer", "array", "typedef", "scalar", "return_type",
+                           "parameter_type"})
+        EXPECT_TRUE(cache.at(id).has_value()) << id;
+    ASSERT_TRUE(cache.contains("missing"));
+    EXPECT_FALSE(cache.at("missing").has_value());
+    EXPECT_EQ(requested.size(), result->requested_count);
+}
+
+TEST(TypeDependencyClosure, UsesSingleLookupOnlyWhenBatchLookupIsUnsupported) {
+    const auto descriptor = core::DataTypeDescriptor{.id = "selected"};
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    std::size_t fallback_calls{};
+    const auto result = TypeDependencyClosure::resolve(
+        {}, {"selected", "absent"}, cache,
+        [](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, "batch lookup unavailable"));
+        },
+        [&](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+            ++fallback_calls;
+            return id == descriptor.id ? std::optional{descriptor} : std::nullopt;
+        });
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->batch_count, 1U);
+    EXPECT_EQ(result->requested_count, 2U);
+    EXPECT_EQ(result->result_count, 1U);
+    EXPECT_EQ(result->fallback_lookup_count, 2U);
+    EXPECT_EQ(fallback_calls, 2U);
+    EXPECT_EQ(cache.at("selected")->id, "selected");
+    EXPECT_FALSE(cache.at("absent").has_value());
+}
+
+TEST(TypeDependencyClosure, PropagatesIndexedLookupErrorsAndRejectsUnexpectedIdentities) {
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    const auto provider_error = core::Error::make(core::DiagnosticCode::io_failure, "query failed");
+    const auto failed = TypeDependencyClosure::resolve(
+        {}, {"selected"}, cache,
+        [&](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            return std::unexpected(provider_error);
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().code, provider_error.code);
+    EXPECT_EQ(failed.error().message, provider_error.message);
+
+    const auto corrupt = TypeDependencyClosure::resolve(
+        {}, {"selected"}, cache,
+        [](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            return std::vector<core::DataTypeDescriptor>{core::DataTypeDescriptor{.id = "unexpected"}};
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+    ASSERT_FALSE(corrupt.has_value());
+    EXPECT_EQ(corrupt.error().code, core::DiagnosticCode::event_corrupt);
+}
+
+TEST(TypeDependencyClosure, RejectsClosuresOverFiftyThousandUniqueTypesBeforeQuerying) {
+    std::vector<std::string> pending;
+    pending.reserve(50'001U);
+    for (std::size_t index{}; index < 50'001U; ++index)
+        pending.push_back("type." + std::to_string(index));
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    bool queried{};
+
+    const auto result = TypeDependencyClosure::resolve(
+        {}, std::move(pending), cache,
+        [&](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            queried = true;
+            return std::vector<core::DataTypeDescriptor>{};
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_FALSE(queried);
+}
+
+} // namespace recode::services::source_materialization::tests

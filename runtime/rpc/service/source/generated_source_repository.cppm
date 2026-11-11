@@ -518,27 +518,6 @@ public:
                ("default_" + std::format("{:04}", shard_index) + ".h");
     }
 
-    /// Plans append-only shard indices for new globals using only the current per-file member counts.
-    /// @param member_counts Existing default shard index to global declaration count pairs.
-    /// @param additional_count Number of newly discovered globals to assign.
-    /// @return One shard index per new global, in append order; existing assignments are never rearranged.
-    [[nodiscard]] static std::vector<std::size_t> append_default_global_shard_indices(
-        std::map<std::size_t, std::size_t> member_counts, std::size_t additional_count) {
-        if (member_counts.empty())
-            member_counts.emplace(0U, 0U);
-        auto active_shard = member_counts.rbegin()->first;
-        auto next_shard = active_shard + 1U;
-        std::vector<std::size_t> result;
-        result.reserve(additional_count);
-        for (std::size_t index{}; index < additional_count; ++index) {
-            if (member_counts[active_shard] >= default_global_file_member_limit)
-                active_shard = next_shard++;
-            result.push_back(active_shard);
-            ++member_counts[active_shard];
-        }
-        return result;
-    }
-
     /// Returns the persisted source-version manifest that permits generated functions to be reused on startup.
     /// @return Relative hidden metadata path below `recode/`.
     [[nodiscard]] static std::filesystem::path function_manifest_relative_path() {

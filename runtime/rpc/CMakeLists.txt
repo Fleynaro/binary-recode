@@ -29,8 +29,10 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/source/generated_function_artifact.cppm
     service/source/generated_global_symbol.cppm
     service/source/generated_source_repository.cppm
+    service/source/generated_header_manifest.cppm
     service/source/mapping.cppm
     service/source/mutations.cppm
+    service/source/project_metadata.cppm
     service/source/resolution.cppm
     service/source/text_builder.cppm
     service/source/tree.cppm
@@ -60,7 +62,17 @@ target_sources(recode_runtime_rpc PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES ${RECODE_RUNTIME_RPC_MODULES}
-    PRIVATE backend_service_refresh.cppm
+    PRIVATE
+        backend_service_refresh.cppm
+        backend_source_rpc_tree.cppm
+        backend_source_rpc_file_operations.cppm
+        backend_source_rpc_structure.cppm
+        backend_source_rpc_globals.cppm
+        backend_source_rpc_publication.cppm
+        backend_source_rpc_project_catalog.cppm
+        backend_source_rpc_function_artifacts.cppm
+        backend_source_rpc_mapping.cppm
+        backend_source_rpc_mutations.cppm
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC

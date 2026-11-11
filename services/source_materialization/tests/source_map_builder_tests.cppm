@@ -1941,7 +1941,7 @@ TEST(SourceMaterializationSourceMap, MapsFunctionLocalsAndParametersInOneCodeOnl
         {.token = "value", .entity_id = "function.transform.parameter.0",
          .entity_kind = core::SourceMaterializationEntityKind::function_parameter, .name = "value"},
     };
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
         core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
 
     ASSERT_TRUE(mapped.has_value());
@@ -1967,7 +1967,7 @@ TEST(SourceMaterializationSourceMap, KeepsDuplicateSpellingsAttachedToBothStable
          .entity_kind = core::SourceMaterializationEntityKind::function_parameter, .name = "item"},
     };
 
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
         core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
 
     ASSERT_TRUE(mapped.has_value());
@@ -1989,7 +1989,7 @@ TEST(SourceMaterializationSourceMap, MapsQualifiedFunctionCallsFromCodeButSkipsC
          .entity_kind = core::SourceMaterializationEntityKind::function, .name = "engine::tick"},
     };
 
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
         core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
 
     ASSERT_TRUE(mapped.has_value());
@@ -2015,7 +2015,7 @@ TEST(SourceMaterializationSourceMap, MapsLocalDeclarationAndDeclaratorTypeTokens
          .type_id = "type.i32"},
     };
 
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
         core::SourceMaterializationFunctionSymbolMapRequest{
             .source = text, .function_name = "update_state", .candidates = candidates});
 
@@ -2052,7 +2052,7 @@ TEST(SourceMaterializationSourceMap, MapsQualifiedLocalDeclarationTypesAcrossNes
          .type_id = "type.ped_ptr"},
     };
 
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
         core::SourceMaterializationFunctionSymbolMapRequest{
             .source = text, .function_name = "inspect", .candidates = candidates});
 
@@ -2102,7 +2102,7 @@ TEST(SourceMaterializationSourceMap, MapsTypedMemberAccessesAndSkipsCommentsAndL
          .field_offset = 0},
     };
     const auto body_start = text.find('{') + 1U;
-    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_member_accesses(
         core::SourceMaterializationFunctionMemberAccessMapRequest{
             .source = text,
             .search_start = body_start,
@@ -2125,7 +2125,7 @@ TEST(SourceMaterializationSourceMap, MapsTypedMemberAccessesAndSkipsCommentsAndL
     }
 
     constexpr std::string_view bounded_source = "void inspect() { ped->health; ped->health; }";
-    const auto bounded = source::SourceMapBuilder::map_function_member_accesses(
+    const auto bounded = source::FunctionSourceMapBuilder::map_function_member_accesses(
         core::SourceMaterializationFunctionMemberAccessMapRequest{
             .source = bounded_source,
             .search_start = bounded_source.find('{') + 1U,
@@ -2161,7 +2161,7 @@ TEST(SourceMaterializationSourceMap, DoesNotMapFieldMarkupToSubstringInsideFunct
          .root_type_id = "type.pointer.ped"},
     };
     const auto direct_field_start = text.find("->health") + 2U;
-    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_member_accesses(
         core::SourceMaterializationFunctionMemberAccessMapRequest{
             .source = text,
             .search_start = text.find('{') + 1U,
@@ -2208,7 +2208,7 @@ TEST(SourceMaterializationSourceMap, ResolvesFieldMarkupOwnersThroughTypedVarnod
         const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
         return type == types.end() ? nullptr : std::addressof(*type);
     };
-    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_member_accesses(
         core::SourceMaterializationFunctionMemberAccessMapRequest{
             .source = text,
             .search_start = text.find('{') + 1U,
@@ -2223,7 +2223,7 @@ TEST(SourceMaterializationSourceMap, ResolvesFieldMarkupOwnersThroughTypedVarnod
     EXPECT_EQ(mapped->front().range, (core::SourceMaterializationTextRange{field_start, field_start + 6U}));
     EXPECT_EQ(mapped->front().entity_id, "field.ped.health");
 
-    const auto missing_owner = source::SourceMapBuilder::map_function_member_accesses(
+    const auto missing_owner = source::FunctionSourceMapBuilder::map_function_member_accesses(
         core::SourceMaterializationFunctionMemberAccessMapRequest{
             .source = text,
             .search_start = text.find('{') + 1U,
@@ -2243,11 +2243,11 @@ TEST(SourceMaterializationSourceMap, ResolvesFieldMarkupOwnersThroughTypedVarnod
         .find_type = find_type,
         .maximum_markup_nodes = 1U,
     };
-    EXPECT_FALSE(source::SourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
+    EXPECT_FALSE(source::FunctionSourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
 
     node_budget_request.maximum_markup_nodes = 250000U;
     node_budget_request.maximum_varnode_types = 0U;
-    EXPECT_FALSE(source::SourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
+    EXPECT_FALSE(source::FunctionSourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
 }
 
 TEST(SourceMaterializationSourceMap, RejectsSymbolMapBudgetOverflow) {
@@ -2259,7 +2259,7 @@ TEST(SourceMaterializationSourceMap, RejectsSymbolMapBudgetOverflow) {
     const auto request = core::SourceMaterializationFunctionSymbolMapRequest{
         .source = text, .candidates = candidates, .maximum_output_entries = 1U};
 
-    const auto mapped = source::SourceMapBuilder::map_function_symbols(request);
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(request);
 
     EXPECT_FALSE(mapped.has_value());
 }

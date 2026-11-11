@@ -866,9 +866,10 @@ public:
                 (filter == "all" && (page_category == "types" || page_category == "fields")) ||
                 (filter == "types" && is_type_category(page_category));
             request.page_category = valid_type_page_category ? page_category : std::string{};
-            if (cursor_timestamp && !request.page_category.empty())
+            if (cursor_timestamp && !request.page_category.empty()) {
                 request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
-            request.cursor_entity_id = cursor_id;
+                request.cursor_entity_id = cursor_id;
+            }
             request.limit = static_cast<std::size_t>(page_size);
             auto selected = query_view->project_model_type_text_search_page(request);
             if (selected) {

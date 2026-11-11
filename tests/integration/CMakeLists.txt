@@ -34,6 +34,8 @@ if(BUILD_TESTING)
             COMMENT "Copying the optional TTD runtime beside architecture integration tests"
         )
     endif()
-    # The report-generation case analyzes the full fixture and materializes one report per local function.
-    set_tests_properties(architecture_end_to_end_tests PROPERTIES TIMEOUT 1800)
+    # The report-generation case analyzes the full fixture and materializes one report per local function. Keep this
+    # high-load snapshot workload isolated from concurrently running backend shards so native ABI/type recovery and
+    # its oracle comparison observe a settled, reproducible project state.
+    set_tests_properties(architecture_end_to_end_tests PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
 endif()

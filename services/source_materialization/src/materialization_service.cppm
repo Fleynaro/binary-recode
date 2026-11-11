@@ -4,8 +4,16 @@ export module recode.services.source_materialization.materialization_service;
 
 import recode.core;
 import recode.services.source_materialization.source_map_builder;
+import recode.services.source_materialization.function_source_map_builder;
+import recode.services.source_materialization.function_signature_recovery;
+import recode.services.source_materialization.global_symbol_merger;
+import recode.services.source_materialization.global_symbol_resolver;
+import recode.services.source_materialization.global_symbol_policy;
+import recode.services.source_materialization.global_shard_ownership;
+import recode.services.source_materialization.global_shard_planner;
 import recode.services.source_materialization.high_pcode_projector;
 import recode.services.source_materialization.source_text_rewriter;
+import recode.services.source_materialization.structure_method_planner;
 import recode.services.source_materialization.text_builder;
 import recode.services.source_materialization.type_rendering;
 import std;
@@ -18,6 +26,69 @@ namespace core = recode::core;
 /// The implementation owns no project, SQLite, task queue, RPC, or filesystem lifetime.
 class SourceMaterializationService final : public core::contracts::ISourceMaterializationService {
 public:
+    /// Applies the pointer-to-structure method-selection rule to one bounded candidate snapshot.
+    [[nodiscard]] core::Result<std::vector<std::size_t>>
+    select_structure_method_candidates(
+        const core::SourceMaterializationStructureMethodSelectionRequest& request) const override {
+        return StructureMethodPlanner::select_candidates(request);
+    }
+
+    /// Creates the stable declaration and definition roles consumed by the runtime ownership query.
+    [[nodiscard]] core::Result<std::vector<core::GeneratedSourceFileMember>>
+    structure_method_members(
+        const core::SourceMaterializationStructureMethodMemberRequest& request) const override {
+        return StructureMethodPlanner::select_members(request);
+    }
+
+    /// Chooses the grouped header and implementation paths from the shared source-layout policy.
+    [[nodiscard]] core::Result<core::SourceMaterializationStructureMethodFilePaths>
+    structure_method_file_paths(const core::DataTypeDescriptor& type,
+                                std::optional<std::string_view> validated_header_path) const override {
+        return StructureMethodPlanner::file_paths(type, validated_header_path);
+    }
+
+    /// Plans source-file ownership moves from bounded runtime snapshots without performing project I/O.
+    [[nodiscard]] core::Result<core::SourceMaterializationStructureMethodFilePlan>
+    plan_structure_method_files(
+        const core::SourceMaterializationStructureMethodFilePlanRequest& request) const override {
+        return StructureMethodPlanner::plan_files(request);
+    }
+
+    /// Parses one bounded generated definition and delegates project type identity checks to the runtime snapshot.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationFunctionSignatureRecovery>>
+    recover_function_signature(
+        const core::SourceMaterializationFunctionSignatureRecoveryRequest& request) const override {
+        return FunctionSignatureRecovery::recover(request);
+    }
+
+    /// Applies source declaration ownership and duplicate-address selection over bounded global snapshots.
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalSymbolMerge>
+    merge_global_symbols(core::SourceMaterializationGlobalSymbolMergeRequest request) const override {
+        return GlobalSymbolMerger::merge(std::move(request));
+    }
+
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalSymbolIdentityResolution>
+    resolve_global_symbol_identities(
+        const core::SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) const override {
+        return GlobalSymbolResolver::resolve(request);
+    }
+
+    [[nodiscard]] core::Result<void>
+    apply_global_symbol_overlay(const core::SourceMaterializationGlobalSymbolOverlayRequest& request) const override {
+        return GlobalSymbolPolicy::apply_overlay(request);
+    }
+
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalShardOwnership>
+    normalize_global_shard_ownership(core::SourceMaterializationGlobalShardOwnershipRequest request) const override {
+        return GlobalShardOwnershipPlanner::normalize(std::move(request));
+    }
+
+    /// Assigns previously unowned canonical globals to append-only source header shards.
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalShardPlan>
+    plan_global_source_shards(core::SourceMaterializationGlobalShardPlanRequest request) const override {
+        return GlobalShardPlanner::plan(std::move(request));
+    }
+
     /// Applies ordered source edits under explicit byte, operation-count, and estimated-work limits.
     [[nodiscard]] core::Result<core::SourceMaterializationFunctionTextRewrite>
     rewrite_function_source(core::SourceMaterializationFunctionTextRewriteRequest request) const override {
@@ -387,7 +458,7 @@ public:
     /// @return Typed byte ranges for node, instruction-address, and statement navigation.
     [[nodiscard]] core::Result<core::SourceMaterializationFunctionMarkupMap>
     map_function_markup(const core::SourceMaterializationFunctionMarkupRequest& request) const override {
-        return SourceMapBuilder::map_function_markup(request);
+        return FunctionSourceMapBuilder::map_function_markup(request);
     }
 
     /// Selects one exact editable or navigable range from a generated document's typed mapping table.
@@ -455,14 +526,14 @@ public:
     /// @return Typed byte ranges, leaving RPC DTO serialization to the runtime adapter.
     [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionSymbolMapping>>
     map_function_symbols(const core::SourceMaterializationFunctionSymbolMapRequest& request) const override {
-        return SourceMapBuilder::map_function_symbols(request);
+        return FunctionSourceMapBuilder::map_function_symbols(request);
     }
 
     /// Maps direct variable member expressions to canonical fields through their emitted type wrapper chain.
     [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionFieldMapping>>
     map_function_member_accesses(
         const core::SourceMaterializationFunctionMemberAccessMapRequest& request) const override {
-        return SourceMapBuilder::map_function_member_accesses(request);
+        return FunctionSourceMapBuilder::map_function_member_accesses(request);
     }
 
     /// Aligns an artifact's standalone source lines with exact, bounded published source bytes.

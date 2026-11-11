@@ -4,6 +4,7 @@ export module recode.core.contracts.source_materialization;
 
 import recode.core.source_materialization_input;
 import recode.core.source_materialization_output;
+import recode.core.generated_source;
 import recode.core.source_materialization_high_pcode;
 import recode.core.data_type;
 import recode.core.function;
@@ -27,6 +28,52 @@ public:
     /// @post The implementation performs no project-wide query, persistence, RPC serialization, or file publication.
     [[nodiscard]] virtual Result<SourceMaterializationOutput>
     materialize(const SourceMaterializationInput& input, std::stop_token stop) const = 0;
+
+    /// Selects candidate functions whose first explicit parameter is a pointer to the requested structure.
+    /// @param request Candidate functions and pointer descriptors already selected by bounded runtime queries.
+    /// @return Sorted indices into `candidate_functions`, preserving the caller's snapshots without copying them.
+    [[nodiscard]] virtual Result<std::vector<std::size_t>>
+    select_structure_method_candidates(const SourceMaterializationStructureMethodSelectionRequest& request) const = 0;
+
+    /// Expands selected structure methods into their shared-header declaration and implementation definition roles.
+    [[nodiscard]] virtual Result<std::vector<GeneratedSourceFileMember>>
+    structure_method_members(const SourceMaterializationStructureMethodMemberRequest& request) const = 0;
+
+    /// Chooses the default generated file pair for a structure, or carries a runtime-validated custom header path.
+    [[nodiscard]] virtual Result<SourceMaterializationStructureMethodFilePaths>
+    structure_method_file_paths(const DataTypeDescriptor& type,
+                                std::optional<std::string_view> validated_header_path = std::nullopt) const = 0;
+
+    /// Plans declaration/definition membership moves without querying or mutating project state.
+    /// Runtime supplies bounded owner and file snapshots, then commits the returned plan under its revision fence.
+    [[nodiscard]] virtual Result<SourceMaterializationStructureMethodFilePlan>
+    plan_structure_method_files(const SourceMaterializationStructureMethodFilePlanRequest& request) const = 0;
+
+    /// Recovers one function ABI from a bounded generated definition using caller-provided project type lookups.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationFunctionSignatureRecovery>>
+    recover_function_signature(const SourceMaterializationFunctionSignatureRecoveryRequest& request) const = 0;
+
+    /// Merges artifact and project globals, selects one stable declaration per address, and reports duplicate aliases.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalSymbolMerge>
+    merge_global_symbols(SourceMaterializationGlobalSymbolMergeRequest request) const = 0;
+
+    /// Resolves bounded generated-global identities through runtime-supplied indexed lookup callbacks.
+    /// Synthetic address IDs are grouped into capped address batches and mapped to the preferred project declaration.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalSymbolIdentityResolution>
+    resolve_global_symbol_identities(
+        const SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) const = 0;
+
+    /// Applies the shared name/type overlay precedence for one canonical global and its alias identities.
+    [[nodiscard]] virtual Result<void>
+    apply_global_symbol_overlay(const SourceMaterializationGlobalSymbolOverlayRequest& request) const = 0;
+
+    /// Normalizes alias and duplicate owners in selected global-header layouts without writing project state.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalShardOwnership>
+    normalize_global_shard_ownership(SourceMaterializationGlobalShardOwnershipRequest request) const = 0;
+
+    /// Assigns unowned canonical globals to stable, append-only generated header shards.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalShardPlan>
+    plan_global_source_shards(SourceMaterializationGlobalShardPlanRequest request) const = 0;
 
     /// Applies ordered, bounded source-text edits to one generated function artifact.
     /// @param request Source bytes and already-resolved text operations in semantic precedence order.

@@ -1,0 +1,137 @@
+// Module purpose: Resolves selected generated-global identities into canonical source declarations.
+// The caller supplies indexed lookup callbacks; this module owns deterministic batching and identity selection.
+export module recode.services.source_materialization.global_symbol_resolver;
+
+import recode.core;
+import std;
+
+export namespace recode::services::source_materialization {
+
+namespace core = recode::core;
+
+/// Resolves only the requested global identities and the exact synthetic addresses they encode.
+class GlobalSymbolResolver final {
+public:
+    /// Resolves direct identities, synthetic address identities, and bounded selected type sizes.
+    [[nodiscard]] static core::Result<core::SourceMaterializationGlobalSymbolIdentityResolution>
+    resolve(const core::SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) {
+        constexpr std::size_t maximum_requested_ids = 4096U;
+        constexpr std::size_t maximum_address_ranges_per_batch = 128U;
+        constexpr std::size_t maximum_type_ids_per_batch = 4096U;
+        if (!request.lookup_by_identity || !request.lookup_by_address || !request.lookup_type_sizes ||
+            request.maximum_requested_ids == 0U || request.maximum_address_ranges_per_batch == 0U ||
+            request.maximum_type_ids_per_batch == 0U || request.maximum_requested_ids > maximum_requested_ids ||
+            request.maximum_address_ranges_per_batch > maximum_address_ranges_per_batch ||
+            request.maximum_type_ids_per_batch > maximum_type_ids_per_batch ||
+            request.requested_ids.size() > request.maximum_requested_ids)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Generated-global identity resolution requires callbacks and a nonzero bounded input."));
+
+        std::map<std::string, core::Symbol, std::less<>> selected_symbols;
+        if (!request.requested_ids.empty()) {
+            const auto direct = request.lookup_by_identity(request.requested_ids);
+            if (!direct)
+                return std::unexpected(direct.error());
+            for (const auto& symbol : *direct)
+                if ((symbol.kind == core::SymbolKind::data || symbol.kind == core::SymbolKind::label) &&
+                    symbol.address && !symbol.name.empty())
+                    selected_symbols.insert_or_assign(symbol.id.value(), symbol);
+        }
+
+        using AddressKey = std::pair<std::string, std::uint64_t>;
+        std::map<AddressKey, std::vector<std::string>> synthetic_ids_by_address;
+        for (const auto& symbol_id : request.requested_ids) {
+            if (selected_symbols.contains(symbol_id) || !symbol_id.starts_with("global."))
+                continue;
+            const auto address_marker = symbol_id.rfind(".0x");
+            if (address_marker == std::string::npos || address_marker <= std::string_view{"global."}.size() ||
+                address_marker + 3U >= symbol_id.size())
+                continue;
+            const auto address_text = std::string_view{symbol_id}.substr(address_marker + 3U);
+            std::uint64_t address{};
+            const auto [end, error] =
+                std::from_chars(address_text.data(), address_text.data() + address_text.size(), address, 16);
+            if (error != std::errc{} || end != address_text.data() + address_text.size())
+                continue;
+            auto space = symbol_id.substr(std::string_view{"global."}.size(),
+                                          address_marker - std::string_view{"global."}.size());
+            if (!space.empty())
+                synthetic_ids_by_address[{std::move(space), address}].push_back(symbol_id);
+        }
+
+        if (!synthetic_ids_by_address.empty()) {
+            std::vector<core::AddressRange> ranges;
+            ranges.reserve(synthetic_ids_by_address.size());
+            for (const auto& [key, ids] : synthetic_ids_by_address) {
+                static_cast<void>(ids);
+                const core::Address address{core::AddressSpaceId{key.first}, key.second};
+                ranges.emplace_back(address, address);
+            }
+            for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+                for (std::size_t offset{}; offset < ranges.size();
+                     offset += request.maximum_address_ranges_per_batch) {
+                    const auto count = std::min(request.maximum_address_ranges_per_batch, ranges.size() - offset);
+                    const auto by_address = request.lookup_by_address(
+                        kind, std::span<const core::AddressRange>{ranges}.subspan(offset, count));
+                    if (!by_address)
+                        return std::unexpected(by_address.error());
+                    for (const auto& symbol : *by_address) {
+                        if ((symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label) ||
+                            !symbol.address || symbol.name.empty())
+                            continue;
+                        const auto ids = synthetic_ids_by_address.find(
+                            {symbol.address->space.name(), symbol.address->offset});
+                        if (ids == synthetic_ids_by_address.end())
+                            continue;
+                        for (const auto& synthetic_id : ids->second) {
+                            auto [current, inserted] = selected_symbols.try_emplace(synthetic_id, symbol);
+                            const bool prefer_data =
+                                symbol.kind == core::SymbolKind::data && current->second.kind != core::SymbolKind::data;
+                            const bool prefer_primary_same_kind =
+                                symbol.kind == current->second.kind && symbol.primary && !current->second.primary;
+                            if (!inserted && (prefer_data || prefer_primary_same_kind))
+                                current->second = symbol;
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<std::string> type_ids;
+        std::unordered_set<std::string> unique_type_ids;
+        for (const auto& [id, symbol] : selected_symbols) {
+            static_cast<void>(id);
+            if (symbol.data_type && unique_type_ids.emplace(symbol.data_type->value()).second)
+                type_ids.push_back(symbol.data_type->value());
+        }
+        std::unordered_map<std::string, std::uint64_t> type_sizes;
+        for (std::size_t offset{}; offset < type_ids.size(); offset += request.maximum_type_ids_per_batch) {
+            const auto count = std::min(request.maximum_type_ids_per_batch, type_ids.size() - offset);
+            const auto sizes = request.lookup_type_sizes(std::span<const std::string>{type_ids}.subspan(offset, count));
+            if (!sizes)
+                return std::unexpected(sizes.error());
+            for (const auto& [type_id, size] : *sizes)
+                type_sizes.insert_or_assign(type_id, size);
+        }
+
+        core::SourceMaterializationGlobalSymbolIdentityResolution result;
+        for (const auto& [requested_id, symbol] : selected_symbols) {
+            std::string type_id;
+            std::uint32_t size{};
+            if (symbol.data_type) {
+                type_id = symbol.data_type->value();
+                if (const auto found = type_sizes.find(type_id); found != type_sizes.end())
+                    size = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(found->second, std::numeric_limits<std::uint32_t>::max()));
+            }
+            result.symbols.emplace(requested_id,
+                                   core::GeneratedGlobalSymbol{requested_id, symbol.name, std::move(type_id),
+                                                               symbol.address->space.name(), symbol.address->offset,
+                                                               size, symbol.namespace_name});
+        }
+        return result;
+    }
+};
+
+} // namespace recode::services::source_materialization

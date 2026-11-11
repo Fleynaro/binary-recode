@@ -1,0 +1,806 @@
+module recode.runtime.rpc.service.backend_source_rpc;
+
+import std;
+
+namespace recode::runtime::rpc::service {
+
+[[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
+BackendSourceRpcService::cached_source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+    return source_project_metadata_repository_.cached(
+        query, context_.project_state.descriptor.id, context_.project_state.descriptor.rootPath,
+        context_.source_state.project_metadata_epoch.load(std::memory_order_acquire));
+}
+
+[[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
+BackendSourceRpcService::source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query, bool build_global_symbol_intervals, bool build_source_type_spellings, std::string_view project_id_override, std::string_view project_root_override, bool load_global_data_symbols, bool load_all_data_types) const {
+    return source_project_metadata_repository_.load(
+        query, context_.project_state.descriptor.id, context_.project_state.descriptor.rootPath,
+        context_.source_state.project_metadata_epoch.load(std::memory_order_acquire),
+        build_global_symbol_intervals, build_source_type_spellings, project_id_override, project_root_override,
+        load_global_data_symbols, load_all_data_types);
+}
+
+[[nodiscard]] std::vector<core::FunctionSnapshot>
+BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function, std::span<const core::Instruction> instruction_snapshot, std::shared_ptr<const core::contracts::IProjectQuery> query_override, std::span<const core::Address> decompiler_call_targets) const {
+    telemetry::Span span{"rpc.backend.source.called_functions", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.function.id", function.key.entity.value());
+    const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (query) {
+        if (const auto indexed_identities = source_callee_identities_from_index(function)) {
+            const auto result = source_callee_function_snapshots_from_identities(
+                function, query, *indexed_identities);
+            span.attribute("recode.function.instruction_source", "decompilation_dependency_index");
+            span.attribute("recode.function.indexed_callee_count",
+                           static_cast<std::int64_t>(indexed_identities->size()));
+            span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
+            span.attribute("recode.function.callee_lookup", "decompilation_dependency_index");
+            span.result("decompilation_dependency_index");
+            return result;
+        }
+    }
+    // Collect distinct exact entries from this function's bounded body, then resolve them in indexed batches.
+    constexpr std::size_t maximum_direct_targets{32'768U};
+    std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> targets_by_space;
+    /// Adds a direct target from one instruction when its flow metadata identifies a call or branch.
+    /// @param instruction Instruction already owned by the function body query or decompiler snapshot.
+    const auto add_callee = [&](const core::Instruction& instruction) {
+        const bool is_call = instruction.flow.kind == core::FlowKind::call ||
+                             instruction.flow.kind == core::FlowKind::conditional_call ||
+                             instruction.flow.kind == core::FlowKind::indirect_call ||
+                             instruction.flow.kind == core::FlowKind::branch ||
+                             instruction.flow.kind == core::FlowKind::conditional_branch;
+        if (!is_call || !instruction.flow.target)
+            return;
+        const auto& target = *instruction.flow.target;
+        if (target != function.key.entry)
+            targets_by_space[target.space.name()].try_emplace(target.offset, target);
+    };
+    if (!instruction_snapshot.empty()) {
+        // The decompiler already loaded this function's revision-pinned body for source-map generation. Resolve
+        // includes from those exact rows so call targets cannot diverge from report/decompiler output, and avoid
+        // a second SQLite listing query for the same function.
+        span.attribute("recode.function.instruction_source", "decompiler_snapshot");
+        span.attribute("recode.function.body_instruction_count",
+                       static_cast<std::int64_t>(instruction_snapshot.size()));
+        for (const auto& instruction : instruction_snapshot)
+            add_callee(instruction);
+    } else if (query) {
+        const auto owned_instructions = query->instructions_in(function.body);
+        span.attribute("recode.function.instruction_source", "indexed_body_range");
+        span.attribute("recode.function.body_instruction_count",
+                       static_cast<std::int64_t>(owned_instructions.size()));
+        for (const auto& instruction : owned_instructions)
+            add_callee(instruction);
+    } else {
+        const auto instruction_indices =
+            core::instruction_indices_in_function(function, context_.query_state.instructions);
+        span.attribute("recode.function.body_instruction_count",
+                       static_cast<std::int64_t>(instruction_indices.size()));
+        span.attribute("recode.function.instruction_lookup", "legacy_snapshot_scan");
+        for (const auto instruction_index : instruction_indices)
+            if (instruction_index < context_.query_state.instructions.size())
+                add_callee(context_.query_state.instructions[instruction_index]);
+    }
+    // Native call-target provenance supplements instruction flow metadata when restoring durable decompilation.
+    for (const auto& target : decompiler_call_targets)
+        if (target != function.key.entry)
+            targets_by_space[target.space.name()].try_emplace(target.offset, target);
+
+    std::size_t target_count{};
+    for (const auto& [unused_space, targets] : targets_by_space) {
+        static_cast<void>(unused_space);
+        target_count += targets.size();
+    }
+    if (target_count > maximum_direct_targets)
+        throw RpcError{-32000, "Function source has more than 32768 distinct direct call targets"};
+    span.attribute("recode.function.direct_target_count", static_cast<std::int64_t>(target_count));
+
+    std::vector<core::FunctionSnapshot> result;
+    std::unordered_set<std::string> seen_identities;
+    seen_identities.reserve(target_count);
+    if (query) {
+        constexpr auto batch_size = core::contracts::maximum_function_prototype_lookup_batch_size;
+        for (const auto& [unused_space, targets] : targets_by_space) {
+            static_cast<void>(unused_space);
+            std::vector<core::Address> addresses;
+            addresses.reserve(targets.size());
+            for (const auto& [unused_offset, address] : targets) {
+                static_cast<void>(unused_offset);
+                addresses.push_back(address);
+            }
+            for (std::size_t offset{}; offset < addresses.size(); offset += batch_size) {
+                const auto count = std::min(batch_size, addresses.size() - offset);
+                const auto prototypes =
+                    query->function_prototypes_at(std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!prototypes)
+                    throw RpcError{-32000,
+                                   "Unable to resolve direct callee prototypes: " + prototypes.error().message};
+                for (const auto& prototype : *prototypes) {
+                    if (prototype.identity == function.key.entity ||
+                        !seen_identities.emplace(prototype.identity.value()).second)
+                        continue;
+                    core::FunctionSnapshot callee;
+                    callee.key = {prototype.identity, prototype.entry};
+                    callee.name = prototype.name;
+                    callee.namespace_name = prototype.namespace_name;
+                    callee.external = prototype.external;
+                    callee.no_return = prototype.no_return;
+                    callee.signature = prototype.signature;
+                    callee.thunk_target = prototype.thunk_target;
+                    result.push_back(std::move(callee));
+                }
+            }
+        }
+        span.attribute("recode.function.callee_lookup", "indexed_prototype_batches");
+    } else {
+        // Compatibility fallback for lightweight test contexts without a project query provider.
+        for (const auto& [unused_space, targets] : targets_by_space) {
+            static_cast<void>(unused_space);
+            for (const auto& [unused_offset, target] : targets) {
+                static_cast<void>(unused_offset);
+                const auto index = find_function_index_by_entry(context_.query_state.functions, target);
+                if (index &&
+                    seen_identities.emplace(context_.query_state.functions[*index].key.entity.value()).second)
+                    result.push_back(context_.query_state.functions[*index]);
+            }
+        }
+        span.attribute("recode.function.callee_lookup", "bounded_legacy_snapshot_fallback");
+    }
+    std::ranges::sort(result, [](const auto& left, const auto& right) {
+        return GeneratedSourceRepository::function_source_name(left) <
+               GeneratedSourceRepository::function_source_name(right);
+    });
+    span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
+    span.result(!instruction_snapshot.empty() ? "decompiler_snapshot"
+                : query                       ? "indexed_body_range"
+                                              : "legacy_snapshot_scan");
+    return result;
+}
+
+[[nodiscard]] std::optional<std::vector<std::string>>
+BackendSourceRpcService::source_callee_identities_from_index(const core::FunctionSnapshot& function) const {
+    telemetry::Span span{"source.function.callee_index_lookup", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    const auto facade = context_.project_state.facade;
+    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
+    if (!dependency_index) {
+        span.result("dependency_index_unavailable");
+        return std::nullopt;
+    }
+    const auto snapshot = dependency_index->query_direct_source_callee_snapshot(function.key.entity.value());
+    if (!snapshot)
+        throw RpcError{-32000, "Unable to read indexed source callees: " + snapshot.error().message};
+    if (!snapshot->has_value()) {
+        span.result("snapshot_missing");
+        return std::nullopt;
+    }
+    span.attribute("recode.source.function.callee_index_cache_hit", snapshot->value().cache_hit);
+    span.attribute("recode.source.function.callee_identity_count",
+                   static_cast<std::int64_t>(snapshot->value().function_identities.size()));
+    if (!snapshot->value().complete) {
+        span.result("snapshot_partial");
+        return std::nullopt;
+    }
+    span.result("snapshot_complete");
+    return snapshot->value().function_identities;
+}
+
+[[nodiscard]] std::vector<core::FunctionSnapshot>
+BackendSourceRpcService::source_callee_function_snapshots_from_identities(const core::FunctionSnapshot& function, const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::span<const std::string> callee_identities) const {
+    telemetry::Span span{"source.function.callee_identity_refresh", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.source.function.callee_lookup", "bounded_identity_batch");
+    span.attribute("recode.source.function.callee_identity_count",
+                   static_cast<std::int64_t>(callee_identities.size()));
+    if (!query) {
+        span.result("project_query_unavailable");
+        return {};
+    }
+
+    std::vector<std::string> identities;
+    identities.reserve(callee_identities.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(callee_identities.size());
+    for (const auto& identity : callee_identities)
+        if (!identity.empty() && identity != function.key.entity.value() && seen.emplace(identity).second)
+            identities.push_back(identity);
+    constexpr std::size_t maximum_direct_targets{32'768U};
+    if (identities.size() > maximum_direct_targets)
+        throw RpcError{-32000, "Function source has more than 32768 distinct direct callee identities"};
+
+    std::vector<core::FunctionSnapshot> result;
+    result.reserve(identities.size());
+    constexpr auto batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+    std::size_t query_batches{};
+    for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, identities.size() - offset);
+        const auto selected = query->function_snapshots_by_identity(
+            std::span<const std::string>{identities}.subspan(offset, count));
+        if (!selected)
+            throw RpcError{-32000, "Unable to refresh indexed callee snapshots: " + selected.error().message};
+        result.insert(result.end(), selected->begin(), selected->end());
+        ++query_batches;
+    }
+    std::ranges::sort(result, [](const auto& left, const auto& right) {
+        return std::tuple{GeneratedSourceRepository::function_source_name(left), left.key.entity.value()} <
+               std::tuple{GeneratedSourceRepository::function_source_name(right), right.key.entity.value()};
+    });
+    span.attribute("recode.source.function.callee_identity_count", static_cast<std::int64_t>(identities.size()));
+    span.attribute("recode.source.function.callee_returned_count", static_cast<std::int64_t>(result.size()));
+    span.attribute("recode.source.function.callee_snapshot_batches", static_cast<std::int64_t>(query_batches));
+    span.result(result.size() == identities.size() ? "refreshed" : "missing_callee_identity");
+    return result;
+}
+
+[[nodiscard]] std::vector<source::GeneratedFunctionCalleeDependency>
+BackendSourceRpcService::current_callee_source_dependencies(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, std::span<const core::Address> decompiler_call_targets) const {
+    if (!project_query && context_.project_state.facade)
+        project_query = context_.project_state.facade->query();
+    auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+    if (!query)
+        return {};
+    const auto callees = called_functions(function, {}, project_query, decompiler_call_targets);
+    const auto header_paths = assigned_function_source_relative_paths(query, callees);
+    std::vector<source::GeneratedFunctionCalleeDependency> result;
+    result.reserve(callees.size());
+    for (std::size_t index{}; index < callees.size(); ++index) {
+        const auto& callee = callees[index];
+        result.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
+                          GeneratedSourceRepository::function_source_name(callee),
+                          header_paths[index].generic_string()});
+    }
+    std::ranges::sort(result);
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+[[nodiscard]] std::vector<source::GeneratedFunctionCalleeDependency>
+BackendSourceRpcService::current_callee_source_dependencies_from_identities(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, std::span<const std::string> callee_identities) const {
+    if (!project_query && context_.project_state.facade)
+        project_query = context_.project_state.facade->query();
+    auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+    if (!query)
+        return {};
+    auto callees = source_callee_function_snapshots_from_identities(function, query, callee_identities);
+    const auto header_paths = assigned_function_source_relative_paths(query, callees);
+    std::vector<source::GeneratedFunctionCalleeDependency> result;
+    result.reserve(callees.size());
+    for (std::size_t index{}; index < callees.size(); ++index) {
+        const auto& callee = callees[index];
+        result.push_back({callee.key.entity.value(), callee.name, callee.namespace_name,
+                          GeneratedSourceRepository::function_source_name(callee),
+                          header_paths[index].generic_string()});
+    }
+    std::ranges::sort(result);
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+[[nodiscard]] std::optional<std::vector<source::GeneratedFunctionCalleeDependency>>
+BackendSourceRpcService::current_callee_source_dependencies_from_index(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query) const {
+    const auto indexed_identities = source_callee_identities_from_index(function);
+    if (!indexed_identities)
+        return std::nullopt;
+    return current_callee_source_dependencies_from_identities(
+        function, std::move(project_query), *indexed_identities);
+}
+
+[[nodiscard]] std::vector<core::Address> BackendSourceRpcService::durable_pcode_call_targets(const JsonValue& envelope) {
+    const auto* input = envelope.find("rpcBuildInput");
+    const auto* operations = input != nullptr && input->is_object() ? input->find("pcodeOperations") : nullptr;
+    if (operations == nullptr || !operations->is_array())
+        return {};
+    constexpr std::size_t maximum_targets{32'768U};
+    std::set<core::Address> unique_targets;
+    for (const auto& operation : operations->array()) {
+        if (unique_targets.size() >= maximum_targets)
+            break;
+        if (!operation.is_object())
+            continue;
+        const auto* opcode = operation.find("opcode");
+        if (opcode == nullptr || !opcode->is_string() ||
+            (opcode->string() != "CALL" && opcode->string() != "CALLIND"))
+            continue;
+        const auto* space = operation.find("callTargetSpace");
+        const auto* address = operation.find("callTargetAddress");
+        if (space == nullptr || !space->is_string() || space->string().empty() || address == nullptr ||
+            !address->is_string())
+            continue;
+        std::uint64_t offset{};
+        const auto& text = address->string();
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), offset);
+        if (error == std::errc{} && end == text.data() + text.size())
+            unique_targets.emplace(core::Address{core::AddressSpaceId{space->string()}, offset});
+    }
+    return {unique_targets.begin(), unique_targets.end()};
+}
+
+[[nodiscard]] std::optional<std::vector<source::GeneratedFunctionCalleeDependency>>
+BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& presentation) {
+    const auto* dependencies = presentation.find("calleeDependencies");
+    if (dependencies == nullptr)
+        return std::nullopt;
+    if (!dependencies->is_array())
+        throw std::runtime_error("Generated artifact callee dependencies must be an array");
+    std::vector<source::GeneratedFunctionCalleeDependency> result;
+    result.reserve(dependencies->array().size());
+    for (const auto& dependency : dependencies->array()) {
+        if (!dependency.is_object())
+            throw std::runtime_error("Generated artifact callee dependency must be an object");
+        result.push_back({dependency.at("functionId").string(), dependency.at("name").string(),
+                          dependency.at("namespaceName").string(), dependency.at("sourceName").string(),
+                          dependency.at("headerPath").string()});
+    }
+    return result;
+}
+
+[[nodiscard]] core::Result<void> BackendSourceRpcService::publish_project_headers() {
+    telemetry::Span span{"source.project_headers.publish", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
+    while (!state_lock.try_lock()) {
+        // A source read can hold the backend lock while it waits for this startup gate; let the publisher use
+        // the stable open-project snapshot instead of waiting on the RPC that is waiting on the task queue.
+        if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    const bool owns_state_lock = state_lock.owns_lock();
+    if (!context_.project_state.facade) {
+        const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                             "No project is open for initial source-header publication");
+        span.fail(error, "project_unavailable");
+        return std::unexpected(error);
+    }
+    try {
+        const auto project_query = context_.project_state.facade->query();
+        if (!project_query) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The current project query is unavailable");
+            span.fail(error, "query_unavailable");
+            return std::unexpected(error);
+        }
+        auto query = project_query->pinned_snapshot();
+        if (!query) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The current project snapshot is unavailable");
+            span.fail(error, "snapshot_unavailable");
+            return std::unexpected(error);
+        }
+        const auto project_id = context_.project_state.descriptor.id;
+        const auto project_root = context_.project_state.descriptor.rootPath;
+        auto source_revision = source_version();
+        // Metadata construction walks the full imported type/symbol catalog. Pin all project identity first,
+        // then let interactive workspace/search RPCs acquire the backend state lock during that indexed scan.
+        if (owns_state_lock)
+            state_lock.unlock();
+        const auto reusable_type_headers =
+            source::GeneratedHeaderManifest::reusable_type_header_fingerprint(std::filesystem::path{project_root}, project_id, source_revision,
+                                             target_pointer_size(), target_wchar_size());
+        const auto reusable_global_count =
+            source::GeneratedHeaderManifest::reusable_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision);
+        if (reusable_type_headers && reusable_global_count) {
+            if (owns_state_lock) {
+                state_lock.lock();
+                if (context_.project_state.descriptor.id != project_id ||
+                    context_.project_state.descriptor.rootPath != project_root ||
+                    source_version() != source_revision) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The active project changed while its generated-header inventory was being checked");
+                    span.fail(diagnostic, "project_changed_during_header_reuse_check");
+                    return std::unexpected(diagnostic);
+                }
+            }
+            {
+                const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
+                context_.source_state.type_header_fingerprint = *reusable_type_headers;
+            }
+            span.attribute("recode.source.headers.reused_existing", true);
+            span.attribute("recode.source.headers.type_header_fingerprint",
+                           static_cast<std::int64_t>(*reusable_type_headers & 0x7fffffffffffffffULL));
+            span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(*reusable_global_count));
+            span.result("reused_existing_headers");
+            return {};
+        }
+        span.attribute("recode.source.headers.reused_existing", false);
+        span.attribute("recode.source.headers.type_headers_reused", reusable_type_headers.has_value());
+        span.attribute("recode.source.headers.global_header_reused", reusable_global_count.has_value());
+        const bool selective_global_repair = reusable_type_headers.has_value() && !reusable_global_count;
+        const auto metadata =
+            source_project_metadata(query, false, false, project_id, project_root, true, !selective_global_repair);
+        const auto root = std::filesystem::path{project_root} / "recode";
+
+        // Reuse only a manifest produced by this renderer version and target ABI. If a previous process completed
+        // file writes but did not persist that manifest, regenerate once because the existing bytes' layout policy
+        // cannot be verified without reading every large generated header.
+        const auto existing_tree_fingerprint = reusable_type_headers;
+
+        // The type tree can remain current while `default.h` is absent, stale, or was generated by an older
+        // publisher that skipped imported data symbols. Repair only the global file in that case; do not touch
+        // the already-current type headers or walk unrelated functions/symbols.
+        if (existing_tree_fingerprint && !reusable_global_count) {
+            if (owns_state_lock) {
+                state_lock.lock();
+                if (context_.project_state.descriptor.id != project_id ||
+                    context_.project_state.descriptor.rootPath != project_root ||
+                    source_version() != source_revision) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The active project changed while its generated global header was being repaired");
+                    span.fail(diagnostic, "project_changed_during_global_header_repair");
+                    return std::unexpected(diagnostic);
+                }
+            }
+            std::unique_lock publication_lock{context_.source_publication_mutex};
+            if (owns_state_lock)
+                state_lock.unlock();
+            auto globals = collect_generated_global_symbols();
+            const auto global_aliases = merge_project_global_symbols(globals, *metadata);
+            context_.source_state.repository.set_generated_global_symbols(globals);
+            // Shared-cache in-memory SQLite cannot commit while this startup read snapshot is open. The
+            // metadata above owns the bounded type/symbol rows needed by the renderer, so release the snapshot
+            // and let each subsequent live-query lookup use its own short-lived reader.
+            query.reset();
+            const auto global_files =
+                prepare_default_global_sources(globals, project_query, metadata, global_aliases);
+            source_revision = source_version();
+            std::set<std::string> active_global_paths;
+            std::uint64_t global_file_bytes{};
+            for (const auto& file : global_files) {
+                active_global_paths.emplace(file.relative_path);
+                global_file_bytes += file.source.size();
+            }
+            constexpr std::array<std::string_view, 1> global_extensions{".h"};
+            static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
+                root, root / "globals", global_extensions, active_global_paths, true));
+            std::error_code global_error;
+            for (const auto& file : global_files) {
+                const auto global_path = root / file.relative_path;
+                std::filesystem::create_directories(global_path.parent_path(), global_error);
+                if (!global_error) {
+                    if (!file.materialized)
+                        throw RpcError{-32001, "Global header repair omitted source dependencies for " +
+                                                   file.relative_path};
+                    publish_materialized_source_file(*file.materialized);
+                }
+                if (global_error)
+                    break;
+            }
+            if (global_error) {
+                const auto diagnostic =
+                    core::Error::make(core::DiagnosticCode::io_failure,
+                                      "Unable to repair the generated global header", global_error.message());
+                span.fail(diagnostic, "global_header_repair_write");
+                return std::unexpected(diagnostic);
+            }
+            const bool global_manifest_persisted =
+                source::GeneratedHeaderManifest::persist_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
+                                               globals.size() - global_aliases.size());
+            const auto repaired_inventory = source::GeneratedHeaderManifest::generated_type_header_inventory_signature(root);
+            const bool type_manifest_persisted =
+                repaired_inventory &&
+                source::GeneratedHeaderManifest::persist_type_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
+                                             *existing_tree_fingerprint, *repaired_inventory, target_pointer_size(),
+                                             target_wchar_size());
+            publication_lock.unlock();
+            if (owns_state_lock) {
+                state_lock.lock();
+                if (context_.project_state.descriptor.id != project_id ||
+                    context_.project_state.descriptor.rootPath != project_root ||
+                    source_version() != source_revision) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The active project changed while its generated global header was being published");
+                    span.fail(diagnostic, "project_changed_during_global_header_repair_publish");
+                    return std::unexpected(diagnostic);
+                }
+            }
+            {
+                const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
+                context_.source_state.type_header_fingerprint = *existing_tree_fingerprint;
+            }
+            span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(globals.size()));
+            span.attribute("recode.source.headers.global_file_count",
+                           static_cast<std::int64_t>(global_files.size()));
+            span.attribute("recode.source.headers.global_file_bytes", static_cast<std::int64_t>(global_file_bytes));
+            span.attribute("recode.source.headers.global_manifest_persisted", global_manifest_persisted);
+            span.attribute("recode.source.headers.manifest_persisted", type_manifest_persisted);
+            span.result("repaired_global_header_only");
+            return {};
+        }
+
+        if (owns_state_lock) {
+            state_lock.lock();
+            if (context_.project_state.descriptor.id != project_id ||
+                context_.project_state.descriptor.rootPath != project_root || source_version() != source_revision) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "The active project changed while source metadata was being prepared for header publication");
+                span.fail(diagnostic, "project_changed_during_metadata_snapshot");
+                return std::unexpected(diagnostic);
+            }
+        }
+        // Preserve the normal state-lock -> publication-lock order for user mutations. A task publisher that
+        // bypassed the state lock to satisfy an RPC waiting on its task still takes only the publication lock.
+        std::unique_lock publication_lock{context_.source_publication_mutex};
+        auto globals = collect_generated_global_symbols();
+        const auto global_aliases = merge_project_global_symbols(globals, *metadata);
+        context_.source_state.repository.set_generated_global_symbols(globals);
+        // The new file assignments are SQLite writes. A pinned snapshot would retain shared-cache read locks,
+        // so render through short-lived readers from the live query, then pin the committed layout below.
+        query.reset();
+        const auto global_files = prepare_default_global_sources(globals, project_query, metadata, global_aliases);
+        source_revision = source_version();
+        query = project_query->pinned_snapshot();
+        if (!query)
+            throw RpcError{-32001, "Unable to pin generated source layouts after global-shard assignment."};
+        const auto current_type_revision =
+            query->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+        const auto current_symbol_revision =
+            query->project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
+        if (!current_type_revision || !current_symbol_revision ||
+            *current_type_revision != metadata->type_family_revision ||
+            *current_symbol_revision != metadata->symbol_family_revision)
+            throw RpcError{-32001,
+                           "Project type or symbol data changed while initial generated headers were being prepared."};
+        auto text_context = generated_source_text_context(query, metadata, true, true);
+        const auto type_file_dependency_plan =
+            source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(
+                metadata->data_type_files, metadata->data_types, text_context.type_file_paths_by_id);
+        text_context.omitted_type_file_dependencies = type_file_dependency_plan.omitted_dependencies;
+
+        // The immutable query and metadata snapshot now contain every input needed for publication. Release the
+        // backend state lock before rendering/writing tens of thousands of imported headers, so workspace and
+        // search RPCs can continue while startup decompilation waits behind this publication barrier.
+        if (owns_state_lock)
+            state_lock.unlock();
+        telemetry::Span type_render_span{"source.project_headers.render_type_files",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "source"};
+        type_render_span.attribute("recode.source.headers.input_binding_count",
+                                   static_cast<std::int64_t>(metadata->data_type_files.size()));
+        const auto type_render_started_at = std::chrono::steady_clock::now();
+        std::size_t rendered_type_count{};
+        std::size_t written_type_file_count{};
+        std::size_t scanned_binding_count{};
+        std::size_t layout_lookup_batch_count{};
+        std::uint64_t type_file_bytes{};
+        std::chrono::microseconds type_membership_selection_elapsed{};
+        std::chrono::microseconds layout_lookup_elapsed{};
+        std::chrono::microseconds directory_prepare_elapsed{};
+        std::chrono::microseconds type_render_elapsed{};
+        std::chrono::microseconds type_write_elapsed{};
+        constexpr std::size_t binding_progress_interval{8'192U};
+        constexpr std::size_t layout_batch_size =
+            core::contracts::maximum_generated_source_file_identity_batch_size;
+        for (std::size_t batch_offset{}; batch_offset < metadata->data_type_files.size();
+             batch_offset += layout_batch_size) {
+            const auto batch_count = std::min(layout_batch_size, metadata->data_type_files.size() - batch_offset);
+            std::vector<std::string> file_ids;
+            file_ids.reserve(batch_count);
+            for (std::size_t index{}; index < batch_count; ++index)
+                file_ids.push_back(metadata->data_type_files[batch_offset + index].id);
+
+            const auto layout_lookup_started_at = std::chrono::steady_clock::now();
+            auto layouts_result = query->generated_source_files_by_identity(file_ids);
+            if (!layouts_result)
+                return std::unexpected(layouts_result.error());
+            std::unordered_map<std::string, core::GeneratedSourceFile> layouts_by_id;
+            layouts_by_id.reserve(layouts_result->size());
+            for (auto& layout : *layouts_result)
+                layouts_by_id.emplace(layout.id, std::move(layout));
+            layout_lookup_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - layout_lookup_started_at);
+            ++layout_lookup_batch_count;
+
+            // Batch size is capped by the query API at 250 files and 50,000 total members. Drop this bounded
+            // layout working set before loading the next batch; do not retain project-wide layout payloads.
+            for (std::size_t index{}; index < batch_count; ++index) {
+                const auto& binding = metadata->data_type_files[batch_offset + index];
+                ++scanned_binding_count;
+                const auto membership_selection_started_at = std::chrono::steady_clock::now();
+                std::vector<core::DataTypeDescriptor> bound_types;
+                bound_types.reserve(binding.type_ids.size());
+                std::unordered_set<std::string_view> inserted_type_ids;
+                inserted_type_ids.reserve(binding.type_ids.size());
+                for (const auto& type_id : binding.type_ids) {
+                    const auto found = metadata->type_indices.find(type_id);
+                    if (found == metadata->type_indices.end() || !inserted_type_ids.emplace(type_id).second)
+                        continue;
+                    const auto& descriptor = metadata->data_types[found->second];
+                    if (descriptor.kind == core::DataTypeKind::pointer ||
+                        descriptor.kind == core::DataTypeKind::array)
+                        continue;
+                    bound_types.push_back(descriptor);
+                }
+                type_membership_selection_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - membership_selection_started_at);
+                const auto layout = layouts_by_id.find(binding.id);
+                const auto* generic_layout =
+                    layout == layouts_by_id.end() ? nullptr : std::addressof(layout->second);
+                const bool has_non_type_members = generic_layout != nullptr &&
+                    std::ranges::any_of(generic_layout->members, [](const auto& member) {
+                        return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                    });
+                if (bound_types.empty() && !has_non_type_members)
+                    continue;
+                const auto target = root / binding.relative_path;
+                std::error_code error;
+                const auto directory_started_at = std::chrono::steady_clock::now();
+                std::filesystem::create_directories(target.parent_path(), error);
+                directory_prepare_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - directory_started_at);
+                if (error) {
+                    const auto diagnostic =
+                        core::Error::make(core::DiagnosticCode::io_failure,
+                                          "Unable to create a generated type-header directory", error.message());
+                    span.fail(diagnostic, "type_directory");
+                    return std::unexpected(diagnostic);
+                }
+                const auto type_render_started_at = std::chrono::steady_clock::now();
+                core::SourceMaterializedFile materialized;
+                if (has_non_type_members) {
+                    static_cast<void>(publish_mixed_header_file_layout(*generic_layout, std::nullopt, {}, false,
+                                                                      std::addressof(materialized)));
+                } else {
+                    const auto source_text = source::GeneratedSourceTextBuilder::render_type_file(
+                        bound_types, binding.relative_path, text_context, generic_layout);
+                    const auto snapshot_layout = generic_layout != nullptr
+                                                     ? *generic_layout
+                                                     : source::GeneratedSourceTextBuilder::
+                                                           manual_layout_from_type_file_binding(binding);
+                    const auto identity = generic_layout != nullptr
+                                              ? core::SourceFileIdentity{
+                                                    core::SourceFileIdentityKind::generated_layout,
+                                                    generic_layout->id}
+                                              : core::SourceFileIdentity{
+                                                    core::SourceFileIdentityKind::data_type_binding, binding.id};
+                    materialized = raw_source_file_snapshot(snapshot_layout, source_text, query, bound_types, {},
+                                                            identity, metadata);
+                }
+                const auto& source_text = materialized.content;
+                type_render_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - type_render_started_at);
+                const auto type_write_started_at = std::chrono::steady_clock::now();
+                publish_materialized_source_file(materialized);
+                type_write_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - type_write_started_at);
+                if (error) {
+                    const auto diagnostic =
+                        core::Error::make(core::DiagnosticCode::io_failure,
+                                          "Unable to publish an initial generated type header", error.message());
+                    span.fail(diagnostic, "type_write");
+                    return std::unexpected(diagnostic);
+                }
+                rendered_type_count += bound_types.size();
+                ++written_type_file_count;
+                type_file_bytes += source_text.size();
+                if (scanned_binding_count % binding_progress_interval == 0U) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - type_render_started_at)
+                                             .count();
+                    telemetry::log(
+                        telemetry::Severity::info, "source", "Generated type-header publication is progressing",
+                        std::array{telemetry::Field{"recode.source.headers.scanned_binding_count",
+                                                    static_cast<std::int64_t>(scanned_binding_count)},
+                                   telemetry::Field{"recode.source.headers.input_binding_count",
+                                                    static_cast<std::int64_t>(metadata->data_type_files.size())},
+                                   telemetry::Field{"recode.source.headers.written_file_count",
+                                                    static_cast<std::int64_t>(written_type_file_count)},
+                                   telemetry::Field{"recode.source.headers.elapsed_ms", elapsed}});
+                }
+            }
+        }
+        type_render_span.attribute("recode.source.headers.layout_lookup_batch_count",
+                                   static_cast<std::int64_t>(layout_lookup_batch_count));
+        type_render_span.attribute("recode.source.headers.layout_lookup_elapsed_us", layout_lookup_elapsed.count());
+        type_render_span.attribute("recode.source.headers.type_membership_selection_elapsed_us",
+                                   type_membership_selection_elapsed.count());
+        type_render_span.attribute("recode.source.headers.directory_prepare_elapsed_us",
+                                   directory_prepare_elapsed.count());
+        type_render_span.attribute("recode.source.headers.type_render_elapsed_us", type_render_elapsed.count());
+        type_render_span.attribute("recode.source.headers.type_write_elapsed_us", type_write_elapsed.count());
+        type_render_span.attribute("recode.source.headers.scanned_binding_count",
+                                   static_cast<std::int64_t>(scanned_binding_count));
+        type_render_span.attribute("recode.source.headers.written_file_count",
+                                   static_cast<std::int64_t>(written_type_file_count));
+        type_render_span.attribute("recode.source.headers.rendered_type_count",
+                                   static_cast<std::int64_t>(rendered_type_count));
+        type_render_span.attribute("recode.source.headers.output_bytes",
+                                   static_cast<std::int64_t>(type_file_bytes));
+        type_render_span.result("published");
+
+        std::set<std::string> active_global_paths;
+        std::uint64_t global_file_bytes{};
+        for (const auto& file : global_files) {
+            active_global_paths.emplace(file.relative_path);
+            global_file_bytes += file.source.size();
+        }
+        constexpr std::array<std::string_view, 1> global_extensions{".h"};
+        static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
+            root, root / "globals", global_extensions, active_global_paths, true));
+        std::error_code error;
+        for (const auto& file : global_files) {
+            const auto global_path = root / file.relative_path;
+            std::filesystem::create_directories(global_path.parent_path(), error);
+            if (!error) {
+                if (!file.materialized)
+                    throw RpcError{-32001, "Initial global-header publication omitted source dependencies for " +
+                                               file.relative_path};
+                publish_materialized_source_file(*file.materialized);
+            }
+            if (error)
+                break;
+        }
+        if (error) {
+            const auto diagnostic =
+                core::Error::make(core::DiagnosticCode::io_failure,
+                                  "Unable to publish the initial generated global shard", error.message());
+            span.fail(diagnostic, "global_write");
+            return std::unexpected(diagnostic);
+        }
+        const bool global_manifest_persisted =
+            source::GeneratedHeaderManifest::persist_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
+                                           globals.size() - global_aliases.size());
+        span.attribute("recode.source.headers.global_manifest_persisted", global_manifest_persisted);
+        if (!global_manifest_persisted)
+            telemetry::log(telemetry::Severity::warning, "source",
+                           "Generated global-header currentness marker could not be persisted",
+                           std::array{telemetry::Field{"recode.project.id", project_id}});
+        const auto header_fingerprint = source::GeneratedHeaderManifest::type_header_tree_fingerprint(
+            root, project_id, source_revision, metadata->data_type_files, metadata->data_types);
+        const auto header_inventory =
+            header_fingerprint ? source::GeneratedHeaderManifest::generated_type_header_inventory_signature(root) : std::nullopt;
+        publication_lock.unlock();
+        if (owns_state_lock) {
+            state_lock.lock();
+            if (context_.project_state.descriptor.id != project_id ||
+                context_.project_state.descriptor.rootPath != project_root || source_version() != source_revision) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "The active project changed while initial generated headers were being published");
+                span.fail(diagnostic, "project_changed_during_publication");
+                return std::unexpected(diagnostic);
+            }
+        }
+        if (header_fingerprint && header_inventory) {
+            const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
+            context_.source_state.type_header_fingerprint = header_fingerprint;
+            const bool persisted = source::GeneratedHeaderManifest::persist_type_header_manifest(
+                std::filesystem::path{project_root}, project_id, source_revision, *header_fingerprint,
+                *header_inventory, target_pointer_size(), target_wchar_size());
+            span.attribute("recode.source.headers.manifest_persisted", persisted);
+            if (!persisted)
+                telemetry::log(telemetry::Severity::warning, "source",
+                               "Generated project-header inventory cache could not be persisted",
+                               std::array{telemetry::Field{"recode.project.id", project_id}});
+        } else {
+            span.attribute("recode.source.headers.manifest_persisted", false);
+        }
+        span.attribute("recode.source.headers.type_count", static_cast<std::int64_t>(rendered_type_count));
+        span.attribute("recode.source.headers.type_file_count", static_cast<std::int64_t>(written_type_file_count));
+        span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(globals.size()));
+        span.attribute("recode.source.headers.global_file_count", static_cast<std::int64_t>(global_files.size()));
+        span.attribute("recode.source.headers.type_file_bytes", static_cast<std::int64_t>(type_file_bytes));
+        span.attribute("recode.source.headers.global_file_bytes", static_cast<std::int64_t>(global_file_bytes));
+        span.result("published_before_decompilation");
+        return {};
+    } catch (const std::exception& exception) {
+        const auto error =
+            core::Error::make(core::DiagnosticCode::io_failure,
+                              "Unable to publish initial generated project headers", exception.what());
+        span.fail(error, "exception");
+        return std::unexpected(error);
+    } catch (...) {
+        const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                             "Unable to publish initial generated project headers",
+                                             "The source-header publisher raised an unknown exception.");
+        span.fail(error, "unknown_exception");
+        return std::unexpected(error);
+    }
+}
+
+} // namespace recode::runtime::rpc::service

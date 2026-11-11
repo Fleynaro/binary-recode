@@ -4,6 +4,9 @@ export module recode.core.source_materialization_output;
 
 import recode.core.source_materialized_file;
 import recode.core.source_materialization;
+import recode.core.generated_source;
+import recode.core.function_signature;
+import recode.core.generated_global_symbol;
 import std;
 
 export namespace recode::core {
@@ -133,6 +136,74 @@ struct SourceMaterializationOutput final {
     std::vector<std::string> native_refresh_entities;
     /// Human-readable, bounded diagnostics for unavailable or degraded recovered facts.
     std::vector<std::string> diagnostics;
+};
+
+/// Stable generated-file paths chosen for one structure and its grouped methods.
+struct SourceMaterializationStructureMethodFilePaths final {
+    /// Shared header containing the structure declaration and selected function declarations.
+    std::string header_relative_path;
+    /// Shared implementation containing selected function definitions.
+    std::string implementation_relative_path;
+};
+
+/// Pure ownership plan for moving one structure and its selected methods into a shared file pair.
+struct SourceMaterializationStructureMethodFilePlan final {
+    /// Header used to validate every declaration before project ownership changes.
+    GeneratedSourceFile preflight_header;
+    /// File layouts to atomically upsert after old owners have been pruned.
+    std::vector<GeneratedSourceFile> files_to_upsert;
+    /// Stable generated-file identities whose final member was moved away.
+    std::vector<std::string> file_ids_to_remove;
+    /// Prior function declaration paths used when rebuilding grouped implementation includes.
+    std::unordered_set<std::string> superseded_function_header_paths;
+    /// True when the resulting target implementation has at least one member.
+    bool publish_implementation{};
+};
+
+/// Recovered function ABI together with the exact source declaration used to establish it.
+struct SourceMaterializationFunctionSignatureRecovery final {
+    /// Function signature assembled from the emitted return and parameter type spellings.
+    FunctionSignature signature;
+    /// Byte offset of the function name in the inspected source, useful for diagnostics and follow-up mapping.
+    std::size_t declaration_name_offset{};
+};
+
+/// Canonical address-based declaration inventory and the stable aliases for duplicate identities.
+struct SourceMaterializationGlobalSymbolMerge final {
+    /// Merged declarations keyed by durable identity, including artifact-only discoveries.
+    std::map<std::string, GeneratedGlobalSymbol> symbols;
+    /// Non-canonical identities mapped to the one declaration selected for their address.
+    std::map<std::string, std::string> aliases;
+};
+
+/// Global declarations resolved for requested identities, keyed by the identity used by the source file.
+struct SourceMaterializationGlobalSymbolIdentityResolution final {
+    /// Selected declarations; synthetic artifact identities remain keys when they map to a project address.
+    std::map<std::string, GeneratedGlobalSymbol> symbols;
+};
+
+/// Assigns one new canonical global declaration to an append-only generated header shard.
+struct SourceMaterializationGlobalShardAssignment final {
+    /// Borrowed symbol from the synchronous request callback; it remains valid while the caller retains its snapshot.
+    const GeneratedGlobalSymbol* symbol{};
+    /// Stable shard index whose existing members are never renumbered.
+    std::size_t shard_index{};
+};
+
+/// Stable assignments for the unowned canonical globals from one bounded candidate set.
+struct SourceMaterializationGlobalShardPlan final {
+    /// New declarations in stable address/name order.
+    std::vector<SourceMaterializationGlobalShardAssignment> assignments;
+};
+
+/// Result of normalizing current global declaration owners without mutating project state.
+struct SourceMaterializationGlobalShardOwnership final {
+    /// Normalized layouts keyed by their stable append-only shard index.
+    std::map<std::size_t, GeneratedSourceFile> files_by_shard;
+    /// Canonical global IDs that had an existing member in any shard before deduplication.
+    std::set<std::string> existing_global_owner_ids;
+    /// Shard indices whose member lists need persistence after normalization.
+    std::set<std::size_t> changed_shards;
 };
 
 } // namespace recode::core

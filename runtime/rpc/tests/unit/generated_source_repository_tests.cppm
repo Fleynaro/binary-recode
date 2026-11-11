@@ -8,6 +8,7 @@ export module recode.runtime.rpc.tests.generated_source_repository;
 
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.services.source_materialization;
 import recode.runtime.storage.cache_budget;
 import std;
 
@@ -15,6 +16,7 @@ namespace recode::runtime::rpc::tests {
 namespace protocol = recode::runtime::rpc::protocol;
 namespace core = recode::core;
 namespace source = recode::runtime::rpc::service::source;
+namespace materialization = recode::services::source_materialization;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
@@ -459,22 +461,48 @@ TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices)
     EXPECT_FALSE(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default.h.bak", ""));
 }
 
-/// Verifies newly discovered globals fill only the latest partial shard and create the next shard at the 1000 cap.
-TEST(RuntimeRpcGeneratedSourceRepository, AppendsNewGlobalsToTheNextShardAfterOneThousandMembers) {
-    const auto assignments = source::GeneratedSourceRepository::append_default_global_shard_indices(
-        {{0U, 999U}}, 1002U);
-    ASSERT_EQ(assignments.size(), 1002U);
-    EXPECT_EQ(assignments.front(), 0U);
-    EXPECT_EQ(assignments[1U], 1U);
-    EXPECT_EQ(assignments[1001U], 2U);
-    EXPECT_EQ(std::ranges::count(assignments, 0U), 1U);
-    EXPECT_EQ(std::ranges::count(assignments, 1U), 1000U);
-    EXPECT_EQ(std::ranges::count(assignments, 2U), 1U);
+/// Verifies the source-materialization policy fills the latest partial shard before appending a new one.
+TEST(RuntimeRpcGlobalShardPlanner, AppendsNewGlobalsToTheNextShardAfterOneThousandMembers) {
+    std::vector<core::GeneratedGlobalSymbol> symbols;
+    symbols.reserve(1002U);
+    for (std::size_t index{}; index < 1002U; ++index)
+        symbols.push_back({"global." + std::to_string(index), "global", {}, "ram", index, 4U, {}});
+    materialization::SourceMaterializationService service;
+    const auto plan = service.plan_global_source_shards({
+        .candidate_count = symbols.size(),
+        .visit_candidates = [&symbols](const auto& visit) {
+            for (const auto& symbol : symbols)
+                visit(symbol);
+        },
+        .existing_member_counts = {{0U, 999U}},
+    });
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->assignments.size(), 1002U);
+    EXPECT_EQ(plan->assignments.front().symbol, &symbols.front());
+    EXPECT_EQ(plan->assignments.front().shard_index, 0U);
+    EXPECT_EQ(plan->assignments[1U].shard_index, 1U);
+    EXPECT_EQ(plan->assignments[1001U].shard_index, 2U);
+    EXPECT_EQ(std::ranges::count(plan->assignments, 0U, &core::SourceMaterializationGlobalShardAssignment::shard_index),
+              1U);
+    EXPECT_EQ(std::ranges::count(plan->assignments, 1U, &core::SourceMaterializationGlobalShardAssignment::shard_index),
+              1000U);
+    EXPECT_EQ(std::ranges::count(plan->assignments, 2U, &core::SourceMaterializationGlobalShardAssignment::shard_index),
+              1U);
 
-    const auto first_file = source::GeneratedSourceRepository::append_default_global_shard_indices({}, 1001U);
-    ASSERT_EQ(first_file.size(), 1001U);
-    EXPECT_EQ(std::ranges::count(first_file, 0U), 1000U);
-    EXPECT_EQ(first_file.back(), 1U);
+    const auto first_file = service.plan_global_source_shards({
+        .candidate_count = symbols.size(),
+        .visit_candidates = [&symbols](const auto& visit) {
+            for (const auto& symbol : symbols)
+                visit(symbol);
+        },
+        .maximum_candidates = 1100U,
+    });
+    ASSERT_TRUE(first_file.has_value());
+    ASSERT_EQ(first_file->assignments.size(), 1002U);
+    EXPECT_EQ(std::ranges::count(first_file->assignments, 0U,
+                                 &core::SourceMaterializationGlobalShardAssignment::shard_index),
+              1000U);
+    EXPECT_EQ(first_file->assignments.back().shard_index, 1U);
 }
 
 /// Verifies source-tree reconciliation removes stale generated files and preserves active paths.

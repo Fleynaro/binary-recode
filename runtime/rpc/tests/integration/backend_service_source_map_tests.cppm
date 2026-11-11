@@ -45,8 +45,10 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
     const auto search = service().handle(
         "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
-    const auto result = std::ranges::find_if(search.at("results").array(), [](const auto& entry) {
-        return entry.at("kind").string() == "globals" && entry.at("name").string() == "engine_state";
+    const auto expected_dependency_id = global_dependency_id_for_export("engine_state");
+    const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
+        return entry.at("kind").string() == "globals" &&
+               entry.at("dependencyEntityId").string() == expected_dependency_id;
     });
     ASSERT_NE(result, search.at("results").array().end()) << search.stringify();
     const auto global_id = result->at("id").string();
@@ -78,7 +80,7 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
         return entry.at("entityType").string() == "type";
     });
     ASSERT_NE(type_definition, entries.end()) << mapped.stringify();
-    EXPECT_EQ(global_name->at("name").string(), "engine_state");
+    EXPECT_EQ(global_name->at("name").string(), result->at("name").string());
     ASSERT_FALSE(global_type->at("typeId").string().empty()) << mapped.stringify();
     EXPECT_EQ(type_definition->at("typeId").string(), global_type->at("typeId").string());
     EXPECT_EQ(type_definition->at("definitionTypePath").string(), "types/builtins.h");

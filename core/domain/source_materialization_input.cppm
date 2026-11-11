@@ -7,11 +7,13 @@ import recode.core.decompilation;
 import recode.core.function;
 import recode.core.instruction;
 import recode.core.generated_global_symbol;
+import recode.core.symbol;
 import recode.core.generated_source;
 import recode.core.function_signature;
 import recode.core.identifiers;
 import recode.core.source_materialization;
 import recode.core.source_map_entry;
+import recode.core.diagnostics;
 import std;
 
 export namespace recode::core {
@@ -365,6 +367,64 @@ struct SourceMaterializationComposedMemberLineMapRequest final {
     std::size_t maximum_lines{1000000U};
 };
 
+/// Supplies bounded type-use candidates to select functions whose first explicit parameter is a pointer to a structure.
+struct SourceMaterializationStructureMethodSelectionRequest final {
+    /// Stable identity of the structure being grouped.
+    std::string_view structure_type_id;
+    /// Candidate snapshots selected by the runtime's indexed type-use dependency page.
+    std::span<const FunctionSnapshot> candidate_functions;
+    /// Already-loaded parameter type descriptors selected through bounded identity batches.
+    std::span<const DataTypeDescriptor> candidate_parameter_types;
+    /// Maximum candidates and pointer descriptors admitted to this decision.
+    std::size_t maximum_candidates{10000U};
+};
+
+/// Requests canonical declaration/definition roles for one selected structure and its method functions.
+struct SourceMaterializationStructureMethodMemberRequest final {
+    /// Stable identity of the structure that owns the shared header declaration.
+    std::string_view structure_type_id;
+    /// Functions already selected by the bounded pointer-to-structure rule.
+    std::span<const FunctionSnapshot> functions;
+    /// Maximum number of selected methods represented by this membership list.
+    std::size_t maximum_function_count{9000U};
+};
+
+/// Supplies current indexed ownership snapshots for one structure-method layout plan.
+struct SourceMaterializationGeneratedSourceMemberOwner final {
+    /// Canonical entity and role whose current file is indexed.
+    GeneratedSourceFileMember member;
+    /// Stable generated-file identity that owns the member.
+    std::string file_id;
+    /// Project-relative path used to keep source include invalidation precise.
+    std::string relative_path;
+};
+
+/// Requests a bounded move of selected structure declarations and method definitions between generated files.
+struct SourceMaterializationStructureMethodFilePlanRequest final {
+    /// Stable identity of the selected structure.
+    std::string_view structure_type_id;
+    /// Type declaration and function declaration/definition members selected by the service policy.
+    std::span<const GeneratedSourceFileMember> selected_members;
+    /// Number of unique selected method functions represented by the member list.
+    std::size_t selected_function_count{};
+    /// Current shared header layout, including the relocated structure declaration.
+    GeneratedSourceFile target_header;
+    /// Current grouped implementation layout, if one already exists.
+    GeneratedSourceFile target_implementation;
+    /// Current owners of selected members, returned by the indexed project query.
+    std::span<const SourceMaterializationGeneratedSourceMemberOwner> member_owners;
+    /// Existing layouts for the affected owner files, fetched through bounded identity batches.
+    std::span<const GeneratedSourceFile> existing_files;
+    /// Prior type-header path whose dependent includes must be superseded.
+    std::string_view current_type_header_path;
+    /// Whether the target implementation file existed before planning.
+    bool target_implementation_existed{};
+    /// Maximum number of selected functions admitted to one synchronous update.
+    std::size_t maximum_function_count{9000U};
+    /// Maximum combined number of generated-file upserts and removals.
+    std::size_t maximum_file_mutations{256U};
+};
+
 /// Supplies the bounded canonical inputs needed to render or compose one generated source file.
 struct SourceMaterializationInput final {
     /// Project identity that namespaces every entity and generation in this request.
@@ -425,6 +485,97 @@ struct SourceMaterializationInput final {
     std::uint64_t maximum_output_bytes{64U * 1024U * 1024U};
     /// Maximum source-map entries retained in the returned result.
     std::uint64_t maximum_map_entries{250000U};
+};
+
+/// Requests recovery of one function ABI from its bounded generated C++ definition.
+/// The caller resolves project type names and stable IDs through its already indexed view.
+struct SourceMaterializationFunctionSignatureRecoveryRequest final {
+    /// Generated function source inspected for its declaration and definition body.
+    std::string_view source;
+    /// Exact source-level function spelling emitted by the materializer.
+    std::string_view function_name;
+    /// Resolves a normalized source spelling through the caller's indexed project type view.
+    std::function<std::optional<DataTypeId>(std::string_view)> resolve_project_type_spelling;
+    /// Checks whether one stable project type identity is present in the captured type view.
+    std::function<bool(std::string_view)> project_type_identity_exists;
+    /// Maximum source bytes admitted by this parser.
+    std::size_t maximum_source_bytes{64U * 1024U * 1024U};
+};
+
+/// Supplies detached generated globals and bounded project rows for canonical address-based declaration selection.
+struct SourceMaterializationGlobalSymbolMergeRequest final {
+    /// Artifact-discovered symbols, owned by the request and moved back in the merge result.
+    std::map<std::string, GeneratedGlobalSymbol> artifact_symbols;
+    /// Project data-symbol rows already loaded from the indexed project snapshot.
+    std::span<const Symbol> project_symbols;
+    /// O(1) type-size lookup backed by the caller's revision-scoped type index.
+    std::function<std::uint32_t(std::string_view)> project_type_size;
+    /// Maximum combined project and artifact candidates admitted to one merge.
+    std::size_t maximum_candidates{1000000U};
+};
+
+/// Resolves a bounded set of generated-global identities through caller-selected project query callbacks.
+/// The service controls only deterministic batching, synthetic-address identity matching, and type-size shaping.
+struct SourceMaterializationGlobalSymbolIdentityResolutionRequest final {
+    /// Requested stable identities from one generated file or source-map operation.
+    std::span<const std::string> requested_ids;
+    /// Resolves the exact project identities in one indexed batch.
+    std::function<Result<std::vector<Symbol>>(std::span<const std::string>)> lookup_by_identity;
+    /// Resolves selected exact addresses in one indexed batch for one symbol kind.
+    std::function<Result<std::vector<Symbol>>(SymbolKind, std::span<const AddressRange>)> lookup_by_address;
+    /// Returns sizes only for selected type identities, keeping this lookup smaller than descriptor hydration.
+    std::function<Result<std::vector<std::pair<std::string, std::uint64_t>>>(std::span<const std::string>)>
+        lookup_type_sizes;
+    /// Maximum requested identities retained by one resolution operation.
+    std::size_t maximum_requested_ids{4096U};
+    /// Maximum synthetic addresses sent to one indexed address lookup.
+    std::size_t maximum_address_ranges_per_batch{128U};
+    /// Maximum distinct type identities sent to one size lookup.
+    std::size_t maximum_type_ids_per_batch{4096U};
+};
+
+/// Supplies runtime-owned overlay lookups for one canonical generated global.
+struct SourceMaterializationGlobalSymbolOverlayRequest final {
+    /// Detached declaration whose effective name and type should match the current session overlay.
+    GeneratedGlobalSymbol& symbol;
+    /// Looks up one session rename by canonical or alias identity.
+    std::function<std::optional<std::pair<std::string, std::string>>(std::string_view)> name_override_for_identity;
+    /// Looks up one session type override by canonical or alias identity.
+    std::function<std::optional<std::string>(std::string_view)> type_override_for_identity;
+    /// Visits aliases of the canonical identity until the visitor returns false.
+    std::function<void(std::string_view, const std::function<bool(std::string_view)>&)> visit_aliases;
+};
+
+/// Requests normalization of legacy/current global shard members against canonical alias identities.
+struct SourceMaterializationGlobalShardOwnershipRequest final {
+    /// Selected shard layouts already loaded from indexed generated-source-file queries.
+    std::map<std::size_t, GeneratedSourceFile> files_by_shard;
+    /// Resolves one non-canonical symbol ID to its current canonical declaration identity.
+    std::function<std::optional<std::string>(const std::string&)> canonical_alias_for_identity;
+    /// Maximum number of shard layouts inspected by this in-memory normalization pass.
+    std::size_t maximum_files{200000U};
+    /// Maximum total members inspected across those layouts.
+    std::size_t maximum_members{1000000U};
+};
+
+/// Plans stable append-only source-header shard assignments for detached canonical global candidates.
+struct SourceMaterializationGlobalShardPlanRequest final {
+    /// Number of canonical candidates supplied by `visit_candidates` for budget validation.
+    std::size_t candidate_count{};
+    /// Visits the caller's existing symbol container without copying its potentially large map into the request.
+    std::function<void(const std::function<void(const GeneratedGlobalSymbol&)>&)> visit_candidates;
+    /// Existing global declaration count by shard after the runtime has normalized legacy ownership snapshots.
+    std::map<std::size_t, std::size_t> existing_member_counts;
+    /// True when the candidate identity is a non-canonical alias and must not receive a declaration.
+    std::function<bool(std::string_view)> is_alias;
+    /// True when the indexed reverse owner projection already assigns the candidate to any generated file.
+    std::function<bool(std::string_view)> has_indexed_owner;
+    /// True when a legacy file layout already owns the candidate despite a missing reverse owner row.
+    std::function<bool(std::string_view)> has_legacy_file_owner;
+    /// Maximum number of candidates considered by one bounded planning operation.
+    std::size_t maximum_candidates{1000000U};
+    /// Maximum global declarations assigned to one shard.
+    std::size_t maximum_members_per_shard{1000U};
 };
 
 } // namespace recode::core

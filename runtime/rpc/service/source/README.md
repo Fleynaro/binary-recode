@@ -10,7 +10,7 @@ source-map adaptation. Runtime source RPC modules do not import or instantiate
 the concrete renderer or its private `SourceMapBuilder` implementation.
 `BackendSourceRpcService` captures bounded query results and delegates selected
 type-header rendering, mixed type/global/function header composition, and
-grouped function implementation composition to that service. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. This package owns function-artifact construction, project and task orchestration, persistence,
+grouped function implementation composition to that service. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. Generated-source ABI parsing and recovery policy, address-based global declaration selection, and deterministic append-only global-shard assignment also live in the service; runtime supplies bounded indexed callbacks and retains recovered signatures and alias indexes in its revision-scoped state. This package owns function-artifact construction, project and task orchestration, persistence,
 and RPC wire adaptation. Function prototype, signature-type, parameter-name,
 and comment ranges are built by the service from a bounded batch of signature
 types; runtime only converts those typed entries to the established JSON shape.
@@ -26,6 +26,10 @@ process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and explicit generated-root cleanup. Normal project close releases
 process-local state but preserves durable function source files for later workspace reopen.
+[`generated_header_manifest.cppm`](generated_header_manifest.cppm) owns the separate generated type/global header cache
+manifests, renderer-version checks, and bounded file-inventory fingerprints. It hashes ordered project snapshots and
+readonly filesystem metadata without reading complete generated files; `BackendSourceRpcService` decides when to reuse
+or refresh headers and supplies the selected project revision and ABI widths.
 Default function output keeps one directory per function directly below `functions/` while the project has at most
 1,000 functions. Only larger inventories enable the address-prefix hierarchy. The threshold uses the already-known
 project function count and adds no project-wide path scan. During a function's next source publication, a singleton
@@ -40,9 +44,10 @@ renderer. Selected-type, mixed-header, and grouped implementation publishers
 construct bounded domain inputs and call `SourceMaterializationService`. The
 service also owns the pure source-line transform used to map a standalone
 function artifact into a grouped file after includes and namespace wrappers are
-removed. Runtime retains physical-file line alignment and RPC map adaptation;
-for ordinary files it anchors the offset to the emitted declaration while
-streaming the generated file, and for grouped files it uses the member marker.
+removed, plus bounded marker parsing and function-definition line matching.
+Runtime retains file opening, physical path resolution, and RPC map adaptation;
+for ordinary files the scanner anchors to the emitted definition, and for
+grouped files it uses the selected member marker.
 Local-variable/global/call symbol mapping and High-Pcode presentation DTO assembly plus broader tree,
 function-artifact, and publication orchestration remain in runtime. Generated
 identifiers preserve safe names and
@@ -263,6 +268,10 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   and invalidation remove only the repository's reference while active readers
   keep both bytes and accounting alive. The composing RPC service serializes
   repository access under its request/state locks.
+- [`project_metadata.cppm`](project_metadata.cppm) owns the revision-keyed source catalog snapshot, bounded SQLite
+  paging for source types and globals, derived type/global address indexes, approximate heap accounting, and its
+  single-entry 256 MiB cache. It never retains a project query or reads the filesystem; `BackendSourceRpcService`
+  supplies the pinned query plus current project/session identity and keeps request orchestration.
 - [`text_builder.cppm`](text_builder.cppm) re-exports the implementation in
   [`services/source_materialization/src/text_builder.cppm`](../../../../services/source_materialization/src/text_builder.cppm), which owns deterministic type-header and
   global-header C++ text generation. Adjacent nested global namespaces retain
