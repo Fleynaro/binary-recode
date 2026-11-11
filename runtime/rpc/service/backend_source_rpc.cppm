@@ -195,6 +195,15 @@ private:
     /// A collision only serializes unrelated files; it never weakens same-path write safety.
     [[nodiscard]] static std::array<std::recursive_mutex, 128>& source_file_publication_stripes();
 
+    /// Returns the fixed publication lock shared by every writer of one physical generated-source path.
+    [[nodiscard]] static std::recursive_mutex& source_file_publication_lock_for(std::string_view relative_path);
+
+    /// Checks whether the durable file index already covers a queued file task's requested revision.
+    /// The caller holds that file's publication lock so a newer writer cannot race the check and render.
+    [[nodiscard]] bool source_file_index_covers(const core::SourceFileIdentity& identity,
+                                                std::string_view relative_path,
+                                                std::uint64_t requested_revision) const;
+
     /// Loads only the type descriptors owned by one selected source file through bounded SQLite batches.
     /// @param type_ids Stable type IDs stored by the selected binding; duplicates are removed before querying.
     /// @param query Pinned project view that supplies the descriptors for this regeneration generation.

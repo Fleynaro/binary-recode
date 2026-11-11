@@ -335,6 +335,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     static_cast<void>(service().handle(
         "source/setComment",
         object({{"symbolId", engine_state_result->at("id").string()}, {"comment", "Current engine state."}})));
+    telemetry::SpanCaptureScope captured_comment_search;
     const auto commented_global_search = service().handle(
         "search/global",
         object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "rpc-global-comment"}}));
@@ -344,6 +345,20 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         });
     ASSERT_NE(commented_global, commented_global_search.at("results").array().end());
     EXPECT_EQ(commented_global->at("comment").string(), "Current engine state.");
+    const auto bounded_comment_lookup = std::ranges::find_if(
+        captured_comment_search.spans(), [](const auto& span) {
+            return span.name == "rpc.search.global";
+        });
+    ASSERT_NE(bounded_comment_lookup, captured_comment_search.spans().end());
+    const auto comment_lookup_count = std::ranges::find_if(
+        bounded_comment_lookup->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.search.generated_global_cache.comment_identity_count";
+        });
+    if (comment_lookup_count != bounded_comment_lookup->attributes.end()) {
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(comment_lookup_count->value));
+        EXPECT_LE(std::get<std::int64_t>(comment_lookup_count->value), 30)
+            << "Generated global comment hydration must remain bounded to the returned search page";
+    }
 
     // Search a middle fragment from a fixture function so the test proves indexed substring matching.
     const auto internal_function_id = function_id_for_pdb_name("recursive_score");

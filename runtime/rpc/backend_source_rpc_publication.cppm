@@ -669,8 +669,26 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
                 if (!layout)
                     return std::unexpected(layout.error());
                 if (layout->has_value()) {
+                    std::unique_lock path_publication_lock{
+                        source_file_publication_lock_for(layout->value().relative_path)};
+                    const core::SourceFileIdentity layout_identity{
+                        core::SourceFileIdentityKind::generated_layout, layout->value().id};
+                    if (source_cache_generation_id == 0U &&
+                        source_file_index_covers(layout_identity, layout->value().relative_path,
+                                                 requested_revision)) {
+                        mark_function_file_members_materialized(layout->value());
+                        span.result("already_current");
+                        return {};
+                    }
                     publish_current_generated_source_file(layout->value(), false);
                     span.result("layout_published");
+                    return {};
+                }
+                std::unique_lock path_publication_lock{
+                    source_file_publication_lock_for(binding->value().relative_path)};
+                if (source_cache_generation_id == 0U &&
+                    source_file_index_covers(identity, binding->value().relative_path, requested_revision)) {
+                    span.result("already_current");
                     return {};
                 }
                 auto types = load_data_types_for_source_file(binding->value().type_ids, query);
@@ -697,6 +715,14 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Source-file regeneration was cancelled before rendering"));
+        std::unique_lock path_publication_lock{
+            source_file_publication_lock_for(selected->value().relative_path)};
+        if (source_cache_generation_id == 0U &&
+            source_file_index_covers(identity, selected->value().relative_path, requested_revision)) {
+            mark_function_file_members_materialized(selected->value());
+            span.result("already_current");
+            return {};
+        }
         const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
         publish_current_generated_source_file(selected->value(), false);
         // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
@@ -744,6 +770,26 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
 [[nodiscard]] std::array<std::recursive_mutex, 128>& BackendSourceRpcService::source_file_publication_stripes() {
     static std::array<std::recursive_mutex, 128> stripes;
     return stripes;
+}
+
+[[nodiscard]] std::recursive_mutex&
+BackendSourceRpcService::source_file_publication_lock_for(std::string_view relative_path) {
+    auto& stripes = source_file_publication_stripes();
+    return stripes[std::hash<std::string_view>{}(relative_path) % stripes.size()];
+}
+
+[[nodiscard]] bool BackendSourceRpcService::source_file_index_covers(
+    const core::SourceFileIdentity& identity, std::string_view relative_path,
+    std::uint64_t requested_revision) const {
+    const auto facade = context_.project_state.facade;
+    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
+    if (!dependency_index)
+        throw RpcError{-32001, "The source dependency index is unavailable while checking a queued file."};
+    const auto record = dependency_index->source_file_record(identity);
+    if (!record)
+        throw RpcError{-32001, "Unable to inspect the current source-file publication: " + record.error().message};
+    return record->has_value() && !record->value().pending && record->value().relative_path == relative_path &&
+           record->value().project_revision >= requested_revision;
 }
 
 [[nodiscard]] std::vector<core::DataTypeDescriptor>
@@ -832,10 +878,9 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
             return component == "." || component == "..";
         }) || (relative_path.extension() != ".h" && relative_path.extension() != ".cpp"))
         throw RpcError{-32001, "Materialized source-file output has an unsafe or unsupported relative path."};
-    auto& stripes = source_file_publication_stripes();
     const auto path_lock_started_at = std::chrono::steady_clock::now();
     std::unique_lock<std::recursive_mutex> path_publication_lock{
-        stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()], std::defer_lock};
+        source_file_publication_lock_for(file.relative_path), std::defer_lock};
     path_publication_lock.lock();
     publication_span.attribute(
         "recode.source.file.path_lock_wait_us",
@@ -1239,9 +1284,7 @@ void BackendSourceRpcService::publish_current_generated_source_file(const core::
     span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
     span.attribute("recode.source.file.extension",
                    std::filesystem::path{file.relative_path}.extension().string());
-    auto& stripes = source_file_publication_stripes();
-    std::scoped_lock path_publication_lock{
-        stripes[std::hash<std::string_view>{}(file.relative_path) % stripes.size()]};
+    std::scoped_lock path_publication_lock{source_file_publication_lock_for(file.relative_path)};
     const auto has_kind = [&](core::GeneratedSourceEntityKind kind) {
         return std::ranges::any_of(file.members, [kind](const auto& member) {
             return member.entity_kind == kind;

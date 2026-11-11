@@ -894,10 +894,35 @@ BackendSourceRpcService::generated_global_file(const std::map<std::string, Gener
         static_cast<void>(path);
         input.type_files.push_back(std::move(binding));
     }
-    if (metadata)
+    if (metadata) {
         for (const auto& global : input.globals)
             if (metadata->string_global_addresses.contains(std::pair{global.space, global.address}))
                 input.string_data_addresses.push_back({global.space, global.address});
+    } else {
+        // A selected global shard must not construct the full project metadata snapshot just to recognize string
+        // roots. Probe only this bounded file's global addresses through the indexed data-object query.
+        constexpr auto string_address_batch_size = core::contracts::maximum_listing_query_page_size;
+        for (std::size_t offset{}; offset < input.globals.size(); offset += string_address_batch_size) {
+            const auto count = std::min(string_address_batch_size, input.globals.size() - offset);
+            std::vector<core::Address> addresses;
+            addresses.reserve(count);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto& global = input.globals[offset + index];
+                addresses.emplace_back(core::AddressSpaceId{global.space}, global.address);
+            }
+            const auto roots = query->data_objects_starting_at(addresses, true);
+            if (!roots) {
+                if (roots.error().code == core::DiagnosticCode::unsupported)
+                    break;
+                throw RpcError{-32001, "Unable to resolve string roots for the selected global header: " +
+                                           roots.error().message};
+            }
+            for (const auto& data_object : *roots)
+                if (data_object.string_value)
+                    input.string_data_addresses.push_back({data_object.range.start.space.name(),
+                                                           data_object.range.start.offset});
+        }
+    }
 
     apply_current_namespace_paths(input, query);
     const auto& materializer = *context_.materialization_service;
@@ -1871,15 +1896,10 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin project metadata for the global type change."};
-    const auto metadata = source_project_metadata(query);
+    const auto metadata = cached_source_project_metadata(query);
     auto symbols = context_.source_state.repository.generated_global_symbols();
-    if (!symbols || symbols->symbols.empty()) {
-        auto collected = collect_generated_global_symbols();
-        const auto global_aliases = merge_project_global_symbols(collected, *metadata);
-        static_cast<void>(global_aliases);
-        context_.source_state.repository.set_generated_global_symbols(std::move(collected));
-        symbols = context_.source_state.repository.generated_global_symbols();
-    }
+    span.attribute("recode.source.global_header.inventory_mode",
+                   symbols && !symbols->symbols.empty() ? "cached_inventory" : "selected_shard_recovery");
     const auto declaration_id = canonical_global_symbol_id(query, symbol_id);
     if (!symbols || !symbols->symbols.contains(std::string{symbol_id})) {
         // A nonempty snapshot can predate a symbol first discovered in a later source artifact. Repair only that

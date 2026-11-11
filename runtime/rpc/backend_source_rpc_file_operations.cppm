@@ -909,7 +909,7 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
             object({{"typeId", entity_id},
                     {"relativePath", relative_path},
                     {"expectedRevision", static_cast<std::int64_t>(selected_type->revision)}}),
-            false, false);
+            false, false, true, false);
         const auto append_paths = [&result](std::string_view key, const std::vector<std::string>& paths) {
             auto& destination = result.object().at(std::string{key}).array();
             for (const auto& path : paths)

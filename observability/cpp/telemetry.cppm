@@ -1394,6 +1394,7 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
         return;
     if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.search.") ||
           field.key.starts_with("recode.source.") ||
+           field.key.starts_with("recode.dependency_index.") ||
           field.key.starts_with("recode.storage.") ||
           field.key.starts_with("recode.event_store.") ||
           field.key.starts_with("recode.listing.") || field.key.starts_with("recode.projection.") ||

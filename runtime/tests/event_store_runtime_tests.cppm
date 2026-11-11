@@ -373,7 +373,7 @@ TEST(RuntimeInfrastructureTest, EventLogReopensFromSqliteCheckpointWithoutBuildi
         "FROM event_history AS event WHERE event.project_id=? AND event.idempotency_key<>'' "
         "AND event.idempotency_key IN (?) AND event.sequence_key=(SELECT MIN(previous.sequence_key) "
         "FROM event_history AS previous WHERE previous.project_id=event.project_id "
-        "AND previous.idempotency_key=event.idempotency_key);",
+        "AND previous.idempotency_key=event.idempotency_key AND previous.idempotency_key<>'');",
         idempotency_parameters);
     ASSERT_TRUE(plan);
     std::string plan_text;
@@ -381,6 +381,9 @@ TEST(RuntimeInfrastructureTest, EventLogReopensFromSqliteCheckpointWithoutBuildi
         for (const auto& cell : row)
             plan_text.append(cell).push_back(' ');
     EXPECT_NE(plan_text.find("event_history_idempotency"), std::string::npos);
+    EXPECT_NE(plan_text.find("SEARCH previous USING COVERING INDEX event_history_idempotency"), std::string::npos)
+        << plan_text;
+    EXPECT_EQ(plan_text.find("SEARCH previous USING INDEX event_history_recent"), std::string::npos) << plan_text;
 
     (*index_connection).reset();
     reopened_log.reset();

@@ -478,7 +478,7 @@ namespace recode::runtime::rpc::service {
             object({{"typeId", type_id},
                     {"relativePath", header_path},
                     {"expectedRevision", static_cast<std::int64_t>(selected_type->revision)}}),
-            false, false);
+            false, false, true, false);
     }
     const auto relocated_query = context_.project_state.facade->query();
     mark_stage("reload_after_structure_move");

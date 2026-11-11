@@ -376,6 +376,51 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         // then let interactive workspace/search RPCs acquire the backend state lock during that indexed scan.
         if (owns_state_lock)
             state_lock.unlock();
+        const auto dependency_index = context_.project_state.facade->dependency_index();
+        if (dependency_index) {
+            const auto file_index_summary = dependency_index->source_file_index_summary();
+            const auto latest_file_revision = dependency_index->latest_source_file_project_revision();
+            // Dependency-edge completeness is unrelated to whether the bytes and manifests were published; only
+            // a pending physical publication makes the header reuse decision unsafe.
+            if (file_index_summary && latest_file_revision && file_index_summary->pending_files == 0U) {
+                const auto indexed_type_headers =
+                    source::GeneratedHeaderManifest::reusable_type_header_fingerprint_from_source_index(
+                        std::filesystem::path{project_root}, project_id, *latest_file_revision,
+                        target_pointer_size(), target_wchar_size());
+                const auto indexed_global_count =
+                    source::GeneratedHeaderManifest::reusable_global_header_manifest_from_source_index(
+                        std::filesystem::path{project_root}, project_id, *latest_file_revision);
+                if (indexed_type_headers && indexed_global_count) {
+                    if (owns_state_lock) {
+                        state_lock.lock();
+                        if (context_.project_state.descriptor.id != project_id ||
+                            context_.project_state.descriptor.rootPath != project_root ||
+                            source_version() != source_revision) {
+                            const auto diagnostic = core::Error::make(
+                                core::DiagnosticCode::conflict,
+                                "The active project changed while its source-file ledger was checked");
+                            span.fail(diagnostic, "project_changed_during_source_index_reuse_check");
+                            return std::unexpected(diagnostic);
+                        }
+                    }
+                    {
+                        const std::scoped_lock fingerprint_lock{
+                            context_.source_state.type_header_fingerprint_mutex};
+                        context_.source_state.type_header_fingerprint = *indexed_type_headers;
+                    }
+                    span.attribute("recode.source.headers.reused_existing", true);
+                    span.attribute("recode.source.headers.reused_from_source_index", true);
+                    span.attribute("recode.source.headers.source_index_latest_revision",
+                                   static_cast<std::int64_t>(*latest_file_revision));
+                    span.attribute("recode.source.headers.type_header_fingerprint",
+                                   static_cast<std::int64_t>(*indexed_type_headers & 0x7fffffffffffffffULL));
+                    span.attribute("recode.source.headers.global_count",
+                                   static_cast<std::int64_t>(*indexed_global_count));
+                    span.result("reused_existing_headers_from_source_index");
+                    return {};
+                }
+            }
+        }
         const auto reusable_type_headers =
             source::GeneratedHeaderManifest::reusable_type_header_fingerprint(std::filesystem::path{project_root}, project_id, source_revision,
                                              target_pointer_size(), target_wchar_size());

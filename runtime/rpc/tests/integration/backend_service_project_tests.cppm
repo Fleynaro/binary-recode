@@ -1178,8 +1178,23 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     // Migrated type descriptors must enter the same typed RPC surface as analyzer-created types, including the C
     // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
-    const auto imported_types = migration_service.handle("types/get", object({}));
+    JsonValue imported_types{JsonValue::Array{}};
+    std::size_t imported_type_page_count{};
+    for (std::size_t offset{};;) {
+        const auto page = migration_service.handle(
+            "types/get", object({{"offset", static_cast<std::int64_t>(offset)}, {"limit", std::int64_t{64}}}));
+        ASSERT_LE(page.array().size(), 64U);
+        for (const auto& type : page.array())
+            imported_types.array().push_back(type);
+        ++imported_type_page_count;
+        if (page.array().size() < 64U)
+            break;
+        offset += page.array().size();
+    }
     EXPECT_EQ(imported_types.array().size(), canonical_type_count);
+    if (canonical_type_count > 64U)
+        EXPECT_GT(imported_type_page_count, 1U)
+            << "The migration fixture exercises stable bounded paging across its complete imported type catalog";
     // The archived Ghidra reports use the pre-normalization spelling when a datatype collides with a child
     // namespace or another entity. Keep semantic report comparisons independent of the persisted `_`, `_2` names;
     // tests above and below still assert the emitted names against the current SQLite entity records.
@@ -2648,6 +2663,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
 
     const auto reopened_close = reopened_service.handle("project/close", object({}));
     EXPECT_EQ(reopened_close.at("state").string(), "closed");
+
+    // A targeted global rename advanced only its shard's source-index row. Reopening must reuse that current
+    // per-file publication even though the aggregate project-header marker still carries the earlier watermark.
+    BackendService source_index_reopened_service;
+    telemetry::SpanCaptureScope source_header_publication{"source.project_headers.publish"};
+    const auto source_index_reopened = source_index_reopened_service.handle(
+        "project/create", object({{"project", project_descriptor}}));
+    ASSERT_EQ(source_index_reopened.at("state").string(), "open") << source_index_reopened.stringify();
+    std::this_thread::sleep_for(std::chrono::milliseconds{500});
+    const auto source_index_close = source_index_reopened_service.handle("project/close", object({}));
+    ASSERT_EQ(source_index_close.at("state").string(), "closed");
+    const auto reused_header_publication =
+        std::ranges::find(source_header_publication.spans(), "source.project_headers.publish",
+                          &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(reused_header_publication, source_header_publication.spans().end());
+    const auto reused_from_index = std::ranges::find_if(
+        reused_header_publication->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.source.headers.reused_from_source_index";
+        });
+    ASSERT_NE(reused_from_index, reused_header_publication->attributes.end());
+    const auto* reused_value = std::get_if<bool>(&reused_from_index->value);
+    ASSERT_NE(reused_value, nullptr);
+    EXPECT_TRUE(*reused_value) << "A targeted, committed header edit must not trigger a full startup rewrite";
 }
 
 /// Verifies the empty-service readiness snapshot and rejects lifecycle operations that require an open project.

@@ -29,7 +29,11 @@ process-local state but preserves durable function source files for later worksp
 [`generated_header_manifest.cppm`](generated_header_manifest.cppm) owns the separate generated type/global header cache
 manifests, renderer-version checks, and bounded file-inventory fingerprints. It hashes ordered project snapshots and
 readonly filesystem metadata without reading complete generated files; `BackendSourceRpcService` decides when to reuse
-or refresh headers and supplies the selected project revision and ABI widths.
+or refresh headers and supplies the selected project revision and ABI widths. On open, it can also reuse a manifest at
+an older revision when the trigger-maintained source-index summary reports zero pending or incomplete files and the
+indexed per-file watermark covers that manifest revision. This uses bounded SQLite index reads and small marker files;
+it avoids rebuilding the project metadata snapshot or scanning the generated tree. Missing, stale, incompatible, or
+incomplete index state retains the existing repair path.
 Default function output keeps one directory per function directly below `functions/` while the project has at most
 1,000 functions. Only larger inventories enable the address-prefix hierarchy. The threshold uses the already-known
 project function count and adds no project-wide path scan. During a function's next source publication, a singleton

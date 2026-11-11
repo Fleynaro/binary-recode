@@ -238,6 +238,60 @@ TEST(ProjectRuntimeTest, RenamedNamespaceKeepsTypeIdentityWhileItsOldPathIsReuse
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
+/// Verifies reopening a project cannot reuse a committed type-batch correlation key for different event contents.
+TEST(ProjectRuntimeTest, TypeBatchCorrelationDoesNotRepeatAfterProjectReopen) {
+    ProjectConfig config;
+    config.id = core::ProjectId{"type-batch-reopen-correlation-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-type-batch-reopen-correlation-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 32U});
+    auto opened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    core::DataTypeDescriptor type;
+    type.id = "type.batch-reopen-correlation";
+    type.name = "BatchBeforeReopen";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 4U;
+    type.alignment = 4U;
+    type.file_id = "file.batch-reopen-correlation";
+    core::DataTypeFileBinding binding{type.file_id, "types/reopen_batch.h", {type.id}, true};
+    const auto initial = session->upsert_data_type_with_file(type, binding);
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+
+    session->close();
+    session.reset();
+    auto reopened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    session = std::move(*reopened);
+
+    for (const auto& name : {"BatchAfterReopen1", "BatchAfterReopen2"}) {
+        auto current = session->query()->data_type(type.id);
+        ASSERT_TRUE(current);
+        current->name = name;
+        const auto updated = session->upsert_data_type_with_file(std::move(*current), binding);
+        ASSERT_TRUE(updated) << (updated ? "" : updated.error().message);
+    }
+    const auto final_type = session->query()->data_type(type.id);
+    ASSERT_TRUE(final_type);
+    EXPECT_EQ(final_type->name, "BatchAfterReopen2");
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies imported PDB prototypes, including the hidden receiver on `__thiscall` members, map to canonical types
 /// without changing the project's intentional integer aliases or accepting incomplete signatures.
 TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFailsClosed) {
@@ -1188,6 +1242,22 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
     EXPECT_EQ(counts->pending + counts->running + counts->retry_wait + counts->completed + counts->failed +
                   counts->cancelled + counts->superseded + counts->paused,
               0U) << "Backfill must index function inputs without creating decompilation tasks";
+
+    core::DataTypeDescriptor metadata_type;
+    metadata_type.id = "backfill-safe-metadata-type";
+    metadata_type.name = "BackfillSafeMetadataType";
+    metadata_type.kind = core::DataTypeKind::structure;
+    metadata_type.size = 4U;
+    metadata_type.alignment = 4U;
+    const auto metadata_revision = session->upsert_data_type(metadata_type);
+    ASSERT_TRUE(metadata_revision) << (metadata_revision ? "" : metadata_revision.error().message);
+    const auto after_metadata = session->runtime_dependency_backfill_progress();
+    ASSERT_TRUE(after_metadata) << (after_metadata ? "" : after_metadata.error().message);
+    ASSERT_TRUE(after_metadata->has_value());
+    EXPECT_EQ(after_metadata->value().project_revision, metadata_revision->value);
+    EXPECT_TRUE(after_metadata->value().enumeration_complete)
+        << "A type-only edit must not restart the complete function registry scan";
+    EXPECT_EQ(after_metadata->value().cursor_function_identity, backfill_progress->value().cursor_function_identity);
 
     session->close();
     session.reset();

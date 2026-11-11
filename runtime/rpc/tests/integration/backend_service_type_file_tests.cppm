@@ -13,6 +13,7 @@ import recode.runtime.rpc.backend_service.integration_tests;
 import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
@@ -530,9 +531,9 @@ TEST_F(BackendServiceIntegrationTest, TypeUpdateCreatesOrReusesHeaderAndRemovesE
                                                 {"expectedRevision", initial_revision},
                                                 {"relativePath", "types/rpc-header-move-custom.h"}}));
     EXPECT_EQ(custom_move.at("type").at("fileBinding").at("relativePath").string(), "types/rpc-header-move-custom.h");
-    EXPECT_NE(std::ranges::find(custom_move.at("removedFiles").array(), "types/rpc-header-move-old.h",
+    EXPECT_NE(std::ranges::find(custom_move.at("invalidatedFiles").array(), "types/rpc-header-move-old.h",
                                 [](const auto& value) { return value.string(); }),
-              custom_move.at("removedFiles").array().end());
+              custom_move.at("invalidatedFiles").array().end());
     EXPECT_TRUE(service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.move"}})).array().empty());
 
     // Matching an existing path joins its binding and removes the newly empty custom header.
@@ -543,9 +544,9 @@ TEST_F(BackendServiceIntegrationTest, TypeUpdateCreatesOrReusesHeaderAndRemovesE
                                                                        {"expectedRevision", target_revision},
                                                                        {"relativePath", "types/rpc-header-target.h"}}));
     EXPECT_EQ(existing_move.at("type").at("fileBinding").at("fileId").string(), "type-file.rpc.header.target");
-    EXPECT_NE(std::ranges::find(existing_move.at("removedFiles").array(), "types/rpc-header-move-custom.h",
+    EXPECT_NE(std::ranges::find(existing_move.at("invalidatedFiles").array(), "types/rpc-header-move-custom.h",
                                 [](const auto& value) { return value.string(); }),
-              existing_move.at("removedFiles").array().end());
+              existing_move.at("invalidatedFiles").array().end());
     const auto target_files = service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.target"}}));
     ASSERT_EQ(target_files.array().size(), 1U);
     EXPECT_NE(std::ranges::find(target_files.array().front().at("typeIds").array(), "type.rpc.header.move",
@@ -605,8 +606,14 @@ TEST_F(BackendServiceIntegrationTest, RetypingFieldToUint8UsesTrailingGapWithout
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto has_type = [](std::string_view id) {
-        const auto types = service().handle("types/get", object({}));
-        return std::ranges::any_of(types.array(), [&](const auto& type) { return type.at("id").string() == id; });
+        try {
+            static_cast<void>(service().handle("type/get", object({{"typeId", std::string{id}}})));
+            return true;
+        } catch (const RpcError& error) {
+            if (error.code() == -32602)
+                return false;
+            throw;
+        }
     };
     if (!has_type("type.rpc.mutation.struct")) {
         auto mutation_struct =

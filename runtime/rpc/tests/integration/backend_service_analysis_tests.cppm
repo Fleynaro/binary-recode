@@ -137,7 +137,17 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
 
-    const auto type_summaries = pdb_service.handle("types/get", object({}));
+    JsonValue type_summaries{JsonValue::Array{}};
+    for (std::size_t offset{};;) {
+        const auto page = pdb_service.handle(
+            "types/get", object({{"offset", static_cast<std::int64_t>(offset)}, {"limit", std::int64_t{64}}}));
+        ASSERT_LE(page.array().size(), 64U);
+        for (const auto& type : page.array())
+            type_summaries.array().push_back(type);
+        if (page.array().size() < 64U)
+            break;
+        offset += page.array().size();
+    }
     // Every source-compatible global PDB declaration must own a real header instead of a search fallback path.
     const auto is_cpp_identifier = [](std::string_view name) {
         if (name.empty())

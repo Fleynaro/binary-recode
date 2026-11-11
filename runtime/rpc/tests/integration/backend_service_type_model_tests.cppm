@@ -32,6 +32,151 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Verifies catalog reads honor the bounded stable-ID pagination contract.
+TEST_F(BackendServiceIntegrationTest, TypeCatalogReadsBoundedPages) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto started_at = std::chrono::steady_clock::now();
+    const auto first = service().handle("types/get", object({{"offset", std::int64_t{0}}, {"limit", std::int64_t{2}}}));
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
+    ASSERT_LE(first.array().size(), 2U);
+    EXPECT_LT(elapsed, std::chrono::seconds{3}) << "A two-type catalog page must stay within the RPC latency limit";
+    ASSERT_FALSE(first.array().empty());
+    const auto selected_type_id = first.array().front().at("id").string();
+    const auto expected_last_modified = first.array().front().at("lastModified").integer();
+    JsonValue selected_detail;
+    std::size_t detail_timestamp_batch_count{};
+    std::size_t detail_untyped_timestamp_query_count{};
+    {
+        telemetry::SpanCaptureScope captured_detail;
+        selected_detail = service().handle("type/get", object({{"typeId", selected_type_id}}));
+        detail_timestamp_batch_count = std::ranges::count_if(captured_detail.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch" &&
+                   std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                       return attribute.key == "recode.storage.sqlite.aggregate_kind" &&
+                              std::holds_alternative<std::string>(attribute.value) &&
+                              std::get<std::string>(attribute.value) == "type";
+                   });
+        });
+        detail_untyped_timestamp_query_count = std::ranges::count_if(captured_detail.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at";
+        });
+    }
+    EXPECT_EQ(selected_detail.at("lastModified").integer(), expected_last_modified);
+    EXPECT_EQ(detail_timestamp_batch_count, 1U);
+    EXPECT_EQ(detail_untyped_timestamp_query_count, 0U)
+        << "Type detail must use the aggregate-kind index instead of scanning all event history by identity";
+    if (first.array().size() == 2U) {
+        EXPECT_LT(first.array()[0].at("id").string(), first.array()[1].at("id").string());
+        const auto second = service().handle(
+            "types/get", object({{"offset", std::int64_t{2}}, {"limit", std::int64_t{2}}}));
+        ASSERT_LE(second.array().size(), 2U);
+        if (!second.array().empty())
+            EXPECT_GT(second.array().front().at("id").string(), first.array().back().at("id").string());
+    }
+    expect_rpc_error(
+        [&] { return service().handle("types/get", object({{"limit", std::int64_t{65}}})); },
+        -32602, "limit");
+}
+
+/// Verifies a source-location move returns the bounded mutation contract without serializing the full file binding.
+TEST_F(BackendServiceIntegrationTest, TypeLocationMutationKeepsTheResponseBounded) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    constexpr std::string_view type_id{"type.rpc.location-response"};
+    constexpr std::string_view original_path{"types/rpc-location-response.h"};
+    constexpr std::string_view moved_path{"types/custom/rpc-location-response.h"};
+    // Attach the RPC stage to any unexpected dispatcher exception so the regression shows its failing mutation.
+    const auto invoke = [&](std::string_view stage, std::string_view method, const JsonValue& params) {
+        try {
+            return service().handle(method, params);
+        } catch (const std::exception& exception) {
+            ADD_FAILURE() << stage << " threw: " << exception.what();
+            throw;
+        }
+    };
+    SCOPED_TRACE("type/create");
+    const auto created = invoke("type/create", "type/create",
+                                object({{"type", object({{"id", std::string{type_id}},
+                                                  {"name", "RpcLocationResponse"},
+                                                  {"kind", "struct"},
+                                                  {"size", std::int64_t{8}},
+                                                  {"alignment", std::int64_t{8}},
+                                                  {"fields", JsonValue::Array{}}})},
+                               {"relativePath", std::string{original_path}}}));
+    ASSERT_EQ(created.at("type").at("fileBinding").at("relativePath").string(),
+              std::string{original_path});
+
+    SCOPED_TRACE("source/entity/location/set move");
+    const auto moved = invoke("source/entity/location/set move", "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", std::string{type_id}}, {"role", "declaration"},
+                {"relativePath", std::string{moved_path}}}));
+    EXPECT_EQ(moved.at("entityId").string(), std::string{type_id});
+    EXPECT_EQ(moved.find("type"), nullptr);
+    EXPECT_EQ(moved.find("fileBinding"), nullptr);
+    EXPECT_LT(moved.stringify().size(), 4U * 1024U)
+        << "The location mutation result contains file paths and revision only, not hundreds of bound type IDs";
+    SCOPED_TRACE("type/get after move");
+    EXPECT_EQ(invoke("type/get after move", "type/get", object({{"typeId", std::string{type_id}}}))
+                  .at("fileBinding").at("relativePath").string(),
+              std::string{moved_path});
+
+    SCOPED_TRACE("source/entity/location/set restore");
+    const auto restored = invoke("source/entity/location/set restore", "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", std::string{type_id}}, {"role", "declaration"},
+                {"relativePath", std::string{original_path}}}));
+    EXPECT_EQ(restored.at("entityId").string(), std::string{type_id});
+    SCOPED_TRACE("type/delete cleanup");
+    EXPECT_EQ(invoke("type/delete cleanup", "type/delete", object({{"typeId", std::string{type_id}}}))
+                  .at("entityId").string(),
+              std::string{type_id});
+}
+
+/// Verifies a type rename reserves its one generated header before mutation work can race queued regeneration.
+TEST_F(BackendServiceIntegrationTest, TypeRenameReservesItsHeaderBeforePublishing) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    constexpr std::string_view type_id{"type.rpc.rename-path-reservation"};
+    constexpr std::string_view relative_path{"types/rpc-rename-path-reservation.h"};
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type", object({{"id", std::string{type_id}},
+                                 {"name", "RpcRenamePathReservation"},
+                                 {"kind", "struct"},
+                                 {"size", std::int64_t{8}},
+                                 {"alignment", std::int64_t{8}},
+                                 {"fields", JsonValue::Array{}}})},
+                {"relativePath", std::string{relative_path}}})));
+
+    telemetry::SpanCaptureScope captured_rename;
+    const auto started_at = std::chrono::steady_clock::now();
+    const auto renamed = service().handle(
+        "source/renameSymbol",
+        object({{"symbolId", std::string{type_id}}, {"newName", "RpcRenamePathReservationUpdated"}}));
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
+    EXPECT_LT(elapsed, std::chrono::seconds{3}) << "A one-header type rename must stay within the RPC latency budget";
+    EXPECT_EQ(renamed.at("entityId").string(), std::string{type_id});
+    ASSERT_EQ(renamed.at("changedFiles").array().size(), 1U);
+    EXPECT_EQ(renamed.at("changedFiles").array().front().string(), std::string{relative_path});
+
+    const auto reservation = std::ranges::find_if(captured_rename.spans(), [](const auto& span) {
+        return span.name == "source.mutation.header_path_reservation";
+    });
+    ASSERT_NE(reservation, captured_rename.spans().end());
+    const auto reserved_path = std::ranges::find_if(reservation->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.source.file.relative_path";
+    });
+    ASSERT_NE(reserved_path, reservation->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(reserved_path->value));
+    EXPECT_EQ(std::get<std::string>(reserved_path->value), std::string{relative_path});
+
+    const auto restored = service().handle(
+        "source/renameSymbol", object({{"symbolId", std::string{type_id}}, {"newName", "RpcRenamePathReservation"}}));
+    EXPECT_EQ(restored.at("entityId").string(), std::string{type_id});
+    EXPECT_EQ(service().handle("type/delete", object({{"typeId", std::string{type_id}}})).at("entityId").string(),
+              std::string{type_id});
+}
+
 /// Verifies an existing field can be edited when its referenced type omits size but its layout remains known.
 TEST_F(BackendServiceIntegrationTest, ExistingFieldKeepsStorageSizeWhenReferencedTypeSizeIsUnknown) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

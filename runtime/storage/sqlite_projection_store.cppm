@@ -278,8 +278,10 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
         const auto begun = begin_bulk_projection_build_locked();
-        if (begun)
+        if (begun) {
             migration_listing_rank_deferred_ = true;
+            explicit_bulk_projection_build_ = true;
+        }
         return begun;
     }
 
@@ -291,7 +293,10 @@ public:
         if (!connection_)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
-        return finish_bulk_projection_build_locked(restore_runtime_journal_mode);
+        const auto finished = finish_bulk_projection_build_locked(restore_runtime_journal_mode);
+        if (finished)
+            explicit_bulk_projection_build_ = false;
+        return finished;
     }
 
     /// Opens the database and initializes the durable projection schema.
@@ -1780,11 +1785,15 @@ public:
                              }),
                              pending_events.end());
         const auto& migration_correlation = pending_events.front()->correlation.value();
-        const bool migration_batch = pending_events.size() > 1U &&
-                                     migration_correlation.starts_with(detail::migration_correlation_prefix) &&
-                                     std::ranges::all_of(pending_events, [&](const auto* event) {
-                                         return event->correlation.value() == migration_correlation;
-                                     });
+        // The outer import scope is authoritative when active because correction batches may carry independent
+        // correlations. A cache opened only by legacy migration-correlation inference remains implicit and is
+        // finalized when the next ordinary commit arrives.
+        const bool correlation_migration_batch =
+            pending_events.size() > 1U && migration_correlation.starts_with(detail::migration_correlation_prefix) &&
+            std::ranges::all_of(pending_events, [&](const auto* event) {
+                return event->correlation.value() == migration_correlation;
+            });
+        const bool migration_batch = explicit_bulk_projection_build_ || correlation_migration_batch;
         const auto sqlite_variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
         const auto search_batch_limit = migration_batch
                                             ? std::max<std::size_t>(
@@ -2019,7 +2028,9 @@ public:
         // ordered write path for such batches; all other event histories can be coalesced without changing reducers.
         std::unordered_set<std::string> type_history_event_ids;
         type_history_event_ids.reserve(pending_events.size());
-        bool defer_event_history_batch = pending_events.size() > 1U;
+        // Keep event-history identity keys and FTS rows deferred throughout an explicit migration build, including
+        // singleton correction commits. Otherwise each such commit writes a key that the final full rebuild drops.
+        bool defer_event_history_batch = migration_batch || pending_events.size() > 1U;
         if (defer_event_history_batch) {
             for (const auto* event : pending_events) {
                 if (event->event_type != "TypeStateChanged" && event->event_type != "TypeRemoved")
@@ -3656,6 +3667,7 @@ private:
                     core::DiagnosticCode::projection_failure,
                     "SQLite could not restore WAL journaling after the bulk projection build"));
         }
+        explicit_bulk_projection_build_ = false;
         return {};
     }
 
@@ -5378,8 +5390,10 @@ private:
             if (event == nullptr)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Migration listing batch contains a null event"));
+            // Namespace creation changes symbol/type path metadata, but cannot alter listing rows or flow edges. Keep
+            // it out of the fallback gate so mixed function imports still publish thousands of chunks set-wise.
             if (event->event_type != "ListingChunkPublished" && event->event_type != "FunctionStateChanged" &&
-                event->event_type != "DataObjectStateChanged")
+                event->event_type != "DataObjectStateChanged" && event->event_type != "NamespaceCreated")
                 return std::optional<std::vector<const core::events::EventEnvelope*>>{};
             if (event->event_type != "ListingChunkPublished")
                 continue;
@@ -9380,9 +9394,12 @@ public:
                 sql.push_back('?');
                 values.push_back(unique_keys[first + index]);
             }
+            // Repeat the partial-index predicate in the correlated MIN subquery. SQLite does not infer that an
+            // equality to the outer non-empty key satisfies the partial-index predicate, so omitting it scans every
+            // event for this project to find the earliest matching idempotency key.
             sql.append(") AND event.sequence_key=(SELECT MIN(previous.sequence_key) FROM event_history AS previous "
                        "WHERE previous.project_id=event.project_id AND "
-                       "previous.idempotency_key=event.idempotency_key); ");
+                       "previous.idempotency_key=event.idempotency_key AND previous.idempotency_key<>''); ");
             const auto rows = connection_->query_text_rows(sql, values);
             if (!rows) {
                 span.fail(rows.error(), "lookup_idempotency_keys");
@@ -10643,6 +10660,8 @@ private:
     std::shared_ptr<SqliteConnection> connection_;
     /// Bounded build cache retained across migration event batches and restored before the project becomes ready.
     detail::MigrationProjectionCacheRestore migration_projection_cache_;
+    /// An explicit caller-owned bulk-build scope may span commits with unrelated correlation identities.
+    bool explicit_bulk_projection_build_{};
     /// Defers only read-side B-trees whose per-row maintenance is unnecessary during one canonical bulk import.
     bool migration_secondary_indexes_deferred_{};
     /// Signals that the symbol FTS5 index must be rebuilt once after all bulk migration symbol rows are durable.

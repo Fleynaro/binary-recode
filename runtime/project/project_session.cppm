@@ -49,6 +49,20 @@ namespace core = recode::core;
 namespace storage = recode::runtime::storage;
 namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
+/// Whitelists event families that leave function identity and input snapshots unchanged.
+/// Function, instruction, memory, object, analysis, and migration events deliberately require backfill.
+[[nodiscard]] bool preserves_function_registry_revision(std::span<const core::events::EventDraft> drafts) noexcept {
+    return !drafts.empty() && std::ranges::all_of(drafts, [](const auto& draft) {
+        return draft.event_type == "TypeStateChanged" || draft.event_type == "TypeRemoved" ||
+               draft.event_type == "TypeFileStateChanged" || draft.event_type == "TypeFileRemoved" ||
+               draft.event_type == "SymbolStateChanged" || draft.event_type == "SymbolRemoved" ||
+               draft.event_type == "NamespaceCreated" || draft.event_type == "NamespaceRenamed" ||
+               draft.event_type == "GeneratedSourceFileStateChanged" ||
+               draft.event_type == "GeneratedSourceFileRemoved" ||
+               draft.event_type == "GeneratedSourceMemberStateChanged" ||
+               draft.event_type == "GeneratedSourceMemberRemoved";
+    });
+}
 
 /// Restores SQLite's normal cache budget and WAL mode on every success and early-return path of a migration import.
 class BulkProjectionBuildCacheScope final {
@@ -1226,6 +1240,7 @@ struct SourceRefreshImpactTask final {
     recode::core::SourceFileIdentity file_work_cursor;
     std::vector<recode::core::SourceFileIdentity> page_source_files;
     bool source_file_seeds_staged{};
+    bool source_file_seeds_enqueued{};
     bool entity_file_discovery_complete{};
     bool include_file_discovery_complete{};
     bool pending_file_discovery_started{};
@@ -1553,6 +1568,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         {"schemaVersion", 1}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
         {"includeFiles", serialize_files(task.include_file_seeds)},
         {"sourceFiles", serialize_files(task.source_file_seeds)},
+        {"sourceFileSeedsEnqueued", task.source_file_seeds_enqueued},
         {"forceNativeDecompilation", task.options.force_native_decompilation},
         {"sourceOverlayRevision", task.options.source_overlay_revision}, {"priority", task.priority},
         {"restartExistingTasks", task.restart_existing_tasks}, {"projectRevision", task.project_revision},
@@ -1626,7 +1642,9 @@ parse_source_refresh_impact_task(std::string_view payload) {
         !is_bool("functionsComplete") || !is_bool("functionPageEnqueued") ||
         !is_u64("discoveredFunctions") || !is_u64("completedFunctions") || !is_u64("functionErrorCount") ||
         !is_bool("functionCoverageIncomplete") ||
-        !is_bool("sourceFileSeedsStaged") || !is_bool("entityFileDiscoveryComplete") ||
+        !is_bool("sourceFileSeedsStaged") ||
+        (json.contains("sourceFileSeedsEnqueued") && !json["sourceFileSeedsEnqueued"].is_boolean()) ||
+        !is_bool("entityFileDiscoveryComplete") ||
         !is_bool("includeFileDiscoveryComplete") || !is_bool("pendingFileDiscoveryStarted") ||
         !is_bool("pendingFileDiscoveryComplete") || !is_bool("sourceFilesComplete") ||
         !is_bool("sourceFilePageEnqueued") || !is_u64("discoveredSourceFiles") ||
@@ -1652,6 +1670,8 @@ parse_source_refresh_impact_task(std::string_view payload) {
     task.function_error_count = json["functionErrorCount"].get<std::uint64_t>();
     task.function_coverage_incomplete = json["functionCoverageIncomplete"].get<bool>();
     task.source_file_seeds_staged = json["sourceFileSeedsStaged"].get<bool>();
+    task.source_file_seeds_enqueued = json.contains("sourceFileSeedsEnqueued") &&
+                                         json["sourceFileSeedsEnqueued"].get<bool>();
     task.entity_file_discovery_complete = json["entityFileDiscoveryComplete"].get<bool>();
     task.include_file_discovery_complete = json["includeFileDiscoveryComplete"].get<bool>();
     task.pending_file_discovery_started = json["pendingFileDiscoveryStarted"].get<bool>();
@@ -2503,6 +2523,21 @@ public:
         session->state_.status = ProjectStatus::open;
         session->state_.revision = session->projection_->checkpoint();
         const bool created = session->state_.revision.value == 0U;
+        if (!created) {
+            // Correlation IDs include this session's operation ordinal and back event-log idempotency keys. Resetting
+            // the counter to one on every process open could reuse a committed key with different event contents.
+            // Seed reopened sessions from the current epoch without replaying or scanning project history.
+            const auto epoch_nanoseconds =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            if (epoch_nanoseconds > 0)
+                session->next_operation_ = std::max(session->next_operation_,
+                                                    static_cast<std::uint64_t>(epoch_nanoseconds));
+            if (session->state_.revision.value < std::numeric_limits<std::uint64_t>::max())
+                session->next_operation_ =
+                    std::max(session->next_operation_, session->state_.revision.value + 1U);
+        }
         open_span.attribute("recode.project.open.recovery_revision",
                             static_cast<std::int64_t>(session->state_.revision.value));
         if (session->state_.revision.value == 0) {
@@ -4330,6 +4365,9 @@ private:
     /// Publishes shared headers and opens dependency enumeration after startup analysis has drained.
     /// @return Whether the resumable backfill may proceed; deferred function workers remain gated until its stable end.
     [[nodiscard]] bool activate_decompilation_runtime_if_ready() {
+        // Worker threads can reach the startup gate concurrently. Serialize the shared-header prerequisite so only
+        // one publisher scans and writes the project headers; waiters recheck the completed state afterward.
+        std::scoped_lock activation_lock{decompilation_activation_mutex_};
         if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
             return true;
         if (!decompilation_activation_requested_.load(std::memory_order_acquire))
@@ -4463,17 +4501,17 @@ private:
         }
     }
 
-    /// Keeps dependency watermarks current across file-layout events that do not alter function inputs or edges.
-    /// @param previous_revision Indexed project revision before the layout-only event batch.
-    /// @param current_revision Project revision committed by the layout-only event batch.
-    void advance_dependency_index_across_layout_only_revision(std::uint64_t previous_revision,
+    /// Keeps backfill and coverage watermarks current across safe non-function event batches.
+    /// @param previous_revision Indexed revision before the safe non-function event batch.
+    /// @param current_revision Project revision committed by the safe non-function event batch.
+    void advance_dependency_index_across_non_function_revision(std::uint64_t previous_revision,
                                                                std::uint64_t current_revision) {
         if (!dependency_index_)
             return;
-        const auto advanced = dependency_index_->advance_source_layout_revision(previous_revision, current_revision);
+        const auto advanced = dependency_index_->advance_non_function_revision(previous_revision, current_revision);
         if (!advanced)
             telemetry::log(telemetry::Severity::warning, "decompilation_index",
-                           "Unable to advance dependency coverage across generated-source layout metadata",
+                           "Unable to advance dependency coverage across safe non-function project metadata",
                            std::array{telemetry::Field{"recode.project.id", config_.id.value()},
                                       telemetry::Field{"recode.project.previous_revision",
                                                        static_cast<std::int64_t>(previous_revision)},
@@ -5392,6 +5430,7 @@ private:
             state.file_work_cursor = {};
             state.page_source_files.clear();
             state.source_file_seeds_staged = false;
+            state.source_file_seeds_enqueued = false;
             state.entity_file_discovery_complete = state.keys.empty();
             state.include_file_discovery_complete = state.include_file_seeds.empty();
             state.pending_file_discovery_started = false;
@@ -5405,6 +5444,32 @@ private:
             return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
         }
 
+        // Publish explicit entity files as soon as their mutation is committed. These files do not
+        // require the project-wide dependency backfill; waiting for it here delayed simple type/global
+        // renames even when their selected headers were already known.
+        if (source_regeneration_enabled() && !state.source_file_seeds.empty() &&
+            state.direct_function_seeds.empty() && !state.source_file_seeds_enqueued) {
+            const auto cache_generation =
+                (state.restart_existing_tasks || state.options.force_native_decompilation)
+                    ? state.worklist_run_id
+                    : 0U;
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(state.source_file_seeds.size());
+            for (const auto& identity : state.source_file_seeds)
+                requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
+                    {identity}, state.project_revision, state.priority, std::nullopt,
+                    state.options.source_overlay_revision, true, cache_generation, state.worklist_run_id));
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            state.source_file_seeds_enqueued = true;
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+            span.attribute("recode.source_refresh.seed_source_file_count",
+                           static_cast<std::int64_t>(enqueued->size()));
+            return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+        }
+
         if (!state.keys.empty() && !state.function_discovery_complete) {
             const auto backfill = dependency_index_->backfill_progress();
             if (!backfill)
@@ -5412,7 +5477,7 @@ private:
             if (!backfill->has_value() ||
                 backfill->value().extractor_version < project_session_detail::dependency_extractor_version ||
                 !backfill->value().enumeration_complete || backfill->value().project_revision != current_revision)
-                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
+                return yield_source_refresh_impact_task(task, state, std::chrono::seconds{5});
         }
         if (!state.function_seeds_staged) {
             if (const auto staged = dependency_index_->stage_source_refresh_functions(
@@ -5532,6 +5597,7 @@ private:
                             state.file_work_cursor = {};
                             state.page_source_files.clear();
                             state.source_file_seeds_staged = false;
+                            state.source_file_seeds_enqueued = false;
                             state.entity_file_discovery_complete = state.keys.empty();
                             state.include_file_discovery_complete = state.include_file_seeds.empty();
                             state.pending_file_discovery_started = false;
@@ -6311,7 +6377,8 @@ public:
     /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
-                               std::optional<core::Revision> expected = std::nullopt) {
+                               std::optional<core::Revision> expected = std::nullopt,
+                               bool regenerate_source_file = false) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -6369,6 +6436,9 @@ public:
             if (source_file_changed)
                 source_file_regeneration_seeds.push_back(
                     {core::SourceFileIdentityKind::data_type_binding, file->id});
+            else if (regenerate_source_file)
+                source_file_regeneration_seeds.push_back(
+                    {core::SourceFileIdentityKind::data_type_binding, file->id});
         }
         std::vector<core::events::EventDraft> events;
         events.push_back(core::events::type_state_changed(config_.id, type, correlation));
@@ -6419,8 +6489,6 @@ public:
                                       std::move(source_file_regeneration_seeds));
         if (!committed)
             return std::unexpected(committed.error());
-        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
-                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
@@ -6645,8 +6713,6 @@ public:
             if (!removed)
                 return std::unexpected(removed.error());
         }
-        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
-                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
@@ -6689,7 +6755,8 @@ public:
     /// @param file_id Stable identity of the generated file to update or remove.
     /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
-    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
+    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt,
+                          bool regenerate_source_file = false) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -6697,8 +6764,12 @@ public:
         if (!current)
             return std::unexpected(current.error());
         std::vector<core::SourceFileIdentity> include_file_seeds;
+        std::vector<core::SourceFileIdentity> source_file_regeneration_seeds;
         if (current->has_value()) {
             include_file_seeds.push_back({core::SourceFileIdentityKind::data_type_binding, file_id});
+            if (regenerate_source_file)
+                source_file_regeneration_seeds.push_back(
+                    {core::SourceFileIdentityKind::data_type_binding, file_id});
             const auto layout = projection_->generated_source_file_by_path(current->value().relative_path);
             if (!layout)
                 return std::unexpected(layout.error());
@@ -6708,15 +6779,14 @@ public:
         }
         const auto correlation = core::CorrelationId{core::make_identifier("type-file-remove", next_operation_++)};
         const auto event = core::events::type_file_removed(config_.id, std::move(file_id), correlation);
-        const auto committed = commit(std::span{&event, 1}, expected, {}, {}, std::move(include_file_seeds));
+        const auto committed = commit(std::span{&event, 1}, expected, {}, {}, std::move(include_file_seeds),
+                                      std::move(source_file_regeneration_seeds));
         if (!committed)
             return std::unexpected(committed.error());
         if (current->has_value())
             if (const auto removed = dependency_index_->remove_source_file(
                     {core::SourceFileIdentityKind::data_type_binding, current->value().id}); !removed)
                 return std::unexpected(removed.error());
-        advance_dependency_index_across_layout_only_revision(committed->previous_revision.value,
-                                                              committed->committed_revision.value);
         return committed->committed_revision;
     }
 
@@ -9160,6 +9230,7 @@ private:
             std::vector<decompilation_index::DependencyKey> keys;
             std::vector<std::string> direct_functions;
             std::vector<core::SourceFileIdentity> source_files;
+            bool function_registry_unchanged{};
         };
         auto name_refresh = std::make_shared<NameRefreshImpact>();
         hooks.transform_drafts = [this, name_refresh](core::Revision current_revision,
@@ -9200,6 +9271,8 @@ private:
              include_file_seeds = std::move(include_file_seeds),
              source_file_regeneration_seeds = std::move(source_file_regeneration_seeds), task_options](
                 core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
+                name_refresh->function_registry_unchanged =
+                    project_session_detail::preserves_function_registry_revision(current_drafts);
                 auto combined_keys = refresh_keys;
                 combined_keys.insert(combined_keys.end(), name_refresh->keys.begin(), name_refresh->keys.end());
                 auto combined_functions = direct_refresh_functions;
@@ -9256,6 +9329,9 @@ private:
         auto committed = coordinator_.commit(config_.id, drafts, expected, std::move(hooks));
         if (committed) {
             state_.revision = committed->committed_revision;
+            if (name_refresh->function_registry_unchanged)
+                advance_dependency_index_across_non_function_revision(committed->previous_revision.value,
+                                                                      committed->committed_revision.value);
             span.result("ok");
         } else {
             span.fail("Project event batch commit failed");
@@ -10122,6 +10198,8 @@ private:
     bool analysis_running_{};
     /// Cancellation handle shared with the coordinator so close() can stop unlocked analyzer work.
     std::shared_ptr<workers::OperationControl> active_analysis_operation_;
+    /// Serializes startup activation across worker threads, including the shared-header publication prerequisite.
+    std::mutex decompilation_activation_mutex_;
     /// Records that backend composition has requested initial decompilation after initialization.
     std::atomic_bool decompilation_activation_requested_{false};
     /// Opens mutation refresh admission after startup analysis and shared-header publication are ready.

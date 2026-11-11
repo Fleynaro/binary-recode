@@ -11,11 +11,13 @@ import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.decompilation_index.index;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.storage.sqlite_connection;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::runtime::tests {
 namespace decompilation_index = recode::runtime::decompilation_index;
 namespace queue = recode::runtime::task_queue;
+namespace telemetry = recode::observability::telemetry;
 
 /// Owns a unique temporary directory and removes its sidecar after index handles are closed.
 class ScopedDependencyIndexDirectory final {
@@ -532,6 +534,47 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_FALSE(unknown->complete);
 }
 
+TEST(RuntimeDependencyIndex, NonFunctionRevisionKeepsCompleteBackfillCurrent) {
+    ScopedDependencyIndexDirectory directory{"backfill-non-function-revision"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                 "project:backfill-non-function");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:initial", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 1> page{
+        std::pair<std::string, std::string>{"function:consumer", "input:5"}};
+    const auto staged = (*index)->stage_backfill_functions("worker:initial", page);
+    ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    ASSERT_EQ(staged->size(), 1U);
+    ASSERT_TRUE((*index)->advance_backfill("worker:initial", 200U, "function:consumer", true, 1U));
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+
+    const auto before = (*index)->backfill_progress();
+    ASSERT_TRUE(before) << (before ? "" : before.error().message);
+    ASSERT_TRUE(before->has_value());
+    ASSERT_TRUE(before->value().enumeration_complete);
+    const auto advanced = (*index)->advance_non_function_revision(5U, 6U);
+    ASSERT_TRUE(advanced) << (advanced ? "" : advanced.error().message);
+    EXPECT_TRUE(*advanced);
+
+    const auto after = (*index)->backfill_progress();
+    ASSERT_TRUE(after) << (after ? "" : after.error().message);
+    ASSERT_TRUE(after->has_value());
+    EXPECT_EQ(after->value().project_revision, 6U);
+    EXPECT_TRUE(after->value().enumeration_complete);
+    EXPECT_EQ(after->value().cursor_last_modified_at, before->value().cursor_last_modified_at);
+    EXPECT_EQ(after->value().cursor_function_identity, before->value().cursor_function_identity);
+    const auto coverage = (*index)->coverage();
+    ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
+    EXPECT_EQ(coverage->indexed_revision, 6U);
+
+    const auto no_rescan = (*index)->claim_backfill("worker:after-metadata", 6U, 1U);
+    ASSERT_TRUE(no_rescan) << (no_rescan ? "" : no_rescan.error().message);
+    EXPECT_FALSE(*no_rescan) << "A non-function revision must not restart the complete function scan";
+}
+
 /// Verifies a schema-version-5 sidecar receives current admission and artifact-readiness schema on reopen.
 TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ScopedDependencyIndexDirectory directory{"backfill-schema-upgrade"};
@@ -971,7 +1014,7 @@ TEST(RuntimeDependencyIndex, TwoHundredThousandFunctionLookupUsesBoundedPages) {
     ASSERT_TRUE(report) << "Unable to finish writing the generated scale measurement";
 }
 
-/// Verifies per-file semantic/include edges, generation replacement, and trigger-maintained coverage counters.
+/// Verifies per-file semantic/include edges, generation replacement, bounded SQL batches, and coverage counters.
 TEST(RuntimeDependencyIndex, SourceRefreshWorklistDeduplicatesTypedFilesAndPagesByRun) {
     ScopedDependencyIndexDirectory directory{"source-refresh-worklist"};
     auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
@@ -1019,6 +1062,48 @@ TEST(RuntimeDependencyIndex, SourceRefreshWorklistDeduplicatesTypedFilesAndPages
     EXPECT_TRUE(other_run->source_files.empty());
 }
 
+TEST(RuntimeDependencyIndex, SourceFileIndexSummaryBootstrapsExistingRowsBeforeTrustingCounters) {
+    ScopedDependencyIndexDirectory directory{"source-file-summary-bootstrap"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    {
+        auto opened = decompilation_index::SqliteDependencyIndex::open(database_path,
+                                                                        "project:source-file-summary-bootstrap");
+        ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+        core::SourceMaterializedFile incomplete;
+        incomplete.file_id = "layout:incomplete";
+        incomplete.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout:incomplete"};
+        incomplete.relative_path = "incomplete.h";
+        incomplete.file_kind = core::GeneratedSourceFileKind::header;
+        incomplete.generation = 1U;
+        incomplete.project_revision = 1U;
+        incomplete.content_digest = "sha256:incomplete";
+        incomplete.dependency_coverage = core::SourceDependencyCoverage::unknown;
+        ASSERT_TRUE((*opened)->publish_source_file_snapshot(incomplete));
+        ASSERT_TRUE((*opened)->prepare_source_file_publication(
+            {core::SourceFileIdentityKind::global_shard, "pending"}, "pending.h", 1U, 2U));
+    }
+
+    // Model a project opened by the earlier implementation: source rows exist but its newly added summary is zero.
+    {
+        auto connection = storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+        ASSERT_TRUE((*connection)->execute_cached(
+            "UPDATE source_file_index_summary SET pending_files=0,incomplete_files=0 WHERE project_id=?;",
+            std::array<std::string, 1>{"project:source-file-summary-bootstrap"}));
+        ASSERT_TRUE((*connection)->execute(
+            "DELETE FROM runtime_schema_versions WHERE component='source_file_index_summary';"));
+    }
+
+    auto reopened = decompilation_index::SqliteDependencyIndex::open(database_path,
+                                                                      "project:source-file-summary-bootstrap");
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto summary = (*reopened)->source_file_index_summary();
+    ASSERT_TRUE(summary) << (summary ? "" : summary.error().message);
+    EXPECT_EQ(summary->pending_files, 1U);
+    EXPECT_EQ(summary->incomplete_files, 2U);
+}
+
 TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIncrementally) {
     ScopedDependencyIndexDirectory directory{"source-file-index"};
     auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
@@ -1048,6 +1133,10 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     overlapping_type_owner.dependencies.clear();
     overlapping_type_owner.included_source_files.clear();
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(overlapping_type_owner));
+    auto source_index_summary = (*opened)->source_file_index_summary();
+    ASSERT_TRUE(source_index_summary) << (source_index_summary ? "" : source_index_summary.error().message);
+    EXPECT_EQ(source_index_summary->pending_files, 0U);
+    EXPECT_EQ(source_index_summary->incomplete_files, 0U);
     auto path_owners = (*opened)->source_file_identities_by_path("x.h");
     ASSERT_TRUE(path_owners) << (path_owners ? "" : path_owners.error().message);
     ASSERT_EQ(path_owners->size(), 2U);
@@ -1139,8 +1228,25 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     header.project_revision = 9U;
     header.content_digest = "sha256:x2";
     header.dependencies = {{core::SourceDependencyEntityKind::data_type, "type:other", {}}};
+    for (std::size_t index{}; index < 299U; ++index)
+        header.dependencies.push_back(
+            {core::SourceDependencyEntityKind::data_type, "type:batch-" + std::to_string(index), {}});
     header.included_source_files = {{core::SourceFileIdentityKind::data_type_binding, "binding:new-types"}};
+    telemetry::SpanCaptureScope source_snapshot_commit{"dependency_index.source_file.snapshot_commit"};
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+    ASSERT_EQ(source_snapshot_commit.spans().size(), 1U);
+    std::string captured_attribute_keys;
+    for (const auto& attribute : source_snapshot_commit.spans().front().attributes)
+        captured_attribute_keys += (captured_attribute_keys.empty() ? "" : ", ") + attribute.key;
+    const auto batch_count = std::ranges::find_if(
+        source_snapshot_commit.spans().front().attributes, [](const auto& field) {
+            return field.key == "recode.dependency_index.source_file.semantic_insert_batches";
+        });
+    ASSERT_NE(batch_count, source_snapshot_commit.spans().front().attributes.end()) << captured_attribute_keys;
+    const auto* batch_count_value = std::get_if<std::int64_t>(&batch_count->value);
+    ASSERT_NE(batch_count_value, nullptr);
+    EXPECT_EQ(*batch_count_value, 2)
+        << "300 semantic edges should fit in two 166-row inserts under SQLite's 999-variable cap";
 
     const auto removed_entity_page = (*opened)->query_dependent_source_files(
         decompilation_index::SourceFileDependencyKind::entity,
@@ -1181,6 +1287,10 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     ASSERT_TRUE(pending_recovery_page) << (pending_recovery_page ? "" : pending_recovery_page.error().message);
     EXPECT_EQ(pending_recovery_page->source_files,
               (std::vector<core::SourceFileIdentity>{header.source_identity}));
+    source_index_summary = (*opened)->source_file_index_summary();
+    ASSERT_TRUE(source_index_summary) << (source_index_summary ? "" : source_index_summary.error().message);
+    EXPECT_EQ(source_index_summary->pending_files, 1U);
+    EXPECT_EQ(source_index_summary->incomplete_files, 0U);
     const auto prior_generation = (*opened)->source_file_record(header.source_identity);
     ASSERT_TRUE(prior_generation) << (prior_generation ? "" : prior_generation.error().message);
     ASSERT_TRUE(prior_generation->has_value());
@@ -1205,10 +1315,28 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
     const auto cleared_recovery_page = (*opened)->query_pending_source_files({}, 10U);
     ASSERT_TRUE(cleared_recovery_page) << (cleared_recovery_page ? "" : cleared_recovery_page.error().message);
     EXPECT_TRUE(cleared_recovery_page->source_files.empty());
+    source_index_summary = (*opened)->source_file_index_summary();
+    ASSERT_TRUE(source_index_summary) << (source_index_summary ? "" : source_index_summary.error().message);
+    EXPECT_EQ(source_index_summary->pending_files, 0U);
+    EXPECT_EQ(source_index_summary->incomplete_files, 0U);
     const auto moved_generation = (*opened)->source_file_record(header.source_identity);
     ASSERT_TRUE(moved_generation) << (moved_generation ? "" : moved_generation.error().message);
     ASSERT_TRUE(moved_generation->has_value());
     EXPECT_EQ(moved_generation->value().relative_path, "x-moved.h");
+    const auto latest_source_revision = (*opened)->latest_source_file_project_revision();
+    ASSERT_TRUE(latest_source_revision) << (latest_source_revision ? "" : latest_source_revision.error().message);
+    EXPECT_EQ(*latest_source_revision, 10U);
+    const auto revision_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT project_revision FROM source_file_state WHERE project_id=? "
+        "ORDER BY project_revision DESC LIMIT 1;",
+        std::array<std::string, 1>{"project:source-file-index"});
+    ASSERT_TRUE(revision_plan) << (revision_plan ? "" : revision_plan.error().message);
+    std::string revision_plan_text;
+    for (const auto& row : *revision_plan)
+        for (const auto& cell : row)
+            revision_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(revision_plan_text.find("source_file_state_project_revision"), std::string::npos);
+    EXPECT_EQ(revision_plan_text.find("SCAN source_file_state"), std::string::npos);
     const auto moved_include_page = (*opened)->query_dependent_source_files(
         decompilation_index::SourceFileDependencyKind::included_file, {}, header.source_identity, {}, 10U);
     ASSERT_TRUE(moved_include_page) << (moved_include_page ? "" : moved_include_page.error().message);
@@ -1228,6 +1356,113 @@ TEST(RuntimeDependencyIndex, SourceFileIndexReplacesTypedEntityAndIncludeEdgesIn
         << (inbound_include_after_owner_removal ? "" : inbound_include_after_owner_removal.error().message);
     ASSERT_EQ(inbound_include_after_owner_removal->source_files,
               (std::vector<core::SourceFileIdentity>{consumer.source_identity}));
+}
+
+/// Reuses an unchanged bounded edge set when a large generated file changes rendered bytes.
+TEST(RuntimeDependencyIndex, ReusesUnchangedLargeSourceFileDependencyEdges) {
+    ScopedDependencyIndexDirectory directory{"source-file-edge-reuse"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-file-edge-reuse");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto query_connection = storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const std::array<std::string, 3> edge_query_parameters{
+        "project:source-file-edge-reuse", "generated_layout", "layout:large-header"};
+    const auto edge_query_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT edge_kind,entity_kind,entity_id,facet,target_source_kind,target_source_id "
+        "FROM source_file_dependencies INDEXED BY source_file_dependencies_forward "
+        "WHERE project_id=? AND source_kind=? AND source_id=? "
+        "ORDER BY edge_kind,entity_kind,entity_id,facet,target_source_kind,target_source_id;",
+        edge_query_parameters);
+    ASSERT_TRUE(edge_query_plan) << (edge_query_plan ? "" : edge_query_plan.error().message);
+    std::string edge_query_plan_text;
+    for (const auto& row : *edge_query_plan)
+        for (const auto& cell : row)
+            edge_query_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(edge_query_plan_text.find("source_file_dependencies_forward"), std::string::npos);
+    EXPECT_EQ(edge_query_plan_text.find("USE TEMP B-TREE"), std::string::npos);
+
+    core::SourceMaterializedFile header;
+    header.file_id = "layout:large-header";
+    header.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout:large-header"};
+    header.relative_path = "large.h";
+    header.file_kind = core::GeneratedSourceFileKind::header;
+    header.generation = 1U;
+    header.project_revision = 1U;
+    header.content_digest = "sha256:large-header-v1";
+    header.dependency_coverage = core::SourceDependencyCoverage::complete;
+    header.included_source_files = {{core::SourceFileIdentityKind::data_type_binding, "binding:stable"}};
+    header.dependencies.reserve(1024U);
+    for (std::size_t index{}; index < 1024U; ++index)
+        header.dependencies.push_back({core::SourceDependencyEntityKind::data_type,
+                                       "type:large-" + std::to_string(index), {}});
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+
+    header.generation = 2U;
+    header.project_revision = 2U;
+    header.content_digest = "sha256:large-header-v2";
+    telemetry::SpanCaptureScope reused_snapshot{"dependency_index.source_file.snapshot_commit"};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+    ASSERT_EQ(reused_snapshot.spans().size(), 1U);
+    const auto& reused_attributes = reused_snapshot.spans().front().attributes;
+    const auto reused_field = std::ranges::find_if(reused_attributes, [](const auto& field) {
+        return field.key == "recode.dependency_index.source_file.edges_reused";
+    });
+    ASSERT_NE(reused_field, reused_attributes.end());
+    const auto* reused_value = std::get_if<bool>(&reused_field->value);
+    ASSERT_NE(reused_value, nullptr);
+    EXPECT_TRUE(*reused_value);
+    const auto reused_insert_batches = std::ranges::find_if(reused_attributes, [](const auto& field) {
+        return field.key == "recode.dependency_index.source_file.semantic_insert_batches";
+    });
+    ASSERT_NE(reused_insert_batches, reused_attributes.end());
+    const auto* reused_batch_count = std::get_if<std::int64_t>(&reused_insert_batches->value);
+    ASSERT_NE(reused_batch_count, nullptr);
+    EXPECT_EQ(*reused_batch_count, 0);
+
+    const auto retained_edge = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:large-0", {}}, {}, {}, 10U);
+    ASSERT_TRUE(retained_edge) << (retained_edge ? "" : retained_edge.error().message);
+    EXPECT_EQ(retained_edge->source_files,
+              (std::vector<core::SourceFileIdentity>{header.source_identity}));
+    const auto retained_include = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::included_file, {},
+        {core::SourceFileIdentityKind::data_type_binding, "binding:stable"}, {}, 10U);
+    ASSERT_TRUE(retained_include) << (retained_include ? "" : retained_include.error().message);
+    EXPECT_EQ(retained_include->source_files,
+              (std::vector<core::SourceFileIdentity>{header.source_identity}));
+    const auto updated_record = (*opened)->source_file_record(header.source_identity);
+    ASSERT_TRUE(updated_record) << (updated_record ? "" : updated_record.error().message);
+    ASSERT_TRUE(updated_record->has_value());
+    EXPECT_EQ(updated_record->value().content_digest, "sha256:large-header-v2");
+
+    header.generation = 3U;
+    header.project_revision = 3U;
+    header.content_digest = "sha256:large-header-v3";
+    header.dependencies.front().entity_id = "type:replacement";
+    telemetry::SpanCaptureScope changed_snapshot{"dependency_index.source_file.snapshot_commit"};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(header));
+    ASSERT_EQ(changed_snapshot.spans().size(), 1U);
+    const auto& changed_attributes = changed_snapshot.spans().front().attributes;
+    const auto changed_reuse_field = std::ranges::find_if(changed_attributes, [](const auto& field) {
+        return field.key == "recode.dependency_index.source_file.edges_reused";
+    });
+    ASSERT_NE(changed_reuse_field, changed_attributes.end());
+    const auto* changed_reused_value = std::get_if<bool>(&changed_reuse_field->value);
+    ASSERT_NE(changed_reused_value, nullptr);
+    EXPECT_FALSE(*changed_reused_value);
+    const auto replaced_old_edge = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:large-0", {}}, {}, {}, 10U);
+    ASSERT_TRUE(replaced_old_edge) << (replaced_old_edge ? "" : replaced_old_edge.error().message);
+    EXPECT_TRUE(replaced_old_edge->source_files.empty());
+    const auto replaced_new_edge = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:replacement", {}}, {}, {}, 10U);
+    ASSERT_TRUE(replaced_new_edge) << (replaced_new_edge ? "" : replaced_new_edge.error().message);
+    EXPECT_EQ(replaced_new_edge->source_files,
+              (std::vector<core::SourceFileIdentity>{header.source_identity}));
 }
 
 /// Measures a selective source-file reverse lookup over 40,000 distinct types and 1,000 dependents.

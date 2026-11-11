@@ -744,14 +744,18 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationListingFlowAllowsPriorBootstr
     ASSERT_TRUE(bulk_started) << bulk_started.error().message;
     constexpr std::size_t migration_chunk_count{128U};
     std::vector<core::events::EventEnvelope> migration_events;
-    migration_events.reserve(migration_chunk_count);
+    migration_events.reserve(migration_chunk_count + 1U);
+    const core::NamespaceId unrelated_namespace_id{"bulk-migration-unrelated-namespace"};
+    migration_events.push_back(make_projection_test_envelope(
+        core::events::namespace_created(project, unrelated_namespace_id, "bulk_migration_unrelated", correlation),
+        2U, "bulk-migration-unrelated-namespace"));
     for (std::size_t index{}; index < migration_chunk_count; ++index) {
         const auto scope_start = 0x200000U + static_cast<std::uint64_t>(index) * scope_size;
         auto publication = make_publication(scope_start, "bulk-migration-producer",
                                             "bulk-migration-flow-instruction-" + std::to_string(index));
         ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
         migration_events.push_back(make_projection_test_envelope(
-            std::move(*publication), static_cast<std::uint64_t>(index + 2U),
+            std::move(*publication), static_cast<std::uint64_t>(index + 3U),
             "bulk-migration-listing-publication-" + std::to_string(index)));
     }
 
@@ -778,6 +782,11 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationListingFlowAllowsPriorBootstr
         "SELECT COUNT(*) FROM references_projection WHERE producer_id=?;", flow_producer);
     ASSERT_TRUE(flow_rows);
     EXPECT_EQ(*flow_rows, migration_chunk_count);
+    const std::array namespace_values{project.value(), unrelated_namespace_id.value()};
+    const auto namespace_rows = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM project_namespaces WHERE project_id=? AND namespace_id=?;", namespace_values);
+    ASSERT_TRUE(namespace_rows);
+    EXPECT_EQ(*namespace_rows, 1U);
     const auto finalized = projection_store.finish_bulk_projection_build();
     ASSERT_TRUE(finalized) << (finalized ? "" : finalized.error().message);
 }
@@ -2763,6 +2772,7 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     const auto directory = temporary_project_path("sqlite-bulk-symbol-search-rebuild");
     const core::ProjectId project{"sqlite-bulk-symbol-search-rebuild-project"};
     const core::CorrelationId correlation{"migration-sqlite-bulk-symbol-search-rebuild-correlation"};
+    const core::CorrelationId correction_correlation{"unique-name-correction-correlation"};
     storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
     ASSERT_TRUE(projection_store.open(project));
     auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
@@ -2820,15 +2830,22 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     EXPECT_EQ(*deferred_rank_insert_trigger_count, 0U);
 
     std::vector<core::events::EventEnvelope> events;
-    for (std::size_t index{}; index < 3U; ++index) {
+    for (std::size_t index{}; index < 4U; ++index) {
         core::Symbol symbol;
         symbol.id = core::EntityId{"bulk-search-symbol-" + std::to_string(index)};
         symbol.name = "bulk_search_marker_" + std::to_string(index);
+        const auto& event_correlation = index % 2U == 0U ? correction_correlation : correlation;
         events.push_back(make_projection_test_envelope(
-            core::events::symbol_state_changed(project, symbol, correlation), index + 1U,
+            core::events::symbol_state_changed(project, symbol, event_correlation), index + 1U,
             "bulk-search-symbol-event-" + std::to_string(index)));
     }
-    ASSERT_TRUE(projection_store.persist_batch(events));
+    // A correction can be committed alone. The explicit bulk scope must still prevent early index finalization;
+    // the following multi-event correction batch checks the mixed-correlation case as well.
+    ASSERT_TRUE(projection_store.persist_batch(std::span{events}.first(1U)));
+    secondary_index_count = deferred_index_count();
+    ASSERT_TRUE(secondary_index_count);
+    EXPECT_EQ(*secondary_index_count, 0U);
+    ASSERT_TRUE(projection_store.persist_batch(std::span{events}.subspan(1U)));
 
     secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);

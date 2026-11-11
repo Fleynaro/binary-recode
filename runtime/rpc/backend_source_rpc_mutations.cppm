@@ -551,6 +551,64 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
         requested_owner = params.find("entityId");
     if (requested_owner == nullptr)
         requested_owner = params.find("functionId");
+    std::optional<std::unique_lock<std::recursive_mutex>> source_header_publication_lock;
+    if (operation == "rename" && requested_owner != nullptr && requested_owner->is_string() &&
+        context_.project_state.facade) {
+        std::optional<std::string> selected_header_path;
+        {
+            const auto live_query = context_.project_state.facade->query();
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (query) {
+                const auto requested_id = requested_owner->string();
+                if (const auto type = query->data_type(requested_id)) {
+                    if (!type->file_id.empty()) {
+                        const auto binding = query->data_type_file(type->file_id);
+                        if (!binding)
+                            throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
+                                                       binding.error().message};
+                        if (binding->has_value())
+                            selected_header_path = binding->value().relative_path;
+                    }
+                    if (!selected_header_path) {
+                        const auto owner = query->generated_source_file_for_member(
+                            core::GeneratedSourceEntityKind::data_type, type->id,
+                            core::GeneratedSourceEntityRole::declaration);
+                        if (!owner)
+                            throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
+                                                       owner.error().message};
+                        if (owner->has_value())
+                            selected_header_path = owner->value().relative_path;
+                    }
+                } else {
+                    const auto global_id = canonical_global_symbol_id(query, requested_id);
+                    const auto symbol = query->symbol_by_identity(global_id);
+                    if (symbol && (symbol->kind == core::SymbolKind::data ||
+                                   symbol->kind == core::SymbolKind::label) && symbol->address) {
+                        const auto owner = query->generated_source_file_for_member(
+                            core::GeneratedSourceEntityKind::global, global_id,
+                            core::GeneratedSourceEntityRole::declaration);
+                        if (!owner)
+                            throw RpcError{-32001, "Unable to resolve the renamed global's generated header: " +
+                                                       owner.error().message};
+                        if (owner->has_value())
+                            selected_header_path = owner->value().relative_path;
+                    }
+                }
+            }
+        }
+        if (selected_header_path && std::filesystem::path{*selected_header_path}.extension() == ".h") {
+            telemetry::Span lock_span{"source.mutation.header_path_reservation", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "source"};
+            lock_span.attribute("recode.source.file.relative_path", *selected_header_path);
+            const auto started_at = std::chrono::steady_clock::now();
+            source_header_publication_lock.emplace(source_file_publication_lock_for(*selected_header_path));
+            lock_span.attribute("recode.source.file.path_lock_wait_us",
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - started_at)
+                                    .count());
+            lock_span.result("reserved_before_mutation");
+        }
+    }
     if (requested_owner != nullptr && requested_owner->is_string()) {
         source_owner_function_id = requested_owner->string();
         const auto parameter_separator = source_owner_function_id.find(".parameter.");
@@ -787,7 +845,18 @@ BackendSourceRpcService::type_name_for_id(std::string_view id, std::shared_ptr<c
     return TypeRpcService{TypeRpcContext{
         context_.project_state.facade, context_.project_state.descriptor.rootPath,
         context_.listing_state.marker_sequence, resolve_type_name,
-        [this](std::string_view id) { return invoke_entity_last_modified(id); },
+        [this](std::string_view id) {
+            // Type detail timestamps include the entity kind so SQLite seeks the recent target index instead of
+            // scanning unrelated project history for the same stable ID.
+            if (!context_.project_state.facade)
+                return std::uint64_t{};
+            const auto query = context_.project_state.facade->query();
+            if (!query)
+                return std::uint64_t{};
+            const std::array<std::string, 1U> identities{std::string{id}};
+            const auto timestamps = query->last_modified_at_batch(identities, "type");
+            return timestamps && timestamps->size() == 1U ? timestamps->front() : std::uint64_t{};
+        },
         [this] { return source_version(); },
         [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); },
         [this](std::string entity_id, std::uint64_t revision, std::string function_id) {

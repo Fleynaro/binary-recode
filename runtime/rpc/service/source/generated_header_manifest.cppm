@@ -401,6 +401,120 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
         }
     }
 
+    /// Reuses type-header manifests whose per-file publications are covered by the durable source-file index.
+    /// The shared manifest can be older than the latest file revision after an unrelated targeted edit.
+    [[nodiscard]] static std::optional<std::uint64_t>
+    reusable_type_header_fingerprint_from_source_index(const std::filesystem::path& project_root,
+                                                       std::string_view project_id,
+                                                       std::uint64_t latest_source_file_revision,
+                                                       std::uint32_t target_pointer_size,
+                                                       std::uint32_t target_wchar_size) {
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
+        std::error_code error;
+        const auto marker_size = std::filesystem::file_size(marker_path, error);
+        if (error || marker_size > 4U * 1024U * 1024U)
+            return std::nullopt;
+        std::ifstream marker_input(marker_path, std::ios::binary);
+        if (!marker_input)
+            return std::nullopt;
+        const std::string contents{std::istreambuf_iterator<char>{marker_input}, std::istreambuf_iterator<char>{}};
+        try {
+            const auto marker = JsonValue::parse(contents);
+            if (!marker.is_object())
+                return std::nullopt;
+            const auto* schema = marker.find("schemaVersion");
+            const auto* stored_project = marker.find("projectId");
+            const auto* stored_root = marker.find("projectRoot");
+            const auto* stored_source_version = marker.find("sourceVersion");
+            const auto* stored_renderer_version = marker.find("rendererVersion");
+            const auto* stored_pointer_size = marker.find("targetPointerSize");
+            const auto* stored_wchar_size = marker.find("targetWcharSize");
+            const auto* stored_type_fingerprint = marker.find("typeHeaderFingerprint");
+            const auto* stored_file_count = marker.find("fileCount");
+            std::uint64_t marker_source_revision{};
+            if (stored_source_version == nullptr || !stored_source_version->is_string())
+                return std::nullopt;
+            const auto [revision_end, revision_error] = std::from_chars(
+                stored_source_version->string().data(),
+                stored_source_version->string().data() + stored_source_version->string().size(),
+                marker_source_revision);
+            if (revision_error != std::errc{} ||
+                revision_end != stored_source_version->string().data() + stored_source_version->string().size() ||
+                marker_source_revision > latest_source_file_revision || schema == nullptr || !schema->is_integer() ||
+                schema->integer() != 3 || stored_project == nullptr || !stored_project->is_string() ||
+                stored_project->string() != project_id || stored_root == nullptr || !stored_root->is_string() ||
+                stored_root->string() != project_root.generic_string() || stored_renderer_version == nullptr ||
+                !stored_renderer_version->is_integer() ||
+                stored_renderer_version->integer() != current_type_header_renderer_version ||
+                stored_pointer_size == nullptr || !stored_pointer_size->is_integer() ||
+                stored_pointer_size->integer() != target_pointer_size || stored_wchar_size == nullptr ||
+                !stored_wchar_size->is_integer() || stored_wchar_size->integer() != target_wchar_size ||
+                stored_type_fingerprint == nullptr || !stored_type_fingerprint->is_string() ||
+                stored_file_count == nullptr || !stored_file_count->is_integer() || stored_file_count->integer() < 1)
+                return std::nullopt;
+            std::uint64_t type_fingerprint{};
+            const auto [fingerprint_end, fingerprint_error] = std::from_chars(
+                stored_type_fingerprint->string().data(),
+                stored_type_fingerprint->string().data() + stored_type_fingerprint->string().size(), type_fingerprint);
+            if (fingerprint_error != std::errc{} ||
+                fingerprint_end !=
+                    stored_type_fingerprint->string().data() + stored_type_fingerprint->string().size())
+                return std::nullopt;
+            return type_fingerprint;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    /// Reuses global-header metadata from the durable source-file ledger without scanning generated shards.
+    [[nodiscard]] static std::optional<std::size_t>
+    reusable_global_header_manifest_from_source_index(const std::filesystem::path& project_root,
+                                                      std::string_view project_id,
+                                                      std::uint64_t latest_source_file_revision) {
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
+        const auto header_path = project_root / "recode" / GeneratedSourceRepository::global_header_relative_path();
+        std::error_code error;
+        const auto header_status = std::filesystem::symlink_status(header_path, error);
+        if (error || std::filesystem::is_symlink(header_status) || !std::filesystem::is_regular_file(header_status))
+            return std::nullopt;
+        const auto marker_size = std::filesystem::file_size(marker_path, error);
+        if (error || marker_size > 64U * 1024U)
+            return std::nullopt;
+        std::ifstream marker_input(marker_path, std::ios::binary);
+        if (!marker_input)
+            return std::nullopt;
+        const std::string contents{std::istreambuf_iterator<char>{marker_input}, std::istreambuf_iterator<char>{}};
+        try {
+            const auto marker = JsonValue::parse(contents);
+            if (!marker.is_object())
+                return std::nullopt;
+            const auto* schema = marker.find("schemaVersion");
+            const auto* stored_project = marker.find("projectId");
+            const auto* stored_root = marker.find("projectRoot");
+            const auto* stored_source_version = marker.find("sourceVersion");
+            const auto* stored_global_count = marker.find("globalCount");
+            std::uint64_t marker_source_revision{};
+            if (stored_source_version == nullptr || !stored_source_version->is_string())
+                return std::nullopt;
+            const auto [revision_end, revision_error] = std::from_chars(
+                stored_source_version->string().data(),
+                stored_source_version->string().data() + stored_source_version->string().size(),
+                marker_source_revision);
+            if (revision_error != std::errc{} ||
+                revision_end != stored_source_version->string().data() + stored_source_version->string().size() ||
+                marker_source_revision > latest_source_file_revision || schema == nullptr || !schema->is_integer() ||
+                schema->integer() != generated_global_header_manifest_schema_version || stored_project == nullptr ||
+                !stored_project->is_string() || stored_project->string() != project_id || stored_root == nullptr ||
+                !stored_root->is_string() || stored_root->string() != project_root.generic_string() ||
+                stored_global_count == nullptr || !stored_global_count->is_integer() ||
+                stored_global_count->integer() < 0)
+                return std::nullopt;
+            return static_cast<std::size_t>(stored_global_count->integer());
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
     /// Persists the source revision and filesystem identity for a successfully written global header.
     /// @return True when the optional manifest was stored successfully.
     [[nodiscard]] static bool persist_global_header_manifest(const std::filesystem::path& project_root,
