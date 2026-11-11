@@ -1772,6 +1772,39 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameMovesFunctionGlobalAn
     EXPECT_EQ(global.at("name").string(), "engine_state");
     EXPECT_EQ(global.at("namespaceName").string(), "qualified_edit_test::globals");
 
+    const auto global_header_layout =
+        service().handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    const auto global_header_map = service().handle(
+        "source/map", object({{"documentPath", global_header_layout.at("absolutePath").string()}}));
+    const auto global_namespace = std::ranges::find_if(
+        global_header_map.at("entries").array(), [](const auto& entry) {
+            const auto* path = entry.find("namespacePath");
+            return entry.at("entityType").string() == "namespace" && path != nullptr && path->is_string() &&
+                   path->string() == "qualified_edit_test::globals" && entry.at("editTarget").string() == "name";
+        });
+    ASSERT_NE(global_namespace, global_header_map.at("entries").array().end())
+        << global_header_map.stringify();
+    const auto namespace_range = global_namespace->at("range");
+    const auto resolved_global_namespace = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", global_header_layout.at("absolutePath")},
+                {"line", namespace_range.at("startLine")},
+                {"character", namespace_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_global_namespace.is_null()) << global_namespace->stringify();
+    EXPECT_EQ(resolved_global_namespace.at("entityType").string(), "namespace");
+    EXPECT_EQ(resolved_global_namespace.at("namespaceId").string(), global_namespace->at("namespaceId").string());
+    const auto renamed_namespace = service().handle(
+        "source/renameNamespace",
+        object({{"namespaceId", global_namespace->at("namespaceId")},
+                {"newName", "renamed_globals"},
+                {"documentPath", global_header_layout.at("absolutePath")}}));
+    EXPECT_EQ(renamed_namespace.at("entityId").string(), global_namespace->at("namespaceId").string());
+    EXPECT_TRUE(std::ranges::any_of(renamed_namespace.at("invalidatedFiles").array(), [](const auto& path) {
+        return path.string() == "globals/default.h";
+    })) << renamed_namespace.stringify();
+    const auto moved_global = service().handle("global/get", object({{"globalId", global_id}}));
+    EXPECT_EQ(moved_global.at("namespaceName").string(), "qualified_edit_test::renamed_globals");
+
     const auto types = service().handle("types/get", object({}));
     const auto selected_type = std::ranges::find_if(types.array(), [](const auto& type) {
         return type.at("kind").string() == "struct";

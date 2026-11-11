@@ -8097,17 +8097,23 @@ public:
                     member.role == core::GeneratedSourceEntityRole::declaration &&
                     effective_symbols.contains(member.entity_id))
                     member_ids.push_back(member.entity_id);
-            constexpr std::size_t name_batch_size = core::contracts::maximum_project_model_symbol_name_lookup_count;
-            for (std::size_t offset{}; offset < member_ids.size(); offset += name_batch_size) {
-                const auto count = std::min(name_batch_size, member_ids.size() - offset);
-                const auto current_names = query->symbol_names_checked(
+            // Cached artifact metadata can lag behind namespace moves. Refresh the durable snapshots for only this
+            // file's members in one bounded set query before rendering their current names and namespace paths.
+            constexpr auto symbol_batch_size = core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+            for (std::size_t offset{}; offset < member_ids.size(); offset += symbol_batch_size) {
+                const auto count = std::min(symbol_batch_size, member_ids.size() - offset);
+                const auto current_symbols = query->symbols_by_identity_checked(
                     std::span<const std::string>{member_ids}.subspan(offset, count));
-                if (!current_names)
-                    throw RpcError{-32001, "Unable to resolve current generated global names: " +
-                                               current_names.error().message};
-                for (const auto& name : *current_names)
-                    if (auto symbol = effective_symbols.find(name.symbol_id); symbol != effective_symbols.end())
-                        symbol->second.name = name.name;
+                if (!current_symbols)
+                    throw RpcError{-32001, "Unable to resolve current generated global symbols: " +
+                                               current_symbols.error().message};
+                for (const auto& current : *current_symbols) {
+                    if (auto symbol = effective_symbols.find(current.id.value()); symbol != effective_symbols.end()) {
+                        symbol->second.name = current.name;
+                        symbol->second.namespace_name = current.namespace_name;
+                        symbol->second.namespace_id = current.namespace_id;
+                    }
+                }
             }
         }
         apply_global_symbol_overlays(effective_symbols);
@@ -9250,6 +9256,7 @@ public:
             line_start = line_end + 1U;
             ++line_index;
         }
+        append_generated_file_namespace_source_map_entries(entries, source, symbols, query, file_layout);
         span.attribute("recode.source.global_header.entry_map.marker_count", static_cast<std::int64_t>(marker_count));
         span.attribute("recode.source.global_header.entry_map.type_lookup_count",
                        static_cast<std::int64_t>(metadata_type_lookup_count));
@@ -9258,6 +9265,107 @@ public:
         span.attribute("recode.source.global_header.entry_map.entry_count", static_cast<std::int64_t>(entries.size()));
         span.result("mapped_global_header");
         return entries;
+    }
+
+    /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
+    void append_generated_file_namespace_source_map_entries(
+        JsonValue::Array& entries, std::string_view source,
+        const std::map<std::string, GeneratedGlobalSymbol>& symbols,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+        const core::GeneratedSourceFile* file_layout) const {
+        if (!query || !file_layout || symbols.empty())
+            return;
+
+        constexpr std::size_t maximum_namespace_prefixes{4096U};
+        std::vector<std::string> namespace_paths;
+        namespace_paths.reserve(std::min(symbols.size() * 2U, maximum_namespace_prefixes));
+        std::unordered_set<std::string> seen_namespace_paths;
+        seen_namespace_paths.reserve(namespace_paths.capacity());
+        std::unordered_set<std::string_view> seen_member_namespace_paths;
+        seen_member_namespace_paths.reserve(symbols.size());
+        bool namespace_prefix_limit_reached{};
+        for (const auto& [id, symbol] : symbols) {
+            static_cast<void>(id);
+            const std::string_view path{symbol.namespace_name};
+            if (path.empty() || !seen_member_namespace_paths.emplace(path).second)
+                continue;
+            std::string prefix;
+            for (std::size_t component_start{}; component_start < path.size();) {
+                const auto separator = path.find("::", component_start);
+                const auto component_end = separator == std::string_view::npos ? path.size() : separator;
+                if (component_end == component_start)
+                    break;
+                if (!prefix.empty())
+                    prefix += "::";
+                prefix.append(path.substr(component_start, component_end - component_start));
+                if (!seen_namespace_paths.contains(prefix)) {
+                    if (namespace_paths.size() >= maximum_namespace_prefixes) {
+                        namespace_prefix_limit_reached = true;
+                        break;
+                    }
+                    seen_namespace_paths.emplace(prefix);
+                    namespace_paths.push_back(prefix);
+                }
+                if (separator == std::string_view::npos)
+                    break;
+                component_start = separator + 2U;
+            }
+            if (namespace_prefix_limit_reached)
+                break;
+        }
+        if (namespace_paths.empty())
+            return;
+
+        const auto namespace_mappings = query->namespace_ids_by_current_paths_checked(namespace_paths);
+        if (!namespace_mappings)
+            throw RpcError{-32001, "Unable to resolve generated global namespace identities: " +
+                                       namespace_mappings.error().message};
+        std::unordered_map<std::string, core::NamespaceId> namespace_ids_by_path;
+        namespace_ids_by_path.reserve(namespace_mappings->size());
+        for (const auto& mapping : *namespace_mappings)
+            namespace_ids_by_path.insert_or_assign(mapping.current_path, mapping.namespace_id);
+        if (namespace_ids_by_path.empty())
+            return;
+
+        const auto text_context = generated_source_text_context(query, {}, false, false);
+        std::vector<core::SourceMaterializationNamespaceMapTarget> targets;
+        targets.reserve(namespace_ids_by_path.size());
+        for (const auto& path : namespace_paths) {
+            const auto namespace_id = namespace_ids_by_path.find(path);
+            if (namespace_id == namespace_ids_by_path.end())
+                continue;
+            auto emitted_path = text_context.source_namespace_name
+                                    ? text_context.source_namespace_name(path)
+                                    : TypeRendering::source_namespace_name(path);
+            if (!emitted_path.empty())
+                targets.push_back({path, std::move(emitted_path), namespace_id->second});
+        }
+        if (targets.empty())
+            return;
+
+        const core::SourceMaterializationNamespaceBatchMapRequest request{
+            .source = source,
+            .targets = targets,
+            .context = core::SourceMaterializationSourceMapContext{
+                .file_id = file_layout->id,
+                .relative_path = file_layout->relative_path,
+                .file_generation = source_version(),
+            },
+        };
+        const auto mapped = context_.materialization_service->map_namespace_declarations_batch(request);
+        if (!mapped)
+            throw RpcError{-32001, "Generated global namespace source mapping failed: " + mapped.error().message};
+        entries.reserve(entries.size() + mapped->size());
+        for (const auto& entry : *mapped)
+            entries.push_back(object({
+                {"range", source_range(entry.start_line, entry.start_column, entry.end_line, entry.end_column)},
+                {"entityType", "namespace"},
+                {"entityId", entry.namespace_id.value()},
+                {"namespaceId", entry.namespace_id.value()},
+                {"name", entry.name},
+                {"editTarget", entry.edit_target},
+                {"namespacePath", entry.namespace_path},
+            }));
     }
 
     /// Selects the same stable address-ordered, 1000-member window used by default global-shard publication.
@@ -13908,6 +14016,7 @@ public:
             file_result->has_value() && file_result->value().relative_path == *relative_path;
         std::optional<std::string> publish_file_id;
         std::optional<core::SourceFileIdentity> source_file_seed;
+        bool selected_generated_header{};
         if (selected_type_file) {
             publish_file_id = file_result->value().id;
             source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding,
@@ -13924,6 +14033,7 @@ public:
                     core::GeneratedSourceEntityRole::declaration};
                 if (layout.kind == core::GeneratedSourceFileKind::header &&
                     std::ranges::find(layout.members, selected_member) != layout.members.end()) {
+                    selected_generated_header = true;
                     publish_file_id = layout.id;
                     source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout,
                                                                 layout.id};
@@ -13932,7 +14042,22 @@ public:
             if (!publish_file_id)
                 throw RpcError{-32602, "The selected function does not own the grouped generated header"};
         } else {
-            throw RpcError{-32602, "The selected path is not an indexed generated type header"};
+            const auto layout_result = query->generated_source_file_by_path(*relative_path);
+            if (!layout_result)
+                throw RpcError{-32001, "Unable to resolve the generated header: " +
+                                           layout_result.error().message};
+            if (layout_result->has_value()) {
+                const auto& layout = layout_result->value();
+                selected_generated_header = layout.kind == core::GeneratedSourceFileKind::header &&
+                                            !layout.members.empty();
+                if (selected_generated_header) {
+                    publish_file_id = layout.id;
+                    source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout,
+                                                                layout.id};
+                }
+            }
+            if (!selected_generated_header)
+                throw RpcError{-32602, "The selected path is not an indexed generated header"};
         }
 
         JsonValue::Object source_map_params{{"documentPath", document_path}};
@@ -13980,6 +14105,7 @@ public:
         span.attribute("recode.source.namespace.id", namespace_id.value());
         span.attribute("recode.source.namespace.new_path", new_path);
         span.attribute("recode.source.namespace.selected_file", *relative_path);
+        span.attribute("recode.source.namespace.selected_generated_header", selected_generated_header);
         span.result("source_refresh_queued");
         return JsonValue{std::move(result)};
     }
