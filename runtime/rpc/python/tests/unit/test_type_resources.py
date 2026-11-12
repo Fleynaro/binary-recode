@@ -1,4 +1,4 @@
-"""Unit tests for local data type drafts and their one-request push contract."""
+"""Unit tests for local data type drafts and generic source-file assignment."""
 
 from __future__ import annotations
 
@@ -8,7 +8,12 @@ from typing import Literal, cast
 
 from recode_rpc_client.client import ReCodeClient
 from recode_rpc_client.errors import UnsavedChangesError
-from recode_rpc_client.models._generated import TypeCreateParams, TypeCreateResult, TypeGetResult
+from recode_rpc_client.models._generated import (
+    SourceEntityLocationSetParams,
+    TypeCreateParams,
+    TypeCreateResult,
+    TypeGetResult,
+)
 from recode_rpc_client.resources.types import DataType
 
 
@@ -42,7 +47,7 @@ def make_type(
         fields=[],
         enumValues=[],
         dependents=[],
-        fileBinding=None,
+        sourceFile=None,
         revision=1,
     )
 
@@ -84,13 +89,26 @@ class FakeTypeRpc:
         )
 
 
+class FakeSourceRpc:
+    """Captures generic entity-to-file membership updates without an HTTP socket."""
+
+    def __init__(self) -> None:
+        self.location_calls: list[SourceEntityLocationSetParams] = []
+
+    async def entity_location_set(self, params: SourceEntityLocationSetParams) -> dict[str, str]:
+        """Capture one generic declaration-location assignment."""
+        self.location_calls.append(params)
+        return {"fileId": "generated-source:types/test.h"}
+
+
 class DataTypePushTests(unittest.IsolatedAsyncioTestCase):
     """Prove local draft editing and push batching without a backend process."""
 
-    async def test_structure_fields_are_local_until_one_create_request(self) -> None:
-        """Three staged members use one create request and a clean push is a no-op."""
+    async def test_structure_fields_and_location_use_generic_mutations_on_push(self) -> None:
+        """Three staged members use one create and one generic file-membership request."""
         rpc = FakeTypeRpc()
-        client = SimpleNamespace(rpc=SimpleNamespace(type=rpc))
+        source_rpc = FakeSourceRpc()
+        client = SimpleNamespace(rpc=SimpleNamespace(type=rpc, source=source_rpc))
         draft = DataType(
             cast(ReCodeClient, client),
             TypeCreateParams(
@@ -98,10 +116,10 @@ class DataTypePushTests(unittest.IsolatedAsyncioTestCase):
                 kind="struct",
                 size=12,
                 alignment=4,
-                relativePath="types/test.h",
                 fields=[],
             ),
             is_new=True,
+            relative_path="types/test.h",
         )
         uint32 = DataType(
             cast(ReCodeClient, client),
@@ -121,14 +139,19 @@ class DataTypePushTests(unittest.IsolatedAsyncioTestCase):
             [field.name for field in rpc.create_calls[0].fields or []],
             ["magic", "payload_size", "version"],
         )
+        self.assertEqual(len(source_rpc.location_calls), 1)
+        self.assertEqual(source_rpc.location_calls[0].entity_kind, "type")
+        self.assertEqual(source_rpc.location_calls[0].entity_id, "packet")
+        self.assertEqual(source_rpc.location_calls[0].relative_path, "types/test.h")
         self.assertFalse(draft.is_dirty)
         self.assertFalse((await draft.push()).changed)
         self.assertEqual(len(rpc.create_calls), 1)
+        self.assertEqual(len(source_rpc.location_calls), 1)
 
     async def test_pull_requires_explicit_discard_for_local_edits(self) -> None:
         """A pull never erases a staged rename unless the caller opts in."""
         rpc = FakeTypeRpc()
-        client = SimpleNamespace(rpc=SimpleNamespace(type=rpc))
+        client = SimpleNamespace(rpc=SimpleNamespace(type=rpc, source=FakeSourceRpc()))
         loaded = DataType(cast(ReCodeClient, client), rpc.descriptor, is_new=False)
         loaded.name = "StagedName"
         with self.assertRaises(UnsavedChangesError):

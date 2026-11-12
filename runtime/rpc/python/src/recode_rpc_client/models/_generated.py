@@ -1322,7 +1322,7 @@ class ListingRangeResultEntriesItemVariant4(WireModel):
     covered_by_data_type: Literal[False, True] | None = Field(default=None, alias='coveredByDataType', description='True when this byte or symbol row is already rendered inside an expanded typed-data object.')
     data_type_element_count: int | None = Field(default=None, alias='dataTypeElementCount', description='Declared element count, present for array-typed roots.')
     data_type_id: str | None = Field(default=None, alias='dataTypeId', description='Canonical type identity when resolved; absent for untyped address-backed values.')
-    data_type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='dataTypeKind', description='Canonical type category, or unknown when the selected data object has no resolved type.')
+    data_type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='dataTypeKind', description='Canonical type category, or unknown when the selected data object has no resolved type.')
     data_type_name: str = Field(alias='dataTypeName', description='Human-readable type spelling shown in the listing.')
     eol_comment: str | None = Field(default=None, alias='eolComment', description='Wire value `eolComment`.')
     expandable: Literal[False, True] = Field(alias='expandable', description='Whether the row can be expanded to reveal nested fields.')
@@ -1456,7 +1456,7 @@ class NotificationsNextResultEventsItemVariant2(WireModel):
 
 class NotificationsNextResultEventsItemVariant2Params(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_2_params` wire shape."""
-    method: Literal['notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/file/list', 'type/file/create', 'type/file/update', 'type/file/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
+    method: Literal['notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
     operation_id: str = Field(alias='operationId', description='Wire value `operationId`.')
     trace_id: str | None = Field(default=None, alias='traceId', description='Wire value `traceId`.')
 
@@ -1692,11 +1692,11 @@ class SearchDeleteResult(WireModel):
 
 class SearchGlobalParams(WireModel):
     """Typed DTO for the `search_global_params` wire shape."""
-    category_filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
+    category_filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
     cursor: SearchGlobalParamsCursor | None = Field(default=None, alias='cursor', description='Keyset cursor copied from the last result returned for this group.')
     filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='filter', description='Wire value `filter`.')
     limit: int | None = Field(default=None, alias='limit', description='Rows requested for each group; the backend applies a hard maximum.')
-    page_category: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
+    page_category: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
     query: str = Field(alias='query', description='Wire value `query`.')
     request_id: str = Field(alias='requestId', description='Wire value `requestId`.')
     type_picker: Literal[False, True] | None = Field(default=None, alias='typePicker', description="Returns one bounded type-only page for native or inline type pickers. Requires filter='types'.")
@@ -1716,7 +1716,7 @@ class SearchGlobalResult(WireModel):
 
 class SearchGlobalResultResultsItem(WireModel):
     """Typed DTO for the `search_global_result_results_item` wire shape."""
-    category: Literal['export', 'import', 'internal', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
+    category: Literal['export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
     comment: str | None = Field(default=None, alias='comment', description='Wire value `comment`.')
     dependency_entity_id: str | None = Field(default=None, alias='dependencyEntityId', description='Stable reverse-index identity when it differs from the search/navigation identity, such as an address-backed global.')
     detail: str = Field(alias='detail', description='Wire value `detail`.')
@@ -1745,9 +1745,9 @@ class SearchGlobalResultResultsItemNavigationVariant2(WireModel):
     entity_id: str | None = Field(default=None, alias='entityId', description='Search entity resolved on demand so listing a large type page does not map every result file.')
     entity_type: Literal['field', 'type'] | None = Field(default=None, alias='entityType', description='Entity discriminator passed to the source map when this target represents a type or field.')
     file: str = Field(alias='file', description='Wire value `file`.')
+    generated_file_relative_path: str | None = Field(default=None, alias='generatedFileRelativePath', description='Indexed project-relative generated file used to scope the deferred source-map lookup.')
     kind: str = Field(alias='kind', description='Wire value `kind`.')
     line: int = Field(alias='line', description='Wire value `line`.')
-    type_file_relative_path: str | None = Field(default=None, alias='typeFileRelativePath', description='Indexed project-relative type header used to scope the deferred source-map lookup.')
 
 class SearchGlobalResultResultsItemNavigationVariant3(WireModel):
     """Typed DTO for the `search_global_result_results_item_navigation_variant_3` wire shape."""
@@ -1770,8 +1770,7 @@ class SourceDependentsParams(WireModel):
 
 class SourceDependentsParamsAfterSourceFile(WireModel):
     """Typed DTO for the `source_dependents_params_after_source_file` wire shape."""
-    source_id: str = Field(alias='sourceId', description='Wire value `sourceId`.')
-    source_kind: Literal['generated_layout', 'data_type_binding', 'global_shard', 'function_layout'] = Field(alias='sourceKind', description='Wire value `sourceKind`.')
+    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
 
 class SourceDependentsResult(WireModel):
     """Typed DTO for the `source_dependents_result` wire shape."""
@@ -1784,9 +1783,8 @@ class SourceDependentsResult(WireModel):
 
 class SourceDependentsResultSourceFilesItem(WireModel):
     """Typed DTO for the `source_dependents_result_source_files_item` wire shape."""
+    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
     relative_path: str = Field(alias='relativePath', description='Current project-relative path from the persisted source-file snapshot.')
-    source_id: str = Field(alias='sourceId', description='Wire value `sourceId`.')
-    source_kind: Literal['generated_layout', 'data_type_binding', 'global_shard', 'function_layout'] = Field(alias='sourceKind', description='Wire value `sourceKind`.')
 
 class SourceEntityLocationSetParams(WireModel):
     """Typed DTO for the `source_entity_location_set_params` wire shape."""
@@ -1854,12 +1852,12 @@ class SourceMapParams(WireModel):
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
     function_id: str | None = Field(default=None, alias='functionId', description='Limits function source mapping to one indexed function for deferred large-project source inventories.')
     function_ids: list[str] | None = Field(default=None, alias='functionIds', description='Maps at most 64 function members from one generated file with one indexed snapshot batch.')
+    generated_file_relative_path: str | None = Field(default=None, alias='generatedFileRelativePath', description='Limits generated-source lookup to one indexed generated header when navigating a selected search result.')
     global_declaration_text: str | None = Field(default=None, alias='globalDeclarationText', description='One bounded declaration line supplied with globalId to avoid scanning a large header from byte zero.')
     global_id: str | None = Field(default=None, alias='globalId', description='Limits global source mapping to one indexed declaration for deferred large-project source inventories.')
     global_line: int | None = Field(default=None, alias='globalLine', description='Zero-based line for a selected global when the caller already has its open document.')
     include_global_entries: Literal[False, True] | None = Field(default=None, alias='includeGlobalEntries', description='Omits global entries when the caller is paging function members from a shared file.')
     include_high_pcode_source_nodes: Literal[False, True] | None = Field(default=None, alias='includeHighPcodeSourceNodes', description='Includes native C markup to High P-Code links for editor selection navigation.')
-    type_file_relative_path: str | None = Field(default=None, alias='typeFileRelativePath', description='Limits type-file lookup to one indexed generated header when navigating a selected search result.')
 
 class SourceMapResult(WireModel):
     """Typed DTO for the `source_map_result` wire shape."""
@@ -1878,7 +1876,7 @@ class SourceMapResultEntriesItem(WireModel):
     definition_type_path: str | None = Field(default=None, alias='definitionTypePath', description='Project-relative generated header that owns definitionTypeId, resolved through SQLite membership.')
     edit_target: Literal['type', 'name', 'comment', 'value', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact generated token.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value', 'type-file'] = Field(alias='entityType', description='Wire value `entityType`.')
+    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     field_id: str | None = Field(default=None, alias='fieldId', description='Wire value `fieldId`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_id: str | None = Field(default=None, alias='namespaceId', description='Stable identity behind a generated namespace declaration.')
@@ -1966,7 +1964,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
     edit_target: Literal['type', 'name', 'comment', 'value', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact token under the cursor.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value', 'type-file'] = Field(alias='entityType', description='Wire value `entityType`.')
+    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     field_id: str | None = Field(default=None, alias='fieldId', description='Wire value `fieldId`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_id: str | None = Field(default=None, alias='namespaceId', description='Stable identity behind a generated namespace declaration.')
@@ -1975,7 +1973,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
     parent_type_id: str | None = Field(default=None, alias='parentTypeId', description='Wire value `parentTypeId`.')
     range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
     type_id: str | None = Field(default=None, alias='typeId', description='Wire value `typeId`.')
-    type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] | None = Field(default=None, alias='typeKind', description='Data-type family of the owning declaration, used for typedef target edits.')
+    type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] | None = Field(default=None, alias='typeKind', description='Data-type family of the owning declaration, used for typedef target edits.')
     value: str | None = Field(default=None, alias='value', description='Current enum literal or comment text for edit dialogs.')
 
 class SourceSetBitFieldSizeParams(WireModel):
@@ -2014,7 +2012,7 @@ class SymbolReferencesResultItem(WireModel):
     """Typed DTO for the `symbol_references_result_item` wire shape."""
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value', 'type-file'] = Field(alias='entityType', description='Wire value `entityType`.')
+    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     is_declaration: Literal[False, True] = Field(alias='isDeclaration', description='Marks declaration and definition locations so editor references can honor includeDeclaration.')
     name: str = Field(alias='name', description='Wire value `name`.')
     range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
@@ -2380,14 +2378,11 @@ class TypeCreateParams(WireModel):
     element_type_id: str | None = Field(default=None, alias='elementTypeId', description='Wire value `elementTypeId`.')
     enum_values: list[TypeGetResultEnumValuesItem] | None = Field(default=None, alias='enumValues', description='Wire value `enumValues`.')
     fields: list[TypeGetResultFieldsItem] | None = Field(default=None, alias='fields', description='Wire value `fields`.')
-    file_id: str | None = Field(default=None, alias='fileId', description='Wire value `fileId`.')
-    function_signature: TypeGetResultFunctionSignature | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
-    header_name: str | None = Field(default=None, alias='headerName', description='Wire value `headerName`.')
-    kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
+    function_signature: TypeGetResultFunctionSignatureVariant2 | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
+    kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str | None = Field(default=None, alias='namespaceName', description='C++ namespace path, without a trailing separator.')
     path: str | None = Field(default=None, alias='path', description='Wire value `path`.')
-    relative_path: str | None = Field(default=None, alias='relativePath', description='Wire value `relativePath`.')
     signed: Literal[False, True] | None = Field(default=None, alias='signed', description='Wire value `signed`.')
     size: int | None = Field(default=None, alias='size', description='Wire value `size`.')
     source_archive: str | None = Field(default=None, alias='sourceArchive', description='Wire value `sourceArchive`.')
@@ -2400,11 +2395,11 @@ class TypeCreateResult(WireModel):
     """Typed DTO for the `type_create_result` wire shape."""
     changed_files: list[str] = Field(alias='changedFiles', description='Wire value `changedFiles`.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    file_binding: TypeGetResultFileBindingVariant2 | None = Field(default=None, alias='fileBinding', description='Wire value `fileBinding`.')
     impact: TypeCreateResultImpact | None = Field(default=None, alias='impact', description='Wire value `impact`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     revision: int = Field(alias='revision', description='Wire value `revision`.')
+    source_file: TypesGetResultItemSourceFile | None = Field(default=None, alias='sourceFile', description='Wire value `sourceFile`.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
     type: TypeGetResult | None = Field(default=None, alias='type', description='Wire value `type`.')
 
@@ -2423,33 +2418,6 @@ class TypeDeleteParams(WireModel):
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
-class TypeFileCreateParams(WireModel):
-    """Typed DTO for the `type_file_create_params` wire shape."""
-    absolute_path: str | None = Field(default=None, alias='absolutePath', description='Wire value `absolutePath`.')
-    file_id: str | None = Field(default=None, alias='fileId', description='Wire value `fileId`.')
-    header_name: str | None = Field(default=None, alias='headerName', description='Wire value `headerName`.')
-    relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
-    type_ids: list[str] | None = Field(default=None, alias='typeIds', description='Wire value `typeIds`.')
-
-class TypeFileDeleteParams(WireModel):
-    """Typed DTO for the `type_file_delete_params` wire shape."""
-    dependency_policy: Literal['reject', 'reassign'] | None = Field(default=None, alias='dependencyPolicy', description='Wire value `dependencyPolicy`.')
-    expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
-    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
-    reassign_file_id: str | None = Field(default=None, alias='reassignFileId', description='Wire value `reassignFileId`.')
-
-class TypeFileListParams(WireModel):
-    """Typed DTO for the `type_file_list_params` wire shape."""
-    file_id: str | None = Field(default=None, alias='fileId', description='Wire value `fileId`.')
-
-class TypeFileUpdateParams(WireModel):
-    """Typed DTO for the `type_file_update_params` wire shape."""
-    expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
-    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
-    header_name: str | None = Field(default=None, alias='headerName', description='Wire value `headerName`.')
-    relative_path: str | None = Field(default=None, alias='relativePath', description='Wire value `relativePath`.')
-    type_ids: list[str] | None = Field(default=None, alias='typeIds', description='Wire value `typeIds`.')
-
 class TypeGetParams(WireModel):
     """Typed DTO for the `type_get_params` wire shape."""
     revision: int | None = Field(default=None, alias='revision', description='Wire value `revision`.')
@@ -2464,13 +2432,12 @@ class TypeGetResult(WireModel):
     declaration: str | None = Field(default=None, alias='declaration', description='Wire value `declaration`.')
     dependents: list[TypeGetResultDependentsItem] = Field(alias='dependents', description='Wire value `dependents`.')
     element_count: int | None = Field(default=None, alias='elementCount', description='Wire value `elementCount`.')
-    element_type_id: str | None = Field(default=None, alias='elementTypeId', description='Wire value `elementTypeId`.')
+    element_type_id: None | str | None = Field(default=None, alias='elementTypeId', description='Wire value `elementTypeId`.')
     enum_values: list[TypeGetResultEnumValuesItem] = Field(alias='enumValues', description='Wire value `enumValues`.')
     fields: list[TypeGetResultFieldsItem] = Field(alias='fields', description='Wire value `fields`.')
-    file_binding: None | TypeGetResultFileBindingVariant2 = Field(alias='fileBinding', description='Wire value `fileBinding`.')
-    function_signature: TypeGetResultFunctionSignature | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
+    function_signature: None | TypeGetResultFunctionSignatureVariant2 | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
     last_modified: int | None = Field(default=None, alias='lastModified', description='Unix epoch milliseconds of the latest backend-recorded type change.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str | None = Field(default=None, alias='namespaceName', description='C++ namespace path, without a trailing separator.')
@@ -2479,8 +2446,9 @@ class TypeGetResult(WireModel):
     signed: Literal[False, True] | None = Field(default=None, alias='signed', description='Wire value `signed`.')
     size: int = Field(alias='size', description='Wire value `size`.')
     source_archive: str | None = Field(default=None, alias='sourceArchive', description='Wire value `sourceArchive`.')
+    source_file: None | TypesGetResultItemSourceFile = Field(alias='sourceFile', description='Wire value `sourceFile`.')
     source_priority: int | None = Field(default=None, alias='sourcePriority', description='Wire value `sourcePriority`.')
-    target_type_id: str | None = Field(default=None, alias='targetTypeId', description='Wire value `targetTypeId`.')
+    target_type_id: None | str | None = Field(default=None, alias='targetTypeId', description='Wire value `targetTypeId`.')
     universal_id: str | None = Field(default=None, alias='universalId', description='Wire value `universalId`.')
 
 class TypeGetResultDependentsItem(WireModel):
@@ -2516,18 +2484,8 @@ class TypeGetResultFieldsItem(WireModel):
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
     type_name: str = Field(alias='typeName', description='Wire value `typeName`.')
 
-class TypeGetResultFileBindingVariant2(WireModel):
-    """Typed DTO for the `type_get_result_file_binding_variant_2` wire shape."""
-    absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
-    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
-    header_name: str = Field(alias='headerName', description='Wire value `headerName`.')
-    readonly: bool = Field(alias='readonly', description='Wire value `readonly`.')
-    relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
-    revision: int | None = Field(default=None, alias='revision', description='Wire value `revision`.')
-    type_ids: list[str] = Field(alias='typeIds', description='Wire value `typeIds`.')
-
-class TypeGetResultFunctionSignature(WireModel):
-    """Typed DTO for the `type_get_result_function_signature` wire shape."""
+class TypeGetResultFunctionSignatureVariant2(WireModel):
+    """Typed DTO for the `type_get_result_function_signature_variant_2` wire shape."""
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     comment: str | None = Field(default=None, alias='comment', description='User documentation for the function/prototype represented by this signature.')
     inline: Literal[False, True] = Field(alias='inline', description='Wire value `inline`.')
@@ -2556,14 +2514,11 @@ class TypeUpdateParams(WireModel):
     enum_values: list[TypeGetResultEnumValuesItem] | None = Field(default=None, alias='enumValues', description='Wire value `enumValues`.')
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
     fields: list[TypeGetResultFieldsItem] | None = Field(default=None, alias='fields', description='Wire value `fields`.')
-    file_id: str | None = Field(default=None, alias='fileId', description='Wire value `fileId`.')
-    function_signature: TypeGetResultFunctionSignature | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
-    header_name: str | None = Field(default=None, alias='headerName', description='Wire value `headerName`.')
-    kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] | None = Field(default=None, alias='kind', description='Wire value `kind`.')
+    function_signature: TypeGetResultFunctionSignatureVariant2 | None = Field(default=None, alias='functionSignature', description='Wire value `functionSignature`.')
+    kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] | None = Field(default=None, alias='kind', description='Wire value `kind`.')
     name: str | None = Field(default=None, alias='name', description='Wire value `name`.')
     namespace_name: str | None = Field(default=None, alias='namespaceName', description='C++ namespace path, without a trailing separator.')
     path: str | None = Field(default=None, alias='path', description='Wire value `path`.')
-    relative_path: str | None = Field(default=None, alias='relativePath', description='Wire value `relativePath`.')
     signed: Literal[False, True] | None = Field(default=None, alias='signed', description='Wire value `signed`.')
     size: int | None = Field(default=None, alias='size', description='Wire value `size`.')
     source_archive: str | None = Field(default=None, alias='sourceArchive', description='Wire value `sourceArchive`.')
@@ -2587,9 +2542,8 @@ class TypesGetResultItem(WireModel):
     enum_value_count: int | None = Field(default=None, alias='enumValueCount', description='Wire value `enumValueCount`.')
     field_count: int | None = Field(default=None, alias='fieldCount', description='Wire value `fieldCount`.')
     fields: list[TypesGetResultItemFieldsItem] = Field(alias='fields', description='Wire value `fields`.')
-    file_id: str | None = Field(default=None, alias='fileId', description='Wire value `fileId`.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Wire value `kind`.')
     last_modified: int | None = Field(default=None, alias='lastModified', description='Unix epoch milliseconds of the latest backend-recorded type change.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str | None = Field(default=None, alias='namespaceName', description='C++ namespace path, without a trailing separator.')
@@ -2597,6 +2551,7 @@ class TypesGetResultItem(WireModel):
     path: str | None = Field(default=None, alias='path', description='Wire value `path`.')
     revision: int | None = Field(default=None, alias='revision', description='Wire value `revision`.')
     size: int | None = Field(default=None, alias='size', description='Wire value `size`.')
+    source_file: TypesGetResultItemSourceFile | None = Field(default=None, alias='sourceFile', description='Wire value `sourceFile`.')
     target_type_id: str | None = Field(default=None, alias='targetTypeId', description='Canonical target type for pointers and typedefs.')
 
 class TypesGetResultItemFieldsItem(WireModel):
@@ -2605,6 +2560,11 @@ class TypesGetResultItemFieldsItem(WireModel):
     name: str = Field(alias='name', description='Wire value `name`.')
     offset: int = Field(alias='offset', description='Wire value `offset`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
+
+class TypesGetResultItemSourceFile(WireModel):
+    """Typed DTO for the `types_get_result_item_source_file` wire shape."""
+    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
 
 class TypesReportsGenerateParams(WireModel):
     """Typed DTO for the `types_reports_generate_params` wire shape."""
@@ -2624,7 +2584,7 @@ class TypesReportsGenerateResult(WireModel):
 class TypesReportsGenerateResultReportsItem(WireModel):
     """Typed DTO for the `types_reports_generate_result_reports_item` wire shape."""
     filename: str = Field(alias='filename', description='Sanitized lowercase filename derived from the display name.')
-    kind: Literal['string', 'unknown', 'primitive', 'struct', 'union', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Current canonical wire kind of the descriptor.')
+    kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='kind', description='Current canonical wire kind of the descriptor.')
     markdown: str = Field(alias='markdown', description='Complete generated Markdown for this type.')
     name: str = Field(alias='name', description='Backend-normalized display name used by generated links.')
     type_id: str = Field(alias='typeId', description='Stable identity of the descriptor described by this report.')
@@ -2659,15 +2619,12 @@ class WorkspaceInitializeResult(WireModel):
 class WorkspaceInitializeResultFilesItem(WireModel):
     """Typed DTO for the `workspace_initialize_result_files_item` wire shape."""
     absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
-    entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    entity_name: str = Field(alias='entityName', description='Wire value `entityName`.')
-    file_id: str | None = Field(default=None, alias='fileId', description='File-level identity is distinct when one header contains several types.')
-    kind: Literal['function-header', 'function-source', 'type-header', 'global-header'] = Field(alias='kind', description='Wire value `kind`.')
+    file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    kind: Literal['header', 'implementation'] = Field(alias='kind', description='Wire value `kind`.')
     language: str = Field(alias='language', description='Wire value `language`.')
-    materialized: Literal[False, True] | None = Field(default=None, alias='materialized', description='False while a background source-generation job has not written this function artifact yet.')
-    members: list[WorkspaceInitializeResultFilesItemMembersItem] | None = Field(default=None, alias='members', description='Generic members for co-located generated entities; present on exact-file reads and source-tree rows.')
+    materialized: Literal[False, True] | None = Field(default=None, alias='materialized', description='False while a background source-generation job has not written this file yet.')
+    members: list[WorkspaceInitializeResultFilesItemMembersItem] = Field(alias='members', description='All typed entity roles owned by this physical file.')
     relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
-    type_ids: list[str] | None = Field(default=None, alias='typeIds', description='Wire value `typeIds`.')
 
 class WorkspaceInitializeResultFilesItemMembersItem(WireModel):
     """Typed DTO for the `workspace_initialize_result_files_item_members_item` wire shape."""
@@ -3037,22 +2994,18 @@ __all__ = [
     'TypeCreateResult',
     'TypeCreateResultImpact',
     'TypeDeleteParams',
-    'TypeFileCreateParams',
-    'TypeFileDeleteParams',
-    'TypeFileListParams',
-    'TypeFileUpdateParams',
     'TypeGetParams',
     'TypeGetResult',
     'TypeGetResultDependentsItem',
     'TypeGetResultEnumValuesItem',
     'TypeGetResultFieldsItem',
-    'TypeGetResultFileBindingVariant2',
-    'TypeGetResultFunctionSignature',
+    'TypeGetResultFunctionSignatureVariant2',
     'TypeImpactParams',
     'TypeUpdateParams',
     'TypesGetParams',
     'TypesGetResultItem',
     'TypesGetResultItemFieldsItem',
+    'TypesGetResultItemSourceFile',
     'TypesReportsGenerateParams',
     'TypesReportsGenerateResult',
     'TypesReportsGenerateResultReportsItem',

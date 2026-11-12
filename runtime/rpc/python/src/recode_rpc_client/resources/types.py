@@ -16,12 +16,14 @@ if TYPE_CHECKING:
     from recode_rpc_client.client import ReCodeClient
 
 from recode_rpc_client.models._generated import (
+    SourceEntityLocationSetParams,
     TypeCreateParams,
     TypeCreateResult,
     TypeGetParams,
     TypeGetResult,
     TypeGetResultFieldsItem,
     TypesGetParams,
+    TypesGetResultItemSourceFile,
     TypeUpdateParams,
 )
 
@@ -49,11 +51,17 @@ class DataType:
     """
 
     def __init__(
-        self, client: ReCodeClient, state: TypeGetResult | TypeCreateParams, *, is_new: bool
+        self,
+        client: ReCodeClient,
+        state: TypeGetResult | TypeCreateParams,
+        *,
+        is_new: bool,
+        relative_path: str | None = None,
     ) -> None:
         self._client = client
         self._state = state
         self._is_new = is_new
+        self._relative_path = relative_path
         self._baseline = state.model_dump(by_alias=True, exclude_unset=True)
 
     @property
@@ -155,7 +163,7 @@ class DataType:
         Raises:
             RevisionConflictError: If the server revision changed since this snapshot was loaded.
         """
-        if not self.is_dirty:
+        if not self.is_dirty and self._relative_path is None:
             return PushResult(changed=False, revision=self.revision)
         try:
             if self._is_new:
@@ -186,12 +194,11 @@ class DataType:
                 {
                     **self._as_create_params().model_dump(by_alias=True, exclude_unset=True),
                     "id": result.entity_id,
-                    "path": self._as_create_params().relative_path or "",
                     "category": self._as_create_params().category or "",
                     "fields": self._as_create_params().fields or [],
                     "enumValues": self._as_create_params().enum_values or [],
                     "dependents": [],
-                    "fileBinding": None,
+                    "sourceFile": result.source_file,
                     "revision": result.revision,
                 }
             )
@@ -201,7 +208,39 @@ class DataType:
             assert isinstance(self._state, TypeGetResult)
             self._state = self._state.model_copy(update={"revision": result.revision})
             self._baseline = self._state.model_dump(by_alias=True, exclude_unset=True)
+        if self._relative_path is not None:
+            await self._assign_initial_location()
         return PushResult(changed=True, revision=self.revision)
+
+    async def _assign_initial_location(self) -> None:
+        """Assign a new type's declaration through the shared source-file membership API."""
+        if not isinstance(self._state, TypeGetResult) or self._relative_path is None:
+            raise ValueError("A generated source location requires a created data type")
+        if (
+            self._state.source_file is not None
+            and self._state.source_file.relative_path == self._relative_path
+        ):
+            self._relative_path = None
+            return
+        result = await self._client.rpc.source.entity_location_set(
+            SourceEntityLocationSetParams(
+                entityKind="type",
+                entityId=self._state.id,
+                role="declaration",
+                relativePath=self._relative_path,
+            )
+        )
+        file_id = result.get("fileId")
+        if not isinstance(file_id, str) or not file_id:
+            raise ValueError(
+                "The source location mutation did not return its generated file identity"
+            )
+        source_file = TypesGetResultItemSourceFile.model_validate(
+            {"fileId": file_id, "relativePath": self._relative_path}
+        )
+        self._state = self._state.model_copy(update={"source_file": source_file})
+        self._relative_path = None
+        self._baseline = self._state.model_dump(by_alias=True, exclude_unset=True)
 
     def _as_create_params(self) -> TypeCreateParams:
         """Build the typed initial request without sending or mutating the local draft.
@@ -294,7 +333,6 @@ class TypeCollection:
             kind="struct",
             size=size,
             alignment=alignment,
-            relativePath=relative_path,
             fields=[],
         )
-        return DataType(self._client, state, is_new=True)
+        return DataType(self._client, state, is_new=True, relative_path=relative_path)
