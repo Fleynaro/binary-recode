@@ -1,6 +1,8 @@
 ﻿# Implementation Plan: recode-rpc-client and ReCode Python Scripts
 
-**Status:** Planning only. No Python library, backend route, or frontend runner is implemented by this document.
+**Status:** Historical implementation plan. The Python library, backend routes, and frontend runner have since been implemented; use the current RPC contract and Python package documentation as the source of truth.
+
+**Current source-file model:** A physical source file is a generic file record whose membership may include types, functions, globals, or other supported entities. There is no `TypeFile` resource, `type/file/*` RPC family, or type-specific file projection. File lookup and layout use the generic `source/file/*` contract; assigning an entity's physical location uses `source/entity/location/set`.
 
 ## 1. Goal and Scope
 
@@ -14,11 +16,11 @@ The frontend adds a user-owned `recode/scripts/example/create_packet_header.py` 
 
 ## 2. Current Contract Audit and Decisions
 
-### Contract discrepancy to fix first
+### Original contract audit (historical)
 
-The inspected backend API.md contains 136 RPC method rows. The frontend RpcMethods interface contains 135 keys. types/reports/generate is documented in API.md and routed by BackendService::handle and the native method registry, but it is missing from RpcMethods. Before generating Python types or claiming full coverage, add its request/result DTOs to RpcMethods and the generated contract. Keep the existing API row and backend implementation.
+The original audit found that `types/reports/generate` was documented and routed but missing from the frontend `RpcMethods` interface. That discrepancy has since been resolved in the shared TypeScript contract and generated Python schema. Do not use the historical counts below to infer current coverage; run the shared contract export check and consult [API.md](API.md) for the current wire methods.
 
-The 136 documented methods are grouped as follows: Workspace and Project (7); Project Event History (3); Debugging (41); Trace Recording (7); Trace Statistics (3); TTD Function Snapshots (2); P-Code Snapshot Execution (1); Analysis and Functions (24); Listing, Bookmarks, and Settings (16); Generated Source and Symbols (19); Data Types and Type Files (11); and Global Search (2). After resolving this discrepancy and adding the planned notifications/next polling method, the expected RpcMethods count is 137. The current RpcNotifications contract has five event methods: source/changed, rpc/writeCompleted, debug/event, analysis/progress, and project/migrationProgress.
+The method counts and groupings in this original audit were planning-time estimates and are not current contract documentation. The generated shared contract and its check are authoritative. In particular, this historical grouping's “Data Types and Type Files” label does not describe a separate current type-file API.
 
 ### Sources of truth and synchronization
 
@@ -64,8 +66,8 @@ runtime/rpc/python/
       trace.py                        # recording and analysis handles
       functions.py                    # function and prototype handles
       listing.py                      # bookmarks, settings, listing resources
-      source.py                       # source-file and global-symbol handles
-      types.py                        # data types, fields, signatures, type files
+      source.py                       # generic physical source files, locations, and global-symbol handles
+      types.py                        # data types, fields, and signatures
       tasks.py                        # analysis/task handles
     rpc/
       __init__.py                     # complete typed wire-method facades
@@ -139,8 +141,8 @@ Cover every RPC domain with an appropriate high-level class or value object, not
 | Trace recording, trace analysis, and snapshots | `TraceRecordingSession`, `TraceAnalysis`, and typed trace/function/P-Code snapshot values; explicit start/stop/analyze/evaluate commands and bounded reads. |
 | Analysis and functions | `Function` and `FunctionPrototype` handles where edits are supported, plus immutable analysis/report results and explicit task/status objects for asynchronous work. |
 | Listing, bookmarks, and settings | Bounded listing/page values, editable `Bookmark` handles, and setting resources whose `push()` maps to a single supported update. |
-| Generated source and symbols | `SourceFile`, `GlobalSymbol`, and source-location/result values; editable handles only where the server exposes a compatible mutation contract. |
-| Data types and type files | `DataType`, tracked `TypeField`/enum/signature values, and `TypeFile` handles. |
+| Generated source and symbols | Generic `SourceFile`, `GlobalSymbol`, and source-location/result values; editable handles only where the server exposes a compatible mutation contract. A source file may contain members of any supported entity kind. |
+| Data types | `DataType` and tracked `TypeField`/enum/signature values. A type's optional location is assigned through the generic source-location API; there is no type-specific file handle. |
 | Search and notifications | Immutable typed `SearchResult` and event variants; `NotificationSubscription` is an async iterator with explicit gap/reconnect behavior. |
 
 The contract audit must enumerate every RPC request/result entity and assign it to this matrix. Ephemeral results (for example, a search hit or event) are typed values rather than fake mutable resources. Collections and listing facades remain page-bounded and do not fetch an entire project to create an object model.
@@ -149,7 +151,7 @@ The contract audit must enumerate every RPC request/result entity and assign it 
 
 A loaded editable handle keeps a private client reference, immutable server baseline, local working state, and (when supported) the server revision. Reads and assignments are local. Nested edits mark the owning resource dirty. `pull()` refreshes from the corresponding typed RPC; with staged edits it raises `UnsavedChangesError` unless the caller explicitly requests `discard=True`. `push()` submits the staged state, then replaces the baseline and revision from the response. A revision conflict raises `RevisionConflictError` and leaves every staged value intact. A clean `push()` returns a typed no-op result without sending a request. After client shutdown, local reads remain available while network methods fail with a typed closed-client error.
 
-One `push()` means one RPC request when the backend has one mutation endpoint that accepts the resource's combined editable state. It does not mean silently issuing several separate mutations. For example, a new structure's first push maps to one `type/create`, and edits to a loaded type map to one `type/update`; both accept the fields needed to submit the changed descriptor. If another entity's current API splits a logically atomic edit across several RPC methods, either add a typed combined backend mutation with documented transaction/revision behavior before advertising one-request `push()`, or keep those operations as separate explicit async methods. Do not promise cross-resource transactions unless the backend contract implements them. A request timeout on a mutation is an uncertain outcome, not an automatic retry: preserve local edits and let the caller pull or inspect state.
+One `push()` means one RPC request when the backend has one mutation endpoint that accepts the resource's combined editable state. The current `DataType` convenience accepts an optional project-relative source path: its first push creates the type with `type/create`, then assigns the path with generic `source/entity/location/set`. That two-request sequence is not a cross-resource transaction; callers must treat a partial failure as an uncertain state and inspect or pull the created type before retrying. Edits to a loaded type map to one `type/update`. Do not describe the generic physical file as a type-owned resource or promise transaction semantics the backend does not implement.
 
 For type fields, a high-level `add_field(name, data_type, offset)` stores a local draft referencing a `DataType`; marshaling resolves the canonical type ID/name/size and constructs the wire DTO without a request per field. Before implementation, verify the backend's required field identity and derived-length rules so newly drafted fields are encoded exactly as `TypeCreateRequest`/`TypeUpdateRequest` require. Type creation/layout validation remains server-authoritative.
 
