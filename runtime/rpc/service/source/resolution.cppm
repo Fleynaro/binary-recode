@@ -194,6 +194,7 @@ public:
         const auto extension = std::filesystem::path{normalized_path}.extension();
         const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
             normalized_path, context_.project_root);
+        std::optional<JsonValue> selected_function_cursor_map;
         if (context_.query && relative_path && (extension == ".h" || extension == ".cpp")) {
             // Resolve every materialized C++ path through the same indexed physical-file record, independent of
             // whether it contains types, functions, globals, or a mixture.
@@ -204,10 +205,15 @@ public:
                                                 {"generatedFileRelativePath", *relative_path}};
             if (!selected_function_id.empty())
                 source_map_params.emplace("functionId", selected_function_id);
-            const auto source_map = context_.source_map(
+            auto source_map = context_.source_map(
                 JsonValue{std::move(source_map_params)},
                 std::pair{static_cast<std::uint32_t>(line), static_cast<std::uint32_t>(character)});
-            const auto& entries = source_map.at("entries").array();
+            // The later selected-function fallback targets this same indexed document and function. Keep its map
+            // instead of rebuilding the complete function map when the cursor does not land on a mapped entry.
+            if (!selected_function_id.empty())
+                selected_function_cursor_map = std::move(source_map);
+            const auto& cursor_source_map = selected_function_cursor_map ? *selected_function_cursor_map : source_map;
+            const auto& entries = cursor_source_map.at("entries").array();
             if (!entries.empty()) {
                 known_document = true;
                 // Resolve against the same source-map ranges used by editor navigation and generated-file mapping.
@@ -366,7 +372,9 @@ public:
             JsonValue::Object map_request{{"documentPath", path}};
             if (selected_function)
                 map_request.emplace("functionId", selected_function_id);
-            const auto mapped = context_.source_map(JsonValue{std::move(map_request)}, std::nullopt);
+            auto mapped = selected_function_cursor_map
+                              ? std::move(*selected_function_cursor_map)
+                              : context_.source_map(JsonValue{std::move(map_request)}, std::nullopt);
             const JsonValue* best_entry = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
             std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();
