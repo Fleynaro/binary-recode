@@ -15,17 +15,35 @@ BackendSourceRpcService::generated_source_files_by_identity(
     std::unordered_set<std::string> unique_ids;
     unique_ids.reserve(file_ids.size());
     constexpr auto batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
-    for (std::size_t offset{}; offset < file_ids.size(); offset += batch_size) {
-        const auto count = std::min(batch_size, file_ids.size() - offset);
-        const auto batch = file_ids.subspan(offset, count);
+    constexpr std::string_view member_hydration_limit_message{
+        "Generated-source file batch exceeds the 50000-member hydration bound"};
+    const auto append_file_batch = [&](auto&& self, std::span<const std::string> batch) -> core::Result<void> {
         const auto loaded = query->generated_source_files_by_identity(batch);
-        if (!loaded)
-            return std::unexpected(loaded.error());
+        if (!loaded) {
+            const auto& error = loaded.error();
+            if (batch.size() <= 1U || error.code != core::DiagnosticCode::invalid_argument ||
+                error.message != member_hydration_limit_message)
+                return std::unexpected(error);
+
+            // A type dependency closure can touch many physical headers. Split only when their combined member
+            // snapshot crosses SQLite's bounded hydration cap; small sets remain one indexed batch.
+            const auto middle = batch.size() / 2U;
+            if (const auto first = self(self, batch.first(middle)); !first)
+                return first;
+            return self(self, batch.subspan(middle));
+        }
         for (const auto& file : *loaded) {
             if (file.id.empty() || !unique_ids.emplace(file.id).second)
                 continue;
             files.push_back(file);
         }
+        return {};
+    };
+    for (std::size_t offset{}; offset < file_ids.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, file_ids.size() - offset);
+        const auto batch = file_ids.subspan(offset, count);
+        if (const auto loaded = append_file_batch(append_file_batch, batch); !loaded)
+            return std::unexpected(loaded.error());
     }
     std::ranges::sort(files, [](const auto& left, const auto& right) {
         return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);

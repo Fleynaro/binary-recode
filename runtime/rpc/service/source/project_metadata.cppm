@@ -53,13 +53,32 @@ generated_source_files_for_types(const std::shared_ptr<const core::contracts::IP
     std::vector<core::GeneratedSourceFile> files;
     files.reserve(identities.size());
     constexpr auto file_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
+    constexpr std::string_view member_hydration_limit_message{
+        "Generated-source file batch exceeds the 50000-member hydration bound"};
+    const auto append_file_batch = [&](auto&& self, std::span<const std::string> batch) -> core::Result<void> {
+        const auto selected = query->generated_source_files_by_identity(batch);
+        if (selected) {
+            files.insert(files.end(), selected->begin(), selected->end());
+            return {};
+        }
+        const auto& error = selected.error();
+        if (batch.size() <= 1U || error.code != core::DiagnosticCode::invalid_argument ||
+            error.message != member_hydration_limit_message)
+            return std::unexpected(error);
+
+        // Physical files have different membership sizes. Split only an overloaded identity batch so a few large
+        // headers do not make the entire metadata snapshot fail at the fixed SQLite hydration cap.
+        const auto middle = batch.size() / 2U;
+        if (const auto first = self(self, batch.first(middle)); !first)
+            return first;
+        return self(self, batch.subspan(middle));
+    };
     for (std::size_t offset{}; offset < identities.size(); offset += file_batch_size) {
         const auto count = std::min(file_batch_size, identities.size() - offset);
-        const auto batch = query->generated_source_files_by_identity(
-            std::span<const std::string>{identities}.subspan(offset, count));
-        if (!batch)
-            return std::unexpected(batch.error());
-        files.insert(files.end(), batch->begin(), batch->end());
+        if (const auto loaded = append_file_batch(
+                append_file_batch, std::span<const std::string>{identities}.subspan(offset, count));
+            !loaded)
+            return std::unexpected(loaded.error());
     }
     std::ranges::sort(files, [](const auto& left, const auto& right) {
         return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);
