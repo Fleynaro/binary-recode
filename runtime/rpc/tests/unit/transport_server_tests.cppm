@@ -171,6 +171,43 @@ TEST(RuntimeRpcServer, PublishesWriteCompletionForRequestsAndNotifications) {
     completed(std::nullopt);
 }
 
+/// Verifies the HTTP-only notification poll route bypasses backend method dispatch and observes published events.
+TEST(RuntimeRpcServer, PollsNotificationsWithoutDispatchingAsAProjectMethod) {
+    std::istringstream input;
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    Server server{transport, [](std::string_view, const JsonValue&) -> JsonValue {
+                      ADD_FAILURE() << "notifications/next must be handled by its transport poller";
+                      throw RpcError{-32601, "unexpected backend dispatch"};
+                  }};
+    std::vector<JsonValue> published;
+    server.set_notification_hook([&](const JsonValue& event) { published.push_back(event); });
+    server.set_notification_poller([&](const JsonValue& params) {
+        EXPECT_EQ(params.at("afterSequence").string(), "0");
+        return object({{"events", JsonValue::Array{published.front()}},
+                       {"nextSequence", "1"},
+                       {"timedOut", false},
+                       {"gap", false},
+                       {"oldestAvailableSequence", "1"}});
+    });
+    server.notify("rpc/writeCompleted", object({{"method", "type/update"}, {"operationId", "op_test"}}));
+    const auto response = server.process(
+        object({{"jsonrpc", "2.0"},
+                {"id", "poll"},
+                {"method", "notifications/next"},
+                {"params", object({{"afterSequence", "0"},
+                                    {"waitMs", std::int64_t{10}},
+                                    {"limit", std::int64_t{4}}})}}),
+        "http");
+
+    ASSERT_TRUE(response.has_value());
+    EXPECT_EQ(response->at("result").at("nextSequence").string(), "1");
+    EXPECT_EQ(response->at("result").at("events").array().size(), 1U);
+    EXPECT_EQ(response->at("result").at("events").array().front().at("method").string(),
+              "rpc/writeCompleted");
+}
+
 /// Verifies direct HTTP-style dispatch preserves JSON-RPC results and exposes trace correlation on success and failure.
 TEST(RuntimeRpcServer, DirectDispatchReturnsTelemetryMetadata) {
     std::istringstream input;

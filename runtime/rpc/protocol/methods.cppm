@@ -19,6 +19,7 @@ struct MethodMetadata final {
 /// Returns the stable metadata inventory for directly dispatched backend methods.
 [[nodiscard]] std::span<const MethodMetadata> method_metadata() noexcept {
     static constexpr std::array methods{
+        MethodMetadata{"notifications/next"},
         MethodMetadata{"analysis/catalog"},
         MethodMetadata{"analysis/start", true},
         MethodMetadata{"cfg/get"},
