@@ -1,0 +1,225 @@
+// Module purpose: Covers generic generated-source ownership, mixed headers, path validation, and type rendering.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.source_file_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+
+TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlobalMembers) {
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : service().handle("analysis/catalog", object({})).array()) {
+        const auto& analyzer_id = analyzer.at("id").string();
+        if (analyzer_id != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer_id);
+    }
+    static_cast<void>(
+        start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}})));
+    static_cast<void>(wait_for_generated_source_tree());
+
+    constexpr std::string_view shared_path{"classes/RpcShared/RpcShared.h"};
+    const auto created = service().handle(
+        "type/create", object({{"type", structure_descriptor("type.rpc.shared-header", "RpcSharedHeader")}}));
+    ASSERT_EQ(created.at("entityId").string(), "type.rpc.shared-header");
+    const auto set_location = [](std::string_view entity_kind, std::string entity_id,
+                                 std::string_view role, std::string_view path) {
+        try {
+            return service().handle(
+                "source/entity/location/set",
+                object({{"entityKind", std::string{entity_kind}}, {"entityId", std::move(entity_id)},
+                        {"role", std::string{role}}, {"relativePath", std::string{path}}}));
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string{entity_kind} + " location assignment failed: " + error.what());
+        }
+    };
+    SCOPED_TRACE("assigning the new type to the shared header");
+    const auto assigned_type = set_location("type", "type.rpc.shared-header", "declaration", shared_path);
+    EXPECT_EQ(assigned_type.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    SCOPED_TRACE("assigning the existing function to the shared header");
+    const auto assigned_function = set_location("function", function_id, "declaration", shared_path);
+    EXPECT_EQ(assigned_function.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+
+    std::string global_id;
+    std::optional<std::string> after_path;
+    do {
+        auto search_params = object({{"pathPrefix", "globals/"}, {"kind", "header"},
+                                     {"limit", std::int64_t{100}}});
+        if (after_path)
+            search_params.object().emplace("afterPath", *after_path);
+        const auto page = service().handle("source/file/search", search_params);
+        for (const auto& summary : page.at("files").array()) {
+            const auto layout = service().handle("source/file/get", object({{"fileId", summary.at("fileId")}}));
+            const auto member = std::ranges::find_if(layout.at("members").array(), [](const auto& candidate) {
+                return candidate.at("entityKind").string() == "global" &&
+                       candidate.at("role").string() == "declaration";
+            });
+            if (member != layout.at("members").array().end()) {
+                global_id = member->at("entityId").string();
+                break;
+            }
+        }
+        if (!global_id.empty() || !page.at("hasMore").boolean())
+            break;
+        after_path = page.at("nextAfterPath").string();
+    } while (after_path.has_value());
+    ASSERT_FALSE(global_id.empty()) << "The analyzed fixture has no indexed global declaration";
+
+    const auto assigned_global = set_location("global", global_id, "declaration", shared_path);
+    EXPECT_EQ(assigned_global.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+
+    const auto shared_file = service().handle(
+        "source/file/get", object({{"relativePath", std::string{shared_path}}}));
+    EXPECT_EQ(shared_file.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+    EXPECT_EQ(shared_file.at("kind").string(), "header");
+    EXPECT_TRUE(source_file_has_member(shared_file, "type", "type.rpc.shared-header", "declaration"))
+        << shared_file.stringify();
+    EXPECT_TRUE(source_file_has_member(shared_file, "function", function_id, "declaration"))
+        << shared_file.stringify();
+    EXPECT_TRUE(source_file_has_member(shared_file, "global", global_id, "declaration"))
+        << shared_file.stringify();
+
+    const auto type_detail = service().handle("type/get", object({{"typeId", "type.rpc.shared-header"}}));
+    EXPECT_EQ(type_detail.at("sourceFile").at("fileId").string(), shared_file.at("fileId").string());
+    EXPECT_EQ(type_detail.at("sourceFile").at("relativePath").string(), std::string{shared_path});
+}
+
+TEST_F(BackendServiceIntegrationTest, GenericSourceFileLookupRequiresOneStoredFileRecord) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/file/get", object({{"relativePath", "types/not-created.h"}}));
+        },
+        -32602, "Unknown generated source file");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/file/layout/set",
+                                    object({{"fileId", "generated-source:types/not-created.h"},
+                                            {"orderMode", "manual"}, {"memberOrder", JsonValue::Array{}}}));
+        },
+        -32602, "Unknown generated source file");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/entity/location/set",
+                                    object({{"entityKind", "type"}, {"entityId", "type.player_kind"},
+                                            {"role", "declaration"}, {"relativePath", "../escape.h"}}));
+        },
+        -32602, "empty or escaping path segment");
+}
+
+TEST_F(BackendServiceIntegrationTest, GenericSourceFileLayoutRetainsZeroSizedFunctionSignatureAliases) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    constexpr std::string_view relative_path{"types/rpc-zero-signature.h"};
+    auto signature = signature_descriptor("type.rpc.layout.zero-signature", "RpcZeroSizedFunctionAlias");
+    signature.object()["size"] = std::int64_t{0};
+    signature.object()["functionSignature"].object()["parameters"].array()[0].object()["id"] =
+        "parameter.rpc.layout.zero-signature";
+    static_cast<void>(service().handle("type/create", object({{"type", signature}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", "type.rpc.layout.zero-signature"},
+                {"role", "declaration"}, {"relativePath", std::string{relative_path}}})));
+
+    const auto layout = service().handle(
+        "source/file/get", object({{"relativePath", std::string{relative_path}}}));
+    const auto member = std::ranges::find_if(layout.at("members").array(), [](const auto& candidate) {
+        return candidate.at("entityKind").string() == "type" &&
+               candidate.at("entityId").string() == "type.rpc.layout.zero-signature";
+    });
+    ASSERT_NE(member, layout.at("members").array().end()) << layout.stringify();
+    EXPECT_EQ(member->at("displayName").string(), "RpcZeroSizedFunctionAlias");
+    EXPECT_TRUE(member->at("hasSourceDeclaration").boolean());
+}
+
+TEST_F(BackendServiceIntegrationTest, ImportedWcharArraysUseTargetCompilerAbiWithoutByteOverlays) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    constexpr std::string_view relative_path{"types/rpc-imported-wchar-layout.h"};
+    const auto assign_type = [&](std::string_view type_id) {
+        static_cast<void>(service().handle(
+            "source/entity/location/set",
+            object({{"entityKind", "type"}, {"entityId", std::string{type_id}},
+                    {"role", "declaration"}, {"relativePath", std::string{relative_path}}})));
+    };
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.imported.wchar"},
+                                                 {"name", "wchar_t"}, {"kind", "unknown"},
+                                                 {"size", std::int64_t{1}}, {"alignment", std::int64_t{1}}})}})));
+    assign_type("type.rpc.imported.wchar");
+
+    const auto create_array = [&](std::string id, std::string name, std::int64_t byte_size,
+                                  std::int64_t element_count) {
+        const auto type_id = id;
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", object({{"id", std::move(id)}, {"name", std::move(name)},
+                                                     {"kind", "array"}, {"size", byte_size},
+                                                     {"alignment", std::int64_t{2}},
+                                                     {"elementTypeId", "type.rpc.imported.wchar"},
+                                                     {"elementCount", element_count}})}})));
+        assign_type(type_id);
+    };
+    create_array("type.rpc.imported.wchar.array.64", "RpcWcharArray64", 128, 64);
+    create_array("type.rpc.imported.wchar.array.16", "RpcWcharArray16", 32, 16);
+    create_array("type.rpc.imported.wchar.array.85", "RpcWcharArray85", 170, 85);
+
+    const auto structure = object({
+        {"id", "type.rpc.imported.locale-strings"}, {"name", "RpcLocaleStrings"}, {"kind", "struct"},
+        {"size", std::int64_t{458}}, {"alignment", std::int64_t{2}},
+        {"fields", JsonValue{JsonValue::Array{
+                       object({{"id", "field.rpc.imported.locale.language"}, {"name", "szLanguage"},
+                               {"typeId", "type.rpc.imported.wchar.array.64"}, {"offset", std::int64_t{0}},
+                               {"length", std::int64_t{128}}, {"ordinal", std::int64_t{0}}}),
+                       object({{"id", "field.rpc.imported.locale.country"}, {"name", "szCountry"},
+                               {"typeId", "type.rpc.imported.wchar.array.64"}, {"offset", std::int64_t{128}},
+                               {"length", std::int64_t{128}}, {"ordinal", std::int64_t{1}}}),
+                       object({{"id", "field.rpc.imported.locale.code-page"}, {"name", "szCodePage"},
+                               {"typeId", "type.rpc.imported.wchar.array.16"}, {"offset", std::int64_t{256}},
+                               {"length", std::int64_t{32}}, {"ordinal", std::int64_t{2}}}),
+                       object({{"id", "field.rpc.imported.locale.name"}, {"name", "szLocaleName"},
+                               {"typeId", "type.rpc.imported.wchar.array.85"}, {"offset", std::int64_t{288}},
+                               {"length", std::int64_t{170}}, {"ordinal", std::int64_t{3}}}),
+                   }}}});
+    static_cast<void>(service().handle("type/create", object({{"type", structure}})));
+    assign_type("type.rpc.imported.locale-strings");
+
+    const auto header_path = project_root_ / "recode" / relative_path;
+    std::ifstream input{header_path, std::ios::binary};
+    ASSERT_TRUE(input.is_open()) << header_path;
+    const std::string header{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>()};
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_padding_"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLanguage[64]; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCountry[64]; // offset 128"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCodePage[16]; // offset 256"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLocaleName[85]; // offset 288"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(RpcLocaleStrings) == 458"), std::string::npos) << header;
+}
+
+} // namespace
+} // namespace recode::runtime::rpc::tests

@@ -380,13 +380,6 @@ namespace recode::runtime::rpc::service {
     std::string current_type_path;
     if (current_type_owner->has_value()) {
         current_type_path = current_type_owner->value().relative_path;
-    } else if (!selected_type->file_id.empty()) {
-        const auto legacy_owner = snapshot->data_type_file(selected_type->file_id);
-        if (!legacy_owner)
-            throw RpcError{-32001, "Unable to resolve the current legacy structure header: " +
-                                       legacy_owner.error().message};
-        if (legacy_owner->has_value())
-            current_type_path = legacy_owner->value().relative_path;
     }
 
     const auto load_or_create_target = [&](std::string_view relative_path, core::GeneratedSourceFileKind kind,
@@ -460,26 +453,17 @@ namespace recode::runtime::rpc::service {
     if (!preflight_plan)
         throw RpcError{-32602, "Unable to preflight structure-method files: " + preflight_plan.error().message};
     mark_stage("preflight_shared_header");
-    static_cast<void>(publish_mixed_header_file_layout(preflight_plan->preflight_header, std::nullopt, {}, false));
+    static_cast<void>(materialize_generated_source_header_file(preflight_plan->preflight_header, std::nullopt, {}, false));
 
-    // Move the structure through the common type-location path first so old ownership is removed and dependent
-    // headers switch to the new include. Legacy type-file bindings at this same path are promoted directly into
-    // the generic file-membership projection before the shared header is reloaded below.
+    // Move the structure through the common generated-file location path first so the old member assignment is
+    // removed and dependent files switch to the new include before the shared file is reloaded below.
     mark_stage("move_structure_header");
-    JsonValue type_location_changes{ArtifactChangeSet{}.to_json()};
-    if (current_type_path != header_path) {
-        type_location_changes = generated_source_entity_location_set(object({{"entityKind", "type"},
-                                                                             {"entityId", type_id},
-                                                                             {"role", "declaration"},
-                                                                             {"relativePath", header_path}}),
-                                                                     true);
-    } else if (!current_type_owner->has_value()) {
-        type_location_changes = type_rpc_service().type_update(
-            object({{"typeId", type_id},
-                    {"relativePath", header_path},
-                    {"expectedRevision", static_cast<std::int64_t>(selected_type->revision)}}),
-            false, false, true, false);
-    }
+    const JsonValue type_location_changes = generated_source_entity_location_set(
+        object({{"entityKind", "type"},
+                {"entityId", type_id},
+                {"role", "declaration"},
+                {"relativePath", header_path}}),
+        true);
     const auto relocated_query = context_.project_state.facade->query();
     mark_stage("reload_after_structure_move");
     snapshot = relocated_query ? relocated_query->pinned_snapshot() : nullptr;

@@ -111,24 +111,9 @@ public:
 
         const auto id =
             operation == "refresh" ? required_string(params, "entityId") : required_string(params, "symbolId");
-        /// Commits a changed type together with the file binding that owns its canonical ID.
-        const auto upsert_type_with_binding = [&](core::DataTypeDescriptor type) {
-            std::optional<core::DataTypeFileBinding> binding;
-            const auto query = context.facade->query();
-            if (!query)
-                return core::Result<core::Revision>{std::unexpected(core::Error::make(
-                    core::DiagnosticCode::unsupported, "Type mutation requires a current project query"))};
-            const std::array<std::string, 1U> type_ids{type.id};
-            const auto paths = query->data_type_file_paths_for_types(type_ids);
-            if (!paths)
-                return core::Result<core::Revision>{std::unexpected(paths.error())};
-            if (!paths->empty()) {
-                const auto file = query->data_type_file_by_path(paths->front().relative_path);
-                if (!file)
-                    return core::Result<core::Revision>{std::unexpected(file.error())};
-                binding = std::move(*file);
-            }
-            return context.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
+        /// Commits the edited descriptor; physical file membership is independently owned by GeneratedSourceFile.
+        const auto upsert_type = [&](core::DataTypeDescriptor type) {
+            return context.facade->upsert_data_type(std::move(type));
         };
         if (operation == "type") {
             const auto* requested_target = params.find("newTypeId");
@@ -394,7 +379,7 @@ public:
                         throw RpcError{-32602, "Typedef target assignment requires a typedef owner: " + type.id};
                     type.element_type = target;
                     const auto owner_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_id);
@@ -402,7 +387,7 @@ public:
                 if (target_kind == "return-type" && type.id == owner_type_id && type.function_signature) {
                     type.function_signature->return_type = target;
                     const auto owner_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_id);
@@ -414,7 +399,7 @@ public:
                 if (field != type.fields.end()) {
                     field->type_id = target;
                     const auto owner_type_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_type_id);
@@ -425,7 +410,7 @@ public:
                     if (parameter != type.function_signature->parameters.end()) {
                         parameter->type_id = target;
                         const auto owner_type_id = type.id;
-                        const auto revision = upsert_type_with_binding(std::move(type));
+                        const auto revision = upsert_type(std::move(type));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
                         return type_mutation_result(context, id, revision->value, owner_type_id);
@@ -465,7 +450,7 @@ public:
                 if (const auto validation = core::validate_data_type_layout(type); validation)
                     throw RpcError{-32602, *validation};
                 const auto owner_id = type.id;
-                const auto revision = upsert_type_with_binding(std::move(type));
+                const auto revision = upsert_type(std::move(type));
                 if (!revision)
                     throw RpcError{-32602, revision.error().message};
                 return type_mutation_result(context, id, revision->value, owner_id);
@@ -491,7 +476,7 @@ public:
                     throw RpcError{-32602, "An enum value with that number already exists"};
                 enum_value->value = value;
                 const auto owner_id = type.id;
-                const auto revision = upsert_type_with_binding(std::move(type));
+                const auto revision = upsert_type(std::move(type));
                 if (!revision)
                     throw RpcError{-32001, revision.error().message};
                 return type_mutation_result(context, id, revision->value, owner_id);
@@ -550,7 +535,7 @@ public:
                 if (type.id == id && (requested_owner.empty() || requested_owner == type.id)) {
                     type.comment = comment;
                     const auto owner_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_id);
@@ -560,7 +545,7 @@ public:
                 if (field != type.fields.end()) {
                     field->comment = comment;
                     const auto owner_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_id);
@@ -570,7 +555,7 @@ public:
                 if (enum_value != type.enum_values.end()) {
                     enum_value->comment = comment;
                     const auto owner_id = type.id;
-                    const auto revision = upsert_type_with_binding(std::move(type));
+                    const auto revision = upsert_type(std::move(type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     return type_mutation_result(context, id, revision->value, owner_id);
@@ -581,7 +566,7 @@ public:
                     if (parameter != type.function_signature->parameters.end()) {
                         parameter->comment = comment;
                         const auto owner_id = type.id;
-                        const auto revision = upsert_type_with_binding(std::move(type));
+                        const auto revision = upsert_type(std::move(type));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
                         return type_mutation_result(context, id, revision->value, owner_id);
@@ -738,7 +723,7 @@ public:
                     }
                     type->source_name = leaf_name;
                     type->name = canonical_name;
-                    const auto revision = upsert_type_with_binding(std::move(*type));
+                    const auto revision = upsert_type(std::move(*type));
                     if (!revision)
                         throw RpcError{-32001, revision.error().message};
                     auto result = type_mutation_result(context, id, revision->value, id);
@@ -854,7 +839,7 @@ public:
                                 throw RpcError{-32602, "A function-signature parameter with that name already exists"};
                             parameter->name = name;
                             const auto owner_type_id = type.id;
-                            const auto revision = upsert_type_with_binding(std::move(type));
+                            const auto revision = upsert_type(std::move(type));
                             if (!revision)
                                 throw RpcError{-32001, revision.error().message};
                             return type_mutation_result(context, id, revision->value, owner_type_id);

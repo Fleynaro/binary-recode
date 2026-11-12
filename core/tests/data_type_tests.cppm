@@ -22,7 +22,6 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
     type.kind = DataTypeKind::structure;
     type.size = 16;
     type.alignment = 8;
-    type.file_id = "type-file.player";
     type.fields.push_back(DataTypeField{"field.health", "health", "type.uint64", 8, 8, 0, 0, 1, "Health points"});
     type.enum_values.push_back(DataTypeEnumValue{"enum.unused", "Unused", -1, 0, "Sentinel"});
     type.function_signature = DataTypeFunctionSignature{
@@ -42,7 +41,6 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
     EXPECT_EQ(fields.at("enum.0.comment"), "Sentinel");
     EXPECT_EQ(fields.at("signature.parameter.0.type_id"), "type.callback");
     EXPECT_EQ(fields.at("signature.parameter.0.comment"), "Callback argument");
-    EXPECT_EQ(fields.at("file_id"), "type-file.player");
 }
 
 /// Verifies that adjacent bit ranges may share storage while actual bit overlap and ordinary-field overlap remain
@@ -72,17 +70,6 @@ TEST(CoreDataTypeTest, CompositeLayoutAllowsDisjointBitFieldsToShareStorage) {
     EXPECT_NE(validate_data_type_layout(type)->find("overlap"), std::string::npos);
 }
 
-/// Verifies that generated file bindings preserve multiple type order and readonly policy in events.
-TEST(CoreDataTypeTest, TypeFilePayloadPreservesOrderedMembers) {
-    const DataTypeFileBinding file{"file.player", "types/player.h", {"type.enum", "type.player"}, true};
-    const auto draft = events::type_file_state_changed(ProjectId{"project"}, file, CorrelationId{"correlation"});
-    const auto fields = events::decode_fields(draft.payload);
-    EXPECT_EQ(fields.at("relative_path"), "types/player.h");
-    EXPECT_EQ(fields.at("type.0"), "type.enum");
-    EXPECT_EQ(fields.at("type.1"), "type.player");
-    EXPECT_EQ(fields.at("readonly"), "1");
-}
-
 /// Verifies a generated file owns mixed entity membership and deterministic manual layout metadata.
 TEST(CoreGeneratedSourceTest, FileLayoutKeepsMixedMembersAndOrderPolicy) {
     GeneratedSourceFile file;
@@ -95,7 +82,7 @@ TEST(CoreGeneratedSourceTest, FileLayoutKeepsMixedMembersAndOrderPolicy) {
     file.namespace_order = {"game", "game::detail"};
     file.members = {
         {GeneratedSourceEntityKind::function, "function.open", GeneratedSourceEntityRole::declaration},
-        {GeneratedSourceEntityKind::data_type, "type.player", GeneratedSourceEntityRole::definition},
+        {GeneratedSourceEntityKind::data_type, "type.player", GeneratedSourceEntityRole::declaration},
         {GeneratedSourceEntityKind::function, "function.close", GeneratedSourceEntityRole::declaration},
         {GeneratedSourceEntityKind::global, "global.count", GeneratedSourceEntityRole::declaration},
     };

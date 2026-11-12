@@ -480,7 +480,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     metadata->revision = query->current_revision().value;
     struct FunctionTypeCache final {
         std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> descriptors;
-        std::unordered_map<std::string, std::optional<std::string>> type_file_paths;
+        std::unordered_map<std::string, std::optional<std::string>> type_source_paths;
         std::size_t estimated_bytes{};
         bool budget_exceeded{};
     };
@@ -530,39 +530,29 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         static_cast<void>(unused);
         return inserted->second ? std::addressof(*inserted->second) : nullptr;
     };
-    const auto find_function_type_file_path =
+    const auto find_function_type_source_path =
         [query, function_type_cache, find_function_type](std::string_view type_id) -> std::optional<std::string> {
         const std::string key{type_id};
-        if (const auto found = function_type_cache->type_file_paths.find(key);
-            found != function_type_cache->type_file_paths.end())
+        if (const auto found = function_type_cache->type_source_paths.find(key);
+            found != function_type_cache->type_source_paths.end())
             return found->second;
         const auto* type = find_function_type(type_id);
         if (type == nullptr) {
-            function_type_cache->type_file_paths.emplace(key, std::nullopt);
+            function_type_cache->type_source_paths.emplace(key, std::nullopt);
             return std::nullopt;
         }
         const auto generic_owner = query->generated_source_file_for_member(
             core::GeneratedSourceEntityKind::data_type, type->id, core::GeneratedSourceEntityRole::declaration);
         if (!generic_owner)
             throw RpcError{-32001,
-                           "Unable to resolve generated type-header ownership: " + generic_owner.error().message};
+                           "Unable to resolve generated source-file ownership: " + generic_owner.error().message};
         if (generic_owner->has_value()) {
             const auto path = std::optional<std::string>{generic_owner->value().relative_path};
-            function_type_cache->type_file_paths.emplace(key, path);
+            function_type_cache->type_source_paths.emplace(key, path);
             return path;
         }
-        if (type->file_id.empty()) {
-            function_type_cache->type_file_paths.emplace(key, std::nullopt);
-            return std::nullopt;
-        }
-        const auto binding = query->data_type_file(type->file_id);
-        if (!binding)
-            throw RpcError{-32001,
-                           "Unable to resolve generated type-header membership: " + binding.error().message};
-        const auto path =
-            binding->has_value() ? std::optional<std::string>{binding->value().relative_path} : std::nullopt;
-        function_type_cache->type_file_paths.emplace(key, path);
-        return path;
+        function_type_cache->type_source_paths.emplace(key, std::nullopt);
+        return std::nullopt;
     };
     telemetry::Span global_context_span{"source.function.global_context", telemetry::current_operation_id(),
                                         telemetry::SpanKind::internal, "source"};
@@ -851,7 +841,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 };
                 return TypeRendering::display_name(type_id, resolver);
             },
-        .type_file_path = find_function_type_file_path,
+        .type_source_path = find_function_type_source_path,
         .source_namespace_name = function_source_text_context.source_namespace_name,
         .global_file_path = [this, query, &global_file_path_lookup_count,
                              &global_file_path_lookup_elapsed_us](const GeneratedGlobalSymbol& global) {
@@ -1139,24 +1129,7 @@ BackendSourceRpcService::assigned_function_source_relative_paths(const std::shar
                 core::GeneratedSourceEntityRole::definition};
             const auto declaration_owner = owners_by_member.find(declaration);
             if (declaration_owner != owners_by_member.end()) {
-                const auto& owner = *declaration_owner->second;
-                auto selected_path = std::filesystem::path{owner.relative_path};
-                if (context_.query_state.project_function_count <=
-                        source::GeneratedSourceRepository::default_function_directory_member_limit) {
-                    const auto legacy_path = source::GeneratedSourceRepository::legacy_function_source_relative_path(
-                                                 function, ".h")
-                                                 .generic_string();
-                    if (owner.file_id == "generated-source:" + legacy_path && owner.relative_path == legacy_path) {
-                        const auto file = query->generated_source_file(owner.file_id);
-                        if (!file)
-                            throw RpcError{-32001, "Unable to resolve legacy callee header: " + file.error().message};
-                        if (!file->has_value())
-                            throw RpcError{-32001, "Legacy callee header ownership disappeared during lookup."};
-                        if (file->value().members.size() == 1U && file->value().members.front() == declaration)
-                            selected_path = default_path(function);
-                    }
-                }
-                paths[offset + index] = std::move(selected_path);
+                paths[offset + index] = std::filesystem::path{declaration_owner->second->relative_path};
                 continue;
             }
             if (owners_by_member.contains(definition))
@@ -1180,20 +1153,8 @@ BackendSourceRpcService::assigned_function_source_relative_path(const std::share
             query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
         if (!owner)
             throw RpcError{-32001, "Unable to resolve assigned function source path: " + owner.error().message};
-        if (owner->has_value()) {
-            const auto& assigned = owner->value();
-            const auto legacy_path =
-                source::GeneratedSourceRepository::legacy_function_source_relative_path(function, extension)
-                    .generic_string();
-            const bool is_legacy_automatic_singleton =
-                context_.query_state.project_function_count <=
-                    source::GeneratedSourceRepository::default_function_directory_member_limit &&
-                assigned.id == "generated-source:" + legacy_path && assigned.relative_path == legacy_path &&
-                assigned.members.size() == 1U && assigned.members.front() == member;
-            if (is_legacy_automatic_singleton)
-                return default_path;
+        if (owner->has_value())
             return std::filesystem::path{owner->value().relative_path};
-        }
         if (role == core::GeneratedSourceEntityRole::declaration) {
             const core::GeneratedSourceFileMember definition_member{core::GeneratedSourceEntityKind::function,
                                                                     function.key.entity.value(),
@@ -1225,8 +1186,6 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
                                         core::GeneratedSourceEntityRole::declaration}};
     const std::array paths{source_relative.generic_string(), header_relative.generic_string()};
     std::vector<core::GeneratedSourceFile> changed;
-    std::vector<std::string> removed_file_ids;
-    std::vector<std::filesystem::path> retired_file_paths;
     for (std::size_t index{}; index < members.size(); ++index) {
         if (index == 1U && header_relative.empty())
             continue;
@@ -1234,17 +1193,7 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
                                                                    members[index].entity_id, members[index].role);
         if (!owner)
             throw RpcError{-32001, "Unable to resolve function file membership: " + owner.error().message};
-        const auto extension = index == 0U ? ".cpp" : ".h";
-        const auto legacy_path =
-            source::GeneratedSourceRepository::legacy_function_source_relative_path(function, extension)
-                .generic_string();
-        const bool migrate_legacy_singleton =
-            owner->has_value() && owner->value().relative_path != paths[index] &&
-            context_.query_state.project_function_count <=
-                source::GeneratedSourceRepository::default_function_directory_member_limit &&
-            owner->value().id == "generated-source:" + legacy_path && owner->value().relative_path == legacy_path &&
-            owner->value().members.size() == 1U && owner->value().members.front() == members[index];
-        if (owner->has_value() && !migrate_legacy_singleton)
+        if (owner->has_value())
             continue;
         const auto by_path = query->generated_source_file_by_path(paths[index]);
         if (!by_path)
@@ -1272,44 +1221,20 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
             file.relative_path = paths[index];
             file.kind =
                 index == 0U ? core::GeneratedSourceFileKind::implementation : core::GeneratedSourceFileKind::header;
-            if (migrate_legacy_singleton) {
-                file.order_mode = owner->value().order_mode;
-                file.sort_key = owner->value().sort_key;
-                file.group_by_namespace = owner->value().group_by_namespace;
-                file.namespace_order = owner->value().namespace_order;
-            }
             file.members.push_back(members[index]);
         }
         if (const auto invalid = core::validate_generated_source_file(file))
             throw RpcError{-32602, *invalid};
         changed.push_back(std::move(file));
-        if (migrate_legacy_singleton) {
-            removed_file_ids.push_back(owner->value().id);
-            retired_file_paths.emplace_back(owner->value().relative_path);
-        }
     }
-    if (!changed.empty() || !removed_file_ids.empty()) {
+    if (!changed.empty()) {
         const auto committed = context_.project_state.facade->mutate_generated_source_files(
-            std::move(changed), std::move(removed_file_ids), expected_revision);
+            std::move(changed), {}, expected_revision);
         if (!committed)
             throw RpcError{-32001, "Unable to persist function file ownership: " + committed.error().message};
         if (committed->value > expected_revision.value)
             context_.source_state.generated_function_layout_revision.fetch_add(
                 committed->value - expected_revision.value, std::memory_order_release);
-        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        for (const auto& relative_path : retired_file_paths) {
-            static_cast<void>(
-                source::GeneratedSourceRepository::remove_generated_file(generated_root / relative_path));
-            const auto function_root = generated_root / "functions";
-            auto directory = (generated_root / relative_path).parent_path();
-            std::error_code remove_error;
-            while (directory != function_root &&
-                   directory.lexically_normal().string().starts_with(function_root.lexically_normal().string())) {
-                if (!std::filesystem::remove(directory, remove_error) || remove_error)
-                    break;
-                directory = directory.parent_path();
-            }
-        }
     }
     const auto updated_query = context_.project_state.facade->query();
     std::vector<core::GeneratedSourceFile> result;
@@ -1358,7 +1283,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
     input.overlay_revision = input.project_revision;
     input.file = file;
-    input.source_identity = {core::SourceFileIdentityKind::generated_layout, file.id};
+    input.source_identity = {file.id};
     input.include_paired_header = false; // Prepared artifacts already contain the exact per-function headers.
     input.include_source_map =
         false; // The editor uses the detailed function artifact maps for implementation cursors.
@@ -1640,8 +1565,8 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
         (file.group_by_namespace || std::ranges::any_of(file.members, [](const auto& member) {
              return member.entity_kind != core::GeneratedSourceEntityKind::function;
          }))) {
-        static_cast<void>(publish_mixed_header_file_layout(file, replacement_member, replacement_text, true,
-                                                           nullptr, queue_missing_function_artifacts));
+        static_cast<void>(publish_generated_source_header_file_layout(file, replacement_member, replacement_text,
+                                                                      queue_missing_function_artifacts));
         mark_function_file_members_materialized(file);
         return;
     }
@@ -1713,12 +1638,8 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
         cursor = close_line_end == std::string::npos ? current.size() : close_line_end + 1U;
     }
 
-    const auto member_count = file.members.size();
-    if (blocks.empty() && !current.empty() && member_count == 1U)
-        blocks.emplace(file.members.front().entity_id, std::move(current));
-    else if (blocks.empty() && !current.empty() && member_count > 1U)
-        throw RpcError{-32001, "A populated legacy function file cannot be safely co-located until its function "
-                               "blocks are materialized."};
+    if (blocks.empty() && !current.empty())
+        throw RpcError{-32001, "The generated function file has content without current member markers."};
     if (replacement_member) {
         if (replacement_text.empty())
             throw RpcError{-32602, "A generated function block cannot be empty."};
@@ -1796,12 +1717,12 @@ BackendSourceRpcService::generated_function_header(const core::FunctionSnapshot&
         auto render_context = generated_source_text_context(project_query, {}, false, false);
         const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
         if (query) {
-            const auto primitive = query->data_type_file("type-file.primitives");
+            const auto primitive = query->generated_source_file("generated-source:types/builtins.h");
             if (!primitive)
                 throw RpcError{-32001,
                                "Unable to resolve the generated primitive header: " + primitive.error().message};
             if (primitive->has_value())
-                render_context.data_type_files.push_back(std::move(**primitive));
+                render_context.generated_source_files.push_back(std::move(**primitive));
         }
         return source::GeneratedSourceTextBuilder::render_function_header(function, source, signature,
                                                                           render_context);

@@ -99,20 +99,6 @@ struct DataTypeFunctionSignature {
     std::string return_storage;
 };
 
-/// Identifies the generated readonly header that owns one or more types.
-struct DataTypeFileBinding {
-    /// Stable identity of the generated file record.
-    std::string id;
-    /// Project-relative path, normally below ghidra/types.
-    std::string relative_path;
-    /// Ordered type identities rendered in this file.
-    std::vector<std::string> type_ids;
-    /// Whether the file is backend-owned and must be readonly.
-    bool readonly{true};
-    /// Monotonic binding revision used for optimistic file-order edits.
-    std::uint64_t revision{};
-};
-
 /// Stores an immutable, serializable data-type graph node.
 struct DataTypeDescriptor {
     /// Stable identity of this data type.
@@ -149,8 +135,6 @@ struct DataTypeDescriptor {
     std::string declaration;
     /// Human-authored comment attached to the function or parameter.
     std::string comment;
-    /// Stable identifier of the generated or stored file.
-    std::string file_id;
     /// Precedence used when resolving competing definitions of this type.
     std::int32_t source_priority{};
     /// Project revision associated with this snapshot.

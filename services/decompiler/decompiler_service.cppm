@@ -2727,8 +2727,7 @@ private:
         std::size_t bytes = sizeof(type) + type.id.size() + type.path.size() + type.name.size() +
                             type.source_name.size() + type.namespace_name.size() + type.element_type.size() +
                             type.declaration.size() +
-                            type.comment.size() + (type.source_archive ? type.source_archive->size() : 0U) +
-                            type.file_id.size();
+                            type.comment.size() + (type.source_archive ? type.source_archive->size() : 0U);
         for (const auto& field : type.fields)
             bytes += sizeof(field) + field.id.size() + field.name.size() + field.type_id.size() + field.comment.size();
         for (const auto& value : type.enum_values)

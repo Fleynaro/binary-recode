@@ -42,9 +42,9 @@ struct TypeRpcContext final {
     std::function<void(std::string_view)> invalidate_type_dependents;
     /// Callback that returns the files for one function-scoped mutation without enumerating the source tree.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> function_source_mutation_result;
-    /// Callback that republishes only the generated type header affected by one canonical type edit.
-    std::function<ArtifactChangeSet(std::string_view, std::string_view)> publish_type_header;
-    /// Callback that renders one descriptor through the same C++ type-header builder used by source artifacts.
+    /// Callback that republishes one current generic source file affected by an entity edit.
+    std::function<ArtifactChangeSet(std::string_view)> publish_generated_source_file;
+    /// Callback that renders the descriptor's generic owning source file through the canonical source materializer.
     std::function<std::string(const core::DataTypeDescriptor&,
                               std::shared_ptr<const core::contracts::IProjectQuery>)>
         render_type_source;
@@ -67,7 +67,7 @@ struct TypeRpcContext final {
                    std::function<std::uint64_t()> source_version_provider,
                    std::function<void(std::string_view)> type_dependent_invalidator,
                    std::function<JsonValue(std::string, std::uint64_t, std::string)> function_mutation_result_builder = {},
-                   std::function<ArtifactChangeSet(std::string_view, std::string_view)> type_header_publisher = {},
+                   std::function<ArtifactChangeSet(std::string_view)> source_file_publisher = {},
                    std::function<std::string(
                        const core::DataTypeDescriptor&, std::shared_ptr<const core::contracts::IProjectQuery>)>
                        type_source_renderer = {})
@@ -76,93 +76,21 @@ struct TypeRpcContext final {
           last_modified(std::move(last_modified_resolver)), source_version(std::move(source_version_provider)),
           invalidate_type_dependents(std::move(type_dependent_invalidator)),
           function_source_mutation_result(std::move(function_mutation_result_builder)),
-          publish_type_header(std::move(type_header_publisher)), render_type_source(std::move(type_source_renderer)) {}
+          publish_generated_source_file(std::move(source_file_publisher)), render_type_source(std::move(type_source_renderer)) {}
 };
 
 /// Owns type and generated-file RPC validation, DTO mapping, impact queries, and canonical mutations.
 class TypeRpcService final {
 public:
-    /// Captures old generated headers affected when several types are rebound to one file.
-    struct TypeFileRebindResult final {
-        /// Latest project revision after type, binding, and source-membership changes.
-        std::uint64_t revision{};
-        /// Distinct previous generated-file identities and paths to republish or remove.
-        std::vector<std::pair<std::string, std::string>> previous_files;
-    };
-
     /// Creates an endpoint service over the project and narrow presentation callbacks for one request.
     /// @param context RPC context containing the project services needed by this endpoint.
     explicit TypeRpcService(TypeRpcContext context) : context_(std::move(context)) {}
 
-    /// Builds the JSON value that represents a generated data-type file.
-    /// @param file Generated data-type file binding to create, update, or remove.
-    /// @return File identity, path, revision, and its file-owned type members.
-    /// @throws RpcError if bounded datatype paging fails while resolving a large editable header.
-    [[nodiscard]] JsonValue type_file_value(const core::DataTypeFileBinding& file) const {
-        JsonValue::Array ids;
-        std::unordered_set<std::string> renderable_types;
-        if (context_.facade && !file.type_ids.empty()) {
-            if (file.readonly) {
-                // Imported files already represent one validated persisted type; retain wrappers too because their
-                // generated headers carry source metadata even when a pointer or array has no standalone C++ name.
-                for (const auto& id : file.type_ids)
-                    ids.emplace_back(id);
-            } else {
-                const auto query = context_.facade->query();
-                if (file.type_ids.size() <= core::contracts::maximum_project_model_enumeration_page_size) {
-                    // Small user-authored files are cheaper to resolve by ID than to scan the project's full catalog.
-                    for (const auto& id : file.type_ids) {
-                        const auto type = query->data_type(id);
-                        if (type && type->kind != core::DataTypeKind::pointer &&
-                            type->kind != core::DataTypeKind::array)
-                            renderable_types.emplace(id);
-                    }
-                } else {
-                    // Large editable headers use bounded pages instead of materializing the complete type catalog.
-                    using Kind = core::contracts::ProjectModelEnumerationKind;
-                    const std::unordered_set<std::string> requested_types(file.type_ids.begin(), file.type_ids.end());
-                    std::optional<std::size_t> total_count;
-                    std::size_t offset{};
-                    while (!total_count || offset < *total_count) {
-                        const auto page = query->project_model_enumeration_page(
-                            {Kind::data_types}, offset, core::contracts::maximum_project_model_enumeration_page_size);
-                        if (!page)
-                            throw RpcError{-32001, page.error().message};
-                        if (page->kind != Kind::data_types || page->offset != offset ||
-                            (total_count && page->total_count != *total_count))
-                            throw RpcError{-32001, "The generated type header encountered an inconsistent type page."};
-                        total_count = page->total_count;
-                        const auto* types = std::get_if<std::vector<core::DataTypeDescriptor>>(&page->rows);
-                        if (types == nullptr || (types->empty() && offset != *total_count))
-                            throw RpcError{-32001, "The generated type header encountered an incomplete type page."};
-                        for (const auto& type : *types) {
-                            if (requested_types.contains(type.id) && type.kind != core::DataTypeKind::pointer &&
-                                type.kind != core::DataTypeKind::array)
-                                renderable_types.emplace(type.id);
-                        }
-                        offset += types->size();
-                    }
-                }
-                for (const auto& id : file.type_ids)
-                    if (renderable_types.contains(id))
-                        ids.emplace_back(id);
-            }
-        }
-        const auto path = std::filesystem::path(file.relative_path);
-        return object(
-            {{"fileId", file.id},
-             {"relativePath", file.relative_path},
-             {"absolutePath", (std::filesystem::path(context_.project_root) / "recode" / path).generic_string()},
-             {"headerName", path.filename().string()},
-             {"typeIds", std::move(ids)},
-             {"readonly", true},
-             {"revision", static_cast<std::int64_t>(file.revision)}});
-    }
-
     /// Converts one canonical descriptor into the complete type summary DTO.
     /// @param type Data type descriptor to validate, persist, or render.
     [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type,
-                                         std::uint64_t last_modified) const {
+                                         std::uint64_t last_modified,
+                                         const std::optional<std::pair<std::string, std::string>>& source_file = {}) const {
         JsonValue::Array fields;
         for (const auto& field : type.fields)
             fields.push_back(
@@ -178,8 +106,7 @@ public:
                     {"kind", type_wire_kind(type.kind)},
                     {"comment", type.comment},
                     {"fields", std::move(fields)},
-                    {"path", type.path},
-                    {"fileId", type.file_id},
+                     {"path", type.path},
                     {"size", static_cast<std::int64_t>(type.size)},
                     {"alignment", static_cast<std::int64_t>(type.alignment)},
                     {"fieldCount", static_cast<std::int64_t>(type.fields.size())},
@@ -195,6 +122,9 @@ public:
             else
                 result.emplace("elementTypeId", type.element_type);
         }
+        if (source_file)
+            result.emplace("sourceFile", object({{"fileId", source_file->first},
+                                                   {"relativePath", source_file->second}}));
         if (type.element_count != 0)
             result.emplace("elementCount", static_cast<std::int64_t>(type.element_count));
         return JsonValue{std::move(result)};
@@ -275,15 +205,16 @@ public:
         } else {
             result.emplace("functionSignature", JsonValue{});
         }
-        result.emplace("fileBinding", JsonValue{});
-        // The type descriptor carries the binding identity, so opening one result must not page and hydrate the
-        // complete generated-header catalog merely to reconstruct its editor navigation metadata.
-        if (!type.file_id.empty()) {
-            const auto file = context_.facade->query()->data_type_file(type.file_id);
-            if (!file)
-                throw RpcError{-32001, "Unable to resolve generated type file: " + file.error().message};
-            if (*file)
-                result["fileBinding"] = type_file_value(**file);
+        result.emplace("sourceFile", JsonValue{});
+        if (context_.facade) {
+            const auto owner = context_.facade->query()->generated_source_file_for_member(
+                core::GeneratedSourceEntityKind::data_type, type.id,
+                core::GeneratedSourceEntityRole::declaration);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve the type's generated source file: " + owner.error().message};
+            if (owner->has_value())
+                result["sourceFile"] = object({{"fileId", owner->value().id},
+                                                {"relativePath", owner->value().relative_path}});
         }
         return JsonValue{std::move(result)};
     }
@@ -375,6 +306,26 @@ public:
         span.attribute("recode.rpc.types_get.total_type_count", static_cast<std::int64_t>(total_type_count));
         span.attribute("recode.rpc.types_get.type_count", static_cast<std::int64_t>(types.size()));
         result.reserve(types.size());
+        std::vector<core::GeneratedSourceFileMember> type_members;
+        type_members.reserve(types.size());
+        for (const auto& type : types)
+            type_members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
+                                    core::GeneratedSourceEntityRole::declaration});
+        std::unordered_map<std::string, std::pair<std::string, std::string>> source_files_by_type;
+        if (!type_members.empty()) {
+            const auto owners = query->generated_source_member_owners(type_members);
+            if (!owners) {
+                span.fail(owners.error(), "load_source_file_owners");
+                throw RpcError{-32001, "Unable to load generated source locations for types: " +
+                                           owners.error().message};
+            }
+            source_files_by_type.reserve(owners->size());
+            for (const auto& owner : *owners)
+                if (owner.member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                    owner.member.role == core::GeneratedSourceEntityRole::declaration)
+                    source_files_by_type.insert_or_assign(owner.member.entity_id,
+                                                          std::pair{owner.file_id, owner.relative_path});
+        }
         constexpr auto timestamp_batch_limit =
             core::contracts::maximum_entity_last_modified_batch_size;
         std::vector<std::string> identities;
@@ -394,8 +345,14 @@ public:
                 span.fail("Type timestamp batch returned an inconsistent result count");
                 throw RpcError{-32001, "Type timestamp batch returned an inconsistent result count"};
             }
-            for (std::size_t index{}; index < count; ++index)
-                result.push_back(type_summary(types[offset + index], (*timestamps)[index]));
+            for (std::size_t index{}; index < count; ++index) {
+                const auto source_file = source_files_by_type.find(types[offset + index].id);
+                result.push_back(type_summary(
+                    types[offset + index], (*timestamps)[index],
+                    source_file == source_files_by_type.end()
+                        ? std::optional<std::pair<std::string, std::string>>{}
+                        : std::optional{source_file->second}));
+            }
             ++timestamp_batch_count;
         }
         span.attribute("recode.rpc.types_get.timestamp_batch_count",
@@ -566,13 +523,13 @@ public:
     }
 
     /// Validates one normalized project-relative generated header path.
-    /// @param value Generated type-file path to validate and normalize.
-    [[nodiscard]] static std::string validated_type_path(std::string value) {
+    /// @param value Generated source path to validate and normalize.
+    [[nodiscard]] static std::string validated_generated_header_path(std::string value) {
         const std::filesystem::path candidate(value);
         const auto normalized = candidate.lexically_normal().generic_string();
         if (value.empty() || candidate.is_absolute() || value.find('\\') != std::string::npos ||
             value.find("..") != std::string::npos || normalized != value || !value.ends_with(".h"))
-            throw RpcError{-32602, "Type file must be a normalized project-relative .h path"};
+            throw RpcError{-32602, "Generated source file must use a normalized project-relative .h path"};
         return normalized;
     }
 
@@ -669,7 +626,6 @@ public:
         }
         type.declaration = descriptor_string(*source, "declaration", type.declaration);
         type.comment = descriptor_string(*source, "comment", type.comment);
-        type.file_id = descriptor_string(*source, "fileId", type.file_id);
         if (const auto* priority = source->find("sourcePriority"); priority != nullptr) {
             if (!priority->is_number())
                 throw RpcError{-32602, "sourcePriority must be numeric"};
@@ -868,25 +824,24 @@ public:
             context_.invalidate_type_dependents(candidate_type_id);
         std::set<std::string> invalidated_paths;
         ArtifactChangeSet header_changes;
-        if (publish_header && context_.publish_type_header)
-            header_changes = context_.publish_type_header(entity_id, candidate_type_id);
+        std::optional<core::GeneratedSourceFile> owning_file;
         if (context_.facade) {
             const auto query = context_.facade->query();
-            const auto add_file_for_type = [&](std::string_view type_id) {
-                const auto type = query->data_type(type_id);
-                if (!type || type->file_id.empty())
-                    return;
-                const auto file = query->data_type_file(type->file_id);
-                if (file && file->has_value())
-                    invalidated_paths.insert(file->value().relative_path);
-            };
-            const auto target_type_id = affected_type_id.empty() ? std::string_view{entity_id}
-                                                                  : std::string_view{affected_type_id};
-            add_file_for_type(target_type_id);
-            if (const auto direct_file = query->data_type_file(entity_id); direct_file && direct_file->has_value()) {
-                invalidated_paths.insert(direct_file->value().relative_path);
+            if (query->data_type(candidate_type_id)) {
+                const auto file = query->generated_source_file_for_member(
+                    core::GeneratedSourceEntityKind::data_type, candidate_type_id,
+                    core::GeneratedSourceEntityRole::declaration);
+                if (!file)
+                    throw RpcError{-32001, "Unable to resolve the type's generated source file: " +
+                                               file.error().message};
+                if (file->has_value()) {
+                    owning_file = file->value();
+                    invalidated_paths.insert(owning_file->relative_path);
+                }
             }
         }
+        if (publish_header && owning_file && context_.publish_generated_source_file)
+            header_changes = context_.publish_generated_source_file(owning_file->id);
         ArtifactChangeSet changes = std::move(header_changes);
         changes.invalidated_files.insert(changes.invalidated_files.end(), invalidated_paths.begin(),
                                          invalidated_paths.end());
@@ -901,139 +856,11 @@ public:
         if (context_.facade && include_type_details) {
             if (const auto type = context_.facade->query()->data_type(entity_id))
                 result.emplace("type", type_detail(*type));
-            const auto file = context_.facade->query()->data_type_file(entity_id);
-            if (file && file->has_value())
-                result.emplace("fileBinding", type_file_value(file->value()));
         }
         return JsonValue{std::move(result)};
     }
 
-    /// Moves ordered type members to one file while removing duplicate ownership from previous bindings.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    /// @param type_ids Data-type identities whose generated-file ownership may change.
-    [[nodiscard]] TypeFileRebindResult
-    rebind_type_file_members(std::string_view file_id, const std::vector<std::string>& type_ids,
-                             const std::vector<std::string>& detached_type_ids = {}) {
-        telemetry::Span span{"rpc.types.file_rebind", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "rpc"};
-        span.attribute("recode.types.rebind.requested_member_count", static_cast<std::int64_t>(type_ids.size()));
-        span.attribute("recode.types.rebind.detached_member_count",
-                       static_cast<std::int64_t>(detached_type_ids.size()));
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto query = context_.facade->query();
-        auto latest_revision = query->current_revision().value;
-        const auto target_result = query->data_type_file(file_id);
-        if (!target_result)
-            throw RpcError{-32001, "Unable to resolve target type-file binding: " + target_result.error().message};
-        if (!target_result->has_value())
-            throw RpcError{-32001, "Target type-file binding was not projected: " + std::string{file_id}};
-        const auto target_binding = target_result->value();
-        auto resolved_ids = type_ids;
-        for (const auto& type_id : detached_type_ids)
-            if (std::ranges::find(resolved_ids, type_id) == resolved_ids.end())
-                resolved_ids.push_back(type_id);
-        const auto selected_types = resolve_type_descriptors(resolved_ids);
-        std::size_t bindings_changed{};
-        std::size_t bindings_removed{};
-        std::size_t types_reassigned{};
-        std::map<std::string, core::DataTypeFileBinding, std::less<>> previous_bindings;
-        std::map<std::string, std::string, std::less<>> previous_paths;
-        std::vector<std::tuple<std::string, std::string, std::string>> moved_types;
-        std::vector<std::string> detached_members;
-        for (const auto& type_id : type_ids) {
-            const auto selected = selected_types.find(type_id);
-            if (selected == selected_types.end())
-                throw RpcError{-32602, "Type file references an unknown type: " + type_id};
-            const auto& type = selected->second;
-            if (type.file_id != file_id) {
-                std::string previous_path;
-                if (!type.file_id.empty()) {
-                    const auto old_file = query->data_type_file(type.file_id);
-                    if (!old_file)
-                        throw RpcError{-32001,
-                                       "Unable to resolve previous type-file binding: " + old_file.error().message};
-                    if (old_file->has_value()) {
-                        auto [iterator, inserted] = previous_bindings.try_emplace(type.file_id, old_file->value());
-                        static_cast<void>(inserted);
-                        previous_path = iterator->second.relative_path;
-                        previous_paths.try_emplace(type.file_id, previous_path);
-                    } else {
-                        const auto old_generic = query->generated_source_file(type.file_id);
-                        if (!old_generic)
-                            throw RpcError{-32001, "Unable to resolve previous generated type file: " +
-                                                       old_generic.error().message};
-                        if (old_generic->has_value())
-                            previous_path = old_generic->value().relative_path;
-                        if (!previous_path.empty())
-                            previous_paths.try_emplace(type.file_id, previous_path);
-                    }
-                }
-                moved_types.emplace_back(type_id, type.file_id, previous_path);
-                auto moved = type;
-                moved.file_id = std::string(file_id);
-                const auto updated = context_.facade->upsert_data_type(std::move(moved));
-                if (!updated)
-                    throw RpcError{-32001, updated.error().message};
-                latest_revision = updated->value;
-                ++types_reassigned;
-            } else {
-                // A type can keep the same legacy identity while its generated path changes.
-                // Synchronizing all requested members below keeps the generic source record in step.
-                moved_types.emplace_back(type_id, type.file_id, std::string{});
-            }
-        }
-        for (const auto& type_id : detached_type_ids) {
-            const auto selected = selected_types.find(type_id);
-            if (selected == selected_types.end())
-                throw RpcError{-32602, "Type file references an unknown type: " + type_id};
-            if (selected->second.file_id != file_id)
-                continue;
-            auto detached = selected->second;
-            detached.file_id.clear();
-            const auto updated = context_.facade->upsert_data_type(std::move(detached));
-            if (!updated)
-                throw RpcError{-32001, updated.error().message};
-            latest_revision = updated->value;
-            ++types_reassigned;
-            detached_members.push_back(type_id);
-        }
-        for (auto& [old_file_id, binding] : previous_bindings) {
-            std::erase_if(binding.type_ids, [&](const auto& candidate) {
-                return std::ranges::find(type_ids, candidate) != type_ids.end();
-            });
-            if (binding.type_ids.empty()) {
-                const auto removed = context_.facade->remove_data_type_file(old_file_id);
-                if (!removed)
-                    throw RpcError{-32001, removed.error().message};
-                latest_revision = removed->value;
-                ++bindings_removed;
-            } else {
-                const auto updated = context_.facade->upsert_data_type_file(std::move(binding));
-                if (!updated)
-                    throw RpcError{-32001, updated.error().message};
-                latest_revision = updated->value;
-            }
-            ++bindings_changed;
-        }
-        if (!moved_types.empty() || !detached_members.empty())
-            latest_revision =
-                std::max(latest_revision,
-                         synchronize_generic_type_file_ownership(moved_types, target_binding, detached_members));
-        TypeFileRebindResult result;
-        result.revision = latest_revision;
-        for (const auto& [old_file_id, previous_path] : previous_paths)
-            result.previous_files.emplace_back(old_file_id, previous_path);
-        span.attribute("recode.types.rebind.changed_binding_count", static_cast<std::int64_t>(bindings_changed));
-        span.attribute("recode.types.rebind.removed_binding_count", static_cast<std::int64_t>(bindings_removed));
-        span.attribute("recode.types.rebind.reassigned_type_count", static_cast<std::int64_t>(types_reassigned));
-        span.attribute("recode.types.rebind.final_revision", static_cast<std::int64_t>(latest_revision));
-        span.result("rebound");
-        return result;
-    }
-
-    /// Creates a new type and an optional generated-file binding.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Creates a canonical data type. Physical file ownership is set through the generic source-location RPC.
     [[nodiscard]] JsonValue type_create(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -1042,58 +869,16 @@ public:
             type.id = "type." + type.name + "." + std::to_string(++context_.marker_sequence);
         if (context_.facade->query()->data_type(type.id))
             throw RpcError{-32602, "Data type ID already exists: " + type.id};
-        if (type.file_id.empty()) {
-            type.file_id = "type-file." + type.id;
-        }
-        const auto query = context_.facade->query();
-        const auto file = query->data_type_file(type.file_id);
-        if (!file)
-            throw RpcError{-32001, "Unable to resolve generated type-file binding: " + file.error().message};
-        core::DataTypeFileBinding binding;
-        if (file->has_value()) {
-            binding = file->value();
-            if (std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
-                binding.type_ids.push_back(type.id);
-        } else {
-            const auto generic = query->generated_source_file(type.file_id);
-            if (!generic)
-                throw RpcError{-32001, "Unable to resolve selected generated type file: " + generic.error().message};
-            if (generic->has_value()) {
-                if (generic->value().kind != core::GeneratedSourceFileKind::header ||
-                    std::ranges::any_of(generic->value().members, [](const auto& member) {
-                        return member.role != core::GeneratedSourceEntityRole::declaration;
-                    }))
-                    throw RpcError{-32602, "Types can only be assigned to headers containing declarations."};
-                binding = core::DataTypeFileBinding{type.file_id, generic->value().relative_path, {}, true};
-                for (const auto& member : generic->value().members)
-                    if (member.entity_kind == core::GeneratedSourceEntityKind::data_type)
-                        binding.type_ids.push_back(member.entity_id);
-                binding.type_ids.push_back(type.id);
-            } else {
-                const auto* relative = params.find("relativePath");
-                const auto relative_path = validated_type_path(
-                    relative != nullptr && relative->is_string() ? relative->string() : "types/" + type.name + ".h");
-                binding = core::DataTypeFileBinding{type.file_id, relative_path, {type.id}, true};
-            }
-        }
-        const auto location_binding = binding;
-        const auto revision = context_.facade->upsert_data_type_with_file(type, std::move(binding));
+        const auto type_id = type.id;
+        const auto revision = context_.facade->upsert_data_type(std::move(type));
         if (!revision)
             throw RpcError{-32001, revision.error().message};
-        const auto latest_revision = synchronize_generic_type_file_ownership(
-            type.id, {}, {}, location_binding);
-        return type_mutation_result(type.id, latest_revision);
+        return type_mutation_result(type_id, revision->value);
     }
 
-    /// Updates a type and target binding, then removes its emptied previous header.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    /// @param invalidate_type_dependents Whether to invalidate dependent function artifacts for a semantic edit.
-    /// @param reconcile_previous_file Whether to republish or remove the previous generated header.
-    /// @param publish_header Whether to publish the target generated header synchronously.
-    /// @param include_type_details Whether to include the full type and file-binding DTO in the response.
+    /// Updates a type and, when requested, moves its declaration through the shared generated-file model.
     [[nodiscard]] JsonValue type_update(const JsonValue& params, bool invalidate_type_dependents = true,
-                                        bool reconcile_previous_file = true, bool publish_header = true,
-                                        bool include_type_details = true) {
+                                        bool publish_header = true, bool include_type_details = true) {
         telemetry::Span span{"rpc.types.update", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
         if (!context_.facade)
@@ -1113,182 +898,30 @@ public:
         const bool layout_is_edited = std::ranges::any_of(layout_fields, [&](std::string_view field) {
             return type_descriptor->find(field) != nullptr;
         });
-        // Location-only edits preserve imported Ghidra layouts, including repeated padding field names that are valid
-        // analysis records but would fail the stricter validator for newly authored layouts.
         auto type = parse_type_descriptor(params, *existing, layout_is_edited);
         type.id = id;
-        const auto previous_file_id = existing->file_id;
-        std::string previous_file_path;
-        std::optional<core::DataTypeFileBinding> previous_binding;
-        if (!previous_file_id.empty()) {
-            const auto previous_file = context_.facade->query()->data_type_file(previous_file_id);
-            if (!previous_file)
-                throw RpcError{-32001, previous_file.error().message};
-            if (previous_file->has_value()) {
-                previous_binding = previous_file->value();
-                previous_file_path = previous_file->value().relative_path;
-            }
-        }
-        const auto* requested_file_id = params.find("fileId");
-        const auto* requested_path = params.find("relativePath");
-        std::optional<core::DataTypeFileBinding> target_binding;
-        bool target_binding_changed = false;
-        std::string original_target_path;
-        if (requested_file_id != nullptr) {
-            if (!requested_file_id->is_string())
-                throw RpcError{-32602, "fileId must be a string"};
-        } else if (requested_path != nullptr) {
-            if (!requested_path->is_string())
-                throw RpcError{-32602, "relativePath must be a string"};
-            const auto path = validated_type_path(requested_path->string());
-            const auto project_query = context_.facade->query();
-            const auto generic = project_query->generated_source_file_by_path(path);
-            if (!generic)
-                throw RpcError{-32001, "Unable to resolve generated type target: " + generic.error().message};
-            if (generic->has_value()) {
-                const auto& generic_file = generic->value();
-                if (generic_file.kind != core::GeneratedSourceFileKind::header ||
-                    std::ranges::any_of(generic_file.members, [](const auto& member) {
-                        return member.role != core::GeneratedSourceEntityRole::declaration;
-                    }))
-                    throw RpcError{-32602, "Types can only be assigned to headers containing declarations."};
-                type.file_id = generic_file.id;
-                const auto indexed_binding = project_query->data_type_file(generic_file.id);
-                if (!indexed_binding)
-                    throw RpcError{-32001, "Unable to resolve target type-file binding: " +
-                                              indexed_binding.error().message};
-                if (indexed_binding->has_value()) {
-                    target_binding = indexed_binding->value();
-                } else {
-                    std::vector<std::string> type_ids;
-                    type_ids.reserve(generic_file.members.size() + 1U);
-                    for (const auto& member : generic_file.members)
-                        if (member.entity_kind == core::GeneratedSourceEntityKind::data_type)
-                            type_ids.push_back(member.entity_id);
-                    target_binding = core::DataTypeFileBinding{generic_file.id, path, std::move(type_ids), true};
-                    target_binding_changed = true;
-                }
-            } else {
-                const auto matching = project_query->data_type_file_by_path(path);
-                if (!matching)
-                    throw RpcError{-32001, "Unable to resolve type target path: " + matching.error().message};
-                if (matching->has_value()) {
-                    type.file_id = matching->value().id;
-                    target_binding = matching->value();
-                } else {
-                    const auto generated_id = "generated-source:" + path;
-                    type.file_id = generated_id;
-                    target_binding = core::DataTypeFileBinding{generated_id, path, {id}, true};
-                    target_binding_changed = true;
-                }
-            }
-        }
-        const auto new_file_id = type.file_id;
-        if (!new_file_id.empty() && !target_binding) {
-            const auto project_query = context_.facade->query();
-            const auto target = project_query->data_type_file(new_file_id);
-            if (!target)
-                throw RpcError{-32001, "Unable to resolve target type file: " + target.error().message};
-            if (target->has_value()) {
-                target_binding = target->value();
-                original_target_path = target->value().relative_path;
-            } else {
-                const auto generic = project_query->generated_source_file(new_file_id);
-                if (!generic)
-                    throw RpcError{-32001, "Unable to resolve target generated source file: " +
-                                              generic.error().message};
-                if (!generic->has_value() || generic->value().kind != core::GeneratedSourceFileKind::header ||
-                    std::ranges::any_of(generic->value().members, [](const auto& member) {
-                        return member.role != core::GeneratedSourceEntityRole::declaration;
-                    }))
-                    throw RpcError{-32602, "Unknown target type file: " + new_file_id};
-                original_target_path = generic->value().relative_path;
-                std::vector<std::string> type_ids;
-                type_ids.reserve(generic->value().members.size());
-                for (const auto& member : generic->value().members)
-                    if (member.entity_kind == core::GeneratedSourceEntityKind::data_type)
-                        type_ids.push_back(member.entity_id);
-                target_binding = core::DataTypeFileBinding{new_file_id, original_target_path,
-                                                           std::move(type_ids), true};
-                target_binding_changed = true;
-            }
-        }
-        if (requested_path != nullptr && requested_file_id != nullptr) {
-            if (!requested_path->is_string())
-                throw RpcError{-32602, "relativePath must be a string"};
-            if (!target_binding)
-                throw RpcError{-32602, "relativePath requires a generated type file"};
-            target_binding->relative_path = validated_type_path(requested_path->string());
-            target_binding_changed = target_binding_changed || target_binding->relative_path != original_target_path;
-        }
-        if (target_binding) {
-            if (std::ranges::find(target_binding->type_ids, id) == target_binding->type_ids.end()) {
-                target_binding->type_ids.push_back(id);
-                target_binding_changed = true;
-            }
-        }
-        const auto binding_to_commit = target_binding ? target_binding : previous_binding;
-        const auto revision = binding_to_commit
-                                  ? context_.facade->upsert_data_type_with_file(type, binding_to_commit,
-                                                                                std::nullopt, !publish_header)
-                                  : context_.facade->upsert_data_type(type);
+        const auto revision = context_.facade->upsert_data_type(std::move(type));
         if (!revision)
             throw RpcError{-32001, revision.error().message};
-        span.attribute("recode.types.file_binding_changed", target_binding_changed);
-        span.attribute("recode.types.previous_file_changed", previous_file_id != new_file_id);
-        span.attribute("recode.types.field_count", static_cast<std::int64_t>(type.fields.size()));
-        span.attribute("recode.types.enum_value_count", static_cast<std::int64_t>(type.enum_values.size()));
-        auto latest_revision = revision->value;
-        if (previous_file_id != new_file_id) {
-            if (previous_binding) {
-                auto old_binding = *previous_binding;
-                std::erase(old_binding.type_ids, id);
-                const auto file_revision =
-                    old_binding.type_ids.empty()
-                        ? context_.facade->remove_data_type_file(previous_file_id, std::nullopt, !publish_header)
-                        : context_.facade->upsert_data_type_file(std::move(old_binding));
-                if (!file_revision)
-                    throw RpcError{-32001, file_revision.error().message};
-                latest_revision = file_revision->value;
-            }
-        }
-        if (target_binding)
-            latest_revision = synchronize_generic_type_file_ownership(
-                id, previous_file_id, previous_file_path, *target_binding);
-        span.attribute("recode.types.committed_revision", static_cast<std::int64_t>(latest_revision));
-        span.result(previous_file_id != new_file_id ? "updated_and_rebound" : "updated");
-        auto result = type_mutation_result(id, latest_revision, {}, invalidate_type_dependents, publish_header,
+        span.attribute("recode.types.field_count", static_cast<std::int64_t>(existing->fields.size()));
+        span.result("updated");
+        auto result = type_mutation_result(id, revision->value, {}, invalidate_type_dependents, publish_header,
                                            include_type_details);
-        if (reconcile_previous_file && previous_file_id != new_file_id && !previous_file_id.empty()) {
-            const auto current_previous_file = context_.facade->query()->data_type_file(previous_file_id);
-            if (!current_previous_file)
-                throw RpcError{-32001, current_previous_file.error().message};
-            if (!publish_header)
-                append_invalidated_type_path(result, previous_file_path);
-            else if (current_previous_file->has_value())
-                append_current_type_header_changes(result, previous_file_id);
-            else if (!previous_file_path.empty())
-                remove_obsolete_type_header(result, previous_file_path);
-        }
-        if (!publish_header && previous_file_id == new_file_id)
-            append_invalidated_type_path(result, previous_file_path);
         return result;
     }
 
-    /// Removes one type after rejecting projected dependents.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Removes one type after rejecting projected dependents and cleans up its generic source-file membership.
     [[nodiscard]] JsonValue type_delete(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        const auto existing_type = context_.facade->query()->data_type(id);
+        const auto query = context_.facade->query();
+        const auto existing_type = query->data_type(id);
         if (!existing_type)
             throw RpcError{-32602, "Unknown data type: " + id};
-        if (const auto expected = expected_revision(params);
-            expected && expected->value != existing_type->revision)
+        if (const auto expected = expected_revision(params); expected && expected->value != existing_type->revision)
             throw RpcError{-32602, "Stale data type revision for " + id};
-        const auto previous_file_id = existing_type->file_id;
-        for (const auto& type : context_.facade->query()->data_types())
+        for (const auto& type : query->data_types())
             if (type.id != id &&
                 (type.element_type == id ||
                  std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
@@ -1297,209 +930,36 @@ public:
                    std::ranges::any_of(type.function_signature->parameters,
                                        [&](const auto& parameter) { return parameter.type_id == id; })))))
                 throw RpcError{-32602, "Data type has dependents: " + type.id};
+        const auto owner = query->generated_source_file_for_member(
+            core::GeneratedSourceEntityKind::data_type, id, core::GeneratedSourceEntityRole::declaration);
+        if (!owner)
+            throw RpcError{-32001, owner.error().message};
         const auto revision = context_.facade->remove_data_type(id);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         auto latest_revision = revision->value;
-        for (auto file : context_.facade->query()->data_type_files()) {
-            const auto iterator = std::ranges::find(file.type_ids, id);
-            if (iterator == file.type_ids.end())
-                continue;
-            file.type_ids.erase(iterator);
-            const auto file_revision = context_.facade->upsert_data_type_file(std::move(file));
-            if (!file_revision)
-                throw RpcError{-32001, file_revision.error().message};
-            latest_revision = file_revision->value;
-        }
-        auto result = type_mutation_result(id, latest_revision);
+        auto result = type_mutation_result(id, latest_revision, {}, true, false, false);
         if (context_.invalidate_type_dependents)
             context_.invalidate_type_dependents(id);
-        if (!previous_file_id.empty())
-            append_current_type_header_changes(result, previous_file_id);
-        return result;
-    }
-
-    /// Returns all generated type-file bindings from the canonical projection.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue type_file_list(const JsonValue& params) const {
-        JsonValue::Array result;
-        if (!context_.facade)
-            return result;
-        const auto* requested = params.find("fileId");
-        if (requested != nullptr && !requested->is_string())
-            throw RpcError{-32602, "fileId must be a string"};
-        for (const auto& file : context_.facade->query()->data_type_files()) {
-            if (requested != nullptr && file.id != requested->string())
-                continue;
-            result.push_back(type_file_value(file));
-        }
-        return result;
-    }
-
-    /// Creates one generated type header binding.
-    /// Work is proportional to the requested type IDs and their current owners; type lookup uses bounded identity batches.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue type_file_create(const JsonValue& params) {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
-        const auto path = validated_type_path(descriptor_string(value, "relativePath"));
-        JsonValue::Array ids;
-        if (const auto* members = value.find("typeIds"); members != nullptr) {
-            if (!members->is_array())
-                throw RpcError{-32602, "file.typeIds must be an array"};
-            ids = members->array();
-        }
-        core::DataTypeFileBinding file{
-            descriptor_string(
-                value, "fileId",
-                descriptor_string(value, "id", "type-file." + std::to_string(++context_.marker_sequence))),
-            path,
-            {},
-            true};
-        for (const auto& id : ids) {
-            if (!id.is_string())
-                throw RpcError{-32602, "Type file references an unknown type"};
-            file.type_ids.push_back(id.string());
-        }
-        static_cast<void>(resolve_type_descriptors(file.type_ids));
-        const auto file_id = file.id;
-        const auto previous_file = context_.facade->query()->data_type_file(file_id);
-        if (!previous_file)
-            throw RpcError{-32001, "Unable to resolve existing type-file binding: " + previous_file.error().message};
-        const auto previous_path = previous_file->has_value() ? previous_file->value().relative_path : std::string{};
-        const auto revision = context_.facade->upsert_data_type_file(std::move(file));
-        if (!revision)
-            throw RpcError{-32001, revision.error().message};
-        const auto saved = context_.facade->query()->data_type_file(file_id);
-        if (!saved || !saved->has_value())
-            throw RpcError{-32001, "Created type file was not projected: " + file_id};
-        const auto rebound = rebind_type_file_members(file_id, saved->value().type_ids);
-        auto result = type_mutation_result(file_id, rebound.revision);
-        reconcile_previous_type_headers(result, rebound.previous_files);
-        if (!previous_path.empty() && previous_path != saved->value().relative_path)
-            remove_obsolete_type_header(result, previous_path);
-        return result;
-    }
-
-    /// Replaces one generated type-file binding and its ordered members.
-    /// Work is proportional to the old/new member sets and affected owners; exact lookups avoid scanning all bindings.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue type_file_update(const JsonValue& params) {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
-        const auto id = descriptor_string(value, "fileId", descriptor_string(value, "id"));
-        if (id.empty())
-            throw RpcError{-32602, "Type file ID is required"};
-        const auto existing = context_.facade->query()->data_type_file(id);
-        if (!existing)
-            throw RpcError{-32001, "Unable to resolve type file: " + existing.error().message};
-        if (!existing->has_value())
-            throw RpcError{-32602, "Unknown type file: " + id};
-        if (const auto expected = expected_revision(params); expected && expected->value != existing->value().revision)
-            throw RpcError{-32602, "Stale type file revision for " + id};
-        const auto previous_path = existing->value().relative_path;
-        core::DataTypeFileBinding file = existing->value();
-        std::vector<std::string> detached_type_ids;
-        file.relative_path = validated_type_path(descriptor_string(value, "relativePath", file.relative_path));
-        if (const auto* members = value.find("typeIds"); members != nullptr) {
-            if (!members->is_array())
-                throw RpcError{-32602, "file.typeIds must be an array"};
-            file.type_ids.clear();
-            for (const auto& member : members->array()) {
-                if (!member.is_string())
-                    throw RpcError{-32602, "Type file references an unknown type"};
-                file.type_ids.push_back(member.string());
+        if (owner->has_value()) {
+            const auto file_id_value = owner->value().id;
+            const auto path = owner->value().relative_path;
+            const auto current = context_.facade->query()->generated_source_file(file_id_value);
+            if (!current)
+                throw RpcError{-32001, current.error().message};
+            if (current->has_value() && current->value().members.empty()) {
+                const auto removed = context_.facade->remove_generated_source_file(file_id_value);
+                if (!removed)
+                    throw RpcError{-32001, removed.error().message};
+                latest_revision = removed->value;
+                result.object()["revision"] = static_cast<std::int64_t>(latest_revision);
+                remove_obsolete_generated_source_file(result, path);
+            } else if (current->has_value()) {
+                append_current_generated_source_file_changes(result, file_id_value);
             }
-            for (const auto& previous_type_id : existing->value().type_ids)
-                if (std::ranges::find(file.type_ids, previous_type_id) == file.type_ids.end())
-                    detached_type_ids.push_back(previous_type_id);
-            static_cast<void>(resolve_type_descriptors(file.type_ids));
         }
-        const auto revision = context_.facade->upsert_data_type_file(file);
-        if (!revision)
-            throw RpcError{-32001, revision.error().message};
-        const auto rebound = rebind_type_file_members(id, file.type_ids, detached_type_ids);
-        auto result = type_mutation_result(id, rebound.revision);
-        reconcile_previous_type_headers(result, rebound.previous_files);
-        if (previous_path != file.relative_path)
-            remove_obsolete_type_header(result, previous_path);
         return result;
     }
-
-    /// Deletes an empty generated type-file binding.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue type_file_delete(const JsonValue& params) {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto id = required_string(params, "fileId");
-        const auto query = context_.facade->query();
-        const auto source_result = query->data_type_file(id);
-        if (!source_result)
-            throw RpcError{-32001, "Unable to resolve type file: " + source_result.error().message};
-        if (!source_result->has_value())
-            throw RpcError{-32602, "Unknown type file: " + id};
-        const auto source_file = source_result->value();
-        if (const auto expected = expected_revision(params); expected && expected->value != source_file.revision)
-            throw RpcError{-32602, "Stale type file revision for " + id};
-        const auto previous_relative_path = source_file.relative_path;
-        auto latest_revision = query->current_revision();
-        std::string reassignment_file_id;
-        if (!source_file.type_ids.empty()) {
-            const auto* reassignment = params.find("reassignFileId");
-            if (reassignment == nullptr || !reassignment->is_string() || reassignment->string().empty())
-                throw RpcError{-32602, "Non-empty type file requires reassignFileId before deletion"};
-            const auto target_id = reassignment->string();
-            const auto target_result = query->data_type_file(target_id);
-            if (!target_result)
-                throw RpcError{-32001, "Unable to resolve reassignment type file: " + target_result.error().message};
-            if (!target_result->has_value() || target_id == id)
-                throw RpcError{-32602, "Unknown reassignment type file: " + target_id};
-            reassignment_file_id = target_id;
-            auto target = target_result->value();
-            const auto source_types = resolve_type_descriptors(source_file.type_ids);
-            std::set<std::string, std::less<>> target_type_ids(target.type_ids.begin(), target.type_ids.end());
-            std::vector<std::tuple<std::string, std::string, std::string>> moved_types;
-            moved_types.reserve(source_file.type_ids.size());
-            for (const auto& type_id : source_file.type_ids) {
-                if (target_type_ids.emplace(type_id).second)
-                    target.type_ids.push_back(type_id);
-                if (const auto selected = source_types.find(type_id); selected != source_types.end()) {
-                    moved_types.emplace_back(type_id, source_file.id, source_file.relative_path);
-                    if (selected->second.file_id == target_id)
-                        continue;
-                    auto moved = selected->second;
-                    moved.file_id = target_id;
-                    const auto type_revision = context_.facade->upsert_data_type(std::move(moved));
-                    if (!type_revision)
-                        throw RpcError{-32001, type_revision.error().message};
-                    latest_revision = *type_revision;
-                }
-            }
-            const auto target_revision = context_.facade->upsert_data_type_file(std::move(target));
-            if (!target_revision)
-                throw RpcError{-32001, target_revision.error().message};
-            latest_revision = *target_revision;
-            const auto updated_target = context_.facade->query()->data_type_file(target_id);
-            if (!updated_target || !updated_target->has_value())
-                throw RpcError{-32001, "Reassigned type file was not projected: " + target_id};
-            if (!moved_types.empty())
-                latest_revision.value = std::max(
-                    latest_revision.value,
-                    synchronize_generic_type_file_ownership(moved_types, updated_target->value()));
-        }
-        const auto revision = context_.facade->remove_data_type_file(id);
-        if (!revision)
-            throw RpcError{-32001, revision.error().message};
-        latest_revision = *revision;
-        auto result = type_mutation_result(id, latest_revision.value);
-        if (!reassignment_file_id.empty())
-            append_current_type_header_changes(result, reassignment_file_id);
-        remove_obsolete_type_header(result, previous_relative_path);
-        return result;
-    }
-
     /// Computes projected type/function/file impact before an edit is committed.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
@@ -1517,7 +977,6 @@ public:
         JsonValue::Array references;
         const auto query = context_.facade->query();
         const auto all_types = query->data_types();
-        const auto all_files = query->data_type_files();
         const auto all_functions = query->functions();
         for (const auto& type : all_types) {
             if (type.id == id || type.element_type == id ||
@@ -1528,14 +987,25 @@ public:
                                       [&](const auto& parameter) { return parameter.type_id == id; }))))
                 types.emplace_back(type.id);
         }
-        for (const auto& binding : all_files) {
-            if (std::ranges::find(binding.type_ids, id) != binding.type_ids.end() ||
-                std::ranges::any_of(types, [&](const auto& affected) {
-                    return std::ranges::find(binding.type_ids, affected.string()) != binding.type_ids.end();
-                })) {
-                files.emplace_back(binding.id);
-                affected_paths.emplace_back(binding.relative_path);
-            }
+        std::vector<core::GeneratedSourceFileMember> selected_members;
+        selected_members.reserve(types.size());
+        for (const auto& affected : types)
+            selected_members.push_back({core::GeneratedSourceEntityKind::data_type, affected.string(),
+                                        core::GeneratedSourceEntityRole::declaration});
+        std::map<std::string, std::string, std::less<>> affected_files;
+        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < selected_members.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, selected_members.size() - offset);
+            const auto owners = query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{selected_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve affected generated source files: " + owners.error().message};
+            for (const auto& owner : *owners)
+                affected_files.insert_or_assign(owner.file_id, owner.relative_path);
+        }
+        for (const auto& [file_id, path] : affected_files) {
+            files.emplace_back(file_id);
+            affected_paths.emplace_back(path);
         }
         for (const auto& function : all_functions) {
             if (function.signature && (function.signature->return_type.value() == id ||
@@ -1546,11 +1016,10 @@ public:
         }
         span.attribute("recode.types.impact.read_revision", static_cast<std::int64_t>(query->current_revision().value));
         span.attribute("recode.types.impact.scanned_type_count", static_cast<std::int64_t>(all_types.size()));
-        span.attribute("recode.types.impact.scanned_file_count", static_cast<std::int64_t>(all_files.size()));
+        span.attribute("recode.types.impact.affected_file_count", static_cast<std::int64_t>(affected_files.size()));
         span.attribute("recode.types.impact.scanned_function_count", static_cast<std::int64_t>(all_functions.size()));
         span.attribute("recode.types.impact.affected_type_count", static_cast<std::int64_t>(types.size()));
         span.attribute("recode.types.impact.affected_function_count", static_cast<std::int64_t>(functions.size()));
-        span.attribute("recode.types.impact.affected_file_count", static_cast<std::int64_t>(files.size()));
         span.result("impact_computed");
         return object({{"typeId", id},
                        {"affectedTypeIds", std::move(types)},
@@ -1563,31 +1032,6 @@ public:
     /// Returns recent-first entity matches, including category defaults for an empty query.
 
 private:
-    /// Resolves only a caller-supplied set of types using bounded indexed identity batches.
-    [[nodiscard]] std::map<std::string, core::DataTypeDescriptor, std::less<>>
-    resolve_type_descriptors(const std::vector<std::string>& type_ids) const {
-        std::map<std::string, core::DataTypeDescriptor, std::less<>> resolved;
-        if (type_ids.empty())
-            return resolved;
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto query = context_.facade->query();
-        constexpr auto lookup_batch_size = core::contracts::maximum_project_model_type_descriptor_lookup_count;
-        for (std::size_t offset{}; offset < type_ids.size(); offset += lookup_batch_size) {
-            const auto count = std::min(lookup_batch_size, type_ids.size() - offset);
-            const auto requested = std::span<const std::string>{type_ids}.subspan(offset, count);
-            const auto batch = query->data_types_by_identity_checked(requested);
-            if (!batch)
-                throw RpcError{-32001, "Unable to resolve selected type identities: " + batch.error().message};
-            for (auto& type : *batch)
-                resolved.insert_or_assign(type.id, std::move(type));
-        }
-        for (const auto& type_id : type_ids)
-            if (!resolved.contains(type_id))
-                throw RpcError{-32602, "Type file references an unknown type: " + type_id};
-        return resolved;
-    }
-
     /// Adds the directly referenced identities from one descriptor for one page-scoped name lookup.
     /// @param type Current type whose pointer, element, field, or signature references need readable labels.
     /// @param identities Ordered-independent set that deduplicates repeated child IDs across this report page.
@@ -1773,138 +1217,11 @@ private:
         return markdown;
     }
 
-    /// Keeps generic file membership synchronized with one type's current generated-header assignment.
-    /// The query uses exact owner/path indexes and the write is limited to that type's old and new files.
-    [[nodiscard]] std::uint64_t
-    synchronize_generic_type_file_ownership(std::string_view type_id, std::string_view previous_file_id,
-                                            std::string_view previous_file_path,
-                                            const core::DataTypeFileBinding& target_binding) {
-        const std::vector<std::tuple<std::string, std::string, std::string>> moved_types{
-            {std::string{type_id}, std::string{previous_file_id}, std::string{previous_file_path}}};
-        return synchronize_generic_type_file_ownership(moved_types, target_binding);
-    }
-
-    /// Applies all generic source ownership changes for one bounded type-file reassignment in a single projection
-    /// batch. Each selected member is looked up by its indexed identity; only its current owners and the target file
-    /// are read.
-    [[nodiscard]] std::uint64_t synchronize_generic_type_file_ownership(
-        const std::vector<std::tuple<std::string, std::string, std::string>>& moved_types,
-        const core::DataTypeFileBinding& target_binding, const std::vector<std::string>& detached_type_ids = {}) {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto live_query = context_.facade->query();
-        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        if (!query)
-            throw RpcError{-32001, "Unable to capture the current generic type-file ownership snapshot"};
-        std::set<core::GeneratedSourceFileMember> moved_members;
-        std::set<core::GeneratedSourceFileMember> detached_members;
-        std::map<std::string, core::GeneratedSourceFile, std::less<>> previous_owners;
-        for (const auto& [type_id, previous_file_id, previous_file_path] : moved_types) {
-            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
-                                                         core::GeneratedSourceEntityRole::declaration};
-            moved_members.emplace(member);
-            const auto current_owner =
-                query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
-            if (!current_owner)
-                throw RpcError{-32001, "Unable to resolve the current generic type-file owner: " +
-                                           current_owner.error().message};
-            if (current_owner->has_value())
-                previous_owners.try_emplace(current_owner->value().id, current_owner->value());
-            else if (!previous_file_path.empty() && previous_file_path != target_binding.relative_path)
-                static_cast<void>(previous_file_id); // Legacy publisher cleanup handles an unregistered old header.
-        }
-        for (const auto& type_id : detached_type_ids) {
-            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
-                                                         core::GeneratedSourceEntityRole::declaration};
-            detached_members.emplace(member);
-            const auto current_owner =
-                query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
-            if (!current_owner)
-                throw RpcError{-32001, "Unable to resolve the current generic type-file owner: " +
-                                           current_owner.error().message};
-            if (current_owner->has_value())
-                previous_owners.try_emplace(current_owner->value().id, current_owner->value());
-        }
-        const auto target_result = query->generated_source_file_by_path(target_binding.relative_path);
-        if (!target_result)
-            throw RpcError{-32001, "Unable to resolve the target generic type file: " + target_result.error().message};
-        core::GeneratedSourceFile target;
-        bool target_current{};
-        std::vector<core::GeneratedSourceFileMember> target_original_members;
-        std::string target_original_path;
-        if (target_result->has_value()) {
-            target = target_result->value();
-            target_current = true;
-            target_original_members = target.members;
-            target_original_path = target.relative_path;
-            if (target.kind != core::GeneratedSourceFileKind::header ||
-                std::ranges::any_of(target.members, [](const auto& existing) {
-                    return existing.role != core::GeneratedSourceEntityRole::declaration;
-                }))
-                throw RpcError{-32602, "Types can only be assigned to headers containing declarations."};
-        } else if (const auto same_identity = previous_owners.find(target_binding.id);
-                   same_identity != previous_owners.end()) {
-            // Renaming a legacy file keeps its identity. Update its path in place instead of removing and re-adding
-            // the same generated-source identity in one membership mutation.
-            target = same_identity->second;
-            target_current = true;
-            target_original_members = target.members;
-            target_original_path = target.relative_path;
-            target.relative_path = target_binding.relative_path;
-        } else {
-            target.id = target_binding.id;
-            target.relative_path = target_binding.relative_path;
-            target.kind = core::GeneratedSourceFileKind::header;
-            // One-time legacy migration: preserve the historical type-file member sequence in the new file-owned
-            // layout.
-            target.order_mode = core::GeneratedSourceOrderMode::manual;
-            for (const auto& bound_type_id : target_binding.type_ids)
-                target.members.push_back({core::GeneratedSourceEntityKind::data_type, bound_type_id,
-                                          core::GeneratedSourceEntityRole::declaration});
-        }
-        if (target.id != target_binding.id)
-            throw RpcError{-32602, "The selected header's generic identity does not match its type-file binding."};
-        std::erase_if(target.members, [&](const auto& member) { return detached_members.contains(member); });
-        for (const auto& member : moved_members)
-            if (std::ranges::find(target.members, member) == target.members.end())
-                target.members.push_back(member);
-
-        std::vector<core::GeneratedSourceFile> upserts;
-        std::vector<std::string> removals;
-        for (auto& [owner_id, old_file] : previous_owners) {
-            if (owner_id == target.id)
-                continue;
-            const auto old_member_count = old_file.members.size();
-            std::erase_if(old_file.members, [&](const auto& member) {
-                return moved_members.contains(member) || detached_members.contains(member);
-            });
-            if (old_file.members.size() == old_member_count)
-                continue;
-            if (old_file.members.empty())
-                removals.push_back(owner_id);
-            else
-                upserts.push_back(std::move(old_file));
-        }
-        const bool target_needs_write = !target_current || target_original_path != target.relative_path ||
-                                        target_original_members != target.members;
-        if (target_needs_write)
-            upserts.push_back(std::move(target));
-        if (upserts.empty() && removals.empty())
-            return query->current_revision().value;
-        const auto committed = context_.facade->mutate_generated_source_files(std::move(upserts),
-                                                                               std::move(removals), std::nullopt);
-        if (!committed)
-            throw RpcError{-32001, "Unable to synchronize generic type-file ownership: " +
-                                      committed.error().message};
-        return committed->value;
-    }
-
     /// Project and type callbacks used by type-related RPC methods.
     TypeRpcContext context_;
-
-    /// Merges targeted header publication paths into an existing mutation response without duplicate entries.
+    /// Merges targeted generated-file publication paths into an existing response without duplicates.
     /// @param result Mutation response whose changed, removed, and invalidated path arrays will be extended.
-    /// @param changes One or more generated type-header changes from the narrow publisher.
+    /// @param changes One or more generic generated-file changes from the narrow publisher.
     static void merge_artifact_changes(JsonValue& result, const ArtifactChangeSet& changes) {
         const auto append_unique = [&result](std::string_view key, const std::vector<std::string>& paths) {
             auto& destination = result.object().at(std::string{key}).array();
@@ -1920,78 +1237,28 @@ private:
         append_unique("invalidatedFiles", changes.invalidated_files);
     }
 
-    /// Republishes or removes one prior type-file binding after another type-file mutation changes its members.
-    /// @param result Mutation response that receives the affected path changes.
-    /// @param file_id Stable identity of the prior generated-file binding.
-    void append_current_type_header_changes(JsonValue& result, std::string_view file_id) const {
-        if (!context_.publish_type_header || !context_.facade || file_id.empty())
+    /// Republishes one generic file after an entity membership changes.
+    void append_current_generated_source_file_changes(JsonValue& result, std::string_view file_id) const {
+        if (!context_.publish_generated_source_file || !context_.facade || file_id.empty())
             return;
-        const auto changes = context_.publish_type_header(file_id, file_id);
+        const auto changes = context_.publish_generated_source_file(file_id);
         merge_artifact_changes(result, changes);
     }
 
     /// Adds one generated path to the invalidation list without claiming publication has completed.
-    /// @param result Mutation response that receives the affected path.
-    /// @param relative_path Project-relative generated source path to refresh in the background.
-    static void append_invalidated_type_path(JsonValue& result, std::string_view relative_path) {
-        if (relative_path.empty())
-            return;
-        auto& fields = result.object();
-        auto found = fields.find("invalidatedFiles");
-        if (found == fields.end()) {
-            fields.emplace("invalidatedFiles", JsonValue::Array{JsonValue{std::string{relative_path}}});
-            return;
-        }
-        if (!found->second.is_array())
-            return;
-        auto& paths = found->second.array();
-        if (std::ranges::none_of(paths, [&](const JsonValue& path) {
-                return path.is_string() && path.string() == relative_path;
-            }))
-            paths.emplace_back(std::string{relative_path});
-    }
-
-    /// Republishes surviving old type headers and removes headers emptied by one bounded file reassignment.
-    /// @param result Mutation response that receives the affected path changes.
-    /// @param previous_files Distinct old type-file identities and their prior generated paths.
-    void reconcile_previous_type_headers(
-        JsonValue& result, const std::vector<std::pair<std::string, std::string>>& previous_files) const {
-        if (!context_.facade)
-            return;
-        const auto query = context_.facade->query();
-        for (const auto& [file_id, path] : previous_files) {
-            const auto binding = query->data_type_file(file_id);
-            if (!binding)
-                throw RpcError{-32001, "Unable to resolve previous type-file binding: " + binding.error().message};
-            if (binding->has_value())
-                append_current_type_header_changes(result, file_id);
-            else
-                remove_obsolete_type_header(result, path);
-        }
-    }
-
-    /// Deletes a formerly bound generated header only when no current binding still owns its path.
-    /// @param result Mutation response that receives removed and invalidated paths.
-    /// @param relative_path Previously generated project-relative header path to reconcile.
+    /// Deletes a former source path only when no generic file record owns it.
     /// @throws RpcError when project metadata cannot resolve ownership or filesystem removal fails.
-    void remove_obsolete_type_header(JsonValue& result, std::string_view relative_path) const {
+    void remove_obsolete_generated_source_file(JsonValue& result, std::string_view relative_path) const {
         if (!context_.facade || relative_path.empty())
             return;
-        const auto safe_relative_path = validated_type_path(std::string{relative_path});
+        const auto safe_relative_path = validated_generated_header_path(std::string{relative_path});
         const auto query = context_.facade->query();
-        const auto owner = query->data_type_file_by_path(safe_relative_path);
-        if (!owner)
-            throw RpcError{-32001, "Unable to check generated type-header ownership: " + owner.error().message};
-        if (owner->has_value())
-            return;
-
         const auto generic_owner = query->generated_source_file_by_path(safe_relative_path);
         if (!generic_owner)
             throw RpcError{-32001, "Unable to check generated-source ownership: " + generic_owner.error().message};
         if (generic_owner->has_value()) {
-            if (context_.publish_type_header)
-                merge_artifact_changes(result, context_.publish_type_header(generic_owner->value().id,
-                                                                             generic_owner->value().id));
+            if (context_.publish_generated_source_file)
+                merge_artifact_changes(result, context_.publish_generated_source_file(generic_owner->value().id));
             return;
         }
 

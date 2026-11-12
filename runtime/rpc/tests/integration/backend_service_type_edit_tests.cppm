@@ -151,7 +151,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     const auto source_tree = wait_for_function_source_files(function_id);
     const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+        return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", function_id, "declaration");
     });
     ASSERT_NE(header, source_tree.at("files").array().end());
     std::ifstream generated_header(header->at("absolutePath").string(), std::ios::binary);
@@ -163,7 +163,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_NE(generated.find("// Parameter comment (param_1): Input value"), std::string::npos) << generated;
 
     const auto implementation = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+        return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function_id, "definition");
     });
     ASSERT_NE(implementation, source_tree.at("files").array().end());
     std::ifstream generated_source(implementation->at("absolutePath").string(), std::ios::binary);
@@ -514,7 +514,6 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
         {"kind", "struct"},
         {"size", std::int64_t{32}},
         {"alignment", std::int64_t{8}},
-        {"fileId", "type-file.rpc.damage.ped"},
         {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.damage.ped.18"},
                                                       {"name", "field_0x18"},
                                                       {"typeId", "type.uint32"},
@@ -522,16 +521,21 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                       {"length", std::int64_t{4}},
                                                       {"ordinal", std::int64_t{0}}})}}},
     });
-    static_cast<void>(
-        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/rpc-damage-ped.h"}})));
+    static_cast<void>(service().handle("type/create", object({{"type", structure}})));
     static_cast<void>(
         service().handle("type/create", object({{"type", object({{"id", "type.rpc.damage.ped.pointer"},
                                                                  {"name", "PedPtr"},
                                                                  {"kind", "pointer"},
                                                                  {"size", std::int64_t{8}},
                                                                  {"alignment", std::int64_t{8}},
-                                                                 {"targetTypeId", "type.rpc.damage.ped"},
-                                                                 {"fileId", "type-file.rpc.damage.ped.pointer"}})}})));
+                                                                 {"targetTypeId", "type.rpc.damage.ped"}})}})));
+    constexpr std::string_view damage_header_path{"types/rpc-damage-ped.h"};
+    for (const auto type_id : {std::string_view{"type.rpc.damage.ped"},
+                               std::string_view{"type.rpc.damage.ped.pointer"}})
+        static_cast<void>(service().handle(
+            "source/entity/location/set",
+            object({{"entityKind", "type"}, {"entityId", std::string{type_id}},
+                    {"role", "declaration"}, {"relativePath", std::string{damage_header_path}}})));
 
     const auto parameter_id = function_id + ".parameter.0";
     const auto assigned =
@@ -684,7 +688,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     const auto function_id = function->at("id").string();
     const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+        return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function_id, "definition");
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end())
         << "The packet-control mutator source file is not generated";
@@ -714,8 +718,11 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
                                                 {"kind", "pointer"},
                                                 {"size", std::int64_t{8}},
                                                 {"alignment", std::int64_t{8}},
-                                                {"targetTypeId", "type.packet_control_flags"},
-                                                {"fileId", "type-file.test_analyzers_integration"}})}})));
+                                                {"targetTypeId", "type.packet_control_flags"}})}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", "type.rpc.bitfield.packet-control-pointer"},
+                {"role", "declaration"}, {"relativePath", "types/test_analyzers_integration.h"}})));
     const JsonValue::Array parameters{
         object({{"id", "flags"},
                 {"name", "flags"},
@@ -770,15 +777,17 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
     EXPECT_NE(read_project_marker().find("\"fixtureProfile\":\"test-analyzers-integration\""),
               std::string::npos);
 
-    const auto type_files = service().handle("type/file/list", object({}));
-    const auto integration_file = std::ranges::find_if(type_files.array(), [](const auto& candidate) {
+    const auto source_files = service().handle(
+        "source/file/search", object({{"pathPrefix", "types/test_analyzers_integration.h"},
+                                      {"kind", "header"}, {"limit", std::int64_t{10}}}));
+    const auto integration_file = std::ranges::find_if(source_files.at("files").array(), [](const auto& candidate) {
         return candidate.at("relativePath").string() == "types/test_analyzers_integration.h";
     });
-    ASSERT_NE(integration_file, type_files.array().end())
-        << "The analyzer fixture type header was not bound to the project";
-    EXPECT_TRUE(std::ranges::any_of(integration_file->at("typeIds").array(), [](const auto& type_id) {
-        return type_id.string() == "type.packet_control_flags";
-    }));
+    ASSERT_NE(integration_file, source_files.at("files").array().end())
+        << "The analyzer fixture source header was not in the generic file catalog";
+    const auto integration_layout = service().handle(
+        "source/file/get", object({{"fileId", integration_file->at("fileId")}}));
+    EXPECT_TRUE(source_file_has_member(integration_layout, "type", "type.packet_control_flags", "declaration"));
 
     /// Checks a seeded type's source name, ABI size/alignment, and ordered byte offsets through the RPC descriptor.
     const auto verify_type = [&](std::string_view type_id, std::string_view name, std::int64_t size,
@@ -864,7 +873,7 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     const auto updated_tree = wait_for_generated_source_tree();
     const auto function_header = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+        return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", function_id, "declaration");
     });
     ASSERT_NE(function_header, updated_tree.at("files").array().end())
         << "The entity pointer function header was not regenerated";

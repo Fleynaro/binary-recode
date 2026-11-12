@@ -67,7 +67,7 @@ public:
     /// @param context File identity, generation, and map-size budget.
     /// @return Typed mappings whose columns count UTF-8 bytes, or an error if the request is invalid or oversized.
     [[nodiscard]] static core::Result<std::vector<core::SourceMapEntry>>
-    map_type_file(std::string_view source, std::span<const core::DataTypeDescriptor> types,
+    map_type_declarations(std::string_view source, std::span<const core::DataTypeDescriptor> types,
                   const core::SourceMaterializationSourceMapContext& context) {
         if (const auto error = validate_context(context))
             return std::unexpected(*error);

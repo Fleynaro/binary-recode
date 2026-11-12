@@ -21,7 +21,7 @@ import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.bitfield_type_id;
-import recode.services.migrators.ghidra.gzf.type_file_grouping;
+import recode.services.migrators.ghidra.gzf.source_file_grouping;
 import sleigh_runtime;
 
 export namespace recode::services::migrators::ghidra::gzf {
@@ -411,7 +411,7 @@ struct GzfReferenceFact final {
 /// opaque Ghidra records already satisfy ReCode's analysis-event invariants.
 class GzfEntityExtractor final {
     /// Exact migration-progress total and stable shard counts for the streamed datatype catalog.
-    struct TypeFileGroupingPlan final {
+    struct SourceFileGroupingPlan final {
         /// Number of non-empty generated headers, including source-header groups and every planned shard.
         std::uint64_t file_count{};
         /// Planned bounded shard count for each category/table root; one means the root needs no shard suffix.
@@ -993,8 +993,8 @@ public:
         std::uint64_t string_record_count{};
         std::uint64_t saved_reference_count{};
         std::uint64_t initialized_memory_count{};
-        std::uint64_t imported_type_file_count{};
-        TypeFileGroupingPlan type_file_grouping_plan;
+        std::uint64_t generated_source_file_count{};
+        SourceFileGroupingPlan generated_source_grouping_plan;
         {
             telemetry::Span stage_span{"migration.ghidra.gzf.preflight_counts", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
@@ -1035,32 +1035,32 @@ public:
             }
             const auto initialized_memory = count_initialized_memory_entities(
                 source_index, primary_table_record_count(*catalog, "Sub Memory Blocks"));
-            auto type_file_plan = count_unique_type_file_groups(*catalog, source_index);
-            if (!references || !initialized_memory || !type_file_plan) {
+            auto generated_source_plan = count_unique_generated_source_groups(*catalog, source_index);
+            if (!references || !initialized_memory || !generated_source_plan) {
                 const auto& error = !references ? references.error()
                                   : !initialized_memory ? initialized_memory.error()
-                                                        : type_file_plan.error();
+                                                        : generated_source_plan.error();
                 stage_span.fail(error, "count_entity_totals");
                 extraction_span.fail(error, "count_entity_totals");
                 return std::unexpected(error);
             }
             saved_reference_count = *references;
             initialized_memory_count = *initialized_memory;
-            type_file_grouping_plan = std::move(*type_file_plan);
-            imported_type_file_count = type_file_grouping_plan.file_count;
+            generated_source_grouping_plan = std::move(*generated_source_plan);
+            generated_source_file_count = generated_source_grouping_plan.file_count;
             stage_span.attribute("recode.migration.string_entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 string_record_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.attribute("recode.migration.reference_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 saved_reference_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.attribute("recode.migration.initialized_memory_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 initialized_memory_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-            stage_span.attribute("recode.migration.type_file_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
-                imported_type_file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            stage_span.attribute("recode.migration.generated_source_file_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                generated_source_file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.result("completed");
         }
         ProgressTracker progress{report, progress_totals(
             *catalog, initialized_memory_count, string_record_count, saved_reference_count,
-            imported_type_file_count)};
+            generated_source_file_count)};
         std::uint64_t omitted_raw_payload_rows{};
         std::uint64_t omitted_raw_payload_tables{};
         std::uint64_t normalized_reference_side_rows{};
@@ -1237,21 +1237,20 @@ public:
             stage_span.result("completed");
         }
 
-        // Category bindings mirror Ghidra's source grouping in the generated tree while the extractor still streams
-        // descriptor payloads directly to the snapshot sink. Only compact identity/path and membership metadata is
-        // retained.
-        struct ImportedTypeFile final {
-            /// Stable binding identity assigned to one Ghidra category header.
+        // Imported source grouping mirrors Ghidra's category headers while descriptors still stream directly to
+        // the snapshot sink. Only generic file identity/path and role membership metadata is retained.
+        struct ImportedGeneratedSourceFile final {
+            /// Stable generic file identity assigned to one Ghidra category header.
             std::string id;
             /// Safe project-relative header path shared by the category's canonical datatypes.
             std::string relative_path;
-            /// Canonical imported datatype identities owned by this category header.
-            std::vector<std::string> type_ids;
+            /// Canonical entity roles owned by this generic physical file.
+            std::vector<core::GeneratedSourceFileMember> members;
         };
-        std::vector<ImportedTypeFile> imported_type_files;
-        std::unordered_map<std::string, std::size_t> imported_type_file_group_index;
+        std::vector<ImportedGeneratedSourceFile> imported_generated_source_files;
+        std::unordered_map<std::string, std::size_t> imported_source_file_group_index;
         std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
-        std::set<std::string> occupied_type_file_paths;
+        std::set<std::string> occupied_type_source_paths;
 
         /// Produces an eight-digit stable suffix so shortening never merges distinct imported names.
         const auto stable_path_suffix = [](std::string_view value) {
@@ -1310,7 +1309,7 @@ public:
             return value;
         };
         /// Builds a portable header path for a Ghidra header category or bounded top-level category shard.
-        const auto make_type_file = [&](const GzfTypeFileGroup& group, std::string_view source_table) {
+        const auto make_generated_source_file = [&](const GzfSourceFileGroup& group, std::string_view source_table) {
             std::filesystem::path relative_path{"types/ghidra"};
             std::vector<std::string> category_components;
             std::size_t begin{};
@@ -1346,21 +1345,20 @@ public:
             }
             auto filename = file_stem + ".h";
             relative_path /= filename;
-            if (!occupied_type_file_paths.emplace(type_path_key(relative_path.generic_string())).second) {
+            if (!occupied_type_source_paths.emplace(type_path_key(relative_path.generic_string())).second) {
                 // Distinct source categories may collapse to the same safe path on a case-insensitive filesystem.
                 filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(group.key) + ".h";
                 relative_path.replace_filename(filename);
                 auto candidate = relative_path.generic_string();
                 for (std::uint32_t collision{};
-                     !occupied_type_file_paths.emplace(type_path_key(candidate)).second; ++collision) {
+                     !occupied_type_source_paths.emplace(type_path_key(candidate)).second; ++collision) {
                     relative_path.replace_filename(file_stem + "__" + stable_path_suffix(group.key) + "_" +
                                                    std::to_string(collision + 1U) + ".h");
                     candidate = relative_path.generic_string();
                 }
             }
-            const auto binding_id = "type-file.ghidra.category." + stable_path_suffix(group.key) +
-                                    stable_path_suffix(relative_path.generic_string());
-            return ImportedTypeFile{binding_id, relative_path.generic_string(), {}};
+            const auto file_id = "generated-source:" + relative_path.generic_string();
+            return ImportedGeneratedSourceFile{file_id, relative_path.generic_string(), {}};
         };
 
         std::atomic<std::uint64_t> function_type_lookup_hits{};
@@ -2149,10 +2147,10 @@ public:
                         auto& model_value = *model;
                         const auto type_id = model_value["id"].get<std::string>();
                         const auto namespace_name = model_value.value("namespace_name", std::string{});
-                        const auto root_key = GzfTypeFileGrouping::root_key(namespace_name, table.name);
-                        const auto shard_count = type_file_grouping_plan.shard_count_by_root.find(root_key);
+                        const auto root_key = GzfSourceFileGrouping::root_key(namespace_name, table.name);
+                        const auto shard_count = generated_source_grouping_plan.shard_count_by_root.find(root_key);
                         const auto planned_shard_count =
-                            shard_count == type_file_grouping_plan.shard_count_by_root.end() ? 1U
+                            shard_count == generated_source_grouping_plan.shard_count_by_root.end() ? 1U
                                                                                             : shard_count->second;
                         std::span<std::uint16_t> shard_type_counts;
                         if (planned_shard_count > 1U) {
@@ -2161,17 +2159,18 @@ public:
                             (void)inserted;
                             shard_type_counts = std::span<std::uint16_t>{occupancy->second};
                         }
-                        const auto type_file_group = GzfTypeFileGrouping::assign(
+                        const auto generated_source_group = GzfSourceFileGrouping::assign(
                             namespace_name, table.name, row.key, planned_shard_count, shard_type_counts);
-                        auto group = imported_type_file_group_index.find(type_file_group.key);
-                        if (group == imported_type_file_group_index.end()) {
-                            const auto index = imported_type_files.size();
-                            imported_type_files.push_back(make_type_file(type_file_group, table.name));
-                            group = imported_type_file_group_index.emplace(type_file_group.key, index).first;
+                        auto group = imported_source_file_group_index.find(generated_source_group.key);
+                        if (group == imported_source_file_group_index.end()) {
+                            const auto index = imported_generated_source_files.size();
+                            imported_generated_source_files.push_back(make_generated_source_file(generated_source_group, table.name));
+                            group = imported_source_file_group_index.emplace(generated_source_group.key, index).first;
                         }
                         if (!type_id.starts_with("type.")) {
-                            imported_type_files[group->second].type_ids.push_back(type_id);
-                            model_value["file_id"] = imported_type_files[group->second].id;
+                            imported_generated_source_files[group->second].members.push_back(
+                                {core::GeneratedSourceEntityKind::data_type, type_id,
+                                 core::GeneratedSourceEntityRole::declaration});
                         }
                     }
                     if (table.name == "Data" && record_payload.contains("data_type_id") &&
@@ -2470,16 +2469,19 @@ public:
             table_progress.finish(table_rows_scanned);
         }
 
-        std::ranges::sort(imported_type_files, {}, &ImportedTypeFile::relative_path);
-        for (const auto& type_file : imported_type_files) {
-            Json type_ids = Json::array();
-            for (const auto& type_id : type_file.type_ids)
-                type_ids.push_back(type_id);
-            Json binding{{"id", type_file.id}, {"relative_path", type_file.relative_path},
-                         {"type_ids", std::move(type_ids)}, {"readonly", true}, {"revision", 0U}};
+        std::ranges::sort(imported_generated_source_files, {}, &ImportedGeneratedSourceFile::relative_path);
+        for (const auto& source_file : imported_generated_source_files) {
+            Json members = Json::array();
+            for (const auto& member : source_file.members)
+                members.push_back(Json{{"entity_kind", core::generated_source_entity_kind_name(member.entity_kind)},
+                                       {"entity_id", member.entity_id},
+                                       {"role", core::generated_source_entity_role_name(member.role)}});
+            Json file{{"id", source_file.id}, {"relative_path", source_file.relative_path}, {"kind", "header"},
+                      {"order_mode", "automatic"}, {"sort_key", "name"}, {"group_by_namespace", false},
+                      {"namespace_order", Json::array()}, {"members", std::move(members)}, {"revision", 0U}};
             const auto emitted = emit(MigrationEntity{
-                "data_type_file", "ghidra-type-file." + type_file.id,
-                Json{{"schema_version", 1}, {"model", std::move(binding)}}.dump()},
+                "generated_source_file", "ghidra-generated-source-file." + source_file.id,
+                Json{{"schema_version", 1}, {"model", std::move(file)}}.dump()},
                 accept, progress);
             if (!emitted)
                 return std::unexpected(emitted.error());
@@ -4977,7 +4979,7 @@ private:
     class GzfScanProgress final {
     public:
         /// Starts one source-table preflight scan with a known row denominator.
-        /// @param phase Stable migration substage such as string_count or type_file_count.
+        /// @param phase Stable migration substage such as string_count or generated_source_file_count.
         /// @param source_table Ghidra table currently being scanned; retained as structured trace metadata.
         /// @param total_rows Expected primary rows from the validated MasterTable descriptor.
         /// @param observed_name Optional aggregate counter name included while progress is published.
@@ -5264,7 +5266,7 @@ private:
                 {"memory_file_bytes", "Saved file bytes"}, {"memory_bytes", "Initialized memory bytes"},
                 {"function", "Functions"},
                 {"symbol", "Symbols"}, {"data_type", "Data types"},
-                {"data_type_file", "Type headers"},
+                {"generated_source_file", "Generated source files"},
                 {"data_type_component", "Data type components"}, {"data_type_category", "Data type categories"},
                 {"function_parameter", "Function type parameters"}, {"enum_value", "Enumeration values"},
                 {"reference", "References"},
@@ -5393,7 +5395,7 @@ private:
     /// @param catalog Validated MasterTable descriptors for the source Program database.
     /// @param source_index Disk-backed manager index containing the already staged datatype primary rows.
     /// @return Stable shard counts and the exact number of generated headers.
-    [[nodiscard]] static core::Result<TypeFileGroupingPlan> count_unique_type_file_groups(
+    [[nodiscard]] static core::Result<SourceFileGroupingPlan> count_unique_generated_source_groups(
         const std::vector<GzfTableDescriptor>& catalog, SourceRecordIndex& source_index) {
         static constexpr std::size_t maximum_source_key_cache_entries{131'072U};
         telemetry::Span count_span{"migration.ghidra.gzf.count_type_headers", telemetry::current_operation_id(),
@@ -5411,7 +5413,7 @@ private:
                     "Check that the source MasterTable record counts are valid."));
             source_rows_total += table.record_count;
         }
-        GzfScanProgress scan_progress{"type_file_count", "datatype source tables", source_rows_total,
+        GzfScanProgress scan_progress{"generated_source_file_count", "datatype source tables", source_rows_total,
                                        "unique_type_headers_found"};
         std::unordered_set<std::string> seen_type_source_keys;
         seen_type_source_keys.reserve(
@@ -5439,7 +5441,7 @@ private:
                         const auto category_path = resolve_category_path(source_index, category_id);
                         if (!category_path)
                             return std::unexpected(category_path.error());
-                        const auto group_root = GzfTypeFileGrouping::root_key(*category_path, table_name);
+                        const auto group_root = GzfSourceFileGrouping::root_key(*category_path, table_name);
                         if (group_root.starts_with("header:"))
                             source_header_groups.emplace(group_root);
                         else
@@ -5454,12 +5456,12 @@ private:
                 return std::unexpected(scanned.error());
             }
         }
-        TypeFileGroupingPlan plan;
+        SourceFileGroupingPlan plan;
         plan.file_count = static_cast<std::uint64_t>(source_header_groups.size());
         std::uint64_t sharded_group_count{};
         std::uint64_t occupied_shard_count{};
         for (const auto& [group_root, type_count] : category_type_counts) {
-            const auto shard_count = GzfTypeFileGrouping::shard_count_for(type_count);
+            const auto shard_count = GzfSourceFileGrouping::shard_count_for(type_count);
             if (shard_count == 0U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_mismatch, "A GZF datatype group has no planned output header"));
@@ -5491,14 +5493,14 @@ private:
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
-    /// @param imported_type_file_count Unique category headers counted by a streaming manager-table pass.
+    /// @param generated_source_file_count Unique category headers counted by a streaming manager-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
         std::uint64_t initialized_memory_count,
         std::uint64_t string_record_count,
         std::uint64_t saved_reference_count,
-        std::uint64_t imported_type_file_count) {
+        std::uint64_t generated_source_file_count) {
         std::map<std::string, std::uint64_t> totals{{"program", 1U}};
         std::uint64_t reference_side_rows{};
         for (const auto& table : catalog) {
@@ -5517,7 +5519,7 @@ private:
                                ? std::numeric_limits<std::uint64_t>::max()
                                : totals[kind] + table.record_count;
         }
-        totals["data_type_file"] = imported_type_file_count;
+        totals["generated_source_file"] = generated_source_file_count;
         totals["string"] = string_record_count;
         totals["reference"] = reference_side_rows > std::numeric_limits<std::uint64_t>::max() - saved_reference_count
                                    ? std::numeric_limits<std::uint64_t>::max()
@@ -6853,8 +6855,7 @@ private:
                     {"kind", std::move(kind)}, {"size", size}, {"alignment", alignment},
                     {"signed_value", signed_value}, {"element_type", ""}, {"element_count", 0U},
                     {"fields", Json::array()}, {"enum_values", Json::array()}, {"function_signature", nullptr},
-                    {"source_archive", ""}, {"declaration", ""}, {"comment", ""},
-                    {"file_id", "type-file.primitives"}};
+                    {"source_archive", ""}, {"declaration", ""}, {"comment", ""}};
     }
 
     /// Builds one common descriptor nested in a raw datatype migration record, including disk-indexed children.

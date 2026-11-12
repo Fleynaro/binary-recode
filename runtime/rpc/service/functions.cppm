@@ -673,10 +673,25 @@ public:
             add_match("function", function.key.entity.value(), function.name, {},
                       context_.address_string(function.key.entry));
         std::map<std::string, std::string> type_paths;
-        for (const auto& file : context_.facade->query()->data_type_files())
-            for (const auto& type_id : file.type_ids)
-                type_paths.insert_or_assign(type_id, file.relative_path);
-        for (const auto& type : context_.facade->query()->data_types()) {
+        const auto project_query = context_.facade->query();
+        const auto types = project_query->data_types();
+        std::vector<core::GeneratedSourceFileMember> type_members;
+        type_members.reserve(types.size());
+        for (const auto& type : types)
+            type_members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
+                                    core::GeneratedSourceEntityRole::declaration});
+        constexpr auto type_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < type_members.size(); offset += type_owner_batch_size) {
+            const auto count = std::min(type_owner_batch_size, type_members.size() - offset);
+            const auto owners = project_query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{type_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve generated type declaration files: " +
+                                           owners.error().message};
+            for (const auto& owner : *owners)
+                type_paths.insert_or_assign(owner.member.entity_id, owner.relative_path);
+        }
+        for (const auto& type : types) {
             if (!type.function_signature)
                 continue;
             const auto path = type_paths.contains(type.id) ? type_paths.at(type.id) : type.path;

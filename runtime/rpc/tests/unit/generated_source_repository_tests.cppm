@@ -391,7 +391,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         function_path.generic_string(), project_root.generic_string()));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
         "types/pdb/Entity.h", project_root.generic_string()));
-    EXPECT_EQ(source::GeneratedSourceRepository::legacy_function_source_relative_path(function, ".cpp").generic_string(),
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
               "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
 
 #if defined(_WIN32)
@@ -402,7 +402,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     lowercase_drive_root[0] = static_cast<char>(lowercase_drive_root[0] + ('a' - 'A'));
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
         lowercase_drive_root + "/recode/functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
-    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
                   lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
     EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(
@@ -421,15 +421,15 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     EXPECT_TRUE(
         source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
     const auto type_header = project_root / "recode" / "types" / "pdb" / "Entity.h";
-    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(type_header.generic_string(),
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(type_header.generic_string(),
                                                                            project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
     auto windows_type_header = type_header.generic_string();
     std::ranges::replace(windows_type_header, '/', '\\');
-    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(windows_type_header,
+    EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(windows_type_header,
                                                                            project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
-    EXPECT_FALSE(source::GeneratedSourceRepository::type_header_relative_path("types/../outside.h",
+    EXPECT_FALSE(source::GeneratedSourceRepository::generated_source_relative_path("types/../outside.h",
                                                                               project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
                   "classes/Ped/Ped.h", project_root.generic_string()),

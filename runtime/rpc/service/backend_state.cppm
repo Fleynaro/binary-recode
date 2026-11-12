@@ -228,10 +228,10 @@ private:
 
         /// Generated-source repository that owns artifact caching and lookup.
         GeneratedSourceRepository repository;
-        /// Protects the scalar fingerprint for the last complete type-header file set.
-        std::mutex type_header_fingerprint_mutex;
+        /// Protects the scalar fingerprint for the last complete generated-header file set.
+        std::mutex generated_header_fingerprint_mutex;
         /// Type/header model and readonly-file metadata last published successfully; stores no paths or file contents.
-        std::optional<std::uint64_t> type_header_fingerprint;
+        std::optional<std::uint64_t> generated_header_fingerprint;
         /// User-selected function names indexed by function identity.
         std::map<std::string, std::pair<std::string, std::string>> function_renames;
         /// Name overrides applied to variables in generated function sources.

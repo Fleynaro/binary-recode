@@ -442,26 +442,6 @@ public:
         return session_->upsert_data_type(std::move(type), expected);
     }
 
-    /// Commits a data type and optional generated-file binding as one atomic batch.
-    /// @param type Data type descriptor to validate, persist, or render.
-    /// @param file Generated data-type file binding to create, update, or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
-                               std::optional<core::Revision> expected = std::nullopt,
-                               bool regenerate_source_file = false) {
-        return session_->upsert_data_type_with_file(std::move(type), std::move(file), expected,
-                                                    regenerate_source_file);
-    }
-
-    /// Commits one ordered generated type-file binding and returns its revision.
-    /// @param file Generated data-type file binding to create, update, or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
-        return session_->upsert_data_type_file(std::move(file), expected);
-    }
-
     /// Commits related generated-source memberships and per-file layout settings in one synchronous event batch.
     [[nodiscard]] core::Result<core::Revision>
     mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
@@ -490,15 +470,6 @@ public:
     [[nodiscard]] core::Result<core::Revision> remove_data_type(std::string type_id,
                                                                 std::optional<core::Revision> expected = std::nullopt) {
         return session_->remove_data_type(std::move(type_id), expected);
-    }
-
-    /// Removes one generated type-file binding after caller-side emptiness validation.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt,
-                          bool regenerate_source_file = false) {
-        return session_->remove_data_type_file(std::move(file_id), expected, regenerate_source_file);
     }
 
     /// Queues native decompilation for one current function snapshot at a selected background/interactive priority.

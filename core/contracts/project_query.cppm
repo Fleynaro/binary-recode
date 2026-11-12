@@ -21,9 +21,6 @@ import recode.core.source_materialization;
 
 export namespace recode::core::contracts {
 
-/// Maximum number of distinct type identities accepted by one generated-file dependency lookup.
-inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4096U};
-
 /// Maximum number of distinct type identities accepted by one compact type-size lookup.
 inline constexpr std::size_t maximum_project_model_type_size_lookup_count{4096U};
 
@@ -122,7 +119,7 @@ struct ProjectModelDataTypeSize final {
     friend bool operator==(const ProjectModelDataTypeSize&, const ProjectModelDataTypeSize&) = default;
 };
 
-/// Carries stable identity, readable name, and source-renderer kind for one bounded set of type-file members.
+/// Carries stable identity, readable name, and source-renderer kind for one bounded set of type members.
 struct ProjectModelDataTypeName final {
     /// Stable canonical type identity selected by the query.
     std::string type_id;
@@ -310,8 +307,6 @@ enum class ProjectModelEnumerationKind : std::uint8_t {
     memory_regions,
     /// Every data-type descriptor returned by the pinned project query.
     data_types,
-    /// Every generated type-file binding returned by the pinned project query.
-    data_type_files
 };
 
 /// Names one whole-project collection read without tying it to a global revision number.
@@ -1017,16 +1012,6 @@ struct ProjectModelNamespaceTextSearchPage final {
     return {};
 }
 
-/// Maps one current type identity to a generated header that contains it.
-struct ProjectModelTypeFilePath final {
-    /// Stable identity of the type included by a generated source file.
-    std::string type_id;
-    /// Canonical project-relative header path bound to the type.
-    std::string relative_path;
-    /// Stable identity of the generated header that owns the type.
-    std::string file_id;
-};
-
 /// Bounded file-picker row containing no membership payload or hydrated entity data.
 struct GeneratedSourceFileSummary final {
     /// Stable file identity selected by placement editors.
@@ -1473,8 +1458,7 @@ validate_project_model_partition_page(const ProjectModelPartitionPage& page, Pro
 struct ProjectModelEnumerationPage final {
     /// One typed collection-family page; keyset reads reuse this exact row representation.
     using Rows = std::variant<std::vector<FunctionSnapshot>, std::vector<Instruction>, std::vector<DataObject>,
-                              std::vector<Symbol>, std::vector<MemoryRegion>, std::vector<DataTypeDescriptor>,
-                              std::vector<DataTypeFileBinding>>;
+                              std::vector<Symbol>, std::vector<MemoryRegion>, std::vector<DataTypeDescriptor>>;
 
     /// Collection family whose rows are returned by this page.
     ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
@@ -1528,9 +1512,6 @@ struct ProjectModelEnumerationPage final {
                 case ProjectModelEnumerationKind::data_types:
                     matches = std::is_same_v<Rows, std::vector<DataTypeDescriptor>>;
                     break;
-                case ProjectModelEnumerationKind::data_type_files:
-                    matches = std::is_same_v<Rows, std::vector<DataTypeFileBinding>>;
-                    break;
                 default:
                     break;
             }
@@ -1572,9 +1553,6 @@ encode_project_model_enumeration_key(const ProjectModelEnumeration& enumeration)
             break;
         case ProjectModelEnumerationKind::data_types:
             collection = "data-types";
-            break;
-        case ProjectModelEnumerationKind::data_type_files:
-            collection = "data-type-files";
             break;
         default:
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1624,8 +1602,6 @@ encode_project_model_enumeration_key(const ProjectModelEnumeration& enumeration)
         kind = ProjectModelEnumerationKind::memory_regions;
     else if (key == "data-types")
         kind = ProjectModelEnumerationKind::data_types;
-    else if (key == "data-type-files")
-        kind = ProjectModelEnumerationKind::data_type_files;
     else
         return std::unexpected(
             Error::make(DiagnosticCode::unsupported, "Project-model enumeration collection is not supported"));
@@ -2067,28 +2043,6 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot search current namespace paths with bounded pages"));
-    }
-
-    /// Resolves one generated type-file binding by its exact relative path without enumerating the project catalog.
-    /// @param relative_path Canonical project-relative header path selected by an indexed type or field result.
-    /// @return The matching binding, no value when the path is not generated, or a storage diagnostic.
-    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>>
-    data_type_file_by_path(std::string_view relative_path) const {
-        static_cast<void>(relative_path);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot resolve one generated type file by indexed path"));
-    }
-
-    /// Resolves generated header paths for a bounded set of type identities through the membership index.
-    /// @param type_ids Distinct or repeated canonical type identities whose header dependencies are needed.
-    /// @return Existing type-to-header memberships in stable order, or an argument, storage, or unsupported error.
-    [[nodiscard]] virtual Result<std::vector<ProjectModelTypeFilePath>>
-    data_type_file_paths_for_types(std::span<const std::string> type_ids) const {
-        static_cast<void>(type_ids);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot resolve generated type headers by indexed membership"));
     }
 
     /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.
@@ -2818,9 +2772,6 @@ public:
             "This project query provider cannot read the indexed maximum data type size"));
     }
 
-    /// Returns all generated type-file bindings in deterministic path order.
-    [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;
-
     /// Resolves one managed generated-source file through its indexed stable identity.
     /// Expected work is one file-index lookup plus hydration of only that file's bounded member list.
     [[nodiscard]] virtual Result<std::optional<GeneratedSourceFile>>
@@ -2922,15 +2873,6 @@ public:
                                            "This project query provider cannot page generated-source files"));
     }
 
-    /// Returns one generated type-file binding by its stable identity without enumerating the project catalog.
-    /// @param id Stable identity of the generated header binding stored on the selected type.
-    /// @return The matching binding, no value when it is absent, or a storage/unsupported diagnostic.
-    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>> data_type_file(std::string_view id) const {
-        static_cast<void>(id);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot resolve one generated type file by stable identity"));
-    }
 };
 
 } // namespace recode::core::contracts

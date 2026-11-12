@@ -117,7 +117,7 @@ public:
 
     /// Maps one exact generated type-header buffer without exposing the service's source-map implementation.
     [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
-    map_type_file(const SourceMaterializationTypeFileMapRequest& request) const = 0;
+    map_type_declarations(const SourceMaterializationTypeDeclarationMapRequest& request) const = 0;
 
     /// Maps namespace declaration tokens for one canonical function namespace in exact generated-file bytes.
     [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>

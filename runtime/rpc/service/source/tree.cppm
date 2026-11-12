@@ -32,25 +32,11 @@ inline constexpr std::size_t synchronous_workspace_function_inventory_limit{4'09
     return !function.external && !function.body.empty();
 }
 
-/// Supplies one data-type-file binding and the canonical type records that should appear in that file.
-struct SourceTreeTypeFile final {
-    /// Canonical identity, project-relative path, and order for this generated header.
-    core::DataTypeFileBinding binding;
-    /// Resolved descriptors that will be rendered; an empty list can still be a live mixed header.
-    std::vector<core::DataTypeDescriptor> types;
-    /// Generic per-file membership and ordering, when this path is shared with other generated entities.
-    std::optional<core::GeneratedSourceFile> generated_layout;
-};
-
-/// One project-relative global header shard prepared for a synchronous source-tree publication.
-struct SourceTreeGlobalFile final {
-    /// Stable generic generated-source file identity used by layout and ownership controls.
-    std::string file_id;
-    /// Managed `.h` path rendered for one bounded global-member set.
-    std::string relative_path;
-    /// Complete source text for that header or the default umbrella header.
-    std::string source;
-    /// Canonical materializer output for files that need publication during this tree pass.
+/// Carries one physical file record and any already prepared bytes into source-tree publication.
+struct SourceTreeFile final {
+    /// Canonical identity, path, format, layout settings, and mixed-kind membership for this file.
+    core::GeneratedSourceFile file;
+    /// Exact renderer output when this pass needed to rebuild the physical file.
     std::optional<core::SourceMaterializedFile> materialized;
 };
 
@@ -81,18 +67,21 @@ struct SourceTreeContext final {
     std::filesystem::path project_root;
     /// Canonical/project revision reported to editor clients.
     std::uint64_t source_version{};
-    /// True when the current type model and every readonly header's filesystem fingerprint match the last publish.
-    bool type_files_are_current{};
+    /// True when generic header records and their filesystem fingerprints match the last publish.
+    bool source_files_are_current{};
     /// True when the small global-shard manifest and every shard's filesystem identity match this source revision.
     bool global_files_are_current{};
-    /// Type-file inputs whose span remains valid for this publication call.
-    std::span<const SourceTreeTypeFile> type_files;
+    /// Generic physical file records whose span remains valid for this publication call.
+    std::span<const SourceTreeFile> source_files;
     /// Canonical functions whose span remains valid for this publication call.
     std::span<const core::FunctionSnapshot> functions;
     /// Whole-project function count used to keep default folder-depth decisions consistent across bounded pages.
     std::size_t function_layout_count{};
     /// Resolves one function's current definition/header paths by indexed role ownership.
     std::function<std::pair<std::string, std::string>(const core::FunctionSnapshot&)> function_source_paths;
+    /// Resolves the generic physical file identity for one function role when it has an explicit owner.
+    std::function<std::string(const core::FunctionSnapshot&, core::GeneratedSourceEntityRole)>
+        function_source_file_id;
     /// True while missing function sources are produced outside the RPC request path.
     bool function_materialization_pending{};
     /// True when a persisted manifest proves these source files match this revision.
@@ -110,8 +99,8 @@ struct SourceTreeContext final {
     std::size_t generation_candidate_count{};
     /// Progress snapshot returned with the generated file inventory.
     SourceTreeGenerationStatus function_generation;
-    /// Renders one type file or a mixed header from its indexed file layout.
-    std::function<core::SourceMaterializedFile(const SourceTreeTypeFile&)> render_type_file;
+    /// Renders one generic header using all of its indexed members.
+    std::function<core::SourceMaterializedFile(const core::GeneratedSourceFile&)> render_header_file;
     /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
     std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
@@ -119,13 +108,13 @@ struct SourceTreeContext final {
     /// Reports whether the function source and header pair was already published to disk.
     std::function<bool(const core::FunctionSnapshot&)> function_files_materialized;
     /// Refreshes the derived global-symbol cache and returns bounded global header shards.
-    std::function<std::vector<SourceTreeGlobalFile>()> prepare_global_sources;
+    std::function<std::vector<SourceTreeFile>()> prepare_global_sources;
 };
 
 /// Publishes the generated source tree, removes stale files, and serializes its stable editor-facing inventory.
 class GeneratedSourceTreeService final {
 public:
-    /// Reconciles files using the historical type, global, and function stage order.
+    /// Reconciles generic physical files while retaining bounded type, global, and function render stages.
     /// @param context Canonical source snapshot plus backend render/decompile callbacks.
     /// @return The generated root, source version, removed relative paths, and active files.
     /// @throws RpcError when a required callback or filesystem operation fails.
@@ -134,8 +123,8 @@ public:
                              "rpc"};
         const auto started_at = std::chrono::steady_clock::now();
         span.attribute("recode.source_tree.source_version", static_cast<std::int64_t>(context.source_version));
-        span.attribute("recode.source_tree.type_file_count", static_cast<std::int64_t>(context.type_files.size()));
-        span.attribute("recode.source_tree.type_headers_reused", context.type_files_are_current);
+        span.attribute("recode.source_tree.source_file_count", static_cast<std::int64_t>(context.source_files.size()));
+        span.attribute("recode.source_tree.source_files_reused", context.source_files_are_current);
         span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
         span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
@@ -164,7 +153,7 @@ public:
                 }
             }
         } outcome_guard{span, failure_stage};
-        if (!context.render_type_file || !context.publish_source_file || !context.function_artifact_available ||
+        if (!context.render_header_file || !context.publish_source_file || !context.function_artifact_available ||
             !context.function_files_materialized || !context.prepare_global_sources)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
@@ -183,111 +172,126 @@ public:
 
         JsonValue::Array files;
         JsonValue::Array removed_files;
-        std::set<std::string> active_type_paths;
+        std::unordered_map<std::string, std::size_t> file_rows_by_path;
+        const auto serialize_members = [](std::span<const core::GeneratedSourceFileMember> members) {
+            JsonValue::Array values;
+            values.reserve(members.size());
+            for (std::size_t ordinal{}; ordinal < members.size(); ++ordinal) {
+                const auto& member = members[ordinal];
+                values.push_back(object({{"entityKind", std::string{core::generated_source_entity_kind_name(
+                                                               member.entity_kind)}},
+                                         {"entityId", member.entity_id},
+                                         {"role", std::string{core::generated_source_entity_role_name(
+                                                      member.role)}},
+                                         {"ordinal", static_cast<std::int64_t>(ordinal)}}));
+            }
+            return values;
+        };
+        const auto append_file = [&files, &file_rows_by_path](JsonValue row) {
+            const auto relative_path = row.at("relativePath").string();
+            const auto [found, inserted] = file_rows_by_path.emplace(relative_path, files.size());
+            if (inserted) {
+                files.push_back(std::move(row));
+                return;
+            }
+            auto& current = files[found->second].object();
+            const auto& incoming = row.object();
+            if (current.at("kind").string() != incoming.at("kind").string())
+                throw RpcError{-32001, "Generated source path has conflicting file roles: " + relative_path};
+            if (current.at("fileId").string() != incoming.at("fileId").string())
+                throw RpcError{-32001, "Generated source path has conflicting file identities: " + relative_path};
+            current.at("materialized") = JsonValue{current.at("materialized").boolean() &&
+                                                    incoming.at("materialized").boolean()};
+            auto& current_members = current.at("members").array();
+            for (const auto& member : incoming.at("members").array()) {
+                const auto same_member = [&member](const JsonValue& existing) {
+                    return existing.at("entityKind").string() == member.at("entityKind").string() &&
+                           existing.at("entityId").string() == member.at("entityId").string() &&
+                           existing.at("role").string() == member.at("role").string();
+                };
+                if (std::ranges::none_of(current_members, same_member)) {
+                    auto ordered = member.object();
+                    ordered.insert_or_assign("ordinal", JsonValue{static_cast<std::int64_t>(current_members.size())});
+                    current_members.emplace_back(std::move(ordered));
+                }
+            }
+        };
+        std::set<std::string> active_source_paths;
         std::size_t type_count{};
-        bool type_output_paths_unique{true};
-        std::int64_t type_render_elapsed_us{};
-        std::int64_t type_write_elapsed_us{};
-        std::int64_t type_content_bytes{};
-        std::int64_t type_write_file_count{};
-        const auto type_stage_started_at = std::chrono::steady_clock::now();
-        failure_stage = "type_files";
-        for (const auto& file : context.type_files) {
-            type_count += file.types.size();
-            const bool has_non_type_members = file.generated_layout &&
-                std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
-                    return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
-                });
-            if ((!file.types.empty() || has_non_type_members) &&
-                !active_type_paths.insert(file.binding.relative_path).second)
-                type_output_paths_unique = false;
+        bool source_output_paths_unique{true};
+        std::int64_t source_file_render_elapsed_us{};
+        std::int64_t source_file_write_elapsed_us{};
+        std::int64_t source_file_content_bytes{};
+        std::int64_t source_file_write_count{};
+        const auto source_file_stage_started_at = std::chrono::steady_clock::now();
+        failure_stage = "source_files";
+        for (const auto& source_file : context.source_files) {
+            const auto& file = source_file.file;
+            type_count += static_cast<std::size_t>(std::ranges::count_if(file.members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            }));
+            if (!file.members.empty() && !active_source_paths.insert(file.relative_path).second)
+                source_output_paths_unique = false;
         }
-        std::size_t type_render_worker_count{};
-        std::int64_t type_render_wall_elapsed_us{};
-        for (const auto& file : context.type_files) {
-            const bool has_non_type_members = file.generated_layout &&
-                std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
-                    return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
-                });
-            if (file.types.empty() && !has_non_type_members) {
-                if (GeneratedSourceRepository::remove_generated_file(root / file.binding.relative_path))
-                    removed_files.emplace_back(file.binding.relative_path);
+        std::size_t source_file_render_worker_count{};
+        std::int64_t source_file_render_wall_elapsed_us{};
+        for (const auto& source_file : context.source_files) {
+            const auto& file = source_file.file;
+            if (file.members.empty()) {
+                if (GeneratedSourceRepository::remove_generated_file(root / file.relative_path))
+                    removed_files.emplace_back(file.relative_path);
                 continue;
             }
-            JsonValue::Array type_ids;
-            for (const auto& type : file.types)
-                type_ids.emplace_back(type.id);
-            const auto source_path = root / file.binding.relative_path;
-            const auto& layout = file.generated_layout;
-            const auto kind = layout && std::ranges::any_of(layout->members, [](const auto& member) {
-                                  return member.entity_kind == core::GeneratedSourceEntityKind::function;
-                              })
-                                  ? "function-header"
-                                  : layout && std::ranges::any_of(layout->members, [](const auto& member) {
-                                        return member.entity_kind == core::GeneratedSourceEntityKind::global;
-                                    })
-                                        ? "global-header"
-                                        : "type-header";
-            files.push_back(object({{"relativePath", file.binding.relative_path},
-                                    {"absolutePath", source_path.generic_string()},
-                                    {"kind", kind},
-                                    {"materialized", true},
-                                    {"entityId", layout && !layout->members.empty()
-                                                     ? layout->members.front().entity_id
-                                                     : file.binding.id},
-                                    {"entityName", std::filesystem::path(file.binding.relative_path).stem().string()},
-                                    {"fileId", layout ? layout->id : file.binding.id},
-                                    {"typeIds", std::move(type_ids)},
-                                    {"language", "cpp"}}));
+            const auto source_path = root / file.relative_path;
+            append_file(object({{"relativePath", file.relative_path},
+                                {"absolutePath", source_path.generic_string()},
+                                {"kind", file.kind == core::GeneratedSourceFileKind::header ? "header"
+                                                                                             : "implementation"},
+                                {"materialized", true},
+                                {"fileId", file.id},
+                                {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
+                                                 file.members})},
+                                {"language", "cpp"}}));
         }
 
-        if (!context.type_files_are_current) {
-            // Each bound header is independent. Render and publish a small, bounded number concurrently; each worker
-            // releases its one header buffer immediately after writing so the working set does not grow with the
-            // total type catalog.
-            constexpr std::size_t type_render_worker_limit{4U};
-            constexpr std::size_t parallel_type_render_minimum_files{8U};
+        if (!context.source_files_are_current) {
+            // Each physical header is rendered from its complete shared membership record. A small bounded worker
+            // set releases each buffer after publication so the retained working set stays bounded.
+            constexpr std::size_t source_file_render_worker_limit{4U};
+            constexpr std::size_t parallel_source_file_render_minimum_files{8U};
             std::size_t nonempty_file_count{};
-            for (const auto& file : context.type_files) {
-                const bool has_non_type_members = file.generated_layout &&
-                    std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
-                        return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
-                    });
-                nonempty_file_count += file.types.empty() && !has_non_type_members ? 0U : 1U;
-            }
+            for (const auto& file : context.source_files)
+                nonempty_file_count += file.file.members.empty() ? 0U : 1U;
             const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
-            type_render_worker_count = nonempty_file_count == 0U
+            source_file_render_worker_count = nonempty_file_count == 0U
                                            ? 0U
-                                           : !type_output_paths_unique ||
-                                                     nonempty_file_count < parallel_type_render_minimum_files
+                                           : !source_output_paths_unique ||
+                                                     nonempty_file_count < parallel_source_file_render_minimum_files
                                                  ? 1U
-                                                 : std::min(type_render_worker_limit,
+                                                 : std::min(source_file_render_worker_limit,
                                                             std::max<std::size_t>(1U, hardware_worker_count));
-            struct TypeRenderWorkerMetrics final {
+            struct SourceFileRenderWorkerMetrics final {
                 std::int64_t render_elapsed_us{};
                 std::int64_t write_elapsed_us{};
                 std::int64_t content_bytes{};
                 std::int64_t completed_file_count{};
                 std::exception_ptr error;
             };
-            std::vector<TypeRenderWorkerMetrics> worker_metrics(type_render_worker_count);
+            std::vector<SourceFileRenderWorkerMetrics> worker_metrics(source_file_render_worker_count);
             std::atomic_size_t next_file{};
             const auto render_and_publish = [&](std::size_t worker_index) {
                 auto& metrics = worker_metrics[worker_index];
                 while (true) {
                     const auto index = next_file.fetch_add(1U, std::memory_order_relaxed);
-                    if (index >= context.type_files.size())
+                    if (index >= context.source_files.size())
                         return;
-                    const auto& file = context.type_files[index];
-                    const bool has_non_type_members = file.generated_layout &&
-                        std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
-                            return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
-                        });
-                    if (file.types.empty() && !has_non_type_members)
+                    const auto& file = context.source_files[index].file;
+                    if (file.members.empty())
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
-                        auto materialized = context.render_type_file(file);
+                        auto materialized = context.render_header_file(file);
                         const auto& source_text = materialized.content;
                         metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                          std::chrono::steady_clock::now() - render_started_at)
@@ -307,53 +311,53 @@ public:
                 }
             };
             const auto render_wall_started_at = std::chrono::steady_clock::now();
-            if (type_render_worker_count <= 1U) {
-                if (type_render_worker_count == 1U)
+            if (source_file_render_worker_count <= 1U) {
+                if (source_file_render_worker_count == 1U)
                     render_and_publish(0U);
             } else {
                 std::vector<std::jthread> workers;
-                workers.reserve(type_render_worker_count);
+                workers.reserve(source_file_render_worker_count);
                 try {
-                    for (std::size_t worker_index{}; worker_index < type_render_worker_count; ++worker_index)
+                    for (std::size_t worker_index{}; worker_index < source_file_render_worker_count; ++worker_index)
                         workers.emplace_back(render_and_publish, worker_index);
                 } catch (const std::system_error&) {
                     // Threads already started can consume the full atomic worklist; fall back inline only if none
                     // could be created so a constrained host still completes the same deterministic work.
                     if (workers.empty()) {
-                        type_render_worker_count = 1U;
+                        source_file_render_worker_count = 1U;
                         worker_metrics.resize(1U);
                         render_and_publish(0U);
                     } else {
-                        type_render_worker_count = workers.size();
+                        source_file_render_worker_count = workers.size();
                     }
                 }
                 for (auto& worker : workers)
                     if (worker.joinable())
                         worker.join();
             }
-            type_render_wall_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            source_file_render_wall_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                               std::chrono::steady_clock::now() - render_wall_started_at)
                                               .count();
             for (const auto& metrics : worker_metrics) {
                 if (metrics.error)
                     std::rethrow_exception(metrics.error);
-                type_render_elapsed_us += metrics.render_elapsed_us;
-                type_write_elapsed_us += metrics.write_elapsed_us;
-                type_content_bytes += metrics.content_bytes;
-                type_write_file_count += metrics.completed_file_count;
+                source_file_render_elapsed_us += metrics.render_elapsed_us;
+                source_file_write_elapsed_us += metrics.write_elapsed_us;
+                source_file_content_bytes += metrics.content_bytes;
+                source_file_write_count += metrics.completed_file_count;
             }
         }
 
-        // Entity moves clean their old file synchronously. A broad tree refresh must not delete custom mixed headers
-        // merely because their path is not currently named by a legacy type binding.
+        // Entity moves clean their old file synchronously. A broad tree refresh preserves registered mixed files
+        // outside the current bounded source-member inventory.
         span.attribute("recode.source_tree.type_count", static_cast<std::int64_t>(type_count));
-        span.attribute("recode.source_tree.type_render_worker_count", static_cast<std::int64_t>(type_render_worker_count));
-        span.attribute("recode.source_tree.type_render_wall_elapsed_us", type_render_wall_elapsed_us);
-        const auto type_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                               std::chrono::steady_clock::now() - type_stage_started_at)
+        span.attribute("recode.source_tree.source_file_render_worker_count", static_cast<std::int64_t>(source_file_render_worker_count));
+        span.attribute("recode.source_tree.source_file_render_wall_elapsed_us", source_file_render_wall_elapsed_us);
+        const auto source_file_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                               std::chrono::steady_clock::now() - source_file_stage_started_at)
                                                .count();
-        span.attribute("recode.source_tree.type_stage_duration_ms",
-                       static_cast<double>(type_stage_elapsed_us) / 1000.0);
+        span.attribute("recode.source_tree.source_file_stage_duration_ms",
+                       static_cast<double>(source_file_stage_elapsed_us) / 1000.0);
 
         const auto globals_root = root / "globals";
         const auto global_stage_started_at = std::chrono::steady_clock::now();
@@ -366,13 +370,14 @@ public:
         std::set<std::string> active_global_paths;
         std::set<std::string> unique_global_paths;
         for (const auto& file : global_files) {
-            const std::filesystem::path relative{file.relative_path};
-            if (file.file_id.empty() || !file.relative_path.starts_with("globals/") ||
-                !file.relative_path.ends_with(".h") ||
-                relative.is_absolute() || relative.lexically_normal().generic_string() != file.relative_path ||
-                !unique_global_paths.emplace(file.relative_path).second)
+            const auto& record = file.file;
+            const std::filesystem::path relative{record.relative_path};
+            if (record.id.empty() || !record.relative_path.starts_with("globals/") ||
+                record.kind != core::GeneratedSourceFileKind::header || !record.relative_path.ends_with(".h") ||
+                relative.is_absolute() || relative.lexically_normal().generic_string() != record.relative_path ||
+                !unique_global_paths.emplace(record.relative_path).second)
                 throw RpcError{-32001, "Global source preparation returned an invalid or duplicate shard path"};
-            active_global_paths.emplace(file.relative_path);
+            active_global_paths.emplace(record.relative_path);
         }
         if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
             throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
@@ -404,29 +409,29 @@ public:
         bool default_global_file_reused{};
         for (std::size_t index = 0U; index < global_files.size(); ++index) {
             const auto& file = global_files[index];
-            const auto global_path = root / file.relative_path;
+            const auto& record = file.file;
+            const auto global_path = root / record.relative_path;
             const bool existed = std::filesystem::is_regular_file(global_path, error);
             if (error == std::errc::no_such_file_or_directory)
                 error.clear();
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated global source: " + error.message()};
-            if (index == 0U && file.relative_path ==
+            if (index == 0U && record.relative_path ==
                                    GeneratedSourceRepository::global_header_relative_path().generic_string())
                 default_global_file_reused = context.global_files_are_current && existed;
             if (!context.global_files_are_current || !existed) {
                 if (!file.materialized)
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
-                                               file.relative_path};
+                                               record.relative_path};
                 context.publish_source_file(*file.materialized);
             }
-            files.push_back(object({{"relativePath", file.relative_path},
-                                    {"absolutePath", global_path.generic_string()},
-                                    {"kind", "global-header"},
-                                    {"materialized", true},
-                                    {"entityId", file.file_id},
-                                    {"fileId", file.file_id},
-                                    {"entityName", std::filesystem::path{file.relative_path}.stem().string()},
-                                    {"language", "cpp"}}));
+            append_file(object({{"relativePath", record.relative_path},
+                                {"absolutePath", global_path.generic_string()},
+                                {"kind", "header"},
+                                {"materialized", true},
+                                {"fileId", record.id},
+                                {"members", serialize_members(record.members)},
+                                {"language", "cpp"}}));
         }
         span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -506,21 +511,36 @@ public:
             } else {
                 ++function_artifacts_pending;
             }
-            files.push_back(object({{"relativePath", relative_source.generic_string()},
-                                    {"absolutePath", source_path.generic_string()},
-                                    {"kind", "function-source"},
+            const std::array definition_member{core::GeneratedSourceFileMember{
+                core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                core::GeneratedSourceEntityRole::definition}};
+            append_file(object({{"relativePath", relative_source.generic_string()},
+                                {"absolutePath", source_path.generic_string()},
+                                {"kind", "implementation"},
+                                {"materialized", files_materialized},
+                                {"fileId", context.function_source_file_id
+                                               ? context.function_source_file_id(
+                                                     function, core::GeneratedSourceEntityRole::definition)
+                                               : "generated-source:" + relative_source.generic_string()},
+                                {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
+                                                 definition_member})},
+                                {"language", "cpp"}}));
+            if (!relative_header.empty()) {
+                const std::array declaration_member{core::GeneratedSourceFileMember{
+                    core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                    core::GeneratedSourceEntityRole::declaration}};
+                append_file(object({{"relativePath", relative_header.generic_string()},
+                                    {"absolutePath", header_path.generic_string()},
+                                    {"kind", "header"},
                                     {"materialized", files_materialized},
-                                    {"entityId", function.key.entity.value()},
-                                    {"entityName", function.name},
+                                    {"fileId", context.function_source_file_id
+                                                   ? context.function_source_file_id(
+                                                         function, core::GeneratedSourceEntityRole::declaration)
+                                                   : "generated-source:" + relative_header.generic_string()},
+                                    {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
+                                                     declaration_member})},
                                     {"language", "cpp"}}));
-            if (!relative_header.empty())
-                files.push_back(object({{"relativePath", relative_header.generic_string()},
-                                        {"absolutePath", header_path.generic_string()},
-                                        {"kind", "function-header"},
-                                        {"materialized", files_materialized},
-                                        {"entityId", function.key.entity.value()},
-                                        {"entityName", function.name},
-                                        {"language", "cpp"}}));
+            }
         }
         const auto function_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                    std::chrono::steady_clock::now() - function_stage_started_at)
@@ -572,15 +592,15 @@ public:
         // Keep phase totals queryable when thousands of nested model reads crowd detailed spans out of a trace.
         telemetry::log(telemetry::Severity::debug, "source",
                        "Generated source tree publication stages completed",
-                       std::array{telemetry::Field{"recode.source.tree.type_stage_elapsed_us", type_stage_elapsed_us},
-                                  telemetry::Field{"recode.source.tree.type_render_elapsed_us", type_render_elapsed_us},
-                                  telemetry::Field{"recode.source.tree.type_write_elapsed_us", type_write_elapsed_us},
-                                  telemetry::Field{"recode.source.tree.type_content_bytes", type_content_bytes},
-                                  telemetry::Field{"recode.source.tree.type_write_file_count", type_write_file_count},
-                                  telemetry::Field{"recode.source.tree.type_render_worker_count",
-                                                   static_cast<std::int64_t>(type_render_worker_count)},
-                                  telemetry::Field{"recode.source.tree.type_render_wall_elapsed_us",
-                                                   type_render_wall_elapsed_us},
+                       std::array{telemetry::Field{"recode.source.tree.source_file_stage_elapsed_us", source_file_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.source_file_render_elapsed_us", source_file_render_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.source_file_write_elapsed_us", source_file_write_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.source_file_content_bytes", source_file_content_bytes},
+                                  telemetry::Field{"recode.source.tree.source_file_write_count", source_file_write_count},
+                                  telemetry::Field{"recode.source.tree.source_file_render_worker_count",
+                                                   static_cast<std::int64_t>(source_file_render_worker_count)},
+                                  telemetry::Field{"recode.source.tree.source_file_render_wall_elapsed_us",
+                                                   source_file_render_wall_elapsed_us},
                                   telemetry::Field{"recode.source.tree.global_stage_elapsed_us", global_stage_elapsed_us},
                                   telemetry::Field{"recode.source.tree.function_stage_elapsed_us",
                                                    function_stage_elapsed_us},
@@ -588,8 +608,8 @@ public:
                                                    manifest_stage_elapsed_us},
                                   telemetry::Field{"recode.source.tree.total_elapsed_us", total_elapsed_us},
                                   telemetry::Field{"recode.source.tree.type_count", static_cast<std::int64_t>(type_count)},
-                                  telemetry::Field{"recode.source.tree.type_file_count",
-                                                   static_cast<std::int64_t>(context.type_files.size())},
+                                  telemetry::Field{"recode.source.tree.source_file_count",
+                                                   static_cast<std::int64_t>(context.source_files.size())},
                                   telemetry::Field{"recode.source.tree.function_count",
                                                    static_cast<std::int64_t>(context.functions.size())},
                                   telemetry::Field{"recode.source.tree.output_file_count",

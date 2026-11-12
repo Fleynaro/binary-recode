@@ -192,9 +192,9 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
         preparation_span.attribute(
             "recode.source.artifact.output_layout_resolution_elapsed_us", output_layout_resolution_elapsed_us);
         span.attribute("recode.source.task.file_layout_lookup_elapsed_us", output_layout_resolution_elapsed_us);
-        const auto default_header =
-            source::GeneratedSourceRepository::legacy_function_source_relative_path(function, ".h")
-                .generic_string();
+        const auto default_header = source::GeneratedSourceRepository::function_artifact_default_include_path(
+                                        function, context_.query_state.project_function_count)
+                                        .generic_string();
         const auto assigned_header = header_relative.generic_string();
         if (default_header != assigned_header) {
             const auto default_include = "#include \"" + default_header + "\"";
@@ -638,7 +638,6 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
 [[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_source_file(const core::SourceFileIdentity& identity, std::uint64_t requested_revision, std::string_view input_fingerprint, std::uint64_t source_cache_generation_id, std::stop_token stop) {
     telemetry::Span span{"source.file.task_regenerate", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
-    span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(identity.kind));
     span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
     span.attribute("recode.source.file.input_fingerprint_bytes", static_cast<std::int64_t>(input_fingerprint.size()));
     span.attribute("recode.source.file.cache_generation_id",
@@ -660,53 +659,6 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                  "Source-file task revision is not visible yet"));
     try {
-        if (identity.kind == core::SourceFileIdentityKind::data_type_binding) {
-            const auto binding = query->data_type_file(identity.id);
-            if (!binding)
-                return std::unexpected(binding.error());
-            if (binding->has_value()) {
-                const auto layout = query->generated_source_file_by_path(binding->value().relative_path);
-                if (!layout)
-                    return std::unexpected(layout.error());
-                if (layout->has_value()) {
-                    std::unique_lock path_publication_lock{
-                        source_file_publication_lock_for(layout->value().relative_path)};
-                    const core::SourceFileIdentity layout_identity{
-                        core::SourceFileIdentityKind::generated_layout, layout->value().id};
-                    if (source_cache_generation_id == 0U &&
-                        source_file_index_covers(layout_identity, layout->value().relative_path,
-                                                 requested_revision)) {
-                        mark_function_file_members_materialized(layout->value());
-                        span.result("already_current");
-                        return {};
-                    }
-                    publish_current_generated_source_file(layout->value(), false);
-                    span.result("layout_published");
-                    return {};
-                }
-                std::unique_lock path_publication_lock{
-                    source_file_publication_lock_for(binding->value().relative_path)};
-                if (source_cache_generation_id == 0U &&
-                    source_file_index_covers(identity, binding->value().relative_path, requested_revision)) {
-                    span.result("already_current");
-                    return {};
-                }
-                auto types = load_data_types_for_source_file(binding->value().type_ids, query);
-                core::SourceMaterializedFile materialized;
-                static_cast<void>(generated_type_file(types, binding->value().relative_path, query,
-                                                      std::addressof(binding->value()), {}, {}, nullptr,
-                                                      std::addressof(materialized)));
-                if (stop.stop_requested())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::cancelled,
-                        "Source-file regeneration was cancelled before publishing its generated type header"));
-                publish_materialized_source_file(materialized);
-                span.result("type_binding_published");
-                return {};
-            }
-            return remove_obsolete_source_file(identity, span);
-        }
-
         const auto selected = query->generated_source_file(identity.id);
         if (!selected)
             return std::unexpected(selected.error());
@@ -727,7 +679,7 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         publish_current_generated_source_file(selected->value(), false);
         // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
         // Re-mark function members after the file and its dependency snapshot are both current; this also covers
-        // mixed headers, whose renderer does not set the standalone function-file marker itself.
+        // shared headers, whose renderer does not set the standalone function-file marker itself.
         mark_function_file_members_materialized(selected->value());
         span.result("generated_layout_published");
         return {};
@@ -742,8 +694,6 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
             telemetry::Severity::warning, "source",
             "Source-file regeneration cannot render a function without a durable decompilation artifact",
             std::array{telemetry::Field{"recode.source.file.identity", identity.id},
-                       telemetry::Field{"recode.source.file.identity_kind",
-                                        static_cast<std::int64_t>(identity.kind)},
                        telemetry::Field{"recode.source.file.missing_function_id", error.function_id()},
                        telemetry::Field{"recode.source.file.missing_artifact_output_kind", error.output_kind()}});
         return std::unexpected(diagnostic);
@@ -858,8 +808,6 @@ void BackendSourceRpcService::populate_function_dependency_snapshots(core::Sourc
 void BackendSourceRpcService::publish_materialized_source_file(const core::SourceMaterializedFile& file) const {
     telemetry::Span publication_span{"source.file.publish", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    publication_span.attribute("recode.source.file.identity_kind",
-                               static_cast<std::int64_t>(file.source_identity.kind));
     publication_span.attribute("recode.source.file.content_bytes",
                                static_cast<std::int64_t>(file.content.size()));
     publication_span.attribute("recode.source.file.dependency_count",
@@ -937,11 +885,7 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
         if (!current_layout)
             throw RpcError{-32001, "Unable to check the previous generated source-file layout: " +
                                        current_layout.error().message};
-        const auto current_binding = current_query->data_type_file_by_path(*previous_relative_path);
-        if (!current_binding)
-            throw RpcError{-32001, "Unable to check the previous generated type-file binding: " +
-                                       current_binding.error().message};
-        if (!current_layout->has_value() && !current_binding->has_value()) {
+        if (!current_layout->has_value()) {
             const auto old_target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                     old_relative_path;
             std::error_code remove_error;
@@ -957,41 +901,6 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
             throw RpcError{-32001, "Unable to refresh files including the moved source: " + queued.error().message};
     }
 
-    // A generic generated layout supersedes the legacy type-binding owner when both project to the same header.
-    // Preserve old include edges long enough to admit their bounded fan-out, then discard only the obsolete
-    // binding's outgoing snapshot; incoming include rows remain available to that coordinator.
-    if (file.source_identity.kind == core::SourceFileIdentityKind::generated_layout) {
-        const auto query = facade->query();
-        const auto binding = query ? query->data_type_file_by_path(file.relative_path)
-                                   : core::Result<std::optional<core::DataTypeFileBinding>>{
-                                         std::unexpected(core::Error::make(
-                                             core::DiagnosticCode::resource_unavailable,
-                                             "Current type-file ownership is unavailable"))};
-        if (!binding)
-            throw RpcError{-32001, "Unable to check legacy type-file ownership after publication: " +
-                                       binding.error().message};
-        if (binding->has_value()) {
-            const core::SourceFileIdentity legacy_identity{core::SourceFileIdentityKind::data_type_binding,
-                                                           binding->value().id};
-            if (legacy_identity != file.source_identity) {
-                const auto legacy_state = dependency_index->source_file_record(legacy_identity);
-                if (!legacy_state)
-                    throw RpcError{-32001, "Unable to inspect a superseded type-file index row: " +
-                                               legacy_state.error().message};
-                if (legacy_state->has_value()) {
-                    const std::vector<core::SourceFileIdentity> include_seed{legacy_identity};
-                    const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, 20, {}, false,
-                                                                              0U, include_seed);
-                    if (!queued)
-                        throw RpcError{-32001, "Unable to refresh source files including the prior type owner: " +
-                                                   queued.error().message};
-                    if (const auto removed = dependency_index->remove_source_file(legacy_identity); !removed)
-                        throw RpcError{-32001, "Unable to retire the superseded type-file index row: " +
-                                                   removed.error().message};
-                }
-            }
-        }
-    }
     follow_up_span.result("complete");
     publication_span.result("published");
 }
@@ -1021,10 +930,7 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
                                             "The current generated-source layout is unavailable"))};
         if (!layout)
             return std::unexpected(layout.error());
-        const auto binding = query->data_type_file_by_path(previous->value().relative_path);
-        if (!binding)
-            return std::unexpected(binding.error());
-        if (!layout->has_value() && !binding->has_value()) {
+        if (!layout->has_value()) {
             std::error_code error;
             const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                 relative_path;
@@ -1046,7 +952,7 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
     core::SourceMaterializedFile file;
     file.file_id = layout.id;
     file.source_identity = identity.value_or(
-        core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, layout.id});
+        core::SourceFileIdentity{layout.id});
     file.relative_path = layout.relative_path;
     file.file_kind = layout.kind;
     file.generation = std::max<std::uint64_t>(1U, source_version());
@@ -1230,7 +1136,7 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
             for (const auto& summary : *summaries)
                 owners_by_path.insert_or_assign(
                     std::filesystem::path{summary.relative_path}.generic_string(),
-                    core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, summary.id});
+                    core::SourceFileIdentity{summary.id});
         }
     }
     std::vector<std::string> referenced_type_ids;
@@ -1244,14 +1150,18 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
     constexpr std::size_t type_batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
     for (std::size_t offset{}; query && offset < referenced_type_ids.size(); offset += type_batch_size) {
         const auto count = std::min(type_batch_size, referenced_type_ids.size() - offset);
-        const auto memberships = query->data_type_file_paths_for_types(
-            std::span<const std::string>{referenced_type_ids}.subspan(offset, count));
+        std::vector<core::GeneratedSourceFileMember> members;
+        members.reserve(count);
+        for (const auto& type_id : std::span<const std::string>{referenced_type_ids}.subspan(offset, count))
+            members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                               core::GeneratedSourceEntityRole::declaration});
+        const auto memberships = query->generated_source_member_owners(members);
         if (!memberships)
-            throw RpcError{-32001, "Unable to resolve included type-file owners: " + memberships.error().message};
+            throw RpcError{-32001, "Unable to resolve included type source owners: " + memberships.error().message};
         for (const auto& membership : *memberships)
             owners_by_path.try_emplace(
                 std::filesystem::path{membership.relative_path}.generic_string(),
-                core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding, membership.file_id});
+                core::SourceFileIdentity{membership.file_id});
     }
     for (const auto& path : include_paths) {
         if (const auto owner = owners_by_path.find(path); owner != owners_by_path.end()) {
@@ -1285,37 +1195,14 @@ void BackendSourceRpcService::publish_current_generated_source_file(const core::
     span.attribute("recode.source.file.extension",
                    std::filesystem::path{file.relative_path}.extension().string());
     std::scoped_lock path_publication_lock{source_file_publication_lock_for(file.relative_path)};
-    const auto has_kind = [&](core::GeneratedSourceEntityKind kind) {
-        return std::ranges::any_of(file.members, [kind](const auto& member) {
-            return member.entity_kind == kind;
-        });
-    };
-    const bool has_functions = has_kind(core::GeneratedSourceEntityKind::function);
-    const bool has_globals = has_kind(core::GeneratedSourceEntityKind::global);
-    const bool has_types = has_kind(core::GeneratedSourceEntityKind::data_type);
     if (file.kind == core::GeneratedSourceFileKind::implementation) {
         publish_function_file_layout(file, std::nullopt, {}, nullptr, queue_missing_function_artifacts);
         span.result("implementation_published");
         return;
     }
-    if (has_functions || (has_globals && has_types)) {
-        static_cast<void>(publish_mixed_header_file_layout(file, std::nullopt, {}, true, nullptr,
-                                                           queue_missing_function_artifacts));
-        span.result("mixed_header_published");
-        return;
-    }
-    if (has_globals || file.members.empty()) {
-        static_cast<void>(publish_global_file_layout(file));
-        span.result("global_header_published");
-        return;
-    }
-    if (has_types) {
-        static_cast<void>(publish_type_header(file.members.front().entity_id,
-                                              file.members.front().entity_id));
-        span.result("type_header_published");
-        return;
-    }
-    throw RpcError{-32602, "The selected generated source file has no supported declaration members."};
+    static_cast<void>(publish_generated_source_header_file_layout(file, std::nullopt, {},
+                                                                  queue_missing_function_artifacts));
+    span.result("header_published");
 }
 
 [[nodiscard]] std::optional<std::vector<core::GeneratedSourceFile>>
@@ -1377,32 +1264,15 @@ BackendSourceRpcService::existing_function_file_layouts(const core::FunctionSnap
     const auto* source_file = selected_file_for(source_owner, members[0],
                                                 core::GeneratedSourceFileKind::implementation);
     const auto* header_file = selected_file_for(header_owner, members[1], core::GeneratedSourceFileKind::header);
-    const auto is_legacy_automatic_singleton = [&](const core::contracts::GeneratedSourceMemberOwner* owner,
-                                                   const core::GeneratedSourceFile* file,
-                                                   const core::GeneratedSourceFileMember& member,
-                                                   std::string_view extension) {
-        if (owner == nullptr || file == nullptr || context_.query_state.project_function_count >
-                                                       source::GeneratedSourceRepository::
-                                                           default_function_directory_member_limit)
-            return false;
-        const auto legacy_path =
-            source::GeneratedSourceRepository::legacy_function_source_relative_path(function, extension)
-                .generic_string();
-        return owner->file_id == "generated-source:" + legacy_path && owner->relative_path == legacy_path &&
-               file->members.size() == 1U && file->members.front() == member;
-    };
-    const bool source_legacy =
-        is_legacy_automatic_singleton(source_owner, source_file, members[0], ".cpp");
-    const bool header_legacy = is_legacy_automatic_singleton(header_owner, header_file, members[1], ".h");
     if (source_owner != nullptr)
-        source_relative = source_legacy ? default_source : std::filesystem::path{source_owner->relative_path};
+        source_relative = std::filesystem::path{source_owner->relative_path};
     if (header_owner != nullptr)
-        header_relative = header_legacy ? default_header : std::filesystem::path{header_owner->relative_path};
+        header_relative = std::filesystem::path{header_owner->relative_path};
     else if (source_owner != nullptr)
         header_relative.clear();
 
-    // A missing definition file or an automatic legacy singleton needs the bounded layout-registration path.
-    if (source_file == nullptr || source_legacy || (header_owner != nullptr && header_legacy))
+    // A missing definition file needs the bounded layout-registration path.
+    if (source_file == nullptr)
         return std::nullopt;
     std::vector<core::GeneratedSourceFile> files;
     files.reserve(2U);
@@ -1558,48 +1428,6 @@ void BackendSourceRpcService::include_materialized_type_declarations(const std::
             ordered_members.push_back(std::move(layout->members[index]));
         layout->members = std::move(ordered_members);
     }
-}
-
-[[nodiscard]] core::Result<void>
-BackendSourceRpcService::merge_legacy_type_file_members(const std::shared_ptr<const core::contracts::IProjectQuery>& query, core::GeneratedSourceFile& file) {
-    if (!query || file.kind != core::GeneratedSourceFileKind::header)
-        return {};
-    const auto legacy = query->data_type_file_by_path(file.relative_path);
-    if (!legacy) {
-        if (legacy.error().code == core::DiagnosticCode::unsupported)
-            return {};
-        return std::unexpected(legacy.error());
-    }
-    if (!*legacy)
-        return {};
-
-    constexpr std::size_t maximum_layout_member_count{50'000U};
-    if (file.members.size() > maximum_layout_member_count)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Generated-source layout exceeds its member-count bound"));
-    std::unordered_set<std::string> existing_type_ids;
-    existing_type_ids.reserve(file.members.size());
-    for (const auto& member : file.members)
-        if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
-            member.role == core::GeneratedSourceEntityRole::declaration)
-            existing_type_ids.emplace(member.entity_id);
-    const auto& binding = legacy->value();
-    const auto additional_capacity =
-        std::min(maximum_layout_member_count - file.members.size(), binding.type_ids.size());
-    file.members.reserve(file.members.size() + additional_capacity);
-    for (const auto& type_id : binding.type_ids) {
-        if (type_id.empty())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Legacy type-file layout contains an empty type identity"));
-        if (!existing_type_ids.emplace(type_id).second)
-            continue;
-        if (file.members.size() == maximum_layout_member_count)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Generated-source layout exceeds its member-count bound"));
-        file.members.push_back(
-            {core::GeneratedSourceEntityKind::data_type, type_id, core::GeneratedSourceEntityRole::declaration});
-    }
-    return {};
 }
 
 [[nodiscard]] bool BackendSourceRpcService::has_process_local_source_overlays(std::string_view function_id) const {

@@ -165,6 +165,7 @@ protected:
             test_name == "GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity" ||
             test_name == "OrdinaryFunctionPrototypeCanBeReplacedAndRestored" ||
             test_name == "NonresidentFunctionPrototypeMutationUsesBoundedSnapshot" ||
+            test_name == "GenericSourceFileSharesTypeFunctionAndGlobalMembers" ||
             test_name == "RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter" ||
             test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases";
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
@@ -235,6 +236,27 @@ protected:
         if (!service_)
             throw std::runtime_error("shared RPC service is not initialized");
         return *service_;
+    }
+
+    /// Returns whether one generic generated-source file contains the requested entity role.
+    [[nodiscard]] static bool source_file_has_member(const JsonValue& file, std::string_view entity_kind,
+                                                    std::string_view entity_id, std::string_view role) {
+        const auto* members = file.find("members");
+        return members != nullptr && members->is_array() &&
+               std::ranges::any_of(members->array(), [&](const JsonValue& member) {
+                   return member.at("entityKind").string() == entity_kind &&
+                          member.at("entityId").string() == entity_id && member.at("role").string() == role;
+               });
+    }
+
+    /// Returns whether one generic generated-source file contains any member with the requested kind and role.
+    [[nodiscard]] static bool source_file_has_member(const JsonValue& file, std::string_view entity_kind,
+                                                    std::string_view role) {
+        const auto* members = file.find("members");
+        return members != nullptr && members->is_array() &&
+               std::ranges::any_of(members->array(), [&](const JsonValue& member) {
+                   return member.at("entityKind").string() == entity_kind && member.at("role").string() == role;
+               });
     }
 
     /// Starts a profile only after an already queued native delta releases the project's single-run lifecycle slot.
@@ -480,15 +502,13 @@ protected:
             }
             last_tree = backend.handle("source/tree", object({}));
             const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
-                return file.at("kind").string() == "function-source" &&
-                       file.at("entityId").string() == function_id;
+                return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
             });
             if (source_file == last_tree.at("files").array().end())
                 throw std::runtime_error("Generated source inventory does not contain function " +
                                          std::string{function_id});
             const auto header_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
-                return file.at("kind").string() == "function-header" &&
-                       file.at("entityId").string() == function_id;
+                return file.at("kind").string() == "header" && source_file_has_member(file, "function", function_id, "declaration");
             });
             bool regeneration_tasks_complete = true;
             for (const auto* file : {std::addressof(*source_file),
@@ -552,12 +572,10 @@ protected:
         JsonValue file_status{nullptr};
         if (last_tree.is_object() && last_tree.find("files") != nullptr && last_tree.at("files").is_array()) {
             const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
-                return file.at("kind").string() == "function-source" &&
-                       file.at("entityId").string() == function_id;
+                return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
             });
             const auto header_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
-                return file.at("kind").string() == "function-header" &&
-                       file.at("entityId").string() == function_id;
+                return file.at("kind").string() == "header" && source_file_has_member(file, "function", function_id, "declaration");
             });
             const auto file_details = [](const auto& file, const auto& files) {
                 if (file == files.end())
@@ -1305,8 +1323,8 @@ protected:
     /// Creates a complete structure descriptor used by type mutation tests.
     /// @param id Stable identity of the item to look up or change.
     /// @param name Name to resolve, look up, or assign.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name, std::string file_id) {
+    /// @param name Name used by the canonical descriptor.
+    [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name) {
         // Field IDs are project-wide symbol identities, so derive them from the owning type in the shared fixture.
         const auto first_field_id = "field." + id + ".first";
         const auto second_field_id = "field." + id + ".second";
@@ -1315,7 +1333,6 @@ protected:
                        {"kind", "struct"},
                        {"size", std::int64_t{8}},
                        {"alignment", std::int64_t{4}},
-                       {"fileId", std::move(file_id)},
                        {"comment", "RPC integration structure"},
                        {"fields", JsonValue{JsonValue::Array{
                                       object({{"id", first_field_id},
@@ -1338,8 +1355,8 @@ protected:
     /// Creates an enum descriptor with signed values and duplicate-safe member IDs.
     /// @param id Stable identity of the item to look up or change.
     /// @param name Name to resolve, look up, or assign.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    [[nodiscard]] static JsonValue enum_descriptor(std::string id, std::string name, std::string file_id) {
+    /// @param name Name used by the canonical descriptor.
+    [[nodiscard]] static JsonValue enum_descriptor(std::string id, std::string name) {
         return object(
             {{"id", std::move(id)},
              {"name", std::move(name)},
@@ -1347,7 +1364,6 @@ protected:
              {"size", std::int64_t{4}},
              {"alignment", std::int64_t{4}},
              {"signed", true},
-             {"fileId", std::move(file_id)},
              {"enumValues",
               JsonValue{JsonValue::Array{
                   object({{"id", "enum.rpc.zero"}, {"name", "Zero"}, {"value", "-1"}, {"ordinal", std::int64_t{0}}}),
@@ -1358,8 +1374,8 @@ protected:
     /// Creates a function-signature descriptor with a parameter and calling-convention metadata.
     /// @param id Stable identity of the item to look up or change.
     /// @param name Name to resolve, look up, or assign.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    [[nodiscard]] static JsonValue signature_descriptor(std::string id, std::string name, std::string file_id) {
+    /// @param name Name used by the canonical descriptor.
+    [[nodiscard]] static JsonValue signature_descriptor(std::string id, std::string name) {
         const auto parameter = object({{"id", "parameter.rpc.value"},
                                        {"name", "value"},
                                        {"typeId", "type.uint32"},
@@ -1378,7 +1394,6 @@ protected:
                        {"kind", "function-signature"},
                        {"size", std::int64_t{8}},
                        {"alignment", std::int64_t{8}},
-                       {"fileId", std::move(file_id)},
                        {"functionSignature", signature}});
     }
 

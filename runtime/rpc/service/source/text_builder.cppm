@@ -9,7 +9,7 @@ export namespace recode::runtime::rpc::service::source {
 /// Preserves the existing caller-visible rendering context name during migration.
 using recode::services::source_materialization::GeneratedSourceTextContext;
 /// Preserves the existing caller-visible include-plan name during migration.
-using recode::services::source_materialization::GeneratedTypeFileDependencyPlan;
+using recode::services::source_materialization::GeneratedTypeDependencyPlan;
 /// Preserves the existing text-builder name while its implementation is owned by the service.
 using recode::services::source_materialization::GeneratedSourceTextBuilder;
 

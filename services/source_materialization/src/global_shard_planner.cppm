@@ -9,7 +9,7 @@ export namespace recode::services::source_materialization {
 
 namespace core = recode::core;
 
-/// Plans stable assignments for canonical globals not already owned by project or legacy file state.
+/// Plans stable assignments for canonical globals that have no indexed file member.
 class GlobalShardPlanner final {
 public:
     /// Keeps existing ownership fixed and appends new declarations in address/name order.
@@ -43,8 +43,7 @@ public:
                     return;
                 }
                 if ((request.is_alias && request.is_alias(symbol.id)) ||
-                    (request.has_indexed_owner && request.has_indexed_owner(symbol.id)) ||
-                    (request.has_legacy_file_owner && request.has_legacy_file_owner(symbol.id)))
+                    (request.has_indexed_owner && request.has_indexed_owner(symbol.id)))
                     return;
                 unassigned_candidates.push_back(std::addressof(symbol));
             });

@@ -98,9 +98,6 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
-        std::string_view{"type/file/create"},
-        std::string_view{"type/file/update"},
-        std::string_view{"type/file/delete"},
         std::string_view{"search/delete"},
         std::string_view{"traceTestSnapshot/create"},
         std::string_view{"traceTestSnapshot/createAll"},
@@ -131,9 +128,6 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
-        std::string_view{"type/file/create"},
-        std::string_view{"type/file/update"},
-        std::string_view{"type/file/delete"},
     };
     for (const auto method : source_changes) {
         EXPECT_TRUE(Server::is_source_change_method(method)) << method;

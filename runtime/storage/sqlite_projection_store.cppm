@@ -362,12 +362,12 @@ public:
             std::string_view{"listing_bookmarks"}, std::string_view{"listing_bookmark_search_fts"},
             std::string_view{"analysis_runs"}, std::string_view{"data_objects"},
             std::string_view{"data_object_string_search_fts"}, std::string_view{"symbol_search_fts"},
-            std::string_view{"data_types"}, std::string_view{"data_type_files"},
+            std::string_view{"data_types"},
             std::string_view{"data_type_search_documents"}, std::string_view{"data_type_search_fts"},
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
             std::string_view{"project_namespaces"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
-            std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
+            std::string_view{"function_current_by_name"},
             std::string_view{"instruction_current_by_address"}, std::string_view{"reference_address_spaces"},
             std::string_view{"reference_scope_heads"}, std::string_view{"reference_set_parts"},
             std::string_view{"references_projection"}};
@@ -738,9 +738,6 @@ public:
             "project_namespaces(project_id,leaf_name COLLATE NOCASE,namespace_id);"
             "CREATE INDEX IF NOT EXISTS project_namespaces_by_source_path ON "
             "project_namespaces(project_id,source_path,namespace_id);"
-            "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
-            "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
-            "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
             "CREATE TABLE IF NOT EXISTS generated_source_files(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
             "relative_path TEXT NOT NULL,kind TEXT NOT NULL,order_mode TEXT NOT NULL,sort_key TEXT NOT NULL,"
             "group_by_namespace INTEGER NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,event_id TEXT NOT NULL,"
@@ -819,12 +816,6 @@ public:
             "namespace_id,name,entity_id) WHERE namespace_id<>'';"
             "CREATE INDEX IF NOT EXISTS function_current_by_event ON function_current_by_name(project_id,event_id,"
             "entity_id);"
-            "CREATE TABLE IF NOT EXISTS current_type_file_members(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
-            "ordinal INTEGER NOT NULL,type_id TEXT NOT NULL,PRIMARY KEY(project_id,file_id,ordinal));"
-            "CREATE INDEX IF NOT EXISTS current_type_file_members_by_type ON current_type_file_members(project_id,"
-            "type_id,file_id);"
-            "CREATE INDEX IF NOT EXISTS current_type_file_members_by_file ON current_type_file_members(project_id,"
-            "file_id,type_id);"
             "CREATE TABLE IF NOT EXISTS instruction_current_by_address(project_id TEXT NOT NULL,space TEXT NOT NULL,"
             "address_key TEXT NOT NULL,entity_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,space,address_key));"
@@ -1859,12 +1850,10 @@ public:
         pending_symbol_fts_ids.reserve(search_batch_limit);
         std::vector<detail::DecodedProjectionEvent> pending_function_events;
         std::vector<detail::DecodedProjectionEvent> pending_type_events;
-        std::vector<detail::DecodedProjectionEvent> pending_type_file_events;
         std::vector<detail::DecodedProjectionEvent> pending_symbol_events;
         std::vector<detail::DecodedProjectionEvent> pending_data_object_events;
         std::size_t function_event_count{};
         std::size_t type_event_count{};
-        std::size_t type_file_event_count{};
         std::size_t symbol_event_count{};
         std::size_t data_object_event_count{};
         for (const auto* event : pending_events) {
@@ -1872,8 +1861,6 @@ public:
                 ++function_event_count;
             else if (event->event_type == "TypeStateChanged")
                 ++type_event_count;
-            else if (event->event_type == "TypeFileStateChanged")
-                ++type_file_event_count;
             else if (event->event_type == "SymbolStateChanged")
                 ++symbol_event_count;
             else if (event->event_type == "DataObjectStateChanged" || event->event_type == "DataObjectRemoved")
@@ -1881,7 +1868,6 @@ public:
         }
         pending_function_events.reserve(function_event_count);
         pending_type_events.reserve(type_event_count);
-        pending_type_file_events.reserve(type_file_event_count);
         pending_symbol_events.reserve(symbol_event_count);
         pending_data_object_events.reserve(data_object_event_count);
         std::vector<detail::DecodedProjectionEvent*> decoded_event_by_input_index(pending_events.size(), nullptr);
@@ -1889,7 +1875,6 @@ public:
             const auto* event = pending_events[index];
             auto* destination = event->event_type == "FunctionStateChanged" ? &pending_function_events
                               : event->event_type == "TypeStateChanged" ? &pending_type_events
-                              : event->event_type == "TypeFileStateChanged" ? &pending_type_file_events
                               : event->event_type == "SymbolStateChanged" ? &pending_symbol_events
                               : event->event_type == "DataObjectStateChanged" ||
                                         event->event_type == "DataObjectRemoved"
@@ -1902,8 +1887,8 @@ public:
         }
 
         std::vector<detail::DecodedProjectionEvent*> migration_field_decode_work;
-        migration_field_decode_work.reserve(function_event_count + type_event_count + type_file_event_count +
-                                            symbol_event_count + data_object_event_count);
+        migration_field_decode_work.reserve(function_event_count + type_event_count + symbol_event_count +
+                                            data_object_event_count);
         const auto append_decode_targets = [&migration_field_decode_work](
                                               std::vector<detail::DecodedProjectionEvent>& events) {
             for (auto& event : events)
@@ -1911,7 +1896,6 @@ public:
         };
         append_decode_targets(pending_function_events);
         append_decode_targets(pending_type_events);
-        append_decode_targets(pending_type_file_events);
         append_decode_targets(pending_symbol_events);
         append_decode_targets(pending_data_object_events);
 
@@ -2014,7 +1998,6 @@ public:
         }
         const bool function_projection_batch = pending_function_events.size() > 1U;
         const bool type_projection_batch = pending_type_events.size() > 1U;
-        const bool type_file_membership_batch = pending_type_file_events.size() > 1U;
         const bool contains_symbol_removal =
             std::ranges::any_of(pending_events, [](const auto* event) { return event->event_type == "SymbolRemoved"; });
         // A mixed update/removal batch for the same identity must retain event order; apply it through the
@@ -2260,7 +2243,6 @@ public:
 
         std::size_t function_fields_index{};
         std::size_t type_fields_index{};
-        std::size_t type_file_fields_index{};
         std::size_t symbol_fields_index{};
         std::size_t data_object_fields_index{};
         const auto event_reducer_started = std::chrono::steady_clock::now();
@@ -2290,8 +2272,6 @@ public:
                 decoded_fields = &pending_function_events[function_fields_index++].fields;
             else if (event.event_type == "TypeStateChanged")
                 decoded_fields = &pending_type_events[type_fields_index++].fields;
-            else if (event.event_type == "TypeFileStateChanged")
-                decoded_fields = &pending_type_file_events[type_file_fields_index++].fields;
             else if (event.event_type == "SymbolStateChanged")
                 decoded_fields = &pending_symbol_events[symbol_fields_index++].fields;
             else if (event.event_type == "DataObjectStateChanged" || event.event_type == "DataObjectRemoved")
@@ -2302,7 +2282,7 @@ public:
                                          : nullptr;
             if (const auto persisted = persist_event_in_transaction(
                     event, pending_event_history_fts_ids, pending_symbol_fts_ids, function_projection_batch,
-                    type_file_membership_batch, type_projection_batch, symbol_projection_batch,
+                    type_projection_batch, symbol_projection_batch,
                     data_object_projection_batch, defer_event_history_batch ? &deferred_event_history : nullptr,
                     skip_type_history_lookup_for_new_ids && !type_ids_with_history.contains(event.aggregate_id),
                     decoded_fields, prepared_history, reference_part, migration_listing_events.contains(&event));
@@ -2396,26 +2376,6 @@ public:
             span.attribute("recode.storage.sqlite.type_projection_batch_search_document_count",
                            static_cast<std::int64_t>(std::min<std::uint64_t>(
                                search_document_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-        }
-        if (type_file_membership_batch) {
-            std::uint64_t member_count{};
-            const auto projection_started = std::chrono::steady_clock::now();
-            const auto projected = persist_type_file_membership_batch(pending_type_file_events, member_count);
-            span.attribute("recode.storage.sqlite.type_file_projection_duration_ms",
-                           std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - projection_started).count());
-            if (!projected) {
-                auto error = rollback(projected.error());
-                record_statement_metrics();
-                span.fail(error.error(), "persist_type_file_membership_batch");
-                return error;
-            }
-            span.attribute("recode.storage.sqlite.type_file_membership_batch", true);
-            span.attribute("recode.storage.sqlite.type_file_membership_batch_entity_count",
-                           static_cast<std::int64_t>(pending_type_file_events.size()));
-            span.attribute("recode.storage.sqlite.type_file_membership_batch_member_count",
-                           static_cast<std::int64_t>(std::min<std::uint64_t>(
-                               member_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         }
         if (symbol_projection_batch) {
             const auto projection_started = std::chrono::steady_clock::now();
@@ -3234,12 +3194,11 @@ private:
                 "DROP INDEX IF EXISTS data_objects_selected_by_start;"
                 "DROP INDEX IF EXISTS data_objects_by_provenance_entity;"
                 "DROP INDEX IF EXISTS data_objects_by_string_identity;"
-                "DROP INDEX IF EXISTS data_type_files_by_path;"
                 "DROP INDEX IF EXISTS data_type_search_by_unqualified_name;"
                 "DROP INDEX IF EXISTS data_type_search_by_category;"
                 "DROP INDEX IF EXISTS data_type_search_by_field_type;"
                 "DROP INDEX IF EXISTS data_type_search_page_by_recent;"
-                "DROP INDEX IF EXISTS current_type_file_members_by_file;"
+                "DROP INDEX IF EXISTS generated_source_files_by_path;"
                 "DROP INDEX IF EXISTS function_current_by_namespace_name;"
                 // Do not perform one dirty-scope B-tree lookup per imported function and symbol. Finalization
                 // derives the distinct affected scopes with set-based scans, then restores these runtime triggers.
@@ -3319,6 +3278,8 @@ private:
                 "CREATE INDEX IF NOT EXISTS functions_by_space_entry ON functions(space,entry_address);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS generated_source_files_by_path ON "
+                "generated_source_files(project_id,relative_path);"
                 "CREATE INDEX IF NOT EXISTS symbols_by_namespace_name ON symbols(namespace_id,name,entity_id) "
                 "WHERE namespace_id<>'';"
                 "CREATE INDEX IF NOT EXISTS symbols_by_current_name ON symbols(name,namespace_id,entity_id);"
@@ -3333,9 +3294,6 @@ private:
                 "CREATE INDEX IF NOT EXISTS data_objects_by_provenance_entity ON data_objects(provenance,entity_id);"
                 "CREATE INDEX IF NOT EXISTS data_objects_by_string_identity ON data_objects(entity_id) "
                 "WHERE string_value=1;"
-                "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
-                "CREATE INDEX IF NOT EXISTS current_type_file_members_by_file ON current_type_file_members(project_id,"
-                "file_id,type_id);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON "
                 "data_type_search_documents(project_id,category);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
@@ -7307,126 +7265,11 @@ private:
     }
 
     /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
-    /// Replaces type-file membership rows with bounded multi-row SQLite inserts.
-    /// @param events Ordered file-binding events whose current membership index is being replaced.
-    /// @param member_count Receives the number of type memberships projected by this batch.
-    /// @return Success after the latest membership for each file is stored, or a validation/SQLite error.
-    [[nodiscard]] core::Result<void> persist_type_file_membership_batch(
-        std::span<const detail::DecodedProjectionEvent> events, std::uint64_t& member_count) {
-        struct FileBinding final {
-            std::string id;
-            const detail::DecodedProjectionEvent* latest_event{};
-        };
-        if (events.empty())
-            return {};
-        member_count = 0U;
-        std::vector<FileBinding> files;
-        files.reserve(events.size());
-        std::unordered_map<std::string, std::size_t> file_by_id;
-        file_by_id.reserve(events.size());
-        for (const auto& decoded_event : events) {
-            const auto* event = decoded_event.envelope;
-            if (event == nullptr || event->event_type != "TypeFileStateChanged" || event->aggregate_kind != "type_file")
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Type-file membership batch contains a non-file event"));
-            const auto& fields = decoded_event.fields;
-            const auto id = fields.find("id");
-            const auto count_field = fields.find("type_count");
-            std::uint64_t parsed_count{};
-            if (count_field == fields.end() || count_field->second.empty())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Type-file membership batch is missing its member count"));
-            const auto [count_end, count_error] = std::from_chars(
-                count_field->second.data(), count_field->second.data() + count_field->second.size(), parsed_count);
-            if (id == fields.end() || id->second.empty() || id->second != event->aggregate_id ||
-                count_error != std::errc{} ||
-                count_end != count_field->second.data() + count_field->second.size() || parsed_count > fields.size())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Type-file membership batch contains invalid identity or count"));
-            const auto [found, inserted] = file_by_id.emplace(id->second, files.size());
-            if (inserted)
-                files.push_back(FileBinding{id->second, &decoded_event});
-            else
-                files[found->second].latest_event = &decoded_event;
-        }
-
-        const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
-        const auto files_per_delete = std::max<std::size_t>(1U, variable_limit > 1U ? variable_limit - 1U : 1U);
-        for (std::size_t first{}; first < files.size(); first += files_per_delete) {
-            const auto count = std::min(files_per_delete, files.size() - first);
-            std::string sql{"DELETE FROM current_type_file_members WHERE project_id=? AND file_id IN ("};
-            sql += search_index_placeholders(count);
-            sql += ");";
-            std::vector<std::string> values;
-            values.reserve(count + 1U);
-            values.push_back(project_->value());
-            for (std::size_t index{}; index < count; ++index)
-                values.push_back(files[first + index].id);
-            if (const auto removed = connection_->execute_cached(sql, values); !removed)
-                return std::unexpected(removed.error());
-        }
-
-        constexpr std::size_t maximum_rows_per_statement{512U};
-        const auto rows_per_statement = std::max<std::size_t>(
-            1U, std::min(maximum_rows_per_statement, variable_limit / 4U));
-        std::vector<SqliteParameter> member_rows;
-        member_rows.reserve(rows_per_statement * 4U);
-        const auto flush_member_rows = [&]() -> core::Result<void> {
-            if (member_rows.empty())
-                return {};
-            const auto row_count = member_rows.size() / 4U;
-            std::string sql{"INSERT INTO current_type_file_members(project_id,file_id,ordinal,type_id) VALUES "};
-            sql.reserve(sql.size() + row_count * 10U);
-            for (std::size_t row{}; row < row_count; ++row) {
-                if (row != 0U)
-                    sql.push_back(',');
-                sql.append("(?,?,?,?)");
-            }
-            sql.push_back(';');
-            const auto inserted = connection_->execute_cached(sql, member_rows);
-            if (!inserted)
-                return std::unexpected(inserted.error());
-            member_rows.clear();
-            return {};
-        };
-
-        for (const auto& file : files) {
-            const auto& fields = file.latest_event->fields;
-            const auto count_field = fields.find("type_count");
-            if (count_field == fields.end())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Type-file event is missing its member count"));
-            std::uint64_t count{};
-            const auto [end, error] = std::from_chars(
-                count_field->second.data(), count_field->second.data() + count_field->second.size(), count);
-            if (count_field->second.empty() || error != std::errc{} || end != count_field->second.data() + count_field->second.size() ||
-                count > fields.size())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Type-file event contains an invalid member count"));
-            for (std::uint64_t ordinal{}; ordinal < count; ++ordinal) {
-                const auto member = fields.find("type." + std::to_string(ordinal));
-                if (member == fields.end() || member->second.empty())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "Type-file event is missing a member identity"));
-                detail::append_sqlite_parameters(member_rows, SqliteTextView{project_->value()}, SqliteTextView{file.id},
-                                         sqlite_integer_or_text(ordinal), SqliteTextView{member->second});
-                ++member_count;
-                if (member_rows.size() / 4U >= rows_per_statement) {
-                    if (const auto flushed = flush_member_rows(); !flushed)
-                        return flushed;
-                }
-            }
-        }
-        return flush_member_rows();
-    }
-
-    /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
     [[nodiscard]] core::Result<void>
     persist_event_in_transaction(const core::events::EventEnvelope& event,
                                  std::vector<std::string>& pending_event_history_fts_ids,
                                  std::vector<std::string>& pending_symbol_fts_ids,
                                  bool defer_function_projection = false,
-                                  bool defer_type_file_membership = false,
                                   bool defer_type_projection = false,
                                   bool defer_symbol_projection = false,
                                    bool defer_data_object_projection = false,
@@ -7983,9 +7826,6 @@ private:
         } else if (event.event_type == "TypeRemoved") {
             const std::vector<std::string> values{field("id")};
             entity_result = execute_entity("DELETE FROM data_types WHERE entity_id=?;", values);
-        } else if (event.event_type == "TypeFileRemoved") {
-            const std::vector<std::string> values{field("id")};
-            entity_result = execute_entity("DELETE FROM data_type_files WHERE entity_id=?;", values);
         } else if (event.event_type == "GeneratedSourceFileRemoved") {
             const auto fields = core::events::decode_fields(event.payload);
             if (event.schema_version != core::events::event_schema_versions::generated_source_file_removed ||
@@ -8034,15 +7874,6 @@ private:
                     "payload=excluded.payload,revision=excluded.revision;",
                     values);
             }
-        } else if (event.event_type == "TypeFileStateChanged") {
-            const std::vector<SqliteParameter> values{
-                field("id"), field("relative_path"), std::string{},
-                sqlite_integer_or_text(std::to_string(event.global_sequence))};
-            entity_result = execute_entity(
-                "INSERT INTO data_type_files(entity_id,relative_path,payload,revision) VALUES(?,?,?,?) "
-                "ON CONFLICT(entity_id) DO UPDATE SET relative_path=excluded.relative_path,payload=excluded.payload,"
-                "revision=excluded.revision;",
-                values);
         } else if (event.event_type == "GeneratedSourceFileStateChanged") {
             const auto fields = core::events::decode_fields(event.payload);
             const auto file = core::events::decode_generated_source_file_fields(fields);
@@ -8058,7 +7889,7 @@ private:
                 file->order_mode == core::GeneratedSourceOrderMode::automatic ? std::string{"automatic"}
                                                                                : std::string{"manual"},
                 file->sort_key, static_cast<std::int64_t>(file->group_by_namespace ? 1 : 0),
-                sqlite_integer_or_text(std::to_string(file->revision)), event.payload, event.event_id.value(),
+                sqlite_integer_or_text(std::to_string(file->revision)), std::string{}, event.event_id.value(),
                 sqlite_integer_or_text(std::to_string(event.global_sequence))};
             entity_result = execute_entity(
                 "INSERT INTO generated_source_files(project_id,file_id,relative_path,kind,order_mode,sort_key,"
@@ -8093,7 +7924,7 @@ private:
             (defer_data_object_projection && (event.event_type == "DataObjectStateChanged" ||
                                               event.event_type == "DataObjectRemoved")))
             return {};
-        if (const auto indexed = update_current_query_indices(event, defer_type_file_membership, event_fields);
+        if (const auto indexed = update_current_query_indices(event, event_fields);
             !indexed)
             return fail(indexed.error());
         return {};
@@ -8103,7 +7934,7 @@ private:
     /// @param event Current-state event whose reducer already updated its SQLite materialization in this transaction.
     /// @return Success after the exact event pointer is indexed, or a validation/SQLite diagnostic.
     [[nodiscard]] core::Result<void> update_current_query_indices(
-        const core::events::EventEnvelope& event, bool defer_type_file_membership = false,
+        const core::events::EventEnvelope& event,
         const std::map<std::string, std::string>* decoded_event_fields = nullptr) {
         // Older history may contain this completion envelope; current migrations publish normal entity events/chunks.
         if (event.event_type == "ProjectMigrationImported")
@@ -8133,6 +7964,52 @@ private:
                 return std::unexpected(changed.error());
             return {};
         };
+        // Membership rows have their own indexed relation and no current-entity pointer; apply their compact deltas
+        // before the entity-event path validates the different aggregate identity shape.
+        if (event.event_type == "GeneratedSourceMemberStateChanged" ||
+            event.event_type == "GeneratedSourceMemberRemoved") {
+            const bool state_changed = event.event_type == "GeneratedSourceMemberStateChanged";
+            const auto member_kind = core::generated_source_entity_kind_from_name(field("entity_kind"));
+            const auto member_role = core::generated_source_entity_role_from_name(field("role"));
+            if (event.aggregate_kind != "generated_source_member" || field("file_id") != event.aggregate_id ||
+                (state_changed
+                     ? event.schema_version != core::events::event_schema_versions::generated_source_member_state_changed ||
+                           !core::events::has_supported_generated_source_member_state_fields_v1(fields)
+                     : event.schema_version != core::events::event_schema_versions::generated_source_member_removed ||
+                           !core::events::has_supported_generated_source_member_removed_fields_v1(fields)) ||
+                !member_kind || !member_role || field("entity_id").empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source member event identity or payload is invalid"));
+            if (!state_changed)
+                return execute(
+                    "DELETE FROM current_generated_source_members WHERE project_id=? AND file_id=? "
+                    "AND entity_kind=? AND entity_id=? AND role=?;",
+                    {project_->value(), field("file_id"),
+                     std::string{core::generated_source_entity_kind_name(*member_kind)}, field("entity_id"),
+                     std::string{core::generated_source_entity_role_name(*member_role)}});
+
+            const auto ordinal = parse_offset(field("ordinal"));
+            if (!ordinal || *ordinal > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return std::unexpected(ordinal ? core::Error::make(
+                                                   core::DiagnosticCode::event_corrupt,
+                                                   "Generated-source member ordinal exceeds SQLite's integer range")
+                                               : ordinal.error());
+            const auto target_exists = connection_->query_text_rows_without_span(
+                "SELECT file_id FROM generated_source_files WHERE project_id=? AND file_id=? LIMIT 1;",
+                std::array<std::string, 2>{project_->value(), field("file_id")});
+            if (!target_exists || target_exists->size() != 1U)
+                return std::unexpected(target_exists ? core::Error::make(
+                                                           core::DiagnosticCode::event_corrupt,
+                                                           "Generated-source member targets an unknown file")
+                                                       : target_exists.error());
+            return execute(
+                "INSERT INTO current_generated_source_members(project_id,file_id,ordinal,entity_kind,entity_id,role) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,entity_kind,entity_id,role) DO UPDATE SET "
+                "file_id=excluded.file_id,ordinal=excluded.ordinal;",
+                {project_->value(), field("file_id"), static_cast<std::int64_t>(*ordinal),
+                 std::string{core::generated_source_entity_kind_name(*member_kind)}, field("entity_id"),
+                 std::string{core::generated_source_entity_role_name(*member_role)}});
+        }
         if (event.event_type == "NamespaceCreated") {
             if (event.schema_version != core::events::namespace_created_event_schema_version ||
                 event.aggregate_kind != "namespace" ||
@@ -8245,8 +8122,7 @@ private:
             }
             return {};
         }
-        if (event.event_type == "TypeRemoved" || event.event_type == "TypeFileRemoved" ||
-            event.event_type == "GeneratedSourceFileRemoved") {
+        if (event.event_type == "TypeRemoved" || event.event_type == "GeneratedSourceFileRemoved") {
             const auto removed = execute(
                 "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind=? AND entity_id=?;",
                 {project_->value(), event.aggregate_kind, event.aggregate_id});
@@ -8270,14 +8146,14 @@ private:
                         {project_->value(), event.aggregate_id});
                     !removed_documents)
                     return removed_documents;
-                return execute("DELETE FROM current_type_file_members WHERE project_id=? AND type_id=?;",
+                return execute("DELETE FROM current_generated_source_members WHERE project_id=? AND "
+                               "entity_kind='type' AND entity_id=? AND role='declaration';",
                                {project_->value(), event.aggregate_id});
             }
             if (event.event_type == "GeneratedSourceFileRemoved")
                 return execute("DELETE FROM current_generated_source_members WHERE project_id=? AND file_id=?;",
                                {project_->value(), event.aggregate_id});
-            return execute("DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
-                           {project_->value(), event.aggregate_id});
+            return {};
         }
 
         if (event.event_type == "DataObjectRemoved") {
@@ -8348,7 +8224,6 @@ private:
                                           event.event_type == "DataObjectStateChanged" ||
                                           event.event_type == "SymbolStateChanged" ||
                                           event.event_type == "TypeStateChanged" ||
-                                          event.event_type == "TypeFileStateChanged" ||
                                           event.event_type == "GeneratedSourceFileStateChanged";
         if (!indexed_entity_event)
             return {};
@@ -8617,32 +8492,6 @@ private:
                 {project_->value(), space, padded_decimal(*address), entity_id, event.event_id.value(),
                  padded_decimal(event.global_sequence)});
         }
-        if (event.event_type == "TypeFileStateChanged") {
-            const auto member_count = parse_offset(field("type_count"));
-            if (!member_count || *member_count > fields.size())
-                return std::unexpected(!member_count ? member_count.error()
-                                                     : core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                         "Type-file member count exceeds its event fields"));
-            if (defer_type_file_membership)
-                return {};
-            if (const auto cleared = execute(
-                    "DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
-                    {project_->value(), entity_id});
-                !cleared)
-                return cleared;
-            for (std::uint64_t index = 0U; index < *member_count; ++index) {
-                const auto member_id = field("type." + std::to_string(index));
-                if (member_id.empty())
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "Type-file event is missing a member identity"));
-                if (const auto inserted = execute(
-                        "INSERT INTO current_type_file_members(project_id,file_id,ordinal,type_id) VALUES(?,?,?,?);",
-                        {project_->value(), entity_id, static_cast<std::int64_t>(index), member_id});
-                    !inserted)
-                    return inserted;
-            }
-            return {};
-        }
         if (event.event_type == "GeneratedSourceFileStateChanged") {
             const auto& file = *generated_source_file;
             const auto snapshot_field = fields.find("membership_snapshot");
@@ -8660,7 +8509,8 @@ private:
                 const auto& member = file.members[index];
                 if (const auto inserted = execute(
                         "INSERT INTO current_generated_source_members(project_id,file_id,ordinal,entity_kind,entity_id,role) "
-                        "VALUES(?,?,?,?,?,?);",
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,entity_kind,entity_id,role) DO UPDATE SET "
+                        "file_id=excluded.file_id,ordinal=excluded.ordinal;",
                         {project_->value(), entity_id, static_cast<std::int64_t>(index),
                          std::string{core::generated_source_entity_kind_name(member.entity_kind)}, member.entity_id,
                          std::string{core::generated_source_entity_role_name(member.role)}});
@@ -8668,46 +8518,6 @@ private:
                     return inserted;
             }
             return {};
-        }
-        if (event.event_type == "GeneratedSourceMemberStateChanged") {
-            const auto member_kind = core::generated_source_entity_kind_from_name(field("entity_kind"));
-            const auto member_role = core::generated_source_entity_role_from_name(field("role"));
-            const auto ordinal = parse_offset(field("ordinal"));
-            if (event.schema_version != core::events::event_schema_versions::generated_source_member_state_changed ||
-                event.aggregate_kind != "generated_source_member" || event.aggregate_id != field("file_id") ||
-                !core::events::has_supported_generated_source_member_state_fields_v1(fields) || !member_kind ||
-                !member_role || !ordinal || *ordinal > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Generated-source member assignment is malformed"));
-            const auto target_exists = connection_->query_text_rows_without_span(
-                "SELECT file_id FROM generated_source_files WHERE project_id=? AND file_id=? LIMIT 1;",
-                std::array<std::string, 2>{project_->value(), field("file_id")});
-            if (!target_exists || target_exists->size() != 1U)
-                return std::unexpected(target_exists ? core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                         "Generated-source member targets an unknown file")
-                                                     : target_exists.error());
-            return execute(
-                "INSERT INTO current_generated_source_members(project_id,file_id,ordinal,entity_kind,entity_id,role) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,entity_kind,entity_id,role) DO UPDATE SET "
-                "file_id=excluded.file_id,ordinal=excluded.ordinal;",
-                {project_->value(), field("file_id"), static_cast<std::int64_t>(*ordinal),
-                 std::string{core::generated_source_entity_kind_name(*member_kind)}, field("entity_id"),
-                 std::string{core::generated_source_entity_role_name(*member_role)}});
-        }
-        if (event.event_type == "GeneratedSourceMemberRemoved") {
-            const auto member_kind = core::generated_source_entity_kind_from_name(field("entity_kind"));
-            const auto member_role = core::generated_source_entity_role_from_name(field("role"));
-            if (event.schema_version != core::events::event_schema_versions::generated_source_member_removed ||
-                event.aggregate_kind != "generated_source_member" || event.aggregate_id != field("file_id") ||
-                !core::events::has_supported_generated_source_member_removed_fields_v1(fields) || !member_kind ||
-                !member_role)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Generated-source member removal is malformed"));
-            return execute(
-                "DELETE FROM current_generated_source_members WHERE project_id=? AND entity_kind=? AND entity_id=? "
-                "AND role=?;",
-                {project_->value(), std::string{core::generated_source_entity_kind_name(*member_kind)},
-                 field("entity_id"), std::string{core::generated_source_entity_role_name(*member_role)}});
         }
         return {};
     }
@@ -9461,7 +9271,7 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 52> derived_tables{
+        static constexpr std::array<std::string_view, 50> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_scope_row_counts", "listing_rank_dirty_scopes",
@@ -9473,13 +9283,13 @@ public:
             "listing_instruction_overlays", "functions", "memory_regions", "symbols",
             "symbol_search_fts", "analysis_runs",
             "data_object_string_search_fts", "data_objects", "data_types",
-            "data_type_files", "generated_source_files", "current_generated_source_members",
+            "generated_source_files", "current_generated_source_members",
             "data_type_search_documents", "data_type_search_fts", "data_type_search_page_documents",
             "data_type_search_category_counts", "data_type_search_page_state", "reference_scope_heads",
             "reference_set_parts", "references_projection",
             "current_entity_events", "function_current_by_entry", "function_current_by_range",
             "function_current_by_name", "function_current_prototypes",
-            "current_type_file_members", "instruction_current_by_address", "listing_bookmarks",
+            "instruction_current_by_address", "listing_bookmarks",
             "listing_bookmark_search_fts"};
         for (const auto table : derived_tables) {
             // External-content FTS cannot reconstruct prior indexed text after another reset has removed its content.
@@ -9734,8 +9544,7 @@ private:
         if (!schema_version || *schema_version > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite type history schema version is malformed"));
-        if (row[1] == "TypeStateChanged" && *schema_version != 2U &&
-            *schema_version != core::events::type_event_schema_version)
+        if (row[1] == "TypeStateChanged" && *schema_version != core::events::type_event_schema_version)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt,
                 "The preceding type event uses a schema that is unsupported by the active runtime"));
@@ -9766,7 +9575,7 @@ private:
             "ListingChunkPublished", "ListingChunkUnpublished",
             "AnalyzerReferenceSetManifest",
             "FunctionStateChanged", "SymbolStateChanged", "SymbolRemoved", "TypeStateChanged",
-            "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "GeneratedSourceFileStateChanged",
+            "TypeRemoved", "GeneratedSourceFileStateChanged",
             "GeneratedSourceFileRemoved", "GeneratedSourceMemberStateChanged", "GeneratedSourceMemberRemoved",
             "AnalysisRunStateChanged",
             "ProjectMigrationImported"};
@@ -9964,9 +9773,11 @@ private:
             {"SymbolStateChanged", "Update symbol"},
             {"SymbolRemoved", "Remove symbol"},
             {"TypeStateChanged", "Update data type"},
-            {"TypeFileStateChanged", "Update type file"},
             {"TypeRemoved", "Remove data type"},
-            {"TypeFileRemoved", "Remove type file"},
+            {"GeneratedSourceFileStateChanged", "Update generated source file"},
+            {"GeneratedSourceFileRemoved", "Remove generated source file"},
+            {"GeneratedSourceMemberStateChanged", "Assign entity role to source file"},
+            {"GeneratedSourceMemberRemoved", "Remove entity role from source file"},
             {"AnalysisRunStateChanged", "Update analysis run"},
             {"ProjectMigrationImported", "Import external project"}};
         const auto title = titles.find(event.event_type);
@@ -10186,8 +9997,6 @@ private:
             add_change("Changed its project path");
         if (value(previous_fields, "source_archive") != value(fields, "source_archive"))
             add_change("Changed its source archive association");
-        if (value(previous_fields, "file_id") != value(fields, "file_id"))
-            add_change("Changed its generated type-file association");
         if (value(previous_fields, "has_signature") != value(fields, "has_signature"))
             add_change("Added or removed its function signature");
         if (value(previous_fields, "signature.return_type") != value(fields, "signature.return_type"))
@@ -10569,12 +10378,15 @@ private:
             description = "Removed the symbol from current project state. Its tombstone remains in project history.";
         } else if (event.event_type == "TypeStateChanged") {
             description = describe_type_snapshot(fields, previous_type_fields, previous_type_was_removed);
-        } else if (event.event_type == "TypeFileStateChanged") {
-            description = "Updated the generated type-file binding" + named(readable_field("relative_path"));
-            const auto types = count_phrase(field("type_count"), "data type", "data types");
-            if (!types.empty())
-                description += " to include " + types;
-            description += ".";
+        } else if (event.event_type == "GeneratedSourceFileStateChanged") {
+            description = "Updated the generated source file" + named(readable_field("relative_path"));
+            description += ". Its layout and entity membership are recorded as one shared file state.";
+        } else if (event.event_type == "GeneratedSourceMemberStateChanged") {
+            description = "Assigned an entity role to a shared generated source file. "
+                          "The common membership index now records this file as the role's owner.";
+        } else if (event.event_type == "GeneratedSourceMemberRemoved") {
+            description = "Removed an entity role from its shared generated source file. "
+                          "This membership event does not remove the entity from project state.";
         } else if (event.event_type == "DataObjectStateChanged") {
             description = "Recorded a typed-data candidate";
             if (!readable_field("display").empty())
@@ -10589,9 +10401,9 @@ private:
         } else if (event.event_type == "TypeRemoved") {
             description = "Removed a data type from the current project type registry. "
                            "Its historical event remains in the project log.";
-        } else if (event.event_type == "TypeFileRemoved") {
-            description = "Removed a generated type-file binding from the project. "
-                           "Its historical event remains in the project log.";
+        } else if (event.event_type == "GeneratedSourceFileRemoved") {
+            description = "Removed the generated source file from current project state. "
+                           "Its tombstone remains in project history.";
         } else if (event.event_type == "ProjectMigrationImported") {
             const auto source_name = readable_field("source_name");
             const auto format_id = readable_field("format_id");

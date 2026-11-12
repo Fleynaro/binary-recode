@@ -470,8 +470,8 @@ public:
 
     /// Maps one generated type header through the stable core contract.
     [[nodiscard]] core::Result<std::vector<core::SourceMapEntry>>
-    map_type_file(const core::SourceMaterializationTypeFileMapRequest& request) const override {
-        return SourceMapBuilder::map_type_file(request.source, request.types, request.context);
+    map_type_declarations(const core::SourceMaterializationTypeDeclarationMapRequest& request) const override {
+        return SourceMapBuilder::map_type_declarations(request.source, request.types, request.context);
     }
 
     /// Maps generated namespace wrappers while preserving the canonical namespace path behind sanitized components.
@@ -643,10 +643,8 @@ public:
         if (const auto problem = core::validate_generated_source_file(input.file))
             return invalid(*problem);
         const auto output_identity = source_file_identity(input);
-        if (output_identity.id.empty() || output_identity.id.size() > 4096U ||
-            static_cast<std::uint8_t>(output_identity.kind) >
-                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout))
-            return invalid("Materialization requires a valid tagged source-file identity");
+        if (output_identity.id.empty() || output_identity.id.size() > 4096U)
+            return invalid("Materialization requires a valid generated file identity");
         for (const auto& dependency : input.dependency_files)
             if (const auto problem = core::validate_generated_source_file(dependency))
                 return invalid("Invalid generated-source dependency: " + *problem);
@@ -667,14 +665,14 @@ public:
         if (stop.stop_requested())
             return cancelled();
 
-        const auto family = member_family(input.file);
-        const bool mixed_header = input.file.kind == core::GeneratedSourceFileKind::header && !family &&
-                                  has_multiple_member_families(input.file);
-        if (!family && !mixed_header)
-            return invalid("Materialization requires at least one supported file member");
+        if (input.file.members.empty() && input.file.kind == core::GeneratedSourceFileKind::implementation)
+            return invalid("Implementation materialization requires at least one function definition member");
         if (input.file.kind == core::GeneratedSourceFileKind::implementation &&
-            *family != core::GeneratedSourceEntityKind::function)
-            return invalid("Only function definitions can be materialized into an implementation file");
+            std::ranges::any_of(input.file.members, [](const auto& member) {
+                return member.entity_kind != core::GeneratedSourceEntityKind::function ||
+                       member.role != core::GeneratedSourceEntityRole::definition;
+            }))
+            return invalid("Implementation files currently accept function definition members only");
 
         std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>
             types_by_id;
@@ -686,57 +684,47 @@ public:
                 return invalid("Materialization input contains duplicate data-type identities");
         }
 
-        std::vector<core::DataTypeFileBinding> type_files = input.type_files;
-        if (((family && *family == core::GeneratedSourceEntityKind::data_type) || mixed_header) &&
-            std::ranges::none_of(
-                type_files, [&](const auto& binding) { return binding.relative_path == input.file.relative_path; })) {
-            core::DataTypeFileBinding selected_binding;
-            selected_binding.id = output_identity.id;
-            selected_binding.relative_path = input.file.relative_path;
-            selected_binding.revision = input.file.revision;
-            for (const auto& member : input.file.members)
-                if (member.entity_kind == core::GeneratedSourceEntityKind::data_type)
-                    selected_binding.type_ids.push_back(member.entity_id);
-            type_files.push_back(std::move(selected_binding));
+        std::vector<core::GeneratedSourceFile> generated_source_files = input.generated_source_files;
+        if (input.file.kind == core::GeneratedSourceFileKind::header &&
+            std::ranges::none_of(generated_source_files, [&](const auto& file) { return file.id == input.file.id; })) {
+            generated_source_files.push_back(input.file);
         }
-        std::unordered_set<std::string> type_file_ids;
-        std::unordered_set<std::string> validated_type_file_paths;
-        for (const auto& binding : type_files) {
-            const auto path = std::filesystem::path{binding.relative_path}.generic_string();
-            if (binding.id.empty() || path.empty() || !type_file_ids.emplace(binding.id).second ||
-                !validated_type_file_paths.emplace(path).second)
-                return invalid("Materialization input contains duplicate or incomplete type-file bindings");
-            core::GeneratedSourceFile header;
-            header.id = binding.id;
+        std::unordered_set<std::string> source_file_ids;
+        std::unordered_set<std::string> validated_source_paths;
+        for (const auto& file : generated_source_files) {
+            const auto path = std::filesystem::path{file.relative_path}.generic_string();
+            if (file.id.empty() || path.empty() || !source_file_ids.emplace(file.id).second ||
+                !validated_source_paths.emplace(path).second)
+                return invalid("Materialization input contains duplicate or incomplete generated source files");
+            if (file.kind != core::GeneratedSourceFileKind::header)
+                return invalid("Type dependency input contains a non-header generated source file");
+            auto header = file;
             header.relative_path = path;
-            header.kind = core::GeneratedSourceFileKind::header;
             if (const auto problem = core::validate_generated_source_file(header))
-                return invalid("Invalid generated type-file binding: " + *problem);
+                return invalid("Invalid generated source file in type dependency input: " + *problem);
         }
-        // Legacy and migrated projects can have duplicate type-to-header memberships. Keep them intact and use the
-        // same deterministic first-binding path choice as GeneratedSourceTextBuilder::index_type_file_paths.
-        const auto type_file_paths = GeneratedSourceTextBuilder::index_type_file_paths(type_files);
+        const auto type_source_paths = GeneratedSourceTextBuilder::index_type_source_paths(generated_source_files);
         // Function headers can contain native pointer spellings whose type ID was not recovered (for example,
         // `_EXCEPTION_POINTERS*`). Build a compact name index from this materialization's bounded type closure so
-        // the header can include the declaring type file without querying or scanning project state per function.
+        // the header can include the declaring file without querying or scanning project state per function.
         std::vector<const core::DataTypeDescriptor*> source_name_types;
         source_name_types.reserve(input.types.size());
         for (const auto& type : input.types)
-            if (type_file_paths.contains(type.id))
+            if (type_source_paths.contains(type.id))
                 source_name_types.push_back(std::addressof(type));
         std::ranges::sort(source_name_types, [](const auto* left, const auto* right) {
             return std::tie(left->name, left->namespace_name, left->id) <
                    std::tie(right->name, right->namespace_name, right->id);
         });
-        const auto dependency_plan =
-            GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(type_files, input.types, type_file_paths);
+        const auto dependency_plan = GeneratedSourceTextBuilder::index_cyclic_type_dependencies(
+            generated_source_files, input.types, type_source_paths);
         const auto find_type = [&types_by_id](std::string_view id) -> const core::DataTypeDescriptor* {
             const auto found = types_by_id.find(id);
             return found == types_by_id.end() ? nullptr : found->second;
         };
-        const auto find_type_file = [&type_file_paths](std::string_view id) -> std::optional<std::string> {
-            const auto found = type_file_paths.find(std::string{id});
-            return found == type_file_paths.end() ? std::nullopt : std::optional<std::string>{found->second};
+        const auto find_type_source_path = [&type_source_paths](std::string_view id) -> std::optional<std::string> {
+            const auto found = type_source_paths.find(std::string{id});
+            return found == type_source_paths.end() ? std::nullopt : std::optional<std::string>{found->second};
         };
         // Names are assigned and de-duplicated when project entities are committed. Materialization must render
         // those persisted spellings directly so generated declarations and SQLite remain in lockstep.
@@ -754,11 +742,11 @@ public:
             string_addresses.emplace(address.space, address.offset);
         std::map<std::string, std::string, std::less<>> spelling_cache;
         const GeneratedSourceTextContext render_context{
-            .data_type_files = type_files,
+            .generated_source_files = generated_source_files,
             .target_pointer_size = input.target_pointer_size,
             .target_wchar_size = input.target_wchar_size,
-            .type_file_paths_by_id = type_file_paths,
-            .omitted_type_file_dependencies = dependency_plan.omitted_dependencies,
+            .type_source_paths_by_id = type_source_paths,
+            .omitted_header_dependencies = dependency_plan.omitted_dependencies,
             .source_namespace_name = render_namespace,
             .source_type_name = render_type_name,
             .find_type = find_type,
@@ -772,8 +760,8 @@ public:
                     return TypeRendering::source_declaration(id, std::move(declarator), find_type, render_namespace,
                                                              render_type_name);
                 },
-            .find_type_file_path = find_type_file,
-            .find_type_file_path_by_source_name = [&source_name_types, &type_file_paths](std::string_view spelling)
+            .find_type_source_path = find_type_source_path,
+            .find_type_source_path_by_source_name = [&source_name_types, &type_source_paths](std::string_view spelling)
                 -> std::optional<std::string> {
                 const auto separator = spelling.rfind("::");
                 const auto name_space = separator == std::string_view::npos ? std::string_view{}
@@ -793,9 +781,9 @@ public:
                     if (duplicate != source_name_types.end() && (*duplicate)->name == name &&
                         (*duplicate)->namespace_name == name_space)
                         return std::nullopt;
-                    const auto path = type_file_paths.find((*exact)->id);
-                    return path == type_file_paths.end() ? std::nullopt
-                                                         : std::optional<std::string>{path->second};
+                    const auto path = type_source_paths.find((*exact)->id);
+                    return path == type_source_paths.end() ? std::nullopt
+                                                           : std::optional<std::string>{path->second};
                 }
                 if (!name_space.empty())
                     return std::nullopt;
@@ -811,8 +799,8 @@ public:
                 const auto next = std::next(by_name);
                 if (next != source_name_types.end() && (*next)->name == name)
                     return std::nullopt;
-                const auto path = type_file_paths.find((*by_name)->id);
-                return path == type_file_paths.end() ? std::nullopt : std::optional<std::string>{path->second};
+                const auto path = type_source_paths.find((*by_name)->id);
+                return path == type_source_paths.end() ? std::nullopt : std::optional<std::string>{path->second};
             },
             .is_string_data_at_address =
                 [&string_addresses](std::string_view space, std::uint64_t address) {
@@ -829,8 +817,8 @@ public:
         output_file.project_revision = input.project_revision;
         core::SourceMaterializationOutput output;
 
-        if (mixed_header) {
-            const auto rendered = render_mixed_header(input, render_context, type_files, stop);
+        if (input.file.kind == core::GeneratedSourceFileKind::header) {
+            const auto rendered = render_generated_source_header(input, render_context, stop);
             if (!rendered)
                 return std::unexpected(rendered.error());
             if (!rendered->native_refresh_entities.empty()) {
@@ -842,102 +830,20 @@ public:
             output_file.content = rendered->content;
             output_file.source_map = rendered->map;
             output.diagnostics = rendered->diagnostics;
-        } else
-            switch (*family) {
-                case core::GeneratedSourceEntityKind::data_type: {
-                    if (input.file.kind != core::GeneratedSourceFileKind::header)
-                        return invalid("Data types must be materialized into a header file");
-                    std::vector<core::DataTypeDescriptor> owned_types;
-                    owned_types.reserve(input.file.members.size());
-                    for (const auto& member : input.file.members) {
-                        if (stop.stop_requested())
-                            return cancelled();
-                        if (member.role != core::GeneratedSourceEntityRole::declaration)
-                            return invalid("Data-type files accept declaration memberships only");
-                        const auto type = types_by_id.find(member.entity_id);
-                        if (type == types_by_id.end())
-                            return invalid("A selected data type is missing from the bounded materialization input");
-                        owned_types.push_back(*type->second);
-                    }
-                    output_file.content = GeneratedSourceTextBuilder::render_type_file(
-                        owned_types, input.file.relative_path, render_context, std::addressof(input.file));
-                    if (stop.stop_requested())
-                        return cancelled();
-                    if (input.include_source_map) {
-                        const auto map = SourceMapBuilder::map_type_file(
-                            output_file.content, input.types, map_context(input, render_context.source_namespace_name));
-                        if (!map)
-                            return std::unexpected(map.error());
-                        output_file.source_map = *map;
-                    }
-                    break;
-                }
-                case core::GeneratedSourceEntityKind::global: {
-                    if (input.file.kind != core::GeneratedSourceFileKind::header)
-                        return invalid("Global declarations must be materialized into a header file");
-                    std::unordered_map<std::string, const core::GeneratedGlobalSymbol*> globals_by_id;
-                    globals_by_id.reserve(input.globals.size());
-                    for (const auto& global : input.globals)
-                        if (!globals_by_id.emplace(global.id, std::addressof(global)).second)
-                            return invalid("Materialization input contains duplicate global identities");
-                    std::map<std::string, core::GeneratedGlobalSymbol> selected_globals;
-                    std::vector<core::GeneratedGlobalSymbol> selected_global_values;
-                    selected_global_values.reserve(input.file.members.size());
-                    for (const auto& member : input.file.members) {
-                        if (stop.stop_requested())
-                            return cancelled();
-                        if (member.role != core::GeneratedSourceEntityRole::declaration)
-                            return invalid("Global header files accept declaration memberships only");
-                        const auto global = globals_by_id.find(member.entity_id);
-                        if (global == globals_by_id.end())
-                            return invalid("A selected global is missing from the bounded materialization input");
-                        selected_globals.emplace(global->first, *global->second);
-                        selected_global_values.push_back(*global->second);
-                    }
-                    output_file.content = GeneratedSourceTextBuilder::render_global_file(
-                        selected_globals, render_context, {}, {}, {}, std::addressof(input.file));
-                    if (stop.stop_requested())
-                        return cancelled();
-                    if (input.include_source_map) {
-                        const auto map = SourceMapBuilder::map_global_file(
-                            output_file.content, selected_global_values,
-                            map_context(input, render_context.source_namespace_name));
-                        if (!map)
-                            return std::unexpected(map.error());
-                        output_file.source_map = *map;
-                    }
-                    break;
-                }
-                case core::GeneratedSourceEntityKind::function: {
-                    if (input.file.kind == core::GeneratedSourceFileKind::header) {
-                        const auto rendered = render_function_header(input, render_context, stop);
-                        if (!rendered)
-                            return std::unexpected(rendered.error());
-                        output_file.content = rendered->content;
-                        output_file.source_map = rendered->map;
-                        if (!rendered->native_refresh_entities.empty()) {
-                            output.readiness = core::SourceMaterializationReadiness::native_refresh_required;
-                            output.native_refresh_entities = rendered->native_refresh_entities;
-                            output.diagnostics = rendered->diagnostics;
-                            return output;
-                        }
-                    } else {
-                        const auto rendered = render_function_implementation(input, render_context, stop);
-                        if (!rendered)
-                            return std::unexpected(rendered.error());
-                        output_file.content = rendered->content;
-                        output_file.source_map = rendered->map;
-                        output.readiness = core::SourceMaterializationReadiness::partial;
-                        output.diagnostics = rendered->diagnostics;
-                        if (!rendered->native_refresh_entities.empty()) {
-                            output.readiness = core::SourceMaterializationReadiness::native_refresh_required;
-                            output.native_refresh_entities = rendered->native_refresh_entities;
-                            return output;
-                        }
-                    }
-                    break;
-                }
+        } else {
+            const auto rendered = render_function_implementation(input, render_context, stop);
+            if (!rendered)
+                return std::unexpected(rendered.error());
+            output_file.content = rendered->content;
+            output_file.source_map = rendered->map;
+            output.readiness = core::SourceMaterializationReadiness::partial;
+            output.diagnostics = rendered->diagnostics;
+            if (!rendered->native_refresh_entities.empty()) {
+                output.readiness = core::SourceMaterializationReadiness::native_refresh_required;
+                output.native_refresh_entities = rendered->native_refresh_entities;
+                return output;
             }
+        }
 
         if (output_file.content.size() > input.maximum_output_bytes)
             return invalid("Generated source exceeds its configured byte budget");
@@ -948,7 +854,7 @@ public:
         output_file.dependencies = std::move(dependencies.dependencies);
         output_file.dependency_coverage = dependencies.coverage;
         bool include_coverage_complete{true};
-        output_file.included_source_files = included_source_files(output_file.content, input, type_files,
+        output_file.included_source_files = included_source_files(output_file.content, input, generated_source_files,
                                                                   include_coverage_complete);
         if (!include_coverage_complete && output_file.dependency_coverage == core::SourceDependencyCoverage::complete)
             output_file.dependency_coverage = core::SourceDependencyCoverage::partial;
@@ -995,23 +901,6 @@ private:
     [[nodiscard]] static core::Result<core::SourceMaterializationOutput> cancelled() {
         return std::unexpected(core::Error{core::DiagnosticCode::cancelled, "Source materialization was cancelled",
                                            "Retry with a current bounded input snapshot"});
-    }
-
-    [[nodiscard]] static std::optional<core::GeneratedSourceEntityKind>
-    member_family(const core::GeneratedSourceFile& file) {
-        if (file.members.empty())
-            return std::nullopt;
-        const auto family = file.members.front().entity_kind;
-        if (std::ranges::any_of(file.members, [family](const auto& member) { return member.entity_kind != family; }))
-            return std::nullopt;
-        return family;
-    }
-
-    [[nodiscard]] static bool has_multiple_member_families(const core::GeneratedSourceFile& file) {
-        if (file.members.empty())
-            return false;
-        const auto family = file.members.front().entity_kind;
-        return std::ranges::any_of(file.members, [family](const auto& member) { return member.entity_kind != family; });
     }
 
     [[nodiscard]] static std::optional<std::uint64_t>
@@ -1077,12 +966,14 @@ private:
                 add(value.comment.size());
             }
         }
-        for (const auto& binding : input.type_files) {
-            add(sizeof(binding));
-            add(binding.id.size());
-            add(binding.relative_path.size());
-            for (const auto& id : binding.type_ids)
-                add(id.size());
+        for (const auto& file : input.generated_source_files) {
+            add(sizeof(file));
+            add(file.id.size());
+            add(file.relative_path.size());
+            for (const auto& member : file.members) {
+                add(sizeof(member));
+                add(member.entity_id.size());
+            }
         }
         for (const auto& global : input.globals) {
             if ((item_index++ & 0xffU) == 0U && stop.stop_requested())
@@ -1212,14 +1103,15 @@ private:
         return transition_source_namespace(open_components, {});
     }
 
-    /// Composes types, globals, and function declarations into one managed header generation.
+    /// Composes every declaration member in one managed generated header.
     /// Runtime supplies the bounded input closure and remains responsible for reading and publishing it.
     [[nodiscard]] static core::Result<FunctionRenderResult>
-    render_mixed_header(const core::SourceMaterializationInput& input, const GeneratedSourceTextContext& context,
-                        std::span<const core::DataTypeFileBinding> type_files, std::stop_token stop) {
+    render_generated_source_header(const core::SourceMaterializationInput& input,
+                                   const GeneratedSourceTextContext& context, std::stop_token stop) {
         if (input.file.kind != core::GeneratedSourceFileKind::header)
             return std::unexpected(core::Error{
-                core::DiagnosticCode::invalid_argument, "Mixed source composition is supported only for headers", {}});
+                core::DiagnosticCode::invalid_argument,
+                "Generated source composition is supported only for headers", {}});
 
         std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>
             types_by_id;
@@ -1274,14 +1166,15 @@ private:
                     core::Error{core::DiagnosticCode::cancelled, "Source materialization was cancelled", {}});
             if (member.role != core::GeneratedSourceEntityRole::declaration)
                 return std::unexpected(core::Error{
-                    core::DiagnosticCode::invalid_argument, "Mixed headers accept declaration memberships only", {}});
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated headers accept declaration memberships only", {}});
             switch (member.entity_kind) {
                 case core::GeneratedSourceEntityKind::data_type: {
                     const auto type = types_by_id.find(member.entity_id);
                     if (type == types_by_id.end())
                         return std::unexpected(
                             core::Error{core::DiagnosticCode::invalid_argument,
-                                        "A selected mixed-header type is missing from its bounded input",
+                                        "A selected generated-header type is missing from its bounded input",
                                         {}});
                     selected_types.push_back(*type->second);
                     break;
@@ -1291,7 +1184,7 @@ private:
                     if (global == globals_by_id.end())
                         return std::unexpected(
                             core::Error{core::DiagnosticCode::invalid_argument,
-                                        "A selected mixed-header global is missing from its bounded input",
+                                        "A selected generated-header global is missing from its bounded input",
                                         {}});
                     selected_globals.emplace(global->first, *global->second);
                     map_globals.push_back(*global->second);
@@ -1301,7 +1194,7 @@ private:
                     if (!functions_by_id.contains(member.entity_id))
                         return std::unexpected(
                             core::Error{core::DiagnosticCode::invalid_argument,
-                                        "A selected mixed-header function is missing from its bounded input",
+                                        "A selected generated-header function is missing from its bounded input",
                                         {}});
                     break;
             }
@@ -1310,16 +1203,22 @@ private:
         const auto type_source =
             selected_types.empty()
                 ? std::string{}
-                : GeneratedSourceTextBuilder::render_type_file(selected_types, input.file.relative_path, context,
+                : GeneratedSourceTextBuilder::render_type_declarations(selected_types, input.file.relative_path, context,
                                                                std::addressof(type_layout));
         const auto global_source =
             selected_globals.empty()
                 ? std::string{}
-                : GeneratedSourceTextBuilder::render_global_file(selected_globals, context, {}, {}, {}, nullptr);
+                : GeneratedSourceTextBuilder::render_global_file(selected_globals, context, {}, {}, {},
+                                                                  std::addressof(input.file));
+        struct ExtractedBlock final {
+            std::string id;
+            std::string body;
+            std::string suffix;
+        };
         const auto extract_blocks =
             [](std::string_view source_text, std::string_view marker_prefix, std::string_view marker_suffix,
-               std::string_view marker_end) -> core::Result<std::vector<std::pair<std::string, std::string>>> {
-            std::vector<std::pair<std::string, std::string>> blocks;
+               std::string_view marker_end, std::string* file_trailer) -> core::Result<std::vector<ExtractedBlock>> {
+            std::vector<ExtractedBlock> blocks;
             std::size_t cursor{};
             while (cursor < source_text.size()) {
                 const auto marker = source_text.find(marker_prefix, cursor);
@@ -1347,9 +1246,9 @@ private:
                 const auto close_line_end = source_text.find('\n', body_end);
                 std::string body{source_text.substr(body_start, content_end - body_start)};
                 auto next_block = close_line_end == std::string_view::npos ? source_text.size() : close_line_end + 1U;
-                // Type declaration guards intentionally close just after the stable entity marker, matching the legacy
-                // standalone-header layout. When composing selected members, bring that suffix into the extracted
-                // member body so the generated mixed header still contains a balanced guard inside its wrapper.
+                std::string suffix;
+                // Keep each declaration guard after its stable entity marker, matching the normal generated-header
+                // layout while letting the shared renderer move the complete entity block.
                 if (marker_prefix == "// <recode-type id=\"") {
                     auto guard_start = next_block;
                     auto guard_end = std::string_view::npos;
@@ -1370,31 +1269,52 @@ private:
                         source_text.substr(guard_start, guard_end == std::string_view::npos ? std::string_view::npos
                                                                                             : guard_end - guard_start);
                     if (guard.starts_with("#endif // RECODE_TYPE_DECL_")) {
-                        body += "\n";
-                        body += guard;
+                        suffix = guard;
                         next_block = guard_end == std::string_view::npos ? source_text.size() : guard_end + 1U;
                     }
                 }
-                blocks.emplace_back(id, std::move(body));
+                blocks.push_back({id, std::move(body), std::move(suffix)});
                 cursor = next_block;
             }
+            if (file_trailer != nullptr)
+                *file_trailer = std::string{source_text.substr(cursor)};
             return blocks;
         };
-        auto type_blocks = extract_blocks(type_source, "// <recode-type id=\"", "\">", "// </recode-type>");
-        auto global_blocks = extract_blocks(global_source, "// <recode-global id=\"", "\">", "// </recode-global>");
+        std::string source_file_trailer;
+        auto type_blocks = extract_blocks(type_source, "// <recode-type id=\"", "\">", "// </recode-type>",
+                                          std::addressof(source_file_trailer));
+        auto global_blocks = extract_blocks(global_source, "// <recode-global id=\"", "\">", "// </recode-global>",
+                                            nullptr);
         if (!type_blocks)
             return std::unexpected(type_blocks.error());
         if (!global_blocks)
             return std::unexpected(global_blocks.error());
+        if (!type_blocks->empty()) {
+            if (const auto first_content = source_file_trailer.find_first_not_of(" \t\r\n");
+                first_content != std::string::npos)
+                source_file_trailer.erase(0U, first_content);
+            if (const auto last_type = types_by_id.find(type_blocks->back().id); last_type != types_by_id.end()) {
+                const auto last_namespace =
+                    context.source_namespace_name
+                        ? context.source_namespace_name(last_type->second->namespace_name)
+                        : TypeRendering::source_namespace_name(last_type->second->namespace_name);
+                const auto namespace_close = TypeRendering::close_source_namespace(last_namespace);
+                if (!namespace_close.empty() && source_file_trailer.starts_with(namespace_close))
+                    source_file_trailer.erase(0U, namespace_close.size());
+            }
+        }
         std::map<std::string, std::string, std::less<>> type_block_by_id;
+        std::map<std::string, std::string, std::less<>> type_suffix_by_id;
         std::map<std::string, std::size_t, std::less<>> type_order_by_id;
         for (std::size_t index{}; index < type_blocks->size(); ++index) {
-            type_order_by_id.emplace((*type_blocks)[index].first, index);
-            type_block_by_id.emplace((*type_blocks)[index].first, std::move((*type_blocks)[index].second));
+            auto& block = (*type_blocks)[index];
+            type_order_by_id.emplace(block.id, index);
+            type_suffix_by_id.emplace(block.id, std::move(block.suffix));
+            type_block_by_id.emplace(block.id, std::move(block.body));
         }
         std::map<std::string, std::string, std::less<>> global_block_by_id;
-        for (auto& [id, body] : *global_blocks)
-            global_block_by_id.emplace(std::move(id), std::move(body));
+        for (auto& block : *global_blocks)
+            global_block_by_id.emplace(std::move(block.id), std::move(block.body));
 
         struct RenderedMember final {
             core::GeneratedSourceFileMember member;
@@ -1403,6 +1323,7 @@ private:
             std::string body;
             std::size_t manual_order{};
             std::size_t type_order{};
+            std::string marker_suffix;
         };
         const auto strip_namespace = [](std::string& body, std::string_view name_space) {
             if (name_space.empty())
@@ -1444,7 +1365,7 @@ private:
         if (rendered.empty())
             rendered = "// Generated by ReCode C++23 source projection.\n#pragma once\n\n";
         if (!selected_types.empty() && !type_blocks->empty()) {
-            const auto first_type = types_by_id.find(type_blocks->front().first);
+            const auto first_type = types_by_id.find(type_blocks->front().id);
             if (first_type != types_by_id.end()) {
                 const auto opening = TypeRendering::open_source_namespace(
                     context.source_namespace_name
@@ -1495,9 +1416,12 @@ private:
                                       : TypeRendering::source_namespace_name(type->second->namespace_name);
                 strip_namespace(body, name_space);
                 const auto type_order = type_order_by_id.find(member.entity_id);
+                const auto type_suffix = type_suffix_by_id.find(member.entity_id);
                 rendered_members.push_back({member, std::move(name_space), TypeRendering::source_name(*type->second),
                                             std::move(body), ordinal,
-                                            type_order == type_order_by_id.end() ? ordinal : type_order->second});
+                                            type_order == type_order_by_id.end() ? ordinal : type_order->second,
+                                            type_suffix == type_suffix_by_id.end() ? std::string{}
+                                                                                   : type_suffix->second});
             } else if (member.entity_kind == core::GeneratedSourceEntityKind::global) {
                 const auto symbol = selected_global_by_id.find(member.entity_id);
                 const auto block = global_block_by_id.find(member.entity_id);
@@ -1515,7 +1439,7 @@ private:
                 const auto function = functions_by_id.find(member.entity_id);
                 if (function == functions_by_id.end())
                     return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
-                                                       "A selected mixed-header function could not be loaded",
+                                                       "A selected generated-header function could not be loaded",
                                                        {}});
                 const auto artifact = artifacts_by_id.find(member.entity_id);
                 std::string header;
@@ -1640,9 +1564,21 @@ private:
             rendered += item.body;
             if (!rendered.ends_with('\n'))
                 rendered.push_back('\n');
-            rendered += "// </recode-" + std::string{marker} + ">\n\n";
+            rendered += "// </recode-" + std::string{marker} + ">\n";
+            if (!item.marker_suffix.empty()) {
+                rendered.push_back('\n');
+                rendered += item.marker_suffix + "\n";
+            }
+            rendered.push_back('\n');
         }
         rendered += close_source_namespaces(open_namespace_components);
+        // The composed layout already separates members and closes namespaces. Preserve meaningful trailing
+        // directives or comments, but do not duplicate blank padding from the selected declaration renderer.
+        if (source_file_trailer.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!rendered.empty() && !rendered.ends_with('\n'))
+                rendered.push_back('\n');
+            rendered += source_file_trailer;
+        }
         result.content = std::move(rendered);
 
         if (input.include_source_map) {
@@ -1660,7 +1596,7 @@ private:
             };
             if (!selected_types.empty()) {
                 map_build_context.maximum_entries = static_cast<std::size_t>(input.maximum_map_entries);
-                const auto mappings = SourceMapBuilder::map_type_file(result.content, input.types, map_build_context);
+                const auto mappings = SourceMapBuilder::map_type_declarations(result.content, input.types, map_build_context);
                 if (const auto error = append_mappings(mappings))
                     return std::unexpected(*error);
             }
@@ -1680,7 +1616,6 @@ private:
                     return std::unexpected(*error);
             }
         }
-        static_cast<void>(type_files);
         return result;
     }
 
@@ -1688,14 +1623,14 @@ private:
         return "sha256:" + core::sha256_digest_hex(source);
     }
 
-    /// Resolves the typed owner identity for this materialized output, defaulting old callers to a generated layout.
+    /// Resolves the shared physical-file identity for this materialized output.
     /// @param input Bounded input whose output file and optional explicit owner identity were captured together.
-    /// @return Nonempty stable identity tagged with the authoritative source owner model.
+    /// @return Nonempty stable identity for the generated-file record.
     [[nodiscard]] static core::SourceFileIdentity
     source_file_identity(const core::SourceMaterializationInput& input) {
         if (!input.source_identity.id.empty())
             return input.source_identity;
-        return {core::SourceFileIdentityKind::generated_layout, input.file.id};
+        return {input.file.id};
     }
 
     /// Adds one nonempty semantic edge to a set so repeated declaration/type closure uses stay one file relation.
@@ -1840,48 +1775,34 @@ private:
     /// Resolves direct quoted generated includes to tagged owner identities without building a transitive closure.
     /// @param source Exact bytes rendered for this one physical file.
     /// @param input Current file, generated dependencies, and explicit owner identity for this composition.
-    /// @param type_files Current type-file bindings whose paths may appear in generated include directives.
+    /// @param source_files Current generic files whose paths may appear in generated include directives.
     /// @param complete Receives false when a known generated include has missing or ambiguous ownership.
     /// @return Sorted unique direct included-file identities, excluding self-includes.
     [[nodiscard]] static std::vector<core::SourceFileIdentity>
     included_source_files(std::string_view source, const core::SourceMaterializationInput& input,
-                          std::span<const core::DataTypeFileBinding> type_files, bool& complete) {
+                          std::span<const core::GeneratedSourceFile> source_files, bool& complete) {
         struct PathOwner final {
             core::SourceFileIdentity identity;
-            std::uint8_t priority{};
             bool ambiguous{};
         };
         std::map<std::string, PathOwner, std::less<>> owners;
-        const auto priority_for = [](core::SourceFileIdentityKind kind) {
-            return kind == core::SourceFileIdentityKind::data_type_binding ? std::uint8_t{1U} : std::uint8_t{2U};
-        };
-        const auto add_owner = [&owners, &complete, &priority_for](std::string_view path,
-                                                                   core::SourceFileIdentity identity,
-                                                                   std::uint8_t priority) {
+        const auto add_owner = [&owners, &complete](std::string_view path, core::SourceFileIdentity identity) {
             const auto normalized = std::filesystem::path{std::string{path}}.generic_string();
             if (normalized.empty() || identity.id.empty()) {
                 complete = false;
                 return;
             }
-            const auto [found, inserted] = owners.try_emplace(normalized, PathOwner{identity, priority});
+            const auto [found, inserted] = owners.try_emplace(normalized, PathOwner{identity});
             if (inserted || found->second.identity == identity)
                 return;
-            // A grouped layout is the current physical owner when a legacy type binding mirrors its path.
-            if (priority > found->second.priority) {
-                found->second = PathOwner{std::move(identity), priority};
-                return;
-            }
-            if (priority == found->second.priority)
-                found->second.ambiguous = true;
+            found->second.ambiguous = true;
         };
-        for (const auto& file : type_files)
-            add_owner(file.relative_path,
-                      {core::SourceFileIdentityKind::data_type_binding, file.id}, std::uint8_t{1U});
+        for (const auto& file : source_files)
+            add_owner(file.relative_path, {file.id});
         for (const auto& file : input.dependency_files)
-            add_owner(file.relative_path, {core::SourceFileIdentityKind::generated_layout, file.id},
-                      priority_for(core::SourceFileIdentityKind::generated_layout));
+            add_owner(file.relative_path, {file.id});
         const auto own_identity = source_file_identity(input);
-        add_owner(input.file.relative_path, own_identity, std::uint8_t{3U});
+        add_owner(input.file.relative_path, own_identity);
 
         const auto is_managed_generated_path = [](std::string_view path) {
             return path.starts_with("types/") || path.starts_with("globals/") || path.starts_with("functions/");

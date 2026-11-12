@@ -44,13 +44,9 @@ inline constexpr std::uint32_t symbol_state_changed{5U};
 /// Active schema for symbol removal tombstones.
 inline constexpr std::uint32_t symbol_removed{1U};
 /// Active schema for canonical data type snapshots.
-inline constexpr std::uint32_t type_state_changed{4U};
-/// Active schema for generated type file snapshots.
-inline constexpr std::uint32_t type_file_state_changed{1U};
+inline constexpr std::uint32_t type_state_changed{5U};
 /// Active schema for data type removal tombstones.
 inline constexpr std::uint32_t type_removed{1U};
-/// Active schema for generated type file removal tombstones.
-inline constexpr std::uint32_t type_file_removed{1U};
 /// Active schema for creating a namespace with a project-owned stable identity.
 inline constexpr std::uint32_t namespace_created{1U};
 /// Active schema for renaming a namespace by its project-owned stable identity.
@@ -97,9 +93,7 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"SymbolStateChanged", event_schema_versions::symbol_state_changed},
     ActiveEventSchema{"SymbolRemoved", event_schema_versions::symbol_removed},
     ActiveEventSchema{"TypeStateChanged", event_schema_versions::type_state_changed},
-    ActiveEventSchema{"TypeFileStateChanged", event_schema_versions::type_file_state_changed},
     ActiveEventSchema{"TypeRemoved", event_schema_versions::type_removed},
-    ActiveEventSchema{"TypeFileRemoved", event_schema_versions::type_file_removed},
     ActiveEventSchema{"NamespaceCreated", event_schema_versions::namespace_created},
     ActiveEventSchema{"NamespaceRenamed", event_schema_versions::namespace_renamed},
     ActiveEventSchema{"GeneratedSourceFileStateChanged", event_schema_versions::generated_source_file_state_changed},
@@ -132,9 +126,8 @@ inline constexpr std::array active_event_schemas{
             "Recreate the project from its primary inputs with the current runtime."));
     const bool supported_legacy_memory_snapshot = event_type == "MemoryStateChanged" && schema_version == 2U;
     const bool supported_legacy_function_snapshot = event_type == "FunctionStateChanged" && schema_version == 3U;
-    const bool supported_legacy_type_snapshot = event_type == "TypeStateChanged" && schema_version == 2U;
     if (schema_version != *active_version && !supported_legacy_memory_snapshot &&
-        !supported_legacy_function_snapshot && !supported_legacy_type_snapshot)
+        !supported_legacy_function_snapshot)
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "Event " + std::string{event_type} + " uses unsupported schema version " +

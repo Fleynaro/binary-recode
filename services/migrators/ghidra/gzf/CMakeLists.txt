@@ -12,7 +12,7 @@ target_sources(ghidra_gzf_migrator PUBLIC
         gzf_chained_buffer_reader.cppm
         gzf_database_reader.cppm
         gzf_bitfield_type_id.cppm
-        gzf_type_file_grouping.cppm
+        gzf_source_file_grouping.cppm
         gzf_entity_extractor.cppm
         gzf_project_migrator.cppm
 )

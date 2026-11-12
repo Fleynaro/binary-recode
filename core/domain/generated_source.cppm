@@ -11,7 +11,7 @@ enum class GeneratedSourceEntityKind : std::uint8_t { data_type, global, functio
 /// Identifies which source-language role one entity has in a generated file.
 enum class GeneratedSourceEntityRole : std::uint8_t { declaration, definition };
 
-/// Identifies the language-file role implied by a generated C++ extension.
+/// Identifies the physical C++ source-file role implied by its extension.
 enum class GeneratedSourceFileKind : std::uint8_t { header, implementation };
 
 /// Selects whether a file uses its explicit member sequence or a deterministic name sort.
@@ -29,7 +29,7 @@ struct GeneratedSourceFileMember final {
     friend auto operator<=>(const GeneratedSourceFileMember&, const GeneratedSourceFileMember&) = default;
 };
 
-/// Stores the settings and ordered membership owned by one managed generated `.h` or `.cpp` file.
+/// Stores settings and ordered membership for one managed generated `.h` or `.cpp` file.
 struct GeneratedSourceFile final {
     /// Stable identity of this physical generated file record.
     std::string id;
@@ -129,11 +129,11 @@ generated_source_entity_role_from_name(std::string_view name) noexcept {
             return "Generated-source membership contains an invalid entity identity";
         if (!members.emplace(member).second)
             return "Generated-source file contains a duplicate entity role";
-        if (member.entity_kind == GeneratedSourceEntityKind::function &&
-            ((file.kind == GeneratedSourceFileKind::header && member.role != GeneratedSourceEntityRole::declaration) ||
-             (file.kind == GeneratedSourceFileKind::implementation &&
-              member.role != GeneratedSourceEntityRole::definition)))
-            return "Function declaration and definition roles must be assigned to .h and .cpp files respectively";
+        if ((file.kind == GeneratedSourceFileKind::header &&
+             member.role != GeneratedSourceEntityRole::declaration) ||
+            (file.kind == GeneratedSourceFileKind::implementation &&
+             member.role != GeneratedSourceEntityRole::definition))
+            return "Entity declaration and definition roles must match the physical .h or .cpp file role";
     }
     std::set<std::string> namespaces;
     for (const auto& name : file.namespace_order) {

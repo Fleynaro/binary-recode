@@ -105,6 +105,7 @@ struct Player;
 enum class PlayerKind : ::std::uint32_t;
 
 #include "types/builtins.h"
+#include "types/player.h"
 
 // <recode-type id="type.player">
 #ifndef RECODE_TYPE_DECL_96a3f0447b323f84
@@ -112,10 +113,17 @@ enum class PlayerKind : ::std::uint32_t;
 #pragma pack(push, 1)
 struct alignas(8) Player {
     uint32_t id; // offset 0 | Stable player ID
-    ::std::uint8_t kind[4]; // offset 4 | Player category
+    PlayerKind kind; // offset 4 | Player category
     uint64_t health; // offset 8 | Health points
 };
 #pragma pack(pop)
+#ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
+static_assert(sizeof(Player) == 16, "ReCode type size mismatch: Player");
+static_assert(alignof(Player) == 8, "ReCode type alignment mismatch: Player");
+static_assert(offsetof(Player, id) == 0, "ReCode field offset mismatch: id");
+static_assert(offsetof(Player, kind) == 4, "ReCode field offset mismatch: kind");
+static_assert(offsetof(Player, health) == 8, "ReCode field offset mismatch: health");
+#endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_96a3f0447b323f84

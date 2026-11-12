@@ -909,6 +909,15 @@ public:
             return std::unexpected(prepared.error());
         }
         auto statement = std::move(*prepared);
+        const auto expected_parameter_count = statement.bind_parameter_count();
+        if (values.size() > expected_parameter_count) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite query declares " + std::to_string(expected_parameter_count) +
+                    " text parameters but received " + std::to_string(values.size()));
+            sqlite_query_telemetry::fail_query_span(span, error, "validate_parameter_count");
+            return std::unexpected(error);
+        }
         for (std::size_t index = 0; index < values.size(); ++index) {
             if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound) {
                 sqlite_query_telemetry::fail_query_span(span, bound.error(), "bind");
@@ -1084,6 +1093,16 @@ private:
             return std::unexpected(prepared.error());
         }
         auto statement = std::move(*prepared);
+        const auto expected_parameter_count = statement.bind_parameter_count();
+        if (values.size() > expected_parameter_count) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite query declares " + std::to_string(expected_parameter_count) +
+                    " text parameters but received " + std::to_string(values.size()));
+            if (span)
+                sqlite_query_telemetry::fail_query_span(*span, error, "validate_parameter_count");
+            return std::unexpected(error);
+        }
         for (std::size_t index = 0; index < values.size(); ++index) {
             if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound) {
                 if (span)

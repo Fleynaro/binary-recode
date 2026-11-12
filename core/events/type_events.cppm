@@ -1,13 +1,14 @@
-// Module purpose: This module creates typed, replayable event payloads for canonical data-type snapshots and generated
-// type-file bindings. Keeping the event schema in core allows durable history to rebuild projections without calling
-// feature services.
+// Module purpose: This module creates typed, replayable event payloads for canonical data-type snapshots. Keeping the
+// event schema in core allows durable history to rebuild projections without calling feature services.
 export module recode.core.events.type;
 
 import std;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.events.event;
+import recode.core.events.generated_source;
 import recode.core.events.schema_registry;
+import recode.core.generated_source;
 import recode.core.identifiers;
 import recode.core.namespace_identity;
 import recode.core.symbol;
@@ -16,8 +17,6 @@ export namespace recode::core::events {
 
 /// Current durable schema for complete TypeStateChanged descriptors.
 inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::type_state_changed};
-/// Active event schema for generated type-file snapshots and both type removal tombstones.
-inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versions::type_file_state_changed};
 
 /// Returns a C++-safe type identifier while preserving genuine C++ builtin type specifiers.
 /// @param name Provider spelling for the type leaf.
@@ -87,9 +86,9 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
             return std::nullopt;
         return value;
     };
-    static constexpr std::array<std::string_view, 19> required_fields{
+    static constexpr std::array<std::string_view, 18> required_fields{
         "id", "path", "name", "namespace", "kind", "size", "alignment", "signed", "element_type",
-        "element_count", "source_archive", "declaration", "comment", "file_id", "source_priority",
+        "element_count", "source_archive", "declaration", "comment", "source_priority",
         "revision", "field_count", "enum_count", "has_signature"};
     if (fields.size() < required_fields.size() ||
         !std::ranges::all_of(required_fields, [&](std::string_view field) {
@@ -149,27 +148,15 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
            std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
 }
 
-/// Validates a historical complete type-descriptor event that predates source-name provenance.
-[[nodiscard]] inline bool has_supported_type_event_fields_v2(const std::map<std::string, std::string>& fields) {
-    return has_supported_type_event_fields_impl(fields, false, false);
-}
-
-/// Validates the historical type-descriptor schema with original-name provenance but no namespace ID.
-[[nodiscard]] inline bool has_supported_type_event_fields_v3(const std::map<std::string, std::string>& fields) {
-    return has_supported_type_event_fields_impl(fields, true, false);
-}
-
-/// Validates the namespace-ID-bearing type snapshot schema while retaining its legacy path spelling.
-[[nodiscard]] inline bool has_supported_type_event_fields_v4(const std::map<std::string, std::string>& fields) {
+/// Validates the current type snapshot schema with stable namespace identity and no file ownership duplicate.
+[[nodiscard]] inline bool has_supported_type_event_fields_v5(const std::map<std::string, std::string>& fields) {
     return has_supported_type_event_fields_impl(fields, true, true);
 }
 
-/// Validates an event version and its exact payload field set, including supported historical type events.
+/// Validates the active event version and its exact payload field set.
 [[nodiscard]] inline bool has_supported_type_event_schema(std::uint32_t version,
                                                           const std::map<std::string, std::string>& fields) {
-    return (version == 2U && has_supported_type_event_fields_v2(fields)) ||
-           (version == 3U && has_supported_type_event_fields_v3(fields)) ||
-           (version == type_event_schema_version && has_supported_type_event_fields_v4(fields));
+    return version == type_event_schema_version && has_supported_type_event_fields_v5(fields);
 }
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
@@ -231,7 +218,6 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
     add("source_archive", type.source_archive.value_or(""));
     add("declaration", type.declaration);
     add("comment", type.comment);
-    add("file_id", type.file_id);
     add("source_priority", std::to_string(type.source_priority));
     add("revision", std::to_string(type.revision));
     add("field_count", std::to_string(type.fields.size()));
@@ -305,34 +291,6 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
                       encode_data_type(project, type)};
 }
 
-/// Creates a serializable generated-file binding event for an ordered type header.
-/// @param project Project identity that scopes this operation.
-/// @param file Generated data-type file binding to create, update, or remove.
-/// @param correlation Correlation identity used to associate this request with its result.
-[[nodiscard]] inline EventDraft type_file_state_changed(const ProjectId& project, const DataTypeFileBinding& file,
-                                                        const CorrelationId& correlation) {
-    std::vector<std::pair<std::string, std::string>> fields{{"id", file.id},
-                                                            {"relative_path", file.relative_path},
-                                                            {"readonly", file.readonly ? "1" : "0"},
-                                                            {"revision", std::to_string(file.revision)},
-                                                            {"type_count", std::to_string(file.type_ids.size())}};
-    for (std::size_t index = 0; index < file.type_ids.size(); ++index)
-        fields.emplace_back("type." + std::to_string(index), file.type_ids[index]);
-    std::string payload;
-    for (const auto& [key, value] : fields)
-        payload += encode_fields({{key, value}});
-    return EventDraft{project,
-                      "type_file",
-                      file.id,
-                      "TypeFileStateChanged",
-                      type_file_event_schema_version,
-                      correlation,
-                      std::nullopt,
-                      "type",
-                      "type-file-" + file.id + "-" + correlation.value(),
-                      std::move(payload)};
-}
-
 /// Creates a durable type removal event while retaining the stable aggregate identity.
 /// @param project Project identity that scopes this operation.
 /// @param type_id Stable type identity to resolve.
@@ -350,25 +308,6 @@ inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versi
                       "type",
                       "type-remove-" + id + "-" + correlation.value(),
                       encode_fields({{"id", std::move(type_id)}})};
-}
-
-/// Creates a durable generated-file removal event.
-/// @param project Project identity that scopes this operation.
-/// @param file_id Stable identity of the generated file to update or remove.
-/// @param correlation Correlation identity used to associate this request with its result.
-[[nodiscard]] inline EventDraft type_file_removed(const ProjectId& project, std::string file_id,
-                                                  const CorrelationId& correlation) {
-    const auto id = file_id;
-    return EventDraft{project,
-                      "type_file",
-                      file_id,
-                      "TypeFileRemoved",
-                      event_schema_versions::type_file_removed,
-                      correlation,
-                      std::nullopt,
-                      "type",
-                      "type-file-remove-" + id + "-" + correlation.value(),
-                      encode_fields({{"id", std::move(file_id)}})};
 }
 
 } // namespace recode::core::events

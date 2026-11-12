@@ -750,17 +750,9 @@ public:
         if (method == "type/create")
             return source_rpc_.type_rpc_service().type_create(params);
         if (method == "type/update")
-            return source_rpc_.type_rpc_service().type_update(params, true, true, false);
+            return source_rpc_.type_rpc_service().type_update(params, true, true);
         if (method == "type/delete")
             return source_rpc_.type_rpc_service().type_delete(params);
-        if (method == "type/file/list")
-            return source_rpc_.type_rpc_service().type_file_list(params);
-        if (method == "type/file/create")
-            return source_rpc_.type_rpc_service().type_file_create(params);
-        if (method == "type/file/update")
-            return source_rpc_.type_rpc_service().type_file_update(params);
-        if (method == "type/file/delete")
-            return source_rpc_.type_rpc_service().type_file_delete(params);
         if (method == "type/impact")
             return source_rpc_.type_rpc_service().type_impact(params);
         if (method == "search/global")
@@ -2582,7 +2574,7 @@ private:
 
     /// Seeds canonical native built-in aliases used by ordinary projects and generated source.
     /// Fixture-owned Player and analyzer-integration types are applied only through the explicit fixture profile.
-    /// @throws RpcError when a built-in descriptor or its generated-header binding cannot be persisted.
+    /// @throws RpcError when a built-in descriptor or its generic generated-header membership cannot be persisted.
     /// @post Existing built-in edits and header order are preserved; no fixture-only type is introduced here.
     void ensure_builtin_type_projection() {
         // Workspace initialization can reach this helper before a native project has opened.
@@ -2601,7 +2593,7 @@ private:
         /// @param name C++ spelling rendered in generated declarations.
         /// @param kind Built-in classification, including integer, floating-point, unknown-width, and void aliases.
         /// @param size Storage width in bytes; zero is reserved for the void alias.
-        /// @return A detached descriptor with canonical alignment and file ownership.
+        /// @return A detached descriptor with canonical alignment.
         const auto make_builtin = [](std::string id, std::string name, core::DataTypeKind kind,
                                      std::uint32_t size) {
             core::DataTypeDescriptor type;
@@ -2610,7 +2602,6 @@ private:
             type.kind = kind;
             type.size = size;
             type.alignment = size == 0 ? 1 : std::min<std::uint32_t>(size, 8);
-            type.file_id = "type-file.primitives";
             return type;
         };
         /// Appends a fixed-width integer alias and derives its signedness from the semantic kind.
@@ -2656,8 +2647,7 @@ private:
         for (const auto& type : builtins) {
             // Exact indexed reads keep startup proportional to this fixed native set, not imported type count.
             if (const auto existing = query->data_type(type.id); existing) {
-                if (existing->file_id == "type-file.primitives")
-                    builtin_type_ids.push_back(existing->id);
+                builtin_type_ids.push_back(existing->id);
                 continue;
             }
             const auto result = project_state_.facade->upsert_data_type(type);
@@ -2668,27 +2658,35 @@ private:
             builtin_type_ids.push_back(type.id);
         }
 
-        const auto builtin_file_result = query->data_type_file("type-file.primitives");
+        constexpr std::string_view builtin_file_id{"generated-source:types/builtins.h"};
+        const auto current_query = project_state_.facade->query();
+        const auto builtin_file_result = current_query->generated_source_file(builtin_file_id);
         if (!builtin_file_result)
-            throw RpcError{-32001, "Unable to read native built-in type file: " + builtin_file_result.error().message};
-        const bool create_binding = !builtin_file_result->has_value();
-        core::DataTypeFileBinding binding = create_binding
-                                                ? core::DataTypeFileBinding{"type-file.primitives",
-                                                                            "types/builtins.h", {}, true}
-                                                : **builtin_file_result;
-        const auto original_type_ids = binding.type_ids;
-        const auto original_relative_path = binding.relative_path;
-        // Older projects retain the original primitives header path in their durable type-file binding.
-        // Keep the stable file identity and membership, but migrate the canonical output path on open.
-        binding.relative_path = "types/builtins.h";
-        // Preserve current file order and append only the fixed native types owned by this generated header.
-        for (const auto& type_id : builtin_type_ids)
-            if (std::ranges::find(binding.type_ids, type_id) == binding.type_ids.end())
-                binding.type_ids.push_back(type_id);
-        if (create_binding || binding.type_ids != original_type_ids || binding.relative_path != original_relative_path) {
-            const auto result = project_state_.facade->upsert_data_type_file(std::move(binding));
+            throw RpcError{-32001, "Unable to read native built-in generated source file: " +
+                                       builtin_file_result.error().message};
+        core::GeneratedSourceFile file;
+        if (builtin_file_result->has_value())
+            file = builtin_file_result->value();
+        else {
+            file.id = std::string{builtin_file_id};
+            file.relative_path = "types/builtins.h";
+            file.kind = core::GeneratedSourceFileKind::header;
+        }
+        const auto original_members = file.members;
+        const auto original_path = file.relative_path;
+        file.relative_path = "types/builtins.h";
+        for (const auto& type_id : builtin_type_ids) {
+            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
+                                                         core::GeneratedSourceEntityRole::declaration};
+            if (std::ranges::find(file.members, member) == file.members.end())
+                file.members.push_back(member);
+        }
+        if (!builtin_file_result->has_value() || file.members != original_members || file.relative_path != original_path) {
+            const auto result = project_state_.facade->upsert_generated_source_file(
+                std::move(file), current_query->current_revision());
             if (!result)
-                throw RpcError{-32001, "Unable to initialize native built-in type file: " + result.error().message};
+                throw RpcError{-32001, "Unable to initialize native built-in generated source file: " +
+                                           result.error().message};
         }
     }
 
@@ -3386,8 +3384,8 @@ private:
                     message += " (" + headers_published.error().remediation + ")";
                 throw RpcError{-32001, std::move(message)};
             }
-            // Header publication may append current type-file binding events after the streamed entity projection.
-            // Rebuild the derived empty-query page index only after those final current type events are committed.
+            // Shared source-file publication may append current member events after the streamed entity projection.
+            // Rebuild the derived empty-query page index only after those final current project events are committed.
             const auto type_search_page_projection =
                 project_state_.facade->rebuild_type_search_page_projection();
             if (!type_search_page_projection) {
@@ -3407,12 +3405,8 @@ private:
             // source tree bounded to shared project files and inventory; it must not admit function tasks.
             outcome.stage = "materialize_generated_source_tree";
             const auto generated_tree = source_rpc_.source_tree(true, true);
-            std::size_t generated_type_header_count{};
-            for (const auto& file : generated_tree.at("files").array())
-                if (file.at("kind").string() == "type-header")
-                    ++generated_type_header_count;
-            span.attribute("recode.migration.generated_type_header_count",
-                           static_cast<std::int64_t>(generated_type_header_count));
+            span.attribute("recode.migration.generated_source_file_count",
+                           static_cast<std::int64_t>(generated_tree.at("files").array().size()));
             span.attribute("recode.migration.source_generation_state",
                            generated_tree.at("generation").at("state").string());
             outcome.stage = "initialize_project_patch_sdk";
@@ -3888,10 +3882,10 @@ private:
             .source_map =
                 [this](std::string_view path) { return source_rpc_.source_map(object({{"documentPath", std::string{path}}})); },
             .source_map_with_query =
-                [this](std::string_view path, std::string_view type_file_path, std::string_view search_request_id,
+                [this](std::string_view path, std::string_view type_source_path, std::string_view search_request_id,
                        std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
                     return source_rpc_.source_map(object({{"documentPath", std::string{path}},
-                                                         {"typeFileRelativePath", std::string{type_file_path}}}),
+                                                         {"generatedFileRelativePath", std::string{type_source_path}}}),
                                                   std::move(pinned_query), search_request_id);
                 },
             .generated_global_reference_map =

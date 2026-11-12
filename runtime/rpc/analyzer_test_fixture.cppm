@@ -12,29 +12,26 @@ export namespace recode::runtime::rpc::test_fixture {
 namespace core = recode::core;
 using recode::runtime::api::ProjectFacade;
 
-/// Adds the explicitly selected analyzer integration fixture types and their generated-file bindings to one project.
+/// Adds the explicitly selected analyzer integration fixture types and their generic generated files to one project.
 /// @param facade Open project facade whose primitive aliases have already been initialized.
 /// @return Empty value on success or a diagnostic suitable for the calling RPC error response.
 /// @remarks Existing user-owned type order and file paths are retained; only missing fixture identities are appended.
 /// @post The Player and analyzer integration headers are bound to their deterministic test descriptors.
 /// @throws Any exception emitted by the facade or allocator propagates to the surrounding RPC error boundary.
 [[nodiscard]] std::expected<void, std::string> seed_analyzer_integration_fixture(ProjectFacade& facade) {
-    /// Builds a stable descriptor whose header ownership stays explicit in the projection.
+    /// Builds a stable detached descriptor; file ownership is stored in generic source-file membership.
     /// @param id Stable type identity used by project events and later edits.
     /// @param name C++ spelling rendered in the owning generated header.
     /// @param kind Semantic kind used by type editors and generated declarations.
     /// @param size Fixed allocation size in bytes for the fixture's MSVC x64 layout.
-    /// @param file_id Stable identity of the generated header that owns the descriptor.
     /// @return A detached descriptor ready for fixture-specific layout fields.
-    const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
-                              std::string file_id) {
+    const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size) {
         core::DataTypeDescriptor type;
         type.id = std::move(id);
         type.name = std::move(name);
         type.kind = kind;
         type.size = size;
         type.alignment = size == 0 ? 1 : std::min<std::uint32_t>(size, 8);
-        type.file_id = std::move(file_id);
         return type;
     };
     /// Creates one fixture field with deterministic identity and exact source-layout metadata.
@@ -53,21 +50,20 @@ using recode::runtime::api::ProjectFacade;
     };
     std::vector<core::DataTypeDescriptor> types;
     auto player_kind =
-        make_type("type.player_kind", "PlayerKind", core::DataTypeKind::enumeration, 4, "type-file.player");
+        make_type("type.player_kind", "PlayerKind", core::DataTypeKind::enumeration, 4);
     player_kind.enum_values = {{"type.player_kind.enum.local", "Local", 0, 0, "Local player"},
                                {"type.player_kind.enum.remote", "Remote", 1, 1, "Remote player"}};
     types.push_back(std::move(player_kind));
-    auto player = make_type("type.player", "Player", core::DataTypeKind::structure, 16, "type-file.player");
+    auto player = make_type("type.player", "Player", core::DataTypeKind::structure, 16);
     player.fields = {{"type.player.field.id", "id", "type.uint32", 0, 4, 0, 0, 0, "Stable player ID"},
                      {"type.player.field.kind", "kind", "type.player_kind", 4, 4, 0, 0, 1, "Player category"},
                      {"type.player.field.health", "health", "type.uint64", 8, 8, 0, 0, 2, "Health points"}};
     types.push_back(std::move(player));
     auto player_id =
-        make_type("type.player_id", "PlayerId", core::DataTypeKind::typedef_type, 4, "type-file.player");
+        make_type("type.player_id", "PlayerId", core::DataTypeKind::typedef_type, 4);
     player_id.element_type = "type.uint32";
     types.push_back(std::move(player_id));
-    auto callback = make_type("type.player_callback", "PlayerCallback", core::DataTypeKind::function_definition, 8,
-                              "type-file.player");
+    auto callback = make_type("type.player_callback", "PlayerCallback", core::DataTypeKind::function_definition, 8);
     callback.function_signature = core::DataTypeFunctionSignature{
         "type.void", {{"type.player_callback.parameter.player", "player", "type.player_id", 0, "", ""}},
         "cdecl",     false,
@@ -75,7 +71,6 @@ using recode::runtime::api::ProjectFacade;
         false,       ""};
     types.push_back(std::move(callback));
     // Every analyzer-specific structure shares one deterministic generated header owner.
-    const std::string integration_file_id = "type-file.test_analyzers_integration";
     /// Adds one complete data-only structure with the compiled fixture's MSVC x64 storage contract.
     /// @param id Stable type identity used by project events and later edits.
     /// @param name C++ structure spelling rendered in the fixture header.
@@ -87,8 +82,7 @@ using recode::runtime::api::ProjectFacade;
     const auto add_integration_structure = [&](std::string id, std::string name, std::uint32_t size,
                                                std::uint32_t alignment, std::vector<core::DataTypeField> fields,
                                                std::string comment) {
-        auto type =
-            make_type(std::move(id), std::move(name), core::DataTypeKind::structure, size, integration_file_id);
+        auto type = make_type(std::move(id), std::move(name), core::DataTypeKind::structure, size);
         type.alignment = alignment;
         type.fields = std::move(fields);
         type.comment = std::move(comment);
@@ -100,7 +94,7 @@ using recode::runtime::api::ProjectFacade;
     /// @param target_type_id Stable identity of the pointee type.
     /// @return Nothing; appends the pointer descriptor to the local fixture batch.
     const auto add_integration_pointer = [&](std::string id, std::string name, std::string target_type_id) {
-        auto type = make_type(std::move(id), std::move(name), core::DataTypeKind::pointer, 8, integration_file_id);
+        auto type = make_type(std::move(id), std::move(name), core::DataTypeKind::pointer, 8);
         type.element_type = std::move(target_type_id);
         types.push_back(std::move(type));
     };
@@ -184,8 +178,8 @@ using recode::runtime::api::ProjectFacade;
         "Flattened MSVC x64 layout of engine::ScriptAsset with engine::Asset fields at their inherited offsets.");
 
     /// Mirrors the compiled integration fixture so a fresh real-ready project can exercise bitfield assignment.
-    auto packet_control_flags = make_type("type.packet_control_flags", "PacketControlFlags",
-                                          core::DataTypeKind::structure, 4, integration_file_id);
+    auto packet_control_flags =
+        make_type("type.packet_control_flags", "PacketControlFlags", core::DataTypeKind::structure, 4);
     packet_control_flags.fields = {
         {"type.packet_control_flags.field.enabled", "enabled", "type.uint4", 0, 4, 0, 1, 0, "Control enabled"},
         {"type.packet_control_flags.field.mode", "mode", "type.uint4", 0, 4, 1, 3, 1, "Packet mode"},
@@ -217,44 +211,53 @@ using recode::runtime::api::ProjectFacade;
             return std::unexpected("Unable to seed analyzer integration type: " + result.error().message);
     }
 
-    /// Creates or repairs one fixture header binding without replacing user-owned membership order.
+    /// Creates or repairs one generic fixture header without replacing existing membership order.
     /// @param id Stable generated-file identity used by projection events.
     /// @param relative_path Project-relative path rendered in the source tree.
-    /// @param type_ids Fixture type identities that must belong to this header.
-    /// @return Empty value when the binding is complete or a diagnostic when persistence fails.
+    /// @param type_ids Fixture type identities that must belong to this file.
+    /// @return Empty value when membership is complete or a diagnostic when persistence fails.
     /// @post Existing type membership remains in its original order and only missing IDs are appended.
     const auto ensure_fixture_file = [&facade](std::string id, std::string relative_path,
                                                 std::vector<std::string> type_ids) -> std::expected<void, std::string> {
-        const auto files = facade.query()->data_type_files();
-        const auto existing = std::ranges::find_if(files, [&](const auto& file) { return file.id == id; });
-        const bool create_binding = existing == files.end();
-        core::DataTypeFileBinding binding =
-            create_binding ? core::DataTypeFileBinding{std::move(id), std::move(relative_path), {}, true} : *existing;
+        auto current = facade.query()->generated_source_file(id);
+        if (!current)
+            return std::unexpected("Unable to read analyzer integration generated file: " + current.error().message);
+        const bool create_file = !current->has_value();
+        core::GeneratedSourceFile file = create_file ? core::GeneratedSourceFile{} : **current;
+        if (create_file) {
+            file.id = std::move(id);
+            file.relative_path = std::move(relative_path);
+            file.kind = core::GeneratedSourceFileKind::header;
+        }
         for (const auto& type_id : type_ids) {
             // Appending preserves user ordering while making repeated explicit fixture opens idempotent.
-            if (std::ranges::find(binding.type_ids, type_id) == binding.type_ids.end())
-                binding.type_ids.push_back(type_id);
+            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
+                                                         core::GeneratedSourceEntityRole::declaration};
+            if (std::ranges::find(file.members, member) == file.members.end())
+                file.members.push_back(member);
         }
-        // Avoid publishing an unchanged project event while still repairing incomplete fixture memberships.
-        if (create_binding || binding.type_ids != existing->type_ids) {
-            const auto result = facade.upsert_data_type_file(std::move(binding));
+        // Avoid publishing an unchanged project event while still repairing incomplete fixture membership.
+        if (create_file || file.members != current->value().members) {
+            const auto result = facade.upsert_generated_source_file(std::move(file));
             if (!result)
-                return std::unexpected("Unable to bind analyzer integration type file: " + result.error().message);
+                return std::unexpected("Unable to assign analyzer integration types to their generated file: " +
+                                       result.error().message);
         }
         return {};
     };
 
     const auto player_file = ensure_fixture_file(
-        "type-file.player", "types/player.h",
+        "generated-source:types/player.h", "types/player.h",
         {"type.player_kind", "type.player", "type.player_id", "type.player_callback"});
     if (!player_file)
         return player_file;
     std::vector<std::string> integration_type_ids;
     for (const auto& type : types) {
-        if (type.file_id == "type-file.test_analyzers_integration")
+        if (type.id != "type.player_kind" && type.id != "type.player" && type.id != "type.player_id" &&
+            type.id != "type.player_callback")
             integration_type_ids.push_back(type.id);
     }
-    return ensure_fixture_file("type-file.test_analyzers_integration",
+    return ensure_fixture_file("generated-source:types/test_analyzers_integration.h",
                                "types/test_analyzers_integration.h", std::move(integration_type_ids));
 }
 

@@ -214,12 +214,12 @@ struct LegacyImportedSignature final {
     std::map<std::string, core::DataTypeDescriptor> synthesized_types;
 };
 
-/// Carries converted PDB declarations and the generated header binding that owns source-compatible records.
+/// Carries converted PDB declarations and their ordinary generated-source header records.
 struct LegacyImportedPdbTypes final {
     /// Complete descriptors keyed by canonical ID, including wrappers referenced by named declarations.
     std::map<std::string, core::DataTypeDescriptor> descriptors;
-    /// Generated per-type headers and ordered IDs for declarations that can be emitted as C++.
-    std::vector<core::DataTypeFileBinding> file_bindings;
+    /// Generated per-type headers with type declarations represented by generic file members.
+    std::vector<core::GeneratedSourceFile> generated_source_files;
     /// Canonical type IDs for raw TPI indexes referenced by imported function and data symbols.
     std::map<std::uint32_t, std::string> type_ids_by_index;
     /// Number of type graph nodes that could not be represented without guessing.
@@ -601,8 +601,13 @@ public:
             span.attribute("recode.analysis.pdb_imported_type_count",
                            static_cast<std::int64_t>(pdb_type_graph.descriptors.size()));
             const auto emitted_pdb_type_count = std::accumulate(
-                pdb_type_graph.file_bindings.begin(), pdb_type_graph.file_bindings.end(), std::size_t{},
-                [](std::size_t count, const auto& binding) { return count + binding.type_ids.size(); });
+                pdb_type_graph.generated_source_files.begin(), pdb_type_graph.generated_source_files.end(),
+                std::size_t{}, [](std::size_t count, const auto& file) {
+                    return count + std::ranges::count_if(file.members, [](const auto& member) {
+                               return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                                      member.role == core::GeneratedSourceEntityRole::declaration;
+                           });
+                });
             span.attribute("recode.analysis.pdb_emitted_type_count",
                            static_cast<std::int64_t>(emitted_pdb_type_count));
             span.attribute("recode.analysis.pdb_skipped_type_count",
@@ -619,35 +624,43 @@ public:
                 if (changed)
                     promoted_mutations.push_back(core::events::type_state_changed(config.id, type, correlation));
             }
-            std::map<std::string, core::DataTypeFileBinding> imported_type_files;
-            for (auto& binding : pdb_type_graph.file_bindings)
-                imported_type_files.emplace(binding.id, std::move(binding));
-            // Read the current catalog once. Re-reading it from inside the imported-file loop made this pass
-            // quadratic in the number of PDB headers and opened a fresh SQLite snapshot for every binding.
-            std::vector<core::DataTypeFileBinding> current_type_files;
-            if (snapshot.query)
-                current_type_files = snapshot.query->data_type_files();
-            std::ranges::sort(current_type_files, {}, &core::DataTypeFileBinding::id);
-            const auto find_current_type_file = [&](std::string_view id) -> const core::DataTypeFileBinding* {
-                const auto found = std::ranges::lower_bound(current_type_files, id, std::ranges::less{},
-                                                            &core::DataTypeFileBinding::id);
-                return found != current_type_files.end() && found->id == id ? std::addressof(*found) : nullptr;
-            };
-            if (const auto* current = find_current_type_file("type-file.pdb-universal");
-                current != nullptr && !imported_type_files.contains(current->id)) {
-                // Replace the former all-types umbrella binding so functions stop including unrelated PDB
-                // declarations while individually bound headers become canonical.
-                auto retired = *current;
-                retired.type_ids.clear();
-                imported_type_files.emplace(retired.id, std::move(retired));
+            std::map<std::string, core::GeneratedSourceFile> imported_source_files;
+            for (auto& file : pdb_type_graph.generated_source_files)
+                imported_source_files.emplace(file.id, std::move(file));
+            std::vector<std::string> imported_file_ids;
+            imported_file_ids.reserve(imported_source_files.size());
+            for (const auto& [file_id, unused] : imported_source_files) {
+                static_cast<void>(unused);
+                imported_file_ids.push_back(file_id);
             }
-            for (const auto& [file_id, binding] : imported_type_files) {
-                const auto* current = find_current_type_file(file_id);
-                const bool binding_changed = current == nullptr || current->relative_path != binding.relative_path ||
-                                             current->type_ids != binding.type_ids ||
-                                             current->readonly != binding.readonly;
-                if (binding_changed)
-                    promoted_mutations.push_back(core::events::type_file_state_changed(config.id, binding, correlation));
+            std::map<std::string, core::GeneratedSourceFile, std::less<>> current_source_files;
+            constexpr auto generated_file_batch_size =
+                core::contracts::maximum_generated_source_file_identity_batch_size;
+            if (snapshot.query)
+                for (std::size_t offset{}; offset < imported_file_ids.size(); offset += generated_file_batch_size) {
+                    const auto count = std::min(generated_file_batch_size, imported_file_ids.size() - offset);
+                    const auto selected = snapshot.query->generated_source_files_by_identity(
+                        std::span<const std::string>{imported_file_ids}.subspan(offset, count));
+                    if (!selected) {
+                        span.fail(selected.error(), "read_pdb_generated_source_files");
+                        return std::unexpected(selected.error());
+                    }
+                    for (auto& file : *selected)
+                        current_source_files.emplace(file.id, std::move(file));
+                }
+            for (auto& [file_id, file] : imported_source_files) {
+                const auto current = current_source_files.find(file_id);
+                const bool file_changed = current == current_source_files.end() ||
+                    current->second.relative_path != file.relative_path || current->second.kind != file.kind ||
+                    current->second.order_mode != file.order_mode || current->second.sort_key != file.sort_key ||
+                    current->second.group_by_namespace != file.group_by_namespace ||
+                    current->second.namespace_order != file.namespace_order || current->second.members != file.members;
+                if (!file_changed)
+                    continue;
+                if (current != current_source_files.end())
+                    file.revision = current->second.revision + 1U;
+                promoted_mutations.push_back(core::events::generated_source_file_state_changed(
+                    config.id, file, correlation, true));
             }
             // The persistent type model is indexed by canonical IDs, while legacy analysis emits type spellings. Build
             // a resolver only for names already represented in the project; keep unrecognized spellings in the
@@ -1951,14 +1964,13 @@ public:
     /// @param pointer_size Target architecture pointer width in bytes; zero leaves pointer nodes unsupported.
     /// @param signature_type_indices Procedure indexes whose return and parameter type graph must be materialized.
     /// @param data_symbol_type_indices PDB data symbol indexes whose declared object graphs must be materialized.
-    /// @return Imported descriptors and a generated header binding for source-compatible declarations.
+    /// @return Imported descriptors and generic generated headers for source-compatible declarations.
     [[nodiscard]] static LegacyImportedPdbTypes
     import_pdb_type_graph(std::span<const legacy::PdbTypeRecord> records,
                           const std::map<std::string, core::DataTypeDescriptor>& known_types,
                           std::uint32_t pointer_size,
                           std::span<const std::uint32_t> signature_type_indices = {},
                           std::span<const std::uint32_t> data_symbol_type_indices = {}) {
-        constexpr std::string_view pdb_header_id{"type-file.pdb-universal"};
         LegacyImportedPdbTypes result;
 
         const auto valid_identifier = [](std::string_view name) {
@@ -1991,7 +2003,7 @@ public:
         };
         /// Assigns one deterministic source file per emitted PDB type so unrelated declarations cannot break a user
         /// function's include graph; namespace directories keep generated files browsable in the project tree.
-        const auto file_binding_for = [](const core::DataTypeDescriptor& type) {
+        const auto generated_source_file_for = [](const core::DataTypeDescriptor& type) {
             const auto digest = core::sha256_digest_hex(type.id);
             std::string relative_path{"types/pdb/"};
             std::size_t namespace_begin = 0U;
@@ -2005,8 +2017,13 @@ public:
                 namespace_begin = separator + 2U;
             }
             relative_path += type.name + "_" + digest.substr(0U, 12U) + ".h";
-            return core::DataTypeFileBinding{"type-file.pdb." + digest, std::move(relative_path), {type.id}, true,
-                                             0U};
+            core::GeneratedSourceFile file;
+            file.id = "generated-source:types/pdb/" + digest;
+            file.relative_path = std::move(relative_path);
+            file.kind = core::GeneratedSourceFileKind::header;
+            file.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
+                                    core::GeneratedSourceEntityRole::declaration});
+            return file;
         };
         std::set<std::string> composite_scope_names;
         for (const auto& type : records)
@@ -2348,12 +2365,11 @@ public:
             type.path = "PDB";
             if (synthetic_nested_name)
                 type.comment = "PDB nested declaration: " + qualified_name(record);
-            if ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type ||
-                 kind == core::DataTypeKind::enumeration || kind == core::DataTypeKind::typedef_type) &&
-                (source_declarable(record) || synthetic_nested_name))
-                type.file_id = file_binding_for(type).id;
-            if (kind == core::DataTypeKind::function_definition)
-                type.file_id = file_binding_for(type).id;
+            const bool has_generated_declaration =
+                ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type ||
+                  kind == core::DataTypeKind::enumeration || kind == core::DataTypeKind::typedef_type) &&
+                 (source_declarable(record) || synthetic_nested_name)) ||
+                kind == core::DataTypeKind::function_definition;
             auto [stored, inserted] = result.descriptors.emplace(type_id, std::move(type));
             if (!inserted)
                 return type_id;
@@ -2504,6 +2520,8 @@ public:
                     }
                 }
             }
+            if (has_generated_declaration)
+                result.generated_source_files.push_back(generated_source_file_for(descriptor));
             return type_id;
         };
 
@@ -2532,18 +2550,6 @@ public:
         for (const auto data_type_index : data_symbol_type_indices)
             if (const auto type_id = ensure_type(data_type_index))
                 result.type_ids_by_index.insert_or_assign(data_type_index, *type_id);
-        std::map<std::string, core::DataTypeFileBinding> file_bindings;
-        for (const auto& [type_id, type] : result.descriptors) {
-            static_cast<void>(type_id);
-            if (type.file_id.empty() || !type.file_id.starts_with("type-file.pdb."))
-                continue;
-            file_bindings.emplace(type.file_id, file_binding_for(type));
-        }
-        result.file_bindings.reserve(file_bindings.size());
-        for (auto& [unused, binding] : file_bindings) {
-            static_cast<void>(unused);
-            result.file_bindings.push_back(std::move(binding));
-        }
         return result;
     }
 

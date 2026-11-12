@@ -200,8 +200,6 @@ struct SourceMaterializationGlobalShardPlan final {
 struct SourceMaterializationGlobalShardOwnership final {
     /// Normalized layouts keyed by their stable append-only shard index.
     std::map<std::size_t, GeneratedSourceFile> files_by_shard;
-    /// Canonical global IDs that had an existing member in any shard before deduplication.
-    std::set<std::string> existing_global_owner_ids;
     /// Shard indices whose member lists need persistence after normalization.
     std::set<std::size_t> changed_shards;
 };

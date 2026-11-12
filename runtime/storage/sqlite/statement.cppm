@@ -169,6 +169,11 @@ public:
         return static_cast<std::size_t>(sqlite3_column_count(statement_));
     }
 
+    /// Returns the number of positional parameters declared by the prepared SQL statement.
+    [[nodiscard]] std::size_t bind_parameter_count() const noexcept {
+        return static_cast<std::size_t>(sqlite3_bind_parameter_count(statement_));
+    }
+
     /// Resets a completed statement and removes every previous binding before a cached reuse.
     /// @return Success, or a diagnostic for the previous step result or native reset/clear failure.
     [[nodiscard]] core::Result<void> reset_for_reuse() {

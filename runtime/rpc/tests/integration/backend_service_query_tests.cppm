@@ -697,9 +697,7 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
 
         stage = "creating the structure type";
         const auto type = rpc(
-            "type/create", object({{"type", structure_descriptor("type.rpc.listing-header", "RpcListingHeader",
-                                                                   "type-file.rpc.listing-header")},
-                                   {"relativePath", "types/rpc-listing-header.h"}}));
+            "type/create", object({{"type", structure_descriptor("type.rpc.listing-header", "RpcListingHeader")}}));
         stage = "checking the created type identity";
         ASSERT_NE(type.find("entityId"), nullptr) << type.stringify();
         stage = "reading Listing version before the typed-data edit";

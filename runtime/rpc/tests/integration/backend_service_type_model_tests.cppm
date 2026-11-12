@@ -79,13 +79,12 @@ TEST_F(BackendServiceIntegrationTest, TypeCatalogReadsBoundedPages) {
         -32602, "limit");
 }
 
-/// Verifies a source-location move returns the bounded mutation contract without serializing the full file binding.
+/// Verifies assigning a type to a shared generated-source file returns a bounded mutation contract.
 TEST_F(BackendServiceIntegrationTest, TypeLocationMutationKeepsTheResponseBounded) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
     constexpr std::string_view type_id{"type.rpc.location-response"};
     constexpr std::string_view original_path{"types/rpc-location-response.h"};
-    constexpr std::string_view moved_path{"types/custom/rpc-location-response.h"};
     // Attach the RPC stage to any unexpected dispatcher exception so the regression shows its failing mutation.
     const auto invoke = [&](std::string_view stage, std::string_view method, const JsonValue& params) {
         try {
@@ -102,30 +101,21 @@ TEST_F(BackendServiceIntegrationTest, TypeLocationMutationKeepsTheResponseBounde
                                                   {"kind", "struct"},
                                                   {"size", std::int64_t{8}},
                                                   {"alignment", std::int64_t{8}},
-                                                  {"fields", JsonValue::Array{}}})},
-                               {"relativePath", std::string{original_path}}}));
-    ASSERT_EQ(created.at("type").at("fileBinding").at("relativePath").string(),
-              std::string{original_path});
+                                                  {"fields", JsonValue::Array{}}})}}));
+    ASSERT_TRUE(created.at("type").at("sourceFile").is_null());
 
-    SCOPED_TRACE("source/entity/location/set move");
-    const auto moved = invoke("source/entity/location/set move", "source/entity/location/set",
-        object({{"entityKind", "type"}, {"entityId", std::string{type_id}}, {"role", "declaration"},
-                {"relativePath", std::string{moved_path}}}));
-    EXPECT_EQ(moved.at("entityId").string(), std::string{type_id});
-    EXPECT_EQ(moved.find("type"), nullptr);
-    EXPECT_EQ(moved.find("fileBinding"), nullptr);
-    EXPECT_LT(moved.stringify().size(), 4U * 1024U)
-        << "The location mutation result contains file paths and revision only, not hundreds of bound type IDs";
-    SCOPED_TRACE("type/get after move");
-    EXPECT_EQ(invoke("type/get after move", "type/get", object({{"typeId", std::string{type_id}}}))
-                  .at("fileBinding").at("relativePath").string(),
-              std::string{moved_path});
-
-    SCOPED_TRACE("source/entity/location/set restore");
-    const auto restored = invoke("source/entity/location/set restore", "source/entity/location/set",
+    const auto assigned = invoke("source/entity/location/set initial", "source/entity/location/set",
         object({{"entityKind", "type"}, {"entityId", std::string{type_id}}, {"role", "declaration"},
                 {"relativePath", std::string{original_path}}}));
-    EXPECT_EQ(restored.at("entityId").string(), std::string{type_id});
+    EXPECT_EQ(assigned.at("entityId").string(), std::string{type_id});
+    EXPECT_EQ(assigned.find("type"), nullptr);
+    EXPECT_EQ(assigned.find("sourceFile"), nullptr);
+    EXPECT_LT(assigned.stringify().size(), 4U * 1024U)
+        << "The location mutation result contains paths and revision only, not a project-wide type list";
+    SCOPED_TRACE("type/get after assignment");
+    EXPECT_EQ(invoke("type/get after assignment", "type/get", object({{"typeId", std::string{type_id}}}))
+                  .at("sourceFile").at("relativePath").string(),
+              std::string{original_path});
     SCOPED_TRACE("type/delete cleanup");
     EXPECT_EQ(invoke("type/delete cleanup", "type/delete", object({{"typeId", std::string{type_id}}}))
                   .at("entityId").string(),
@@ -145,7 +135,10 @@ TEST_F(BackendServiceIntegrationTest, TypeRenameReservesItsHeaderBeforePublishin
                                  {"kind", "struct"},
                                  {"size", std::int64_t{8}},
                                  {"alignment", std::int64_t{8}},
-                                 {"fields", JsonValue::Array{}}})},
+                                 {"fields", JsonValue::Array{}}})}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", std::string{type_id}}, {"role", "declaration"},
                 {"relativePath", std::string{relative_path}}})));
 
     telemetry::SpanCaptureScope captured_rename;
@@ -205,8 +198,7 @@ TEST_F(BackendServiceIntegrationTest, ExistingFieldKeepsStorageSizeWhenReference
                                    {"size", std::int64_t{8}},
                                    {"alignment", std::int64_t{8}},
                                    {"fields", JsonValue{JsonValue::Array{field}}}});
-    const auto structure_created = service().handle(
-        "type/create", object({{"type", structure}, {"relativePath", "types/rpc-unknown-storage.h"}}));
+    const auto structure_created = service().handle("type/create", object({{"type", structure}}));
     ASSERT_NE(structure_created.find("type"), nullptr);
 
     const auto unknown_size = service().handle(
@@ -240,26 +232,27 @@ TEST_F(BackendServiceIntegrationTest, ExistingFieldKeepsStorageSizeWhenReference
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
 TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    auto struct_descriptor = structure_descriptor("type.rpc.struct", "RpcStruct", "type-file.rpc.struct");
+    auto struct_descriptor = structure_descriptor("type.rpc.struct", "RpcStruct");
     struct_descriptor.object()["name"] = "Rpc<Struct>";
-    const auto struct_create = service().handle(
-        "type/create", object({{"type", std::move(struct_descriptor)},
-                               {"relativePath", "types/rpc-struct.h"}}));
+    const auto struct_create = service().handle("type/create", object({{"type", std::move(struct_descriptor)}}));
     EXPECT_EQ(struct_create.at("entityId").string(), "type.rpc.struct");
     EXPECT_EQ(struct_create.at("type").at("name").string(), "Rpc_Struct");
     EXPECT_EQ(struct_create.stringify().find("Rpc<Struct>"), std::string::npos)
         << "The original spelling is retained in event provenance, not returned by ordinary type RPCs";
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", "type.rpc.struct"}, {"role", "declaration"},
+                {"relativePath", "types/rpc-struct.h"}})));
     const auto struct_detail = service().handle("type/get", object({{"typeId", "type.rpc.struct"}}));
     EXPECT_EQ(struct_detail.at("name").string(), "Rpc_Struct");
     EXPECT_EQ(struct_detail.at("fields").array().size(), 2U);
     EXPECT_EQ(struct_detail.at("fields").array().front().at("typeName").string(), "uint32_t");
-    // Opening one type must preserve its exact editor file binding without loading every project header binding.
-    EXPECT_EQ(struct_detail.at("fileBinding").at("fileId").string(), "type-file.rpc.struct");
-    EXPECT_EQ(struct_detail.at("fileBinding").at("relativePath").string(), "types/rpc-struct.h");
+    // Opening one type resolves its generic source file without loading the project file catalog.
+    EXPECT_EQ(struct_detail.at("sourceFile").at("fileId").string(), "generated-source:types/rpc-struct.h");
+    EXPECT_EQ(struct_detail.at("sourceFile").at("relativePath").string(), "types/rpc-struct.h");
 
     const auto enum_create = service().handle(
-        "type/create", object({{"type", enum_descriptor("type.rpc.enum", "RpcMode", "type-file.rpc.enum")},
-                               {"relativePath", "types/rpc-enum.h"}}));
+        "type/create", object({{"type", enum_descriptor("type.rpc.enum", "RpcMode")}}));
     EXPECT_EQ(enum_create.at("type").at("enumValues").array().size(), 2U);
     const auto typedef_create =
         service().handle("type/create", object({{"type", object({{"id", "type.rpc.typedef"},
@@ -267,13 +260,10 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                                                  {"kind", "typedef"},
                                                                  {"size", std::int64_t{4}},
                                                                  {"alignment", std::int64_t{4}},
-                                                                 {"targetTypeId", "type.uint32"},
-                                                                 {"fileId", "type-file.rpc.typedef"}})},
-                                                {"relativePath", "types/rpc-typedef.h"}}));
+                                                                 {"targetTypeId", "type.uint32"}})}}));
     EXPECT_EQ(typedef_create.at("type").at("targetTypeId").string(), "type.uint32");
     const auto signature_create = service().handle(
-        "type/create", object({{"type", signature_descriptor("type.rpc.signature", "RpcCallback", "type-file.rpc.sig")},
-                               {"relativePath", "types/rpc-signature.h"}}));
+        "type/create", object({{"type", signature_descriptor("type.rpc.signature", "RpcCallback")}}));
     EXPECT_EQ(signature_create.at("type").at("functionSignature").at("parameters").array().size(), 1U);
 
     const auto pointer_create =
@@ -282,18 +272,16 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                                                  {"kind", "pointer"},
                                                                  {"size", std::int64_t{8}},
                                                                  {"alignment", std::int64_t{8}},
-                                                                 {"targetTypeId", "type.rpc.struct"},
-                                                                 {"fileId", "type-file.rpc.pointer"}})}}));
+                                                                 {"targetTypeId", "type.rpc.struct"}})}}));
     EXPECT_EQ(pointer_create.at("type").at("targetTypeId").string(), "type.rpc.struct");
-    const auto array_create =
-        service().handle("type/create", object({{"type", object({{"id", "type.rpc.array"},
-                                                                 {"name", "RpcStructArray"},
-                                                                 {"kind", "array"},
-                                                                 {"size", std::int64_t{16}},
-                                                                 {"alignment", std::int64_t{4}},
-                                                                 {"elementTypeId", "type.uint32"},
-                                                                 {"elementCount", std::int64_t{4}},
-                                                                 {"fileId", "type-file.rpc.array"}})}}));
+    const auto array_descriptor = object({{"id", "type.rpc.array"},
+                                          {"name", "RpcStructArray"},
+                                          {"kind", "array"},
+                                          {"size", std::int64_t{16}},
+                                          {"alignment", std::int64_t{4}},
+                                          {"elementTypeId", "type.uint32"},
+                                          {"elementCount", std::int64_t{4}}});
+    const auto array_create = service().handle("type/create", object({{"type", array_descriptor}}));
     EXPECT_EQ(array_create.at("type").at("elementCount").integer(), 4);
     const auto union_field = object({{"id", "field.rpc.union"},
                                      {"name", "value"},
@@ -306,8 +294,7 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                                                  {"kind", "union"},
                                                                  {"size", std::int64_t{4}},
                                                                  {"alignment", std::int64_t{4}},
-                                                                 {"fields", JsonValue{JsonValue::Array{union_field}}},
-                                                                 {"fileId", "type-file.rpc.union"}})}}));
+                                                                 {"fields", JsonValue{JsonValue::Array{union_field}}}})}}));
     EXPECT_EQ(union_create.at("type").at("kind").string(), "union");
 
     const auto old_revision = struct_detail.at("revision").integer();
@@ -358,8 +345,7 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                                                                  {"name", "RpcOrphan"},
                                                                                  {"kind", "struct"},
                                                                                  {"size", std::int64_t{1}},
-                                                                                 {"alignment", std::int64_t{1}}})},
-                                                                {"relativePath", "types/rpc-orphan.h"}}));
+                                                                                 {"alignment", std::int64_t{1}}})}}));
     EXPECT_EQ(service().handle("type/delete", object({{"typeId", orphan.at("entityId")}})).at("entityId").string(),
               orphan.at("entityId").string());
     expect_rpc_error([&] { return service().handle("type/get", object({{"typeId", "type.rpc.orphan"}})); }, -32602,
@@ -371,7 +357,12 @@ TEST_F(BackendServiceIntegrationTest, TypeMutationRejectsContradictoryLayoutsAnd
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     /// Creates a uniquely identified test type through the same descriptor path used by the editor.
     const auto create_type = [this](JsonValue type, std::string path) {
-        return service().handle("type/create", object({{"type", std::move(type)}, {"relativePath", std::move(path)}}));
+        auto created = service().handle("type/create", object({{"type", std::move(type)}}));
+        static_cast<void>(service().handle(
+            "source/entity/location/set",
+            object({{"entityKind", "type"}, {"entityId", created.at("entityId")}, {"role", "declaration"},
+                    {"relativePath", std::move(path)}})));
+        return created;
     };
     const auto normalized =
         create_type(object({{"id", "type.rpc.layout-normalized"},
@@ -487,10 +478,12 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
                                                                  {"kind", "struct"},
                                                                  {"size", std::int64_t{4}},
                                                                  {"alignment", std::int64_t{4}},
-                                                                 {"fileId", "type-file.rpc.flags"},
-                                                                 {"fields", JsonValue{initial_fields}}})},
-                                                {"relativePath", "types/rpc-flags.h"}}));
+                                                                 {"fields", JsonValue{initial_fields}}})}}));
     ASSERT_FALSE(created.at("type").is_null());
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", "type.rpc.flags"}, {"role", "declaration"},
+                {"relativePath", "types/rpc-flags.h"}})));
     const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
     ASSERT_EQ(detail.at("fields").array().size(), 2U);
     EXPECT_EQ(detail.at("fields").array()[1].at("bitOffset").integer(), 1);
@@ -572,8 +565,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
                                                              {"kind", "struct"},
                                                              {"size", std::int64_t{4}},
                                                              {"alignment", std::int64_t{4}},
-                                                             {"fields", JsonValue{overlapping_fields}}})},
-                                            {"relativePath", "types/rpc-flags-overlap.h"}}));
+                                                             {"fields", JsonValue{overlapping_fields}}})}}));
         },
         -32602, "Bit-fields");
 
@@ -586,8 +578,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
                                                              {"kind", "struct"},
                                                              {"size", std::int64_t{4}},
                                                              {"alignment", std::int64_t{4}},
-                                                             {"fields", JsonValue{out_of_storage_range}}})},
-                                            {"relativePath", "types/rpc-flags-out-of-storage-range.h"}}));
+                                                             {"fields", JsonValue{out_of_storage_range}}})}}));
         },
         -32602, "exceeds its storage length");
 }
@@ -597,7 +588,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     /// Creates one uniquely bound generated type through the production RPC validation and projection path.
     const auto create_type = [this](JsonValue type, std::string path) {
-        return service().handle("type/create", object({{"type", std::move(type)}, {"relativePath", std::move(path)}}));
+        auto created = service().handle("type/create", object({{"type", std::move(type)}}));
+        static_cast<void>(service().handle(
+            "source/entity/location/set",
+            object({{"entityKind", "type"}, {"entityId", created.at("entityId")}, {"role", "declaration"},
+                    {"relativePath", std::move(path)}})));
+        return created;
     };
     /// Builds ordinary and bit-field records while omitting bit metadata for non-bit-field members.
     const auto make_field = [](std::string id, std::string name, std::string type_id, std::int64_t offset,
@@ -618,7 +614,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                 {"kind", "struct"},
                 {"size", std::int64_t{4}},
                 {"alignment", std::int64_t{4}},
-                {"fileId", "type-file.rpc.layout.inner"},
                 {"fields",
                  JsonValue{JsonValue::Array{make_field("field.rpc.layout.inner.value", "value", "type.uint4", 0)}}}});
     static_cast<void>(create_type(inner, "types/rpc-layout-inner.h"));
@@ -628,8 +623,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                                {"size", std::int64_t{8}},
                                {"alignment", std::int64_t{4}},
                                {"elementTypeId", "type.uint4"},
-                               {"elementCount", std::int64_t{2}},
-                               {"fileId", "type-file.rpc.layout.words"}});
+                               {"elementCount", std::int64_t{2}}});
     static_cast<void>(create_type(words, "types/rpc-layout-words.h"));
     const auto outer = object(
         {{"id", "type.rpc.layout.outer"},
@@ -637,7 +631,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
          {"kind", "struct"},
          {"size", std::int64_t{28}},
          {"alignment", std::int64_t{4}},
-         {"fileId", "type-file.rpc.layout.outer"},
          {"fields",
           JsonValue{JsonValue::Array{make_field("field.rpc.layout.outer.inner", "inner", "type.rpc.layout.inner", 0),
                                      make_field("field.rpc.layout.outer.words", "words", "type.rpc.layout.words", 8),
@@ -649,7 +642,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                 {"kind", "union"},
                 {"size", std::int64_t{8}},
                 {"alignment", std::int64_t{4}},
-                {"fileId", "type-file.rpc.layout.union"},
                 {"fields",
                  JsonValue{JsonValue::Array{make_field("field.rpc.layout.union.wide", "wide", "type.uint4", 0),
                                             make_field("field.rpc.layout.union.narrow", "narrow", "type.uint2", 0)}}}});
@@ -660,7 +652,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
          {"kind", "struct"},
          {"size", std::int64_t{4}},
          {"alignment", std::int64_t{4}},
-         {"fileId", "type-file.rpc.layout.flags"},
          {"fields",
           JsonValue{JsonValue::Array{make_field("field.rpc.layout.flags.ready", "ready", "type.uint4", 0, 0, 1),
                                      make_field("field.rpc.layout.flags.mode", "mode", "type.uint4", 0, 1, 3)}}}});
@@ -672,7 +663,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
          {"size", std::int64_t{4}},
          {"alignment", std::int64_t{4}},
          {"signed", true},
-         {"fileId", "type-file.rpc.layout.mode"},
          {"enumValues", JsonValue{JsonValue::Array{
                             object({{"id", "enum.rpc.layout.mode.negative"}, {"name", "Negative"}, {"value", "-1"}}),
                             object({{"id", "enum.rpc.layout.mode.active"}, {"name", "Active"}, {"value", "7"}})}}}});
@@ -685,7 +675,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
          {"kind", "struct"},
          {"size", std::int64_t{32}},
          {"alignment", std::int64_t{8}},
-         {"fileId", "type-file.rpc.layout.grown-tail"},
          {"fields", JsonValue{JsonValue::Array{object({{"id", std::string{grown_tail_field_id}},
                                                        {"name", "fuel"},
                                                        {"typeId", "type.uint4"},

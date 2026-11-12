@@ -43,16 +43,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionLayoutDisplaysItsQualifie
     EXPECT_EQ(function_metadata.at("namespace").string(), "engine::Asset") << function_metadata.stringify();
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     const auto source_tree = wait_for_function_source_files(function_id);
-    for (const auto role : {std::string_view{"function-header"}, std::string_view{"function-source"}}) {
+    for (const auto [role, file_kind] :
+         {std::pair{std::string_view{"declaration"}, std::string_view{"header"}},
+          std::pair{std::string_view{"definition"}, std::string_view{"implementation"}}}) {
         const auto file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-            return candidate.at("kind").string() == role && candidate.at("entityId").string() == function_id;
+            return candidate.at("kind").string() == file_kind &&
+                   source_file_has_member(candidate, "function", function_id, role);
         });
         ASSERT_NE(file, source_tree.at("files").array().end()) << source_tree.stringify();
         const auto layout = service().handle(
             "source/file/get", object({{"relativePath", file->at("relativePath").string()}}));
         const auto member = std::ranges::find_if(layout.at("members").array(), [&](const auto& candidate) {
             return candidate.at("entityKind").string() == "function" &&
-                   candidate.at("entityId").string() == function_id;
+                   candidate.at("entityId").string() == function_id && candidate.at("role").string() == role;
         });
         ASSERT_NE(member, layout.at("members").array().end()) << layout.stringify();
         ASSERT_NE(member->find("displayName"), nullptr) << layout.stringify();
@@ -87,16 +90,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", caller_function_id}})));
     const auto source_tree = wait_for_function_source_files(caller_function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" &&
-               candidate.at("entityId").string() == function->at("id").string();
+        return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function->at("id").string(), "definition");
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end()) << "generated caller source is missing";
     std::ifstream file(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(file) << "Unable to read generated caller source";
     const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     const auto caller_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" &&
-               candidate.at("entityId").string() == function->at("id").string();
+        return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", function->at("id").string(), "declaration");
     });
     ASSERT_NE(caller_header, source_tree.at("files").array().end()) << "generated caller header is missing";
     EXPECT_NE(source.find(std::format("#include \"{}\"", caller_header->at("relativePath").string())),
@@ -105,8 +106,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     EXPECT_EQ(source.find("../"), std::string::npos) << source;
 
     const auto callee_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" &&
-               candidate.at("entityId").string() == callee->at("id").string();
+        return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", callee->at("id").string(), "declaration");
     });
     ASSERT_NE(callee_header, source_tree.at("files").array().end()) << "generated callee header is missing";
     EXPECT_NE(source.find(std::format("#include \"{}\"", callee_header->at("relativePath").string())),
@@ -364,7 +364,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
         {"kind", "struct"},
         {"size", std::int64_t{4}},
         {"alignment", std::int64_t{4}},
-        {"fileId", "type-file.rpc.rooted"},
         {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.rooted.value"},
                                                       {"name", "value"},
                                                       {"typeId", "type.uint32"},
@@ -372,8 +371,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
                                                       {"length", std::int64_t{4}},
                                                       {"ordinal", std::int64_t{0}}})}}},
     });
-    static_cast<void>(
-        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/rpc-rooted.h"}})));
+    static_cast<void>(service().handle("type/create", object({{"type", structure}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", "type.rpc.rooted"}, {"role", "declaration"},
+                {"relativePath", "types/rpc-rooted.h"}})));
     static_cast<void>(
         service().handle("source/setSymbolType", object({{"symbolId", function->at("id").string() + ".parameter.0"},
                                                          {"targetKind", "parameter"},
@@ -388,8 +390,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
         return candidate.at("relativePath").string() == "types/rpc-rooted.h";
     });
     const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" &&
-               candidate.at("entityId").string() == function->at("id").string();
+        return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", function->at("id").string(), "declaration");
     });
     ASSERT_NE(type_file, source_tree.at("files").array().end()) << "generated custom type header is missing";
     ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
@@ -410,14 +411,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
 
     JsonValue repeated_tree;
     repeated_tree = service().handle("source/tree", object({}));
-    const auto type_header_paths = [](const JsonValue& tree) {
+    const auto generated_file_paths = [](const JsonValue& tree) {
         std::vector<std::string> paths;
         for (const auto& file : tree.at("files").array())
-            if (file.at("kind").string() == "type-header")
-                paths.push_back(file.at("fileId").string() + ":" + file.at("relativePath").string());
+            paths.push_back(file.at("fileId").string() + ":" + file.at("relativePath").string());
         return paths;
     };
-    EXPECT_EQ(type_header_paths(repeated_tree), type_header_paths(source_tree));
+    EXPECT_EQ(generated_file_paths(repeated_tree), generated_file_paths(source_tree));
 
     const std::filesystem::path cached_type_header{type_file->at("absolutePath").string()};
     ASSERT_TRUE(recode::runtime::rpc::service::source::GeneratedSourceRepository::remove_generated_file(

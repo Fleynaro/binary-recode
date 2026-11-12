@@ -42,7 +42,7 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         integration/backend_service_trace_tests.cppm
         integration/backend_service_transport_tests.cppm
         integration/backend_service_type_edit_tests.cppm
-        integration/backend_service_type_file_tests.cppm
+        integration/backend_service_source_file_tests.cppm
         integration/backend_service_type_model_tests.cppm
         integration/integration_attach_target.cppm
         integration/integration_debug_session_cleanup.cppm

@@ -933,6 +933,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::size_t type_report_offset{};
     std::size_t enumerated_type_total{};
     std::size_t generated_type_total{};
+    bool saw_int4_report{};
     std::size_t type_report_page_count{};
     std::chrono::nanoseconds type_report_page_duration{};
     std::chrono::nanoseconds maximum_type_report_page_duration{};
@@ -980,6 +981,16 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_NE(kind, "array") << filename;
 
             const auto& markdown = report.at("markdown").string();
+            if (report.at("typeId").string() == "type.int4") {
+                saw_int4_report = true;
+                EXPECT_NE(markdown.find("using int4 = ::std::int32_t;"), std::string::npos);
+                for (const auto helper : {"using code =", "CONCAT44(", "using float4 =", "using float8 =",
+                                          "using uint =", "using ulong =", "using uchar =", "using ushort =",
+                                          "recode_materialized_import_detail", "inline void LOCK()",
+                                          "inline void UNLOCK()", "vmovntdq_avx"})
+                    EXPECT_EQ(markdown.find(helper), std::string::npos)
+                        << "A primitive type report must not include built-in file helpers: " << helper;
+            }
             EXPECT_EQ(markdown.find("- **Revision:**"), std::string::npos) << filename;
             EXPECT_EQ(markdown.find("## Referenced types"), std::string::npos) << filename;
             const auto generated_code_section = markdown.rfind("## Generated C++\n");
@@ -987,6 +998,13 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             if (generated_code_section != std::string::npos) {
                 EXPECT_NE(markdown.find("```cpp\n", generated_code_section), std::string::npos) << filename;
                 const auto marker = "// <recode-type id=\"" + report.at("typeId").string() + "\">";
+                constexpr std::string_view type_marker_prefix{"// <recode-type id=\""};
+                for (auto type_marker = markdown.find(type_marker_prefix, generated_code_section);
+                     type_marker != std::string::npos;
+                     type_marker = markdown.find(type_marker_prefix, type_marker + type_marker_prefix.size())) {
+                    EXPECT_EQ(markdown.substr(type_marker, marker.size()), marker)
+                        << "A type report must not include declarations from other shared-file members: " << filename;
+                }
                 const auto& type_name = report.at("name").string();
                 const bool intrinsic_cpp_type = type_name == "bool" || type_name == "float" ||
                                                 type_name == "double" || type_name == "wchar_t" ||
@@ -1041,6 +1059,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     ASSERT_TRUE(total_type_count.has_value());
     EXPECT_EQ(enumerated_type_total, *total_type_count);
     EXPECT_GT(generated_type_total, 0U) << "The fixture should expose current project types for report generation";
+    EXPECT_TRUE(saw_int4_report) << "The fixture should emit the int4 primitive type report";
     ASSERT_GT(type_report_page_count, 0U);
     const auto average_type_report_page_duration = type_report_page_duration / type_report_page_count;
     EXPECT_LT(average_type_report_page_duration, std::chrono::seconds{1})

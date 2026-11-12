@@ -399,10 +399,10 @@ public:
                 // until the user opens one result and keep only its stable identity and indexed relative path here.
                 navigation.object()["entityId"] = std::string{entity_id};
                 navigation.object()["entityType"] = std::string{entity_type};
-                navigation.object()["typeFileRelativePath"] = std::string{relative_path};
+                navigation.object()["generatedFileRelativePath"] = std::string{relative_path};
                 return navigation;
             }
-            // Several search results can point into one generated type file. Reuse its mapping and the search's
+            // Several search results can point into one generated source file. Reuse its mapping and the search's
             // pinned query so navigation cannot reopen a project snapshot for every result and type token.
             auto mapping = source_maps_by_path.find(absolute_path);
             if (mapping == source_maps_by_path.end())
@@ -1293,8 +1293,8 @@ public:
         const bool generated_global = context_.is_generated_global_symbol(symbol_id);
         if (indexed_global || generated_global) {
             // A global reference query needs its assigned declaration and any already materialized function bodies.
-            // Enumerating every datatype and type-file binding here scales with the whole project even though a
-            // global variable cannot be declared by, or referenced from, an unrelated type header.
+            // The generic ownership index is consulted
+            // only for files that actually contain declarations relevant to the requested identity below.
             telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
                                                     telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                                     "search"};
@@ -1428,7 +1428,7 @@ public:
             function_documents_span.result(global_address ? "indexed_global_candidates" : "bounded_global_candidates");
             span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
             span.attribute("recode.rpc.symbol_references.type_count", std::int64_t{0});
-            span.attribute("recode.rpc.symbol_references.type_file_count", std::int64_t{0});
+            span.attribute("recode.rpc.symbol_references.generated_header_count", std::int64_t{0});
             span.attribute("recode.rpc.symbol_references.function_count",
                            static_cast<std::int64_t>(context_.functions.size()));
             span.result("indexed_global_identity");
@@ -1477,8 +1477,6 @@ public:
         span.attribute("recode.rpc.symbol_references.type_count", static_cast<std::int64_t>(data_types.size()));
 
         const auto root = std::filesystem::path(context_.project_root) / "recode";
-        const auto type_files = context_.query->data_type_files();
-        span.attribute("recode.rpc.symbol_references.type_file_count", static_cast<std::int64_t>(type_files.size()));
         span.attribute("recode.rpc.symbol_references.function_count",
                        static_cast<std::int64_t>(context_.functions.size()));
         // Type maps contain declarations and incoming type references. Restrict map construction to bindings whose
@@ -1518,20 +1516,27 @@ public:
         }
         std::set<std::string, std::less<>> candidate_type_paths;
         std::set<std::string, std::less<>> type_declaration_paths;
-        for (const auto& file : type_files) {
-            const auto has_candidate = std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
-                return candidate_type_ids.contains(type_id);
-            });
-            if (!has_candidate)
-                continue;
-            const auto path = (root / file.relative_path).generic_string();
-            candidate_type_paths.insert(path);
-            if (std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
-                    return declaration_type_ids.contains(type_id);
-                }))
-                type_declaration_paths.insert(path);
+        std::vector<core::GeneratedSourceFileMember> candidate_members;
+        candidate_members.reserve(candidate_type_ids.size());
+        for (const auto& type_id : candidate_type_ids)
+            candidate_members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                                         core::GeneratedSourceEntityRole::declaration});
+        constexpr auto generated_file_owner_batch_size =
+            core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < candidate_members.size(); offset += generated_file_owner_batch_size) {
+            const auto count = std::min(generated_file_owner_batch_size, candidate_members.size() - offset);
+            const auto owners = context_.query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{candidate_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve generated type source files: " + owners.error().message};
+            for (const auto& owner : *owners) {
+                const auto path = (root / owner.relative_path).generic_string();
+                candidate_type_paths.insert(path);
+                if (declaration_type_ids.contains(owner.member.entity_id))
+                    type_declaration_paths.insert(path);
+            }
         }
-        span.attribute("recode.rpc.symbol_references.type_file_candidate_count",
+        span.attribute("recode.rpc.symbol_references.generated_file_candidate_count",
                        static_cast<std::int64_t>(candidate_type_paths.size()));
         JsonValue::Array references;
         std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
@@ -1598,7 +1603,7 @@ public:
                     (edit_target != nullptr && edit_target->string() == "prototype") ||
                     (kind == "function-header" && entity_type == "parameter") ||
                     (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
-                    (kind == "type-header" && type_declaration_paths.contains(document_path) &&
+                    (kind == "generated-header" && type_declaration_paths.contains(document_path) &&
                      (edit_target == nullptr || edit_target->string() == "name")) ||
                     ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
                      *first_variable_declaration ==
@@ -1621,12 +1626,9 @@ public:
         const auto global_path = (root / "globals" / "default.h").generic_string();
         const auto global_map = context_.source_map(global_path);
         append_document_references(global_path, "global-header", global_map.at("entries").array());
-        for (const auto& file : type_files) {
-            const auto path = (root / file.relative_path).generic_string();
-            if (!candidate_type_paths.contains(path))
-                continue;
+        for (const auto& path : candidate_type_paths) {
             const auto map = context_.source_map(path);
-            append_document_references(path, "type-header", map.at("entries").array());
+            append_document_references(path, "generated-header", map.at("entries").array());
         }
         const auto function_header_may_reference_symbol = [&](const core::FunctionSnapshot& function,
                                                                const GeneratedArtifactHandle& artifact) {

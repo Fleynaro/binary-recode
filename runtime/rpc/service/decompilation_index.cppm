@@ -134,17 +134,12 @@ public:
         core::SourceFileIdentity after_source_file{};
         if (const auto* cursor = params.find("afterSourceFile"); cursor != nullptr) {
             if (!cursor->is_object())
-                throw RpcError{-32602, "afterSourceFile must contain sourceKind and sourceId"};
-            const auto* source_kind_value = cursor->find("sourceKind");
-            const auto* source_id_value = cursor->find("sourceId");
-            if (source_kind_value == nullptr || !source_kind_value->is_string() || source_id_value == nullptr ||
-                !source_id_value->is_string() || source_id_value->string().empty() ||
-                source_id_value->string().size() > 4096U)
-                throw RpcError{-32602, "afterSourceFile requires a supported sourceKind and sourceId"};
-            const auto source_kind = parse_source_file_kind(source_kind_value->string());
-            if (!source_kind)
-                throw RpcError{-32602, "afterSourceFile.sourceKind is not supported"};
-            after_source_file = {*source_kind, source_id_value->string()};
+                throw RpcError{-32602, "afterSourceFile must contain fileId"};
+            const auto* file_id_value = cursor->find("fileId");
+            if (file_id_value == nullptr || !file_id_value->is_string() || file_id_value->string().empty() ||
+                file_id_value->string().size() > 4096U)
+                throw RpcError{-32602, "afterSourceFile requires a valid fileId"};
+            after_source_file = {file_id_value->string()};
         }
 
         telemetry::Span span{"rpc.source.dependents", telemetry::current_operation_id(),
@@ -180,13 +175,10 @@ public:
         JsonValue::Array source_files;
         source_files.reserve(records->size());
         for (const auto& record : *records)
-            source_files.emplace_back(object({{"sourceKind", std::string(source_file_kind_name(record.identity.kind))},
-                                              {"sourceId", record.identity.id},
+            source_files.emplace_back(object({{"fileId", record.identity.id},
                                               {"relativePath", record.relative_path}}));
         const JsonValue next_cursor = page.next_cursor
-                                          ? object({{"sourceKind", std::string(source_file_kind_name(
-                                                                          page.next_cursor->kind))},
-                                                    {"sourceId", page.next_cursor->id}})
+                                          ? object({{"fileId", page.next_cursor->id}})
                                           : JsonValue{};
         span.attribute("recode.dependency.source_file.result_count", static_cast<std::int64_t>(source_files.size()));
         span.attribute("recode.dependency.source_file.pending_count",
@@ -393,36 +385,6 @@ private:
                 return "namespaceId";
         }
         return "other";
-    }
-
-    /// Parses the stable typed-owner values used by source-file keyset cursors.
-    [[nodiscard]] static std::optional<core::SourceFileIdentityKind>
-    parse_source_file_kind(std::string_view spelling) noexcept {
-        using enum core::SourceFileIdentityKind;
-        if (spelling == "generated_layout")
-            return generated_layout;
-        if (spelling == "data_type_binding")
-            return data_type_binding;
-        if (spelling == "global_shard")
-            return global_shard;
-        if (spelling == "function_layout")
-            return function_layout;
-        return std::nullopt;
-    }
-
-    /// Converts one stable typed-owner discriminator into its persisted source-index spelling.
-    [[nodiscard]] static std::string_view source_file_kind_name(core::SourceFileIdentityKind kind) noexcept {
-        switch (kind) {
-        case core::SourceFileIdentityKind::generated_layout:
-            return "generated_layout";
-        case core::SourceFileIdentityKind::data_type_binding:
-            return "data_type_binding";
-        case core::SourceFileIdentityKind::global_shard:
-            return "global_shard";
-        case core::SourceFileIdentityKind::function_layout:
-            return "function_layout";
-        }
-        return "generated_layout";
     }
 
     /// Normalizes a user-entered include file to a safe, project-relative path for exact indexed lookup.

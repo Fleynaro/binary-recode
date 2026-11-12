@@ -23,6 +23,50 @@ struct SourceGlobalSymbolIntervalIndex final {
     std::vector<std::uint64_t> prefix_last_addresses;
 };
 
+/// Loads complete generic file records for a bounded or paged set of type identities.
+/// Membership is resolved through the shared owner index, then each mixed file is hydrated once by file ID.
+[[nodiscard]] core::Result<std::vector<core::GeneratedSourceFile>>
+generated_source_files_for_types(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                 std::span<const std::string> type_ids) {
+    if (!query)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "A project query is required to resolve generated-source owners"));
+    constexpr auto batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+    std::vector<core::GeneratedSourceFileMember> members;
+    members.reserve(type_ids.size());
+    for (const auto& type_id : type_ids)
+        members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                           core::GeneratedSourceEntityRole::declaration});
+
+    std::set<std::string, std::less<>> file_ids;
+    for (std::size_t offset{}; offset < members.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, members.size() - offset);
+        const auto owners = query->generated_source_member_owners(
+            std::span<const core::GeneratedSourceFileMember>{members}.subspan(offset, count));
+        if (!owners)
+            return std::unexpected(owners.error());
+        for (const auto& owner : *owners)
+            file_ids.emplace(owner.file_id);
+    }
+
+    std::vector<std::string> identities(file_ids.begin(), file_ids.end());
+    std::vector<core::GeneratedSourceFile> files;
+    files.reserve(identities.size());
+    constexpr auto file_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
+    for (std::size_t offset{}; offset < identities.size(); offset += file_batch_size) {
+        const auto count = std::min(file_batch_size, identities.size() - offset);
+        const auto batch = query->generated_source_files_by_identity(
+            std::span<const std::string>{identities}.subspan(offset, count));
+        if (!batch)
+            return std::unexpected(batch.error());
+        files.insert(files.end(), batch->begin(), batch->end());
+    }
+    std::ranges::sort(files, [](const auto& left, const auto& right) {
+        return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);
+    });
+    return files;
+}
+
 /// Hashes owned project IDs and borrowed string views identically so hot metadata lookups do not allocate key copies.
 struct SourceMetadataStringHash final {
     /// Enables heterogeneous lookup in the type index for string views borrowed from project descriptors.
@@ -58,8 +102,8 @@ struct SourceProjectMetadata final {
     std::vector<core::Symbol> global_data_symbols;
     /// Selected string-data roots used only to suppress string-as-variable declarations in generated headers.
     std::set<std::pair<std::string, std::uint64_t>> string_global_addresses;
-    /// Generated header ownership for data types, cached to avoid a whole-project scan per function publication.
-    std::vector<core::DataTypeFileBinding> data_type_files;
+    /// Generic source files that contain selected data-type declarations and their include dependencies.
+    std::vector<core::GeneratedSourceFile> generated_source_files;
     /// Stable type identity to descriptor index, allowing nested field resolution without repeated linear scans.
     std::unordered_map<std::string, std::size_t, SourceMetadataStringHash, std::equal_to<>> type_indices;
     /// Sparse aliases for project-global type names reserved by the Windows/MSVC toolchain.
@@ -113,7 +157,6 @@ private:
         add_string(type.element_type);
         add_string(type.declaration);
         add_string(type.comment);
-        add_string(type.file_id);
         bytes = add_estimated_bytes(bytes, type.fields.capacity() * sizeof(core::DataTypeField));
         for (const auto& field : type.fields) {
             add_string(field.id);
@@ -161,16 +204,20 @@ private:
         return bytes;
     }
 
-    /// Estimates the copied strings and ordered type identities retained for one generated type-file binding.
-    /// @param binding Revision-pinned file-to-type relationship copied from the project projection.
+    /// Estimates the copied path, file settings, and member identities retained for one generated source file.
+    /// @param file Revision-pinned physical file record copied from the project projection.
     /// @return Conservative heap charge used to keep the reusable source snapshot within its byte budget.
-    [[nodiscard]] static std::size_t estimate_type_file_binding_bytes(const core::DataTypeFileBinding& binding) {
-        std::size_t bytes = sizeof(binding);
-        bytes = add_estimated_bytes(bytes, binding.id.capacity() + 1U);
-        bytes = add_estimated_bytes(bytes, binding.relative_path.capacity() + 1U);
-        bytes = add_estimated_bytes(bytes, binding.type_ids.capacity() * sizeof(std::string));
-        for (const auto& type_id : binding.type_ids)
-            bytes = add_estimated_bytes(bytes, type_id.capacity() + 1U);
+    [[nodiscard]] static std::size_t estimate_generated_source_file_bytes(const core::GeneratedSourceFile& file) {
+        std::size_t bytes = sizeof(file);
+        bytes = add_estimated_bytes(bytes, file.id.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, file.relative_path.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, file.sort_key.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, file.namespace_order.capacity() * sizeof(std::string));
+        for (const auto& name_space : file.namespace_order)
+            bytes = add_estimated_bytes(bytes, name_space.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, file.members.capacity() * sizeof(core::GeneratedSourceFileMember));
+        for (const auto& member : file.members)
+            bytes = add_estimated_bytes(bytes, member.entity_id.capacity() + 1U);
         return bytes;
     }
 
@@ -280,8 +327,8 @@ public:
                            static_cast<std::int64_t>(source_project_metadata_cache_->data_types.size()));
             span.attribute("recode.source.metadata.global_data_count",
                            static_cast<std::int64_t>(source_project_metadata_cache_->global_data_symbols.size()));
-            span.attribute("recode.source.metadata.type_file_count",
-                           static_cast<std::int64_t>(source_project_metadata_cache_->data_type_files.size()));
+            span.attribute("recode.source.metadata.generated_source_file_count",
+                           static_cast<std::int64_t>(source_project_metadata_cache_->generated_source_files.size()));
             span.attribute("recode.source.metadata.string_global_address_count",
                            static_cast<std::int64_t>(source_project_metadata_cache_->string_global_addresses.size()));
             span.result("cache_hit");
@@ -481,15 +528,21 @@ public:
             "recode.source.metadata.string_global_address_lookup_elapsed_us",
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started)
                 .count());
-        const auto type_file_estimate = [](const auto& binding) { return estimate_type_file_binding_bytes(binding); };
         stage_started = std::chrono::steady_clock::now();
         if (load_all_data_types) {
-            if (const auto loaded = append_pages(EnumerationKind::data_type_files, metadata->data_type_files, no_filter,
-                                                 type_file_estimate);
-                !loaded) {
-                span.fail(loaded.error(), "read_type_file_bindings");
-                throw RpcError{-32001, "Unable to read source type-file bindings: " + loaded.error().message};
+            std::vector<std::string> type_ids;
+            type_ids.reserve(metadata->data_types.size());
+            for (const auto& type : metadata->data_types)
+                type_ids.push_back(type.id);
+            auto source_files = generated_source_files_for_types(query, type_ids);
+            if (!source_files) {
+                span.fail(source_files.error(), "read_generated_source_file_owners");
+                throw RpcError{-32001, "Unable to read generated source files: " + source_files.error().message};
             }
+            metadata->generated_source_files = std::move(*source_files);
+            for (const auto& file : metadata->generated_source_files)
+                metadata->estimated_bytes = add_estimated_bytes(
+                    metadata->estimated_bytes, estimate_generated_source_file_bytes(file));
         } else {
             telemetry::Span closure_span{"source.project_metadata.global_type_dependencies",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
@@ -555,25 +608,6 @@ public:
                 }
             }
 
-            // Resolve only the generated headers reachable from global declarations. The renderer needs the
-            // primitive binding plus the selected type-to-header paths, not every type-file event in the project.
-            std::map<std::string, core::DataTypeFileBinding> bindings_by_path;
-            auto primitive_binding = query->data_type_file("type-file.primitives");
-            if (primitive_binding && *primitive_binding) {
-                auto binding = std::move(**primitive_binding);
-                bindings_by_path.emplace(binding.relative_path, std::move(binding));
-            } else if (!primitive_binding && primitive_binding.error().code == core::DiagnosticCode::unsupported) {
-                for (auto& binding : query->data_type_files())
-                    if (binding.id == "type-file.primitives") {
-                        bindings_by_path.emplace(binding.relative_path, std::move(binding));
-                        break;
-                    }
-            } else if (!primitive_binding) {
-                closure_span.fail(primitive_binding.error(), "read_primitive_type_file_binding");
-                throw RpcError{-32001,
-                               "Unable to read the primitive type header: " + primitive_binding.error().message};
-            }
-
             std::vector<std::string> emitted_dependency_ids;
             std::vector<std::string> dependency_stack;
             dependency_stack.reserve(metadata->global_data_symbols.size());
@@ -609,48 +643,41 @@ public:
                 }
             }
 
-            for (std::size_t offset{}; offset < emitted_dependency_ids.size();
-                 offset += core::contracts::maximum_project_model_type_file_path_lookup_count) {
-                const auto count = std::min(core::contracts::maximum_project_model_type_file_path_lookup_count,
-                                            emitted_dependency_ids.size() - offset);
-                auto memberships = query->data_type_file_paths_for_types(
-                    std::span<const std::string>{emitted_dependency_ids}.subspan(offset, count));
-                if (!memberships) {
-                    if (memberships.error().code == core::DiagnosticCode::unsupported) {
-                        bindings_by_path.clear();
-                        for (auto& binding : query->data_type_files())
-                            bindings_by_path.emplace(binding.relative_path, std::move(binding));
-                        break;
-                    }
-                    closure_span.fail(memberships.error(), "read_global_dependency_file_paths");
-                    throw RpcError{-32001, "Unable to resolve global type headers: " + memberships.error().message};
-                }
-                for (const auto& membership : *memberships) {
-                    auto& binding = bindings_by_path[membership.relative_path];
-                    binding.id = membership.file_id;
-                    if (binding.relative_path.empty())
-                        binding.relative_path = membership.relative_path;
-                    binding.type_ids.push_back(membership.type_id);
-                }
+            auto source_files = generated_source_files_for_types(query, emitted_dependency_ids);
+            if (!source_files) {
+                closure_span.fail(source_files.error(), "read_global_dependency_files");
+                throw RpcError{-32001, "Unable to resolve global generated source files: " + source_files.error().message};
             }
-            metadata->data_type_files.reserve(bindings_by_path.size());
-            for (auto& [unused_path, binding] : bindings_by_path) {
-                static_cast<void>(unused_path);
-                metadata->estimated_bytes = add_estimated_bytes(metadata->estimated_bytes, type_file_estimate(binding));
-                metadata->data_type_files.push_back(std::move(binding));
+            auto primitive_file = query->generated_source_file("generated-source:types/builtins.h");
+            if (!primitive_file) {
+                closure_span.fail(primitive_file.error(), "read_primitive_generated_source_file");
+                throw RpcError{-32001, "Unable to read the primitive generated source file: " +
+                                           primitive_file.error().message};
             }
+            if (primitive_file->has_value() &&
+                std::ranges::none_of(*source_files, [&](const auto& file) {
+                    return file.id == primitive_file->value().id;
+                }))
+                source_files->push_back(std::move(**primitive_file));
+            std::ranges::sort(*source_files, [](const auto& left, const auto& right) {
+                return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);
+            });
+            metadata->generated_source_files = std::move(*source_files);
+            for (const auto& file : metadata->generated_source_files)
+                metadata->estimated_bytes = add_estimated_bytes(
+                    metadata->estimated_bytes, estimate_generated_source_file_bytes(file));
             closure_span.attribute("recode.source.metadata.global_type_descriptor_count",
                                    static_cast<std::int64_t>(metadata->data_types.size()));
             closure_span.attribute("recode.source.metadata.global_type_descriptor_query_count",
                                    static_cast<std::int64_t>(descriptor_query_count));
-            closure_span.attribute("recode.source.metadata.global_type_file_binding_count",
-                                   static_cast<std::int64_t>(metadata->data_type_files.size()));
-            closure_span.attribute("recode.source.metadata.global_type_file_dependency_count",
+            closure_span.attribute("recode.source.metadata.global_generated_file_count",
+                                   static_cast<std::int64_t>(metadata->generated_source_files.size()));
+            closure_span.attribute("recode.source.metadata.global_type_dependency_count",
                                    static_cast<std::int64_t>(emitted_dependency_ids.size()));
             closure_span.result("selected_global_type_closure_loaded");
         }
         span.attribute(
-            "recode.source.metadata.type_file_load_elapsed_us",
+            "recode.source.metadata.generated_file_load_elapsed_us",
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started)
                 .count());
         stage_started = std::chrono::steady_clock::now();
@@ -715,8 +742,8 @@ public:
             (metadata->data_types.capacity() - metadata->data_types.size()) * sizeof(core::DataTypeDescriptor) +
                 (metadata->global_data_symbols.capacity() - metadata->global_data_symbols.size()) *
                     sizeof(core::Symbol) +
-                (metadata->data_type_files.capacity() - metadata->data_type_files.size()) *
-                    sizeof(core::DataTypeFileBinding) +
+                (metadata->generated_source_files.capacity() - metadata->generated_source_files.size()) *
+                    sizeof(core::GeneratedSourceFile) +
                 metadata->global_symbol_intervals.size() * 96U);
         for (const auto& [space, address] : metadata->string_global_addresses) {
             static_cast<void>(address);
@@ -762,8 +789,8 @@ public:
         span.attribute("recode.source.metadata.type_count", static_cast<std::int64_t>(metadata->data_types.size()));
         span.attribute("recode.source.metadata.global_data_count",
                        static_cast<std::int64_t>(metadata->global_data_symbols.size()));
-        span.attribute("recode.source.metadata.type_file_count",
-                       static_cast<std::int64_t>(metadata->data_type_files.size()));
+        span.attribute("recode.source.metadata.generated_file_count",
+                       static_cast<std::int64_t>(metadata->generated_source_files.size()));
         span.attribute("recode.source.metadata.global_symbol_intervals_indexed",
                        metadata->global_symbol_intervals_indexed);
         span.attribute("recode.source.metadata.source_type_spellings_indexed", metadata->source_type_spellings_indexed);

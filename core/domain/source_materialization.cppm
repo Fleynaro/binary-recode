@@ -8,21 +8,11 @@ import recode.core.symbol;
 
 export namespace recode::core {
 
-/// Identifies which authoritative owner table supplies one generated source-file identity.
-enum class SourceFileIdentityKind : std::uint8_t {
-    generated_layout, ///< A row in the grouped generated-source layout projection.
-    data_type_binding, ///< A legacy or type-specific DataTypeFileBinding row.
-    global_shard, ///< A SourceTreeGlobalFile identity whose shard is managed outside a mixed layout.
-    function_layout, ///< A stable per-function output identity used before a grouped layout exists.
-};
-
-/// Names one physical generated source file without allowing IDs from different owner tables to collide.
+/// Names one physical generated source file in the shared file layout and dependency indexes.
 struct SourceFileIdentity final {
-    /// Owner model discriminator persisted with every file dependency edge.
-    SourceFileIdentityKind kind{SourceFileIdentityKind::generated_layout};
-    /// Stable identity within the selected owner model; mutable paths are resolved separately.
+    /// Stable identity of the file record; mutable paths are resolved separately.
     std::string id;
-    /// Compares the tagged identity for bounded deduplication and stable keyset ordering.
+    /// Compares stable file identities for bounded deduplication and keyset ordering.
     auto operator<=>(const SourceFileIdentity&) const = default;
 };
 

@@ -136,7 +136,7 @@ struct SqliteTypeTextSearchMatch final {
     std::string type_id;
     /// Global Search category that groups and pages this result.
     std::string category;
-    /// Current generated header path resolved from the SQL type-file membership index.
+    /// Current generated source path resolved from the shared file-membership index.
     std::string relative_path;
     /// Latest parent-type event timestamp used for stable result ordering.
     std::uint64_t last_modified_at{};
@@ -425,7 +425,7 @@ public:
                                                                  : family_revisions_->second;
     }
 
-    /// Returns one deterministic page of current function, instruction, symbol, region, type, or type-file events.
+    /// Returns one deterministic page of current function, instruction, symbol, region, type, or generated-file events.
     /// @param kind Collection family whose current entity rows are requested.
     /// @param offset Zero-based row position in the family order.
     /// @param limit Number of events requested, capped by the project-query contract.
@@ -508,16 +508,7 @@ public:
         }
         result.events.reserve(selected->size());
         for (auto& event : *selected) {
-            if (kind == contracts::ProjectModelEnumerationKind::data_type_files) {
-                auto effective = effective_type_file_event(std::move(event));
-                if (!effective) {
-                    span.fail(effective.error(), "resolve_type_file_members");
-                    return std::unexpected(effective.error());
-                }
-                result.events.push_back(std::move(*effective));
-            } else {
-                result.events.push_back(std::move(event));
-            }
+            result.events.push_back(std::move(event));
         }
         span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
         span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.events.size()));
@@ -2062,9 +2053,11 @@ public:
                      "CASE WHEN p.category='field' THEN 'fields' ELSE 'types' END") +
                     " ORDER BY p.created_key DESC,p.result_id ASC) AS page_number FROM bounded p) "
                     "SELECT d.event_id,p.type_id,p.result_id,p.category,"
-                    "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
-                    "JOIN data_type_files file ON file.entity_id=member.file_id "
-                    "WHERE member.project_id=d.project_id AND member.type_id=p.type_id "
+                    "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
+                    "JOIN generated_source_files file ON file.project_id=member.project_id "
+                    "AND file.file_id=member.file_id "
+                    "WHERE member.project_id=d.project_id AND member.entity_kind='type' AND member.role='declaration' "
+                    "AND member.entity_id=p.type_id "
                     "ORDER BY file.relative_path DESC LIMIT 1),"
                     "'types/'||CASE WHEN p.category='field' THEN d.parent_name ELSE d.name END||'.h'),"
                     "p.created_key FROM ranked p JOIN data_type_search_documents d ON "
@@ -2261,9 +2254,10 @@ public:
                                              ? "d.category"
                                              : "CASE WHEN d.category='field' THEN 'fields' ELSE 'types' END";
         const std::string relative_path =
-            "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
-            "JOIN data_type_files file ON file.entity_id=member.file_id "
-            "WHERE member.project_id=d.project_id AND member.type_id=d.type_id "
+            "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
+            "JOIN generated_source_files file ON file.project_id=member.project_id AND file.file_id=member.file_id "
+            "WHERE member.project_id=d.project_id AND member.entity_kind='type' AND member.role='declaration' "
+            "AND member.entity_id=d.type_id "
             "ORDER BY file.relative_path DESC LIMIT 1),"
             "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
         // Keep the compact file table and FTS-selected type IDs outside the larger membership/document tables.
@@ -2284,10 +2278,11 @@ public:
               "SELECT f.rowid FROM data_type_search_fts f "
               "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
               "WHERE data_type_search_fts MATCH ? AND d.project_id=? UNION "
-              "SELECT d.rowid FROM data_type_files file "
-              "CROSS JOIN current_type_file_members member INDEXED BY current_type_file_members_by_file "
-              "ON member.project_id=? AND member.file_id=file.entity_id "
-              "JOIN data_type_search_documents d ON d.project_id=member.project_id AND d.type_id=member.type_id "
+              "SELECT d.rowid FROM generated_source_files file "
+              "CROSS JOIN current_generated_source_members member INDEXED BY current_generated_source_members_by_file "
+              "ON member.project_id=file.project_id AND member.file_id=file.file_id AND member.entity_kind='type' "
+              "AND member.role='declaration' "
+              "JOIN data_type_search_documents d ON d.project_id=member.project_id AND d.type_id=member.entity_id "
               "WHERE file.relative_path LIKE ? ESCAPE '\\' UNION "
               "SELECT d.rowid FROM matching_type_ids target "
               "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_type "
@@ -2337,8 +2332,8 @@ public:
                 if (request.type_candidates_only)
                     values = {*fts_match, project_.value()};
                 else
-                    values = {*fts_match, project_.value(), *fts_match, project_.value(), project_.value(),
-                              exact_pattern, project_.value(), project_.value()};
+                    values = {*fts_match, project_.value(), *fts_match, project_.value(), exact_pattern,
+                              project_.value(), project_.value()};
             } else if (use_prefix_candidates) {
                 values = {project_.value(), prefix_pattern, project_.value(), prefix_pattern};
             }
@@ -2391,7 +2386,9 @@ public:
             count_parameters);
         if (!count_rows) {
             span.fail(count_rows.error(), "count_type_text_matches");
-            return std::unexpected(count_rows.error());
+            auto error = count_rows.error();
+            error.message = "Type text-search count query failed: " + error.message;
+            return std::unexpected(std::move(error));
         }
         SqliteTypeTextSearchPage result;
         for (const auto& row : *count_rows) {
@@ -2425,9 +2422,10 @@ public:
             "), ranked AS (SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
             "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
             "FROM matching) SELECT event_id,type_id,result_id,category,"
-            "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
-            "JOIN data_type_files file ON file.entity_id=member.file_id "
-            "WHERE member.project_id=ranked.project_id AND member.type_id=ranked.type_id "
+            "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
+            "JOIN generated_source_files file ON file.project_id=member.project_id AND file.file_id=member.file_id "
+            "WHERE member.project_id=ranked.project_id AND member.entity_kind='type' AND member.role='declaration' "
+            "AND member.entity_id=ranked.type_id "
             "ORDER BY file.relative_path DESC LIMIT 1),"
             "'types/'||CASE WHEN ranked.category='field' THEN ranked.parent_name ELSE ranked.name END||'.h') "
             "AS relative_path,created_key FROM ranked "
@@ -2450,7 +2448,9 @@ public:
         const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
         if (!rows) {
             span.fail(rows.error(), "read_type_text_search_page");
-            return std::unexpected(rows.error());
+            auto error = rows.error();
+            error.message = "Type text-search page query failed: " + error.message;
+            return std::unexpected(std::move(error));
         }
         const auto maximum_page_rows = request.type_candidates_only
                                            ? request.limit
@@ -3132,13 +3132,6 @@ public:
             sql += " AND kind=?";
             parameters.push_back(*request.kind == core::GeneratedSourceFileKind::header ? "header" : "implementation");
         }
-        sql += " UNION SELECT file.entity_id,file.relative_path,'header' FROM data_type_files file "
-               "JOIN current_entity_events current ON current.project_id=? "
-               "AND current.aggregate_kind='type_file' AND current.entity_id=file.entity_id";
-        parameters.push_back(project_.value());
-        append_path_filter("file.relative_path");
-        if (request.kind == core::GeneratedSourceFileKind::implementation)
-            sql += " AND 1=0";
         sql += ") ORDER BY relative_path LIMIT ?;";
         parameters.push_back(std::to_string(request.limit + 1U));
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
@@ -3162,136 +3155,7 @@ public:
         return page;
     }
 
-    /// Resolves one generated type-file event from its exact indexed project-relative path.
-    /// @param relative_path Canonical type header path returned by the bounded type-search page.
-    /// @return The verified current binding, no value for an unbound fallback path, or an index/history diagnostic.
-    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
-    type_file_by_path(std::string_view relative_path) const {
-        telemetry::Span span{"storage.sqlite_entity_query.type_file_by_path", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "storage"};
-        span.attribute("recode.project.id", project_.value());
-        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
-        if (!connection_ || !event_store_ || relative_path.empty() || relative_path.size() > 4096U) {
-            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "SQLite type-file path lookup is outside its supported bounds");
-            span.fail(error, "validate_type_file_path");
-            return std::unexpected(error);
-        }
-        const auto rows = connection_->query_text_rows_without_span(
-            "SELECT current.event_id,file.entity_id FROM data_type_files file "
-            "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='type_file' "
-            "AND current.entity_id=file.entity_id WHERE file.relative_path=? ORDER BY file.entity_id LIMIT 2;",
-            std::array<std::string, 2>{project_.value(), std::string{relative_path}});
-        if (!rows) {
-            span.fail(rows.error(), "read_type_file_path");
-            return std::unexpected(rows.error());
-        }
-        if (rows->empty()) {
-            span.result("type_file_not_found");
-            return std::optional<core::events::EventEnvelope>{};
-        }
-        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[1].empty()) {
-            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Type-file path index returned an ambiguous or malformed row");
-            span.fail(error, "validate_type_file_path_row");
-            return std::unexpected(error);
-        }
-        auto event = read_verified_event(rows->front()[0], rows->front()[1], "type_file", "TypeFileStateChanged");
-        if (!event) {
-            span.fail(event.error(), "hydrate_type_file_path");
-            return std::unexpected(event.error());
-        }
-        span.result("indexed_type_file_loaded");
-        return std::optional<core::events::EventEnvelope>{std::move(*event)};
-    }
-
-    /// Resolves only the generated-header memberships needed by one rendered type file.
-    /// @param type_ids Type identities referenced by the file's selected descriptors.
-    /// @return Stable type-to-header rows, or a validation, index, or SQLite diagnostic.
-    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelTypeFilePath>>
-    type_file_paths_for_types(std::span<const std::string> type_ids) const {
-        telemetry::Span span{"storage.sqlite_entity_query.type_file_paths_for_types",
-                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
-        span.attribute("recode.project.id", project_.value());
-        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
-        span.attribute("recode.storage.sqlite.type_file_path.input_count",
-                       static_cast<std::int64_t>(type_ids.size()));
-        if (!connection_ || type_ids.size() > contracts::maximum_project_model_type_file_path_lookup_count) {
-            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Generated type-header lookup exceeds its supported bounds");
-            span.fail(error, "validate_type_file_path_lookup");
-            return std::unexpected(error);
-        }
-
-        std::vector<std::string> unique_type_ids;
-        unique_type_ids.reserve(type_ids.size());
-        std::unordered_set<std::string> seen_type_ids;
-        for (const auto& type_id : type_ids) {
-            if (type_id.empty() || type_id.size() > 4096U) {
-                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Generated type-header lookup contains an invalid type identity");
-                span.fail(error, "validate_type_file_path_identity");
-                return std::unexpected(error);
-            }
-            if (seen_type_ids.emplace(type_id).second)
-                unique_type_ids.push_back(type_id);
-        }
-        if (unique_type_ids.empty()) {
-            span.attribute("recode.storage.sqlite.type_file_path.result_count", std::int64_t{0});
-            span.result("no_type_dependencies");
-            return std::vector<contracts::ProjectModelTypeFilePath>{};
-        }
-
-        // A conservative chunk stays below SQLite builds with the older 999-variable limit while keeping the
-        // selected dependency set inside SQL rather than materializing the project's full type-file catalog.
-        constexpr std::size_t parameter_chunk_size{400U};
-        std::vector<contracts::ProjectModelTypeFilePath> paths;
-        for (std::size_t offset = 0U; offset < unique_type_ids.size(); offset += parameter_chunk_size) {
-            const auto count = std::min(parameter_chunk_size, unique_type_ids.size() - offset);
-            std::string sql =
-                "SELECT DISTINCT member.type_id,file.relative_path,file.entity_id FROM current_type_file_members member "
-                "JOIN data_type_files file ON file.entity_id=member.file_id "
-                "WHERE member.project_id=? AND member.type_id IN (";
-            for (std::size_t index = 0U; index < count; ++index) {
-                if (index != 0U)
-                    sql.push_back(',');
-                sql.push_back('?');
-            }
-            sql += ") ORDER BY member.type_id,file.relative_path LIMIT CAST(? AS INTEGER);";
-            std::vector<std::string> parameters;
-            parameters.reserve(count + 2U);
-            parameters.push_back(project_.value());
-            parameters.insert(parameters.end(), unique_type_ids.begin() + static_cast<std::ptrdiff_t>(offset),
-                              unique_type_ids.begin() + static_cast<std::ptrdiff_t>(offset + count));
-            parameters.push_back(std::to_string(contracts::maximum_project_model_type_file_path_lookup_count + 1U));
-            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
-            if (!rows) {
-                span.fail(rows.error(), "read_type_file_path_memberships");
-                return std::unexpected(rows.error());
-            }
-            for (const auto& row : *rows) {
-                if (row.size() != 3U || row[0].empty() || row[1].empty() || row[2].empty() ||
-                    !seen_type_ids.contains(row[0]) ||
-                    paths.size() >= contracts::maximum_project_model_type_file_path_lookup_count) {
-                    const auto error = core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "Generated type-header membership index returned an invalid or oversized result");
-                    span.fail(error, "validate_type_file_path_membership");
-                    return std::unexpected(error);
-                }
-                paths.push_back({row[0], row[1], row[2]});
-            }
-        }
-        std::ranges::sort(paths, [](const auto& left, const auto& right) {
-            return left.type_id < right.type_id ||
-                   (left.type_id == right.type_id && left.relative_path < right.relative_path);
-        });
-        span.attribute("recode.storage.sqlite.type_file_path.result_count", static_cast<std::int64_t>(paths.size()));
-        span.result("indexed_type_file_memberships_loaded");
-        return paths;
-    }
-
-    /// Returns one current entity event by stable identity for symbol, region, type, or generated type-file facts.
+    /// Returns one current entity event by stable identity for symbol, region, type, or generated-file facts.
     /// @param kind Collection whose entity identity is selected.
     /// @param entity_id Stable current identity in the selected collection.
     /// @return The verified event, no value if absent, or an index/history diagnostic.
@@ -5304,7 +5168,7 @@ private:
 
     /// Number of contiguous project-model enumeration families represented by the bounded page-count cache.
     static constexpr std::size_t project_model_collection_count{
-        static_cast<std::size_t>(contracts::ProjectModelEnumerationKind::data_type_files) + 1U};
+        static_cast<std::size_t>(contracts::ProjectModelEnumerationKind::data_types) + 1U};
 
     /// Selects durable event categories for entity-keyed collections.
     /// @param kind Project-model collection family whose one row is requested.
@@ -5319,8 +5183,6 @@ private:
                 return EntityIdentity{"memory", "MemoryStateChanged"};
             case Kind::data_types:
                 return EntityIdentity{"type", "TypeStateChanged"};
-            case Kind::data_type_files:
-                return EntityIdentity{"type_file", "TypeFileStateChanged"};
             default:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                          "This query family is not keyed by a stable entity ID"));
@@ -5369,12 +5231,6 @@ private:
                     "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
                     "AND aggregate_kind='type' ORDER BY entity_id LIMIT ? OFFSET ?;",
                     "type", "TypeStateChanged"};
-            case Kind::data_type_files:
-                return PageQuery{
-                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='type_file';",
-                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
-                    "AND aggregate_kind='type_file' ORDER BY entity_id LIMIT ? OFFSET ?;",
-                    "type_file", "TypeFileStateChanged"};
         }
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                  "SQLite project query has an unknown enumeration family"));
@@ -5449,65 +5305,18 @@ private:
         return event;
     }
 
-    /// Applies durable type-removal membership effects to one selected type-file snapshot event.
-    /// @param event Latest authoritative TypeFileStateChanged envelope selected by the current-entity index.
-    /// @return Event copy with current ordered type members, or an index/payload integrity diagnostic.
+    /// Hydrates one shared physical-file event with its current common membership rows.
+    /// @param event Latest authoritative generated-source snapshot selected by the common file index.
+    /// @return The same generic file event with a complete membership snapshot for reducer decoding.
     [[nodiscard]] core::Result<core::events::EventEnvelope>
-    effective_type_file_event(core::events::EventEnvelope event) const {
-        const auto fields = core::events::decode_fields(event.payload);
-        const auto file_id = fields.find("id");
-        const auto count_field = fields.find("type_count");
-        if (event.event_type != "TypeFileStateChanged" || file_id == fields.end() ||
-            file_id->second != event.aggregate_id || count_field == fields.end())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Current type-file event has malformed identity or member count"));
-        std::size_t original_count{};
-        const auto [count_end, count_error] = std::from_chars(
-            count_field->second.data(), count_field->second.data() + count_field->second.size(), original_count);
-        if (count_error != std::errc{} || count_end != count_field->second.data() + count_field->second.size() ||
-            original_count > fields.size())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Current type-file event contains an invalid member count"));
-
-        const std::vector<std::string> values{project_.value(), file_id->second};
-        const auto rows = connection_->query_text_rows_without_span(
-            "SELECT ordinal,type_id FROM current_type_file_members WHERE project_id=? AND file_id=? "
-            "ORDER BY ordinal;",
-            values);
-        if (!rows)
-            return std::unexpected(rows.error());
-        std::map<std::string, std::string> effective_fields = fields;
-        for (auto current = effective_fields.begin(); current != effective_fields.end();) {
-            if (current->first.starts_with("type."))
-                current = effective_fields.erase(current);
-            else
-                ++current;
-        }
-        std::size_t effective_index{};
-        std::size_t previous_ordinal{};
-        bool has_previous{};
-        for (const auto& row : *rows) {
-            if (row.size() != 2U || row[1].empty())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Current type-file membership index contains a malformed row"));
-            std::size_t ordinal{};
-            const auto [ordinal_end, ordinal_error] = std::from_chars(
-                row[0].data(), row[0].data() + row[0].size(), ordinal);
-            if (ordinal_error != std::errc{} || ordinal_end != row[0].data() + row[0].size() ||
-                ordinal >= original_count || (has_previous && ordinal <= previous_ordinal))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Current type-file membership order is invalid"));
-            const auto original_member = fields.find("type." + std::to_string(ordinal));
-            if (original_member == fields.end() || original_member->second != row[1])
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Current type-file membership index disagrees with its authoritative event"));
-            effective_fields.emplace("type." + std::to_string(effective_index++), row[1]);
-            previous_ordinal = ordinal;
-            has_previous = true;
-        }
-        effective_fields["type_count"] = std::to_string(effective_index);
-        event.payload = core::events::encode_fields(effective_fields);
+    effective_generated_source_file_event(core::events::EventEnvelope event) const {
+        auto source_file = decode_generated_source_file_event(event);
+        if (!source_file)
+            return std::unexpected(source_file.error());
+        auto complete_snapshot = core::events::generated_source_file_state_changed(
+            event.project, *source_file, event.correlation, true);
+        event.payload = std::move(complete_snapshot.payload);
+        event.payload_length = event.payload.size();
         return event;
     }
 

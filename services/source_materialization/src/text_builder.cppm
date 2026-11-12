@@ -14,18 +14,18 @@ namespace core = recode::core;
 
 /// Supplies short-lived canonical type lookups and rendering callbacks to generated text algorithms.
 struct GeneratedSourceTextContext final {
-    /// Generated files that contain projected data type declarations.
-    std::vector<core::DataTypeFileBinding> data_type_files;
+    /// Generic physical files that contain the selected type declarations and their dependencies.
+    std::vector<core::GeneratedSourceFile> generated_source_files;
     /// Pointer width of the target architecture, used when imported pointer descriptors omit their size.
     std::uint32_t target_pointer_size{};
     /// Native target compiler wchar_t width, used when imported built-in descriptors report a different size.
     std::uint32_t target_wchar_size{};
     /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
-    std::unordered_map<std::string, std::string> type_file_paths_by_id;
+    std::unordered_map<std::string, std::string> type_source_paths_by_id;
     /// Sparse namespace paths captured for this renderer's pinned project revision.
     std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
     /// Cross-header dependencies omitted to break include cycles, keyed by owning header then dependency header.
-    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_type_file_dependencies;
+    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Maps only exact namespace/type collisions using the current project's indexed type-name lookup.
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Resolves a recovered type name after stable project-wide collision suffixes have been assigned.
@@ -38,20 +38,20 @@ struct GeneratedSourceTextContext final {
     /// Callback that builds a declaration for the selected data type.
     std::function<std::string(std::string_view, std::string)> source_type_declaration;
     /// Callback that resolves one type's generated header through its stable file identity.
-    std::function<std::optional<std::string>(std::string_view)> find_type_file_path;
+    std::function<std::optional<std::string>(std::string_view)> find_type_source_path;
     /// Callback that resolves a named project type's generated header when native source retained only its spelling.
-    std::function<std::optional<std::string>(std::string_view)> find_type_file_path_by_source_name;
+    std::function<std::optional<std::string>(std::string_view)> find_type_source_path_by_source_name;
     /// Callback that identifies selected string data by address so it stays a literal instead of a global declaration.
     std::function<bool(std::string_view, std::uint64_t)> is_string_data_at_address;
 };
 
 /// Bounded render-time plan for cross-header dependencies in strongly connected type-header components.
-struct GeneratedTypeFileDependencyPlan final {
+struct GeneratedTypeDependencyPlan final {
     /// Real dependency edges omitted to give each cyclic component a deterministic acyclic include order.
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_dependencies;
 };
 
-/// Produces deterministic C++ text for canonical type files and generated global declarations.
+/// Produces deterministic C++ text for file members, including type declarations and global declarations.
 class GeneratedSourceTextBuilder final {
 public:
     /// Resolves one type name using the shared project collision map when the caller prepared one.
@@ -60,49 +60,51 @@ public:
         return TypeRendering::source_name(type, context.source_type_name);
     }
 
-    /// Builds the dependency index shared by a generated-source rendering pass.
-    /// @param bindings Canonical type-file bindings whose members each point at their owning generated header.
+    /// Builds the type-to-path index from the shared physical file membership records.
+    /// @param files Generic files with declaration members for the selected type closure.
     /// @return Owning map from stable data-type identity to project-relative header path.
     [[nodiscard]] static std::unordered_map<std::string, std::string>
-    index_type_file_paths(std::span<const core::DataTypeFileBinding> bindings) {
+    index_type_source_paths(std::span<const core::GeneratedSourceFile> files) {
         std::size_t membership_count{};
-        for (const auto& binding : bindings)
-            membership_count += binding.type_ids.size();
+        for (const auto& file : files)
+            membership_count += file.members.size();
         std::unordered_map<std::string, std::string> paths;
         paths.reserve(membership_count);
-        for (const auto& binding : bindings)
-            for (const auto& type_id : binding.type_ids)
-                paths.try_emplace(type_id, binding.relative_path);
+        for (const auto& file : files)
+            for (const auto& member : file.members)
+                if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                    member.role == core::GeneratedSourceEntityRole::declaration)
+                    paths.try_emplace(member.entity_id, file.relative_path);
         return paths;
     }
 
     /// Finds a deterministic subset of real cross-header edges to omit so every generated type include graph is a DAG.
     /// Only selected edges inside cyclic components are omitted; fields that require their definitions are rendered as
     /// layout-preserving byte storage. The plan retains O(headers + dependency edges) data, including for large cycles.
-    /// @param bindings Canonical type-file bindings for the generated project headers.
+    /// @param files Generic physical file records for the generated project headers.
     /// @param types The selected type closure represented by those bindings.
     /// @return Owning header to dependency headers whose includes would close a cycle.
-    [[nodiscard]] static GeneratedTypeFileDependencyPlan
-    index_cyclic_type_file_dependencies(std::span<const core::DataTypeFileBinding> bindings,
-                                        std::span<const core::DataTypeDescriptor> types) {
-        const auto paths_by_id = index_type_file_paths(bindings);
-        return index_cyclic_type_file_dependencies(bindings, types, paths_by_id);
+    [[nodiscard]] static GeneratedTypeDependencyPlan
+    index_cyclic_type_dependencies(std::span<const core::GeneratedSourceFile> files,
+                                   std::span<const core::DataTypeDescriptor> types) {
+        const auto paths_by_id = index_type_source_paths(files);
+        return index_cyclic_type_dependencies(files, types, paths_by_id);
     }
 
     /// Reuses the path index already prepared by a shared-header rendering pass.
-    /// @param bindings Canonical type-file bindings for generated project headers.
+    /// @param files Generic physical file records for generated project headers.
     /// @param types The selected type closure represented by those bindings.
     /// @param paths_by_id Existing stable type identity to header-path index.
     /// @return Owning header to the small set of dependency edges omitted to break cycles.
-    [[nodiscard]] static GeneratedTypeFileDependencyPlan
-    index_cyclic_type_file_dependencies(std::span<const core::DataTypeFileBinding> bindings,
-                                        std::span<const core::DataTypeDescriptor> types,
-                                        const std::unordered_map<std::string, std::string>& paths_by_id) {
+    [[nodiscard]] static GeneratedTypeDependencyPlan
+    index_cyclic_type_dependencies(std::span<const core::GeneratedSourceFile> files,
+                                   std::span<const core::DataTypeDescriptor> types,
+                                   const std::unordered_map<std::string, std::string>& paths_by_id) {
         std::vector<std::string> file_paths;
-        file_paths.reserve(bindings.size());
-        for (const auto& binding : bindings)
-            if (!binding.relative_path.empty())
-                file_paths.push_back(std::filesystem::path{binding.relative_path}.generic_string());
+        file_paths.reserve(files.size());
+        for (const auto& file : files)
+            if (!file.relative_path.empty())
+                file_paths.push_back(std::filesystem::path{file.relative_path}.generic_string());
         std::ranges::sort(file_paths);
         const auto unique_paths = std::ranges::unique(file_paths);
         file_paths.erase(unique_paths.begin(), unique_paths.end());
@@ -117,15 +119,18 @@ public:
             types_by_id.try_emplace(type.id, std::addressof(type));
 
         std::vector<std::vector<std::size_t>> dependencies(file_paths.size());
-        for (const auto& binding : bindings) {
-            if (binding.relative_path.empty())
+        for (const auto& file : files) {
+            if (file.relative_path.empty())
                 continue;
-            const auto owner_key = std::filesystem::path{binding.relative_path}.generic_string();
+            const auto owner_key = std::filesystem::path{file.relative_path}.generic_string();
             const auto owner = file_indices.find(owner_key);
             if (owner == file_indices.end())
                 continue;
-            for (const auto& type_id : binding.type_ids) {
-                const auto owner_type = types_by_id.find(type_id);
+            for (const auto& member : file.members) {
+                if (member.entity_kind != core::GeneratedSourceEntityKind::data_type ||
+                    member.role != core::GeneratedSourceEntityRole::declaration)
+                    continue;
+                const auto owner_type = types_by_id.find(member.entity_id);
                 if (owner_type == types_by_id.end() || owner_type->second->kind == core::DataTypeKind::pointer ||
                     owner_type->second->kind == core::DataTypeKind::array)
                     continue;
@@ -210,7 +215,7 @@ public:
         }
 
         std::ranges::fill(visited, false);
-        GeneratedTypeFileDependencyPlan plan;
+        GeneratedTypeDependencyPlan plan;
         std::vector<std::size_t> component;
         std::vector<std::size_t> pending;
         std::vector<std::size_t> component_by_file(file_paths.size(), file_paths.size());
@@ -246,52 +251,38 @@ public:
             if (component_by_file[owner] != file_paths.size())
                 for (const auto target : dependencies[owner])
                     if (component_by_file[target] == component_by_file[owner] && target > owner)
-                        plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
+            plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
         return plan;
     }
 
     /// Resolves a type's generated header in constant time, with a small-fixture fallback for direct builder callers.
-    /// @param context Rendering context containing bindings and an optional prebuilt identity index.
+    /// @param context Rendering context containing generic file memberships and an optional prebuilt index.
     /// @param type_id Stable canonical data-type identity to locate.
     /// @return Project-relative path when the type owns a generated header, or an empty optional otherwise.
-    [[nodiscard]] static std::optional<std::string> type_file_path(const GeneratedSourceTextContext& context,
-                                                                   std::string_view type_id) {
-        if (!context.type_file_paths_by_id.empty()) {
-            const auto found = context.type_file_paths_by_id.find(std::string{type_id});
-            if (found != context.type_file_paths_by_id.end())
+    [[nodiscard]] static std::optional<std::string> type_source_path(const GeneratedSourceTextContext& context,
+                                                                     std::string_view type_id) {
+        if (!context.type_source_paths_by_id.empty()) {
+            const auto found = context.type_source_paths_by_id.find(std::string{type_id});
+            if (found != context.type_source_paths_by_id.end())
                 return found->second;
         }
-        if (context.find_type_file_path)
-            if (const auto path = context.find_type_file_path(type_id))
+        if (context.find_type_source_path)
+            if (const auto path = context.find_type_source_path(type_id))
                 return path;
-        for (const auto& binding : context.data_type_files)
-            if (std::ranges::find(binding.type_ids, type_id) != binding.type_ids.end())
-                return binding.relative_path;
+        for (const auto& file : context.generated_source_files)
+            if (std::ranges::any_of(file.members, [&](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                           member.role == core::GeneratedSourceEntityRole::declaration && member.entity_id == type_id;
+                }))
+                return file.relative_path;
         return std::nullopt;
-    }
-
-    /// Converts a legacy type-file binding into the explicit manual layout it has always represented.
-    /// The ordered `type_ids` sequence is the only persisted member order available before generic layouts exist.
-    [[nodiscard]] static core::GeneratedSourceFile
-    manual_layout_from_type_file_binding(const core::DataTypeFileBinding& binding) {
-        core::GeneratedSourceFile layout;
-        layout.id = binding.id;
-        layout.relative_path = binding.relative_path;
-        layout.kind = core::GeneratedSourceFileKind::header;
-        layout.order_mode = core::GeneratedSourceOrderMode::manual;
-        layout.revision = binding.revision;
-        layout.members.reserve(binding.type_ids.size());
-        for (const auto& type_id : binding.type_ids)
-            layout.members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
-                                      core::GeneratedSourceEntityRole::declaration});
-        return layout;
     }
 
     /// Renders canonical descriptors into the generated type header for one bound file.
     /// @param types Data type descriptors to validate or render.
     /// @param relative_path Project-relative path to use for the generated file.
     /// @param context Generation options and project facts used to build source artifacts.
-    [[nodiscard]] static std::string render_type_file(std::span<const core::DataTypeDescriptor> types,
+    [[nodiscard]] static std::string render_type_declarations(std::span<const core::DataTypeDescriptor> types,
                                                       std::string_view relative_path,
                                                       const GeneratedSourceTextContext& context,
                                                       const core::GeneratedSourceFile* file_layout = nullptr) {
@@ -306,8 +297,8 @@ public:
         std::set<std::string> include_dependencies;
         const auto current_path = std::filesystem::path{relative_path}.generic_string();
         const auto dependency_is_omitted = [&](std::string_view dependency_path) {
-            const auto owner = context.omitted_type_file_dependencies.find(current_path);
-            return owner != context.omitted_type_file_dependencies.end() &&
+            const auto owner = context.omitted_header_dependencies.find(current_path);
+            return owner != context.omitted_header_dependencies.end() &&
                    owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
         };
         /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
@@ -337,7 +328,7 @@ public:
             // Its C++ spelling may be expanded through a primitive/pointer target below, which still needs its
             // defining header even though the typedef's owning header cannot be included here.
             if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
-                const auto type_path = type_file_path(context, type->id);
+                const auto type_path = type_source_path(context, type->id);
                 if (type_path && dependency_is_omitted(*type_path))
                     add_dependency(type->element_type, by_value);
             }
@@ -360,7 +351,7 @@ public:
         const auto declaration_available = [&](std::string_view type_id) {
             if (declarations_by_id.contains(std::string{type_id}))
                 return true;
-            const auto path = type_file_path(context, type_id);
+            const auto path = type_source_path(context, type_id);
             return path && std::filesystem::path{*path}.generic_string() != current_path &&
                    !dependency_is_omitted(*path);
         };
@@ -553,7 +544,7 @@ public:
         result += close_namespaces(forward_namespace);
         std::set<std::string> include_paths;
         for (const auto& dependency_id : include_dependencies)
-            if (const auto path = type_file_path(context, dependency_id);
+            if (const auto path = type_source_path(context, dependency_id);
                 path && std::filesystem::path{*path}.generic_string() != current_path && !dependency_is_omitted(*path))
                 include_paths.emplace(std::filesystem::path{*path}.generic_string());
         for (const auto& include_path : include_paths)
@@ -1078,11 +1069,11 @@ public:
                          target->source_archive && *target->source_archive == "ghidra.gzf") ||
                         (pointer_target != nullptr && pointer_target->kind == core::DataTypeKind::function_definition &&
                          pointer_target->source_archive && *pointer_target->source_archive == "ghidra.gzf");
-                    const auto target_path = target == nullptr ? std::nullopt : type_file_path(context, target->id);
+                    const auto target_path = target == nullptr ? std::nullopt : type_source_path(context, target->id);
                     const auto function_type_path =
                         target != nullptr && target->kind == core::DataTypeKind::function_definition
                             ? target_path
-                            : pointer_target != nullptr ? type_file_path(context, pointer_target->id) : std::nullopt;
+                            : pointer_target != nullptr ? type_source_path(context, pointer_target->id) : std::nullopt;
                     const bool omitted_gzf_function_dependency =
                         is_gzf_function_type && context.source_type_declaration && function_type_path &&
                         dependency_is_omitted(*function_type_path);
@@ -1292,10 +1283,9 @@ public:
         };
         std::string result = "// Generated by ReCode C++23 global projection.\n#pragma once\n";
         std::set<std::string> dependencies;
-        const auto& type_files = context.data_type_files;
-        const auto primitive_file =
-            std::ranges::find(type_files, "type-file.primitives", &core::DataTypeFileBinding::id);
-        const bool has_primitive_file = primitive_file != type_files.end();
+        const auto& source_files = context.generated_source_files;
+        const auto primitive_file = std::ranges::find(source_files, "generated-source:types/builtins.h", &core::GeneratedSourceFile::id);
+        const bool has_primitive_file = primitive_file != source_files.end();
         if (has_primitive_file)
             dependencies.insert(std::filesystem::path(primitive_file->relative_path).generic_string());
         else
@@ -1312,7 +1302,7 @@ public:
                     add_dependency(type->element_type, visited);
                     return;
                 }
-                if (const auto path = type_file_path(context, type->id))
+                if (const auto path = type_source_path(context, type->id))
                     dependencies.insert(std::filesystem::path(*path).generic_string());
                 if (!type->element_type.empty())
                     add_dependency(type->element_type, visited);
@@ -1485,8 +1475,8 @@ public:
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
                                   const std::optional<core::FunctionSignature>& signature,
                                   const GeneratedSourceTextContext& context) {
-        if (context.data_type_files.empty() && context.type_file_paths_by_id.empty() && !context.find_type_file_path &&
-            !context.find_type_file_path_by_source_name)
+        if (context.generated_source_files.empty() && context.type_source_paths_by_id.empty() &&
+            !context.find_type_source_path && !context.find_type_source_path_by_source_name)
             return {};
 
         const auto source_start = function_body_start(source);
@@ -1527,7 +1517,7 @@ public:
         for (const auto& variable : function.variables)
             referenced_types.insert(variable.type.value());
 
-        const auto& bindings = context.data_type_files;
+        const auto& source_files = context.generated_source_files;
         std::set<std::string> include_paths;
         /// Extracts a simple pointee spelling from an unresolved native pointer identity such as
         /// `_EXCEPTION_POINTERS*`. These IDs can survive when the analyzer's signature lacks a canonical type ID.
@@ -1615,10 +1605,10 @@ public:
                 type_id = type->element_type;
             }
             if (!type) {
-                if (context.find_type_file_path_by_source_name) {
+                if (context.find_type_source_path_by_source_name) {
                     const auto pointee_name = unresolved_pointer_pointee_name(referenced_id);
                     if (pointee_name) {
-                        if (const auto path = context.find_type_file_path_by_source_name(*pointee_name))
+                        if (const auto path = context.find_type_source_path_by_source_name(*pointee_name))
                             include_paths.insert(std::filesystem::path{*path}.generic_string());
                     }
                 }
@@ -1628,14 +1618,14 @@ public:
                 type->kind == core::DataTypeKind::array)
                 continue;
 
-            if (const auto path = type_file_path(context, type->id))
+            if (const auto path = type_source_path(context, type->id))
                 include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
         // Imported function prototypes can retain a source spelling that has no stable type ID, even when the
         // function snapshot contains other typed parameters. Scan only pointer declarators in the bounded prototype
         // as a final include fallback so an unresolved pointee still gets its owning header.
-        if (context.find_type_file_path_by_source_name) {
+        if (context.find_type_source_path_by_source_name) {
             std::set<std::string> checked_pointer_names;
             for (auto pointer = source_declaration.find('*'); pointer != std::string_view::npos;
                  pointer = source_declaration.find('*', pointer + 1U)) {
@@ -1662,21 +1652,23 @@ public:
                 const auto pointee_name = unresolved_pointer_pointee_name(pointer_spelling);
                 if (!pointee_name || !checked_pointer_names.emplace(*pointee_name).second)
                     continue;
-                if (const auto path = context.find_type_file_path_by_source_name(*pointee_name))
+                if (const auto path = context.find_type_source_path_by_source_name(*pointee_name))
                     include_paths.insert(std::filesystem::path{*path}.generic_string());
             }
         }
 
-        const auto primitive_binding =
-            std::ranges::find(bindings, "type-file.primitives", &core::DataTypeFileBinding::id);
-        if (primitive_binding != bindings.end()) {
-            const auto& binding = *primitive_binding;
-            const bool used_in_declaration = std::ranges::any_of(binding.type_ids, [&](const auto& type_id) {
-                const auto type = context.find_type(type_id);
+        const auto primitive_file =
+            std::ranges::find(source_files, "generated-source:types/builtins.h", &core::GeneratedSourceFile::id);
+        if (primitive_file != source_files.end()) {
+            const bool used_in_declaration = std::ranges::any_of(primitive_file->members, [&](const auto& member) {
+                if (member.entity_kind != core::GeneratedSourceEntityKind::data_type ||
+                    member.role != core::GeneratedSourceEntityRole::declaration)
+                    return false;
+                const auto type = context.find_type(member.entity_id);
                 return type && contains_identifier(source_declaration, type->name);
             });
             if (used_in_declaration)
-                include_paths.insert(std::filesystem::path(binding.relative_path).generic_string());
+                include_paths.insert(std::filesystem::path(primitive_file->relative_path).generic_string());
         }
 
         return {include_paths.begin(), include_paths.end()};

@@ -439,66 +439,35 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
     if (!relative_path || !relative_path->ends_with(".h"))
         throw RpcError{-32602, "Namespace rename requires a generated header"};
 
-    // Imported type headers may only have a legacy DataTypeFileBinding row, while Group Methods produces a
-    // mixed generated-source layout (type and function declarations) under classes/.../*.h. Accept either
-    // indexed owner, but only let the grouped-header path through when the caller identifies a declaration
-    // member in that exact file.
-    const auto file_result = query->data_type_file_by_path(*relative_path);
+    // Namespace edits operate on the generic file record that owns the selected declaration.
+    const auto file_result = query->generated_source_file_by_path(*relative_path);
     if (!file_result)
-        throw RpcError{-32001, "Unable to resolve the generated type header: " + file_result.error().message};
-    const bool selected_type_file =
-        file_result->has_value() && file_result->value().relative_path == *relative_path;
+        throw RpcError{-32001, "Unable to resolve the generated header: " + file_result.error().message};
+    if (!file_result->has_value() || file_result->value().relative_path != *relative_path)
+        throw RpcError{-32602, "The selected path is not an indexed generated header"};
+    const auto& selected_file = file_result->value();
     std::optional<std::string> publish_file_id;
     std::optional<core::SourceFileIdentity> source_file_seed;
     bool selected_generated_header{};
-    if (selected_type_file) {
-        publish_file_id = file_result->value().id;
-        source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding,
-                                                    file_result->value().id};
-    } else if (selected_function_id != nullptr) {
-        const auto layout_result = query->generated_source_file_by_path(*relative_path);
-        if (!layout_result)
-            throw RpcError{-32001, "Unable to resolve the grouped generated header: " +
-                                       layout_result.error().message};
-        if (layout_result->has_value()) {
-            const auto& layout = layout_result->value();
-            const core::GeneratedSourceFileMember selected_member{
-                core::GeneratedSourceEntityKind::function, selected_function_id->string(),
-                core::GeneratedSourceEntityRole::declaration};
-            if (layout.kind == core::GeneratedSourceFileKind::header &&
-                std::ranges::find(layout.members, selected_member) != layout.members.end()) {
-                selected_generated_header = true;
-                publish_file_id = layout.id;
-                source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout,
-                                                            layout.id};
-            }
-        }
-        if (!publish_file_id)
-            throw RpcError{-32602, "The selected function does not own the grouped generated header"};
+    if (selected_function_id != nullptr) {
+        const core::GeneratedSourceFileMember selected_member{
+            core::GeneratedSourceEntityKind::function, selected_function_id->string(),
+            core::GeneratedSourceEntityRole::declaration};
+        selected_generated_header = selected_file.kind == core::GeneratedSourceFileKind::header &&
+                                    std::ranges::find(selected_file.members, selected_member) !=
+                                        selected_file.members.end();
+        if (!selected_generated_header)
+            throw RpcError{-32602, "The selected function does not own the generated header"};
     } else {
-        const auto layout_result = query->generated_source_file_by_path(*relative_path);
-        if (!layout_result)
-            throw RpcError{-32001, "Unable to resolve the generated header: " +
-                                       layout_result.error().message};
-        if (layout_result->has_value()) {
-            const auto& layout = layout_result->value();
-            selected_generated_header = layout.kind == core::GeneratedSourceFileKind::header &&
-                                        !layout.members.empty();
-            if (selected_generated_header) {
-                publish_file_id = layout.id;
-                source_file_seed = core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout,
-                                                            layout.id};
-            }
-        }
+        selected_generated_header = selected_file.kind == core::GeneratedSourceFileKind::header &&
+                                    !selected_file.members.empty();
         if (!selected_generated_header)
             throw RpcError{-32602, "The selected path is not an indexed generated header"};
     }
+    publish_file_id = selected_file.id;
+    source_file_seed = core::SourceFileIdentity{selected_file.id};
 
     JsonValue::Object source_map_params{{"documentPath", document_path}};
-    // A legacy indexed type binding may live outside the conventional types/ directory. Pass the exact owner
-    // resolved above so source_map does not classify it as an ordinary non-type document and return no entries.
-    if (selected_type_file)
-        source_map_params.emplace("typeFileRelativePath", *relative_path);
     if (selected_function_id != nullptr)
         source_map_params.emplace("functionId", selected_function_id->string());
     const auto selected_map = source_map(JsonValue{std::move(source_map_params)}, query);
@@ -561,24 +530,14 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
             if (query) {
                 const auto requested_id = requested_owner->string();
                 if (const auto type = query->data_type(requested_id)) {
-                    if (!type->file_id.empty()) {
-                        const auto binding = query->data_type_file(type->file_id);
-                        if (!binding)
-                            throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
-                                                       binding.error().message};
-                        if (binding->has_value())
-                            selected_header_path = binding->value().relative_path;
-                    }
-                    if (!selected_header_path) {
-                        const auto owner = query->generated_source_file_for_member(
-                            core::GeneratedSourceEntityKind::data_type, type->id,
-                            core::GeneratedSourceEntityRole::declaration);
-                        if (!owner)
-                            throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
-                                                       owner.error().message};
-                        if (owner->has_value())
-                            selected_header_path = owner->value().relative_path;
-                    }
+                    const auto owner = query->generated_source_file_for_member(
+                        core::GeneratedSourceEntityKind::data_type, type->id,
+                        core::GeneratedSourceEntityRole::declaration);
+                    if (!owner)
+                        throw RpcError{-32001, "Unable to resolve the renamed type's generated header: " +
+                                                   owner.error().message};
+                    if (owner->has_value())
+                        selected_header_path = owner->value().relative_path;
                 } else {
                     const auto global_id = canonical_global_symbol_id(query, requested_id);
                     const auto symbol = query->symbol_by_identity(global_id);
@@ -676,7 +635,7 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
             .refresh_function_snapshot =
                 [this](std::string_view function_id) { invoke_refresh_function_snapshot(function_id); },
             .publish_global_header =
-                [this](std::string_view symbol_id) { return publish_global_type_header(symbol_id); },
+                [this](std::string_view symbol_id) { return publish_global_source_file(symbol_id); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) {
                     context_.invalidate_function_source_artifacts(function_id);
@@ -862,28 +821,31 @@ BackendSourceRpcService::type_name_for_id(std::string_view id, std::shared_ptr<c
         [this](std::string entity_id, std::uint64_t revision, std::string function_id) {
             return function_source_mutation_result(std::move(entity_id), revision, function_id);
         },
-        [this](std::string_view entity_id, std::string_view affected_type_id) {
-            return publish_type_header(entity_id, affected_type_id);
+        [this](std::string_view file_id) {
+            return publish_generated_source_file(file_id);
         },
         [this](const core::DataTypeDescriptor& type, std::shared_ptr<const core::contracts::IProjectQuery> query) {
             if (!query)
                 throw RpcError{-32001, "A pinned project query is required to render a type report declaration."};
-            core::DataTypeFileBinding binding;
-            if (!type.file_id.empty()) {
-                const auto indexed_binding = query->data_type_file(type.file_id);
-                if (!indexed_binding)
-                    throw RpcError{-32001, "Unable to resolve a type report's generated header: " +
-                                               indexed_binding.error().message};
-                if (indexed_binding->has_value())
-                    binding = indexed_binding->value();
+            const auto owner = query->generated_source_file_for_member(
+                core::GeneratedSourceEntityKind::data_type, type.id,
+                core::GeneratedSourceEntityRole::declaration);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve a type report's generated header: " + owner.error().message};
+            core::GeneratedSourceFile file;
+            if (owner->has_value())
+                file = owner->value();
+            else {
+                file.id = "generated-source:type-report-preview";
+                file.kind = core::GeneratedSourceFileKind::header;
             }
-            if (binding.relative_path.empty()) {
-                binding.id = "type-file.report-preview";
-                binding.relative_path = "types/type_report_preview.h";
-                binding.type_ids.push_back(type.id);
-            }
-            return generated_type_file(std::vector<core::DataTypeDescriptor>{type}, binding.relative_path,
-                                       std::move(query), std::addressof(binding));
+            // A report renders one canonical type in an isolated header context. Using a preview path also prevents
+            // special whole-file declarations (for example the built-in helper aliases) from leaking into the report.
+            file.relative_path = "types/type_report_preview.h";
+            file.members.clear();
+            file.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
+                                    core::GeneratedSourceEntityRole::declaration});
+            return generated_source_header_content(file.relative_path, std::move(query), std::addressof(file));
         }}};
 }
 

@@ -616,7 +616,7 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
     /// Callback that resolves one referenced type to its generated header without loading the project-wide catalog.
-    std::function<std::optional<std::string>(std::string_view)> type_file_path;
+    std::function<std::optional<std::string>(std::string_view)> type_source_path;
     /// Callback that resolves namespace components against source-visible type and host-name collisions.
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Callback that resolves an address-backed global to its current generated declaration header.

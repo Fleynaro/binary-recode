@@ -14,6 +14,7 @@ import recode.core.data_type;
 import recode.core.events.event;
 import recode.core.events.reference;
 import recode.core.events.type;
+import recode.core.events.generated_source;
 import recode.runtime.event_store.log;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
@@ -136,6 +137,55 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies that generic file-membership events have explicit history prose without presenting entities as file kinds.
+TEST(RuntimeInfrastructureTest, EventHistoryDescribesSharedSourceMembershipChanges) {
+    const auto directory = temporary_event_history_path("shared-source-membership");
+    {
+    const core::ProjectId project{"event-description-source-project"};
+    const core::CorrelationId correlation{"event-description-source-correlation"};
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite", {}, {}, *opened_log};
+    ASSERT_TRUE(projection_store.open(project));
+
+    core::GeneratedSourceFile file;
+    file.id = "generated-source:shared/Shared.h";
+    file.relative_path = "shared/Shared.h";
+    file.kind = core::GeneratedSourceFileKind::header;
+    const auto created = append_event_history_event(
+        **opened_log, projection_store,
+        core::events::generated_source_file_state_changed(project, file, correlation, true));
+    ASSERT_TRUE(created) << (created ? "" : created.error().message);
+
+    const core::GeneratedSourceFileMember member{
+        core::GeneratedSourceEntityKind::global, "global.shared-value", core::GeneratedSourceEntityRole::declaration};
+    const auto assigned = append_event_history_event(
+        **opened_log, projection_store,
+        core::events::generated_source_member_state_changed(project, file.id, member, 0U, correlation));
+    ASSERT_TRUE(assigned) << (assigned ? "" : assigned.error().message);
+    const auto removed = append_event_history_event(
+        **opened_log, projection_store,
+        core::events::generated_source_member_removed(
+            project, file.id, member, core::CorrelationId{"event-description-source-remove-correlation"}));
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+
+    const auto history = projection_store.event_history_page(core::events::EventHistoryFilter{
+        .target_kind = "generated_source_member", .target_id = file.id, .page_size = 10U});
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->items.size(), 2U);
+    EXPECT_EQ(history->items.front().title, "Remove entity role from source file");
+    EXPECT_NE(history->items.front().description.find("Removed an entity role"), std::string::npos);
+    EXPECT_NE(history->items.front().description.find("does not remove the entity"), std::string::npos);
+    EXPECT_EQ(history->items.back().title, "Assign entity role to source file");
+    EXPECT_NE(history->items.back().description.find("Assigned an entity role"), std::string::npos);
+    EXPECT_NE(history->items.back().description.find("common membership index"), std::string::npos);
+    }
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    ASSERT_FALSE(error);
 }
 
 /// Verifies complete scoped reference sets materialize atomically and remain inspectable from authoritative events.

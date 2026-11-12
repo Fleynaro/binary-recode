@@ -22,8 +22,8 @@ struct SourceMappingContext final {
     const core::contracts::ISourceMaterializationService* materialization_service{};
     /// Whether the source-mapping request has an open project session.
     bool project_open{};
-    /// Generated files that contain projected data type declarations.
-    std::span<const core::DataTypeFileBinding> data_type_files;
+    /// Generic physical files that contain projected data type declarations.
+    std::span<const core::GeneratedSourceFile> generated_source_files;
     /// Projected function records owned or indexed by this value.
     std::span<const core::FunctionSnapshot> functions;
     /// Whole-project function count used by the count-aware default path fallback.
@@ -43,7 +43,7 @@ struct SourceMappingContext final {
     /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
     /// Callback that renders the selected type descriptors as a generated file.
-    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
+    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_declarations;
     /// Callback that returns generated-source entries for one global shard.
     std::function<JsonValue::Array(std::string_view)> global_entries;
     /// Callback that builds generated-source entries for a function.
@@ -51,7 +51,7 @@ struct SourceMappingContext final {
 };
 
 /// Builds stable source-map response DTOs from canonical type and function snapshots.
-/// It owns range and type-file token mapping while borrowing renderers and derived global/function entries.
+/// It maps type declarations while borrowing the shared physical file layout, renderer, and other entity mappings.
 class SourceMappingService final {
 public:
     /// Maps one generated document while retaining its existing path matching and JSON wire shape.
@@ -73,19 +73,26 @@ public:
         }
 
         if (context.project_open) {
-            for (const auto& file : context.data_type_files) {
+            for (const auto& file : context.generated_source_files) {
                 if (normalized_path.find(file.relative_path) == std::string::npos)
                     continue;
-                if (!context.find_type || !context.render_type_file)
+                if (!context.find_type || !context.render_type_declarations)
                     throw std::logic_error("Source-map type callbacks are not configured");
+                std::vector<std::string> owned_type_ids;
+                for (const auto& member : file.members)
+                    if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                        member.role == core::GeneratedSourceEntityRole::declaration)
+                        owned_type_ids.push_back(member.entity_id);
+                if (owned_type_ids.empty())
+                    continue;
                 std::vector<core::DataTypeDescriptor> bound_types;
                 constexpr std::size_t maximum_source_map_type_closure = 50'000U;
                 std::vector<std::string> pending_type_ids;
-                pending_type_ids.reserve(file.type_ids.size());
+                pending_type_ids.reserve(owned_type_ids.size());
                 std::unordered_set<std::string> owner_type_ids;
                 std::unordered_set<std::string> discovered_type_ids;
-                owner_type_ids.reserve(file.type_ids.size());
-                discovered_type_ids.reserve(file.type_ids.size() * 2U);
+                owner_type_ids.reserve(owned_type_ids.size());
+                discovered_type_ids.reserve(owned_type_ids.size() * 2U);
                 const auto enqueue_type = [&](std::string_view type_id) {
                     if (type_id.empty() || !discovered_type_ids.emplace(type_id).second)
                         return;
@@ -93,7 +100,7 @@ public:
                         throw std::logic_error("Source-map type dependency closure exceeds the 50,000-type limit");
                     pending_type_ids.emplace_back(type_id);
                 };
-                for (const auto& type_id : file.type_ids) {
+                for (const auto& type_id : owned_type_ids) {
                     owner_type_ids.emplace(type_id);
                     enqueue_type(type_id);
                 }
@@ -119,11 +126,12 @@ public:
                         enqueue_type(type->element_type);
                     bound_types.push_back(*type);
                 }
-                const auto source = context.render_type_file(bound_types, file.relative_path);
+                const auto source = context.render_type_declarations(bound_types, file.relative_path);
                 if (context.materialization_service == nullptr)
                     throw std::logic_error("Source-materialization contract is not configured");
                 const auto typed_entries =
-                    context.materialization_service->map_type_file(core::SourceMaterializationTypeFileMapRequest{
+                    context.materialization_service->map_type_declarations(
+                        core::SourceMaterializationTypeDeclarationMapRequest{
                         .source = source,
                         .types = bound_types,
                         .context =

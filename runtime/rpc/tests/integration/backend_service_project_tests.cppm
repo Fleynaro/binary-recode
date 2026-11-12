@@ -41,7 +41,7 @@ namespace source = recode::runtime::rpc::service::source;
 namespace storage = recode::runtime::storage;
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
-/// The type-file list and source manifest assertions protect ordinary onboarding from test headers and function files.
+/// The generic source-file list protects ordinary onboarding from test headers and function members.
 TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFixtureTypesOrFunctions) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -59,21 +59,22 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
                                                       {"analysisComplete", false}})}}));
     ASSERT_EQ(created.at("state").string(), "open");
 
-    const auto type_files = ordinary_service.handle("type/file/list", object({}));
-    ASSERT_EQ(type_files.array().size(), 1U) << type_files.stringify();
-    EXPECT_EQ(type_files.array().front().at("relativePath").string(), "types/builtins.h");
+    const auto builtins_file = ordinary_service.handle(
+        "source/file/get", object({{"relativePath", "types/builtins.h"}}));
+    EXPECT_EQ(builtins_file.at("fileId").string(), "generated-source:types/builtins.h");
+    EXPECT_EQ(builtins_file.at("kind").string(), "header");
 
     const auto generated = ordinary_service.handle("source/tree", object({}));
     for (const auto& file : generated.at("files").array()) {
         const auto& relative_path = file.at("relativePath").string();
         EXPECT_NE(relative_path, "types/player.h") << generated.stringify();
         EXPECT_NE(relative_path, "types/test_analyzers_integration.h") << generated.stringify();
-        EXPECT_NE(file.at("kind").string(), "function-source") << generated.stringify();
+        EXPECT_FALSE(source_file_has_member(file, "function", "definition")) << generated.stringify();
     }
 }
 
-/// Migrates an existing primitive-header binding to the canonical built-ins path when reopening a project.
-TEST_F(BackendServiceIntegrationTest, ExistingPrimitiveHeaderBindingMigratesToBuiltinsPath) {
+/// Reopens a project and verifies the same generic built-ins file record remains queryable.
+TEST_F(BackendServiceIntegrationTest, BuiltinSourceFileUsesGenericRecordAfterReopen) {
     const auto project_root = std::filesystem::temp_directory_path() /
                               ("recode-runtime-rpc-builtin-path-" +
                                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -88,17 +89,17 @@ TEST_F(BackendServiceIntegrationTest, ExistingPrimitiveHeaderBindingMigratesToBu
 
     BackendService initial_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     ASSERT_EQ(initial_service.handle("project/create", object({{"project", project}})).at("state").string(), "open");
-    const auto legacy_binding = initial_service.handle(
-        "type/file/update", object({{"file", object({{"fileId", "type-file.primitives"},
-                                                      {"relativePath", "types/primitives.h"}})}}));
-    ASSERT_TRUE(legacy_binding.is_object()) << legacy_binding.stringify();
+    const auto initial_file = initial_service.handle(
+        "source/file/get", object({{"relativePath", "types/builtins.h"}}));
+    EXPECT_EQ(initial_file.at("kind").string(), "header");
     ASSERT_EQ(initial_service.handle("project/close", object({})).at("state").string(), "closed");
 
     BackendService reopened_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     ASSERT_EQ(reopened_service.handle("project/create", object({{"project", project}})).at("state").string(), "open");
-    const auto type_files = reopened_service.handle("type/file/list", object({}));
-    ASSERT_EQ(type_files.array().size(), 1U) << type_files.stringify();
-    EXPECT_EQ(type_files.array().front().at("relativePath").string(), "types/builtins.h");
+    const auto reopened_file = reopened_service.handle(
+        "source/file/get", object({{"fileId", initial_file.at("fileId")}}));
+    EXPECT_EQ(reopened_file.at("relativePath").string(), "types/builtins.h");
+    EXPECT_EQ(reopened_file.at("kind").string(), "header");
 }
 
 /// Reopens an analyzed project and verifies its durable ready state does not trigger a project-wide history replay.
@@ -191,13 +192,11 @@ TEST_F(BackendServiceIntegrationTest, EnablingAnalyzerFixtureOnReadyProjectKeeps
     const auto reopened = service.handle("project/create", object({{"project", descriptor}}));
     ASSERT_EQ(reopened.at("state").string(), "open") << reopened.stringify();
 
-    const auto files = service.handle("type/file/list", object({}));
-    EXPECT_TRUE(std::ranges::any_of(files.array(), [](const auto& file) {
-        return file.at("relativePath").string() == "types/test_analyzers_integration.h";
-    })) << files.stringify();
-    EXPECT_TRUE(std::ranges::any_of(files.array(), [](const auto& file) {
-        return file.at("relativePath").string() == "types/builtins.h";
-    })) << files.stringify();
+    const auto integration_file = service.handle(
+        "source/file/get", object({{"relativePath", "types/test_analyzers_integration.h"}}));
+    const auto builtins_file = service.handle("source/file/get", object({{"relativePath", "types/builtins.h"}}));
+    EXPECT_EQ(integration_file.at("kind").string(), "header");
+    EXPECT_EQ(builtins_file.at("kind").string(), "header");
 }
 
 /// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.
@@ -573,8 +572,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
     });
     ASSERT_NE(namespace_entry, source_map.at("entries").array().end()) << source_map.stringify();
 
-    // This GZF header is owned by the legacy type-file binding. It is deliberately not represented in the newer
-    // generated-source layout index, which was the mismatch behind the failing migration-profile RPCs.
+    // Imported headers use the same generated-file record and membership projection as every other source file.
     {
         const auto projection = storage::SqliteConnection::open_readonly(
             project_root / ".recode" / "runtime" / "projection.sqlite");
@@ -584,7 +582,18 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
         const auto generic_file_count = (*projection)->scalar_u64(
             "SELECT COUNT(*) FROM generated_source_files WHERE project_id=? AND relative_path=?;", parameters);
         ASSERT_TRUE(generic_file_count.has_value()) << (generic_file_count ? "" : generic_file_count.error().message);
-        EXPECT_EQ(*generic_file_count, 0U);
+        EXPECT_EQ(*generic_file_count, 1U);
+        const std::array<std::string, 3U> member_parameters{imported.at("project").at("id").string(),
+                                                            imported.at("project").at("id").string(),
+                                                            std::string{relative_path}};
+        const auto generic_type_member_count = (*projection)->scalar_u64(
+            "SELECT COUNT(*) FROM current_generated_source_members WHERE project_id=? AND file_id=("
+            "SELECT file_id FROM generated_source_files WHERE project_id=? AND relative_path=?) "
+            "AND entity_kind='type' AND role='declaration';",
+            member_parameters);
+        ASSERT_TRUE(generic_type_member_count.has_value())
+            << (generic_type_member_count ? "" : generic_type_member_count.error().message);
+        EXPECT_GT(*generic_type_member_count, 0U);
     }
 
     const auto renamed = migration_service.handle(
@@ -608,7 +617,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
 }
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
-/// Exact counts and native type-file queries guard type visibility; the imported string verifies that its selected
+/// Exact counts and generic generated-source queries guard type visibility; the imported string verifies that its selected
 /// address-backed DataObject retains a decoded listing row without bulk-decompiling the full function catalog.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
@@ -735,8 +744,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("function").integer(), 408);
     EXPECT_EQ(counts.at("symbol").integer(), 4828);
     EXPECT_EQ(counts.at("data_type").integer(), 4837);
-    EXPECT_GT(counts.at("data_type_file").integer(), 0);
-    EXPECT_LT(counts.at("data_type_file").integer(), counts.at("data_type").integer());
+    EXPECT_GT(counts.at("generated_source_file").integer(), 0);
+    EXPECT_LT(counts.at("generated_source_file").integer(), counts.at("data_type").integer());
     EXPECT_EQ(counts.at("defined_data").integer(), 3179);
     EXPECT_EQ(counts.at("string").integer(), 800);
     EXPECT_EQ(counts.at("instruction").integer(), 11178);
@@ -935,7 +944,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             ++materialized_type_headers;
     EXPECT_GT(materialized_type_headers, 0U);
     EXPECT_LT(materialized_type_headers, 4'837U)
-        << "Ghidra category groups must keep generated type headers below the individual type count";
+        << "Ghidra category groups must keep generated headers below the individual type count";
 
     const auto workspace_tree = migration_service.handle("workspace/initialize", object({}));
     EXPECT_EQ(workspace_tree.at("rootRelativePath").string(), "recode");
@@ -1227,13 +1236,26 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto imported_void = migration_service.handle("type/get", object({{"typeId", "type.void"}}));
     EXPECT_EQ(imported_void.at("name").string(), "void_t");
     EXPECT_EQ(imported_void.at("kind").string(), "primitive");
-    const auto imported_type_files = migration_service.handle("type/file/list", object({}));
-    EXPECT_LT(imported_type_files.array().size(), imported_types.array().size());
-    for (const auto& file : imported_type_files.array()) {
-        EXPECT_FALSE(file.at("typeIds").array().empty())
-            << "Generated type headers must contain at least one canonical datatype: "
-            << file.at("relativePath").string();
-    }
+    std::vector<JsonValue> imported_source_file_summaries;
+    std::optional<std::string> after_imported_source_file_path;
+    std::size_t imported_source_file_page_count{};
+    do {
+        auto search_params = object({{"pathPrefix", "types/ghidra/"}, {"kind", "header"},
+                                     {"limit", std::int64_t{100}}});
+        if (after_imported_source_file_path)
+            search_params.object().emplace("afterPath", *after_imported_source_file_path);
+        const auto imported_source_files = migration_service.handle("source/file/search", search_params);
+        for (const auto& file : imported_source_files.at("files").array())
+            imported_source_file_summaries.push_back(file);
+        ++imported_source_file_page_count;
+        ASSERT_LT(imported_source_file_page_count, 1000U)
+            << "The imported header catalog must remain traversable with bounded file pages";
+        if (!imported_source_files.at("hasMore").boolean())
+            break;
+        after_imported_source_file_path = imported_source_files.at("nextAfterPath").string();
+        ASSERT_FALSE(after_imported_source_file_path->empty());
+    } while (true);
+    EXPECT_LT(imported_source_file_summaries.size(), imported_types.array().size());
     std::size_t generated_type_header_count{};
     std::size_t type_name_derived_header_count{};
     const auto generated_types_root = project_root / "recode" / "types" / "ghidra";
@@ -1259,15 +1281,22 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(winnt_header_text.find("LPCSTR"), std::string::npos);
     EXPECT_NE(winnt_header_text.find("WCHAR"), std::string::npos);
     const auto imported_ghidra_header = std::ranges::find_if(
-        imported_type_files.array(), [](const auto& file) {
+        imported_source_file_summaries, [](const auto& file) {
             return file.at("relativePath").string() == "types/ghidra/engine/engine.h";
         });
-    ASSERT_NE(imported_ghidra_header, imported_type_files.array().end()) << imported_type_files.stringify();
-    EXPECT_TRUE(imported_ghidra_header->at("readonly").boolean());
-    ASSERT_GT(imported_ghidra_header->at("typeIds").array().size(), 1U)
-        << "All types from a Ghidra category should share the generated header";
-    EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
-        return type_id.string() == "ghidra.type.72057594037927958";
+    ASSERT_NE(imported_ghidra_header, imported_source_file_summaries.end());
+    const auto imported_ghidra_layout = migration_service.handle(
+        "source/file/get", object({{"fileId", imported_ghidra_header->at("fileId")}}));
+    EXPECT_TRUE(imported_ghidra_layout.at("readonly").boolean());
+    const auto imported_ghidra_type_members = std::ranges::count_if(
+        imported_ghidra_layout.at("members").array(), [](const auto& member) {
+            return member.at("entityKind").string() == "type";
+        });
+    ASSERT_GT(imported_ghidra_type_members, 1U)
+        << "All types from a Ghidra category should share the same generic source file";
+    EXPECT_TRUE(std::ranges::any_of(imported_ghidra_layout.at("members").array(), [](const auto& member) {
+        return member.at("entityKind").string() == "type" &&
+               member.at("entityId").string() == "ghidra.type.72057594037927958";
     }));
     const auto migrated_ped = std::ranges::find_if(imported_types.array(), [](const auto& type) {
         return type.at("name").string() == "Ped_" && type.at("namespaceName").string() == "engine";
@@ -1281,7 +1310,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         });
     ASSERT_NE(migrated_health, migrated_ped_detail.at("fields").array().end())
         << migrated_ped_detail.stringify();
-    const auto migrated_engine_header_path = imported_ghidra_header->at("absolutePath").string();
+    const auto migrated_engine_header_path = imported_ghidra_layout.at("absolutePath").string();
     std::ifstream migrated_engine_header{migrated_engine_header_path, std::ios::binary};
     ASSERT_TRUE(migrated_engine_header.is_open()) << migrated_engine_header_path;
     const std::string migrated_engine_header_text{std::istreambuf_iterator<char>{migrated_engine_header},
@@ -1346,16 +1375,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "No editable Ped.health name resolved for native editor path " << native_migrated_engine_header_path;
     EXPECT_EQ(migrated_health_name_symbol.at("entityId").string(), migrated_health->at("id").string());
     EXPECT_EQ(migrated_health_name_symbol.at("editTarget").string(), "name");
-    const auto imported_void_header = std::ranges::find_if(
-        imported_type_files.array(), [](const auto& file) {
-            return std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
-                return type_id.string() == "type.void";
-            });
-        });
-    ASSERT_NE(imported_void_header, imported_type_files.array().end()) << imported_type_files.stringify();
-    EXPECT_NE(imported_void_header->at("relativePath").string(),
+    const auto imported_void_header = migration_service.handle(
+        "source/file/get", object({{"relativePath", "types/builtins.h"}}));
+    EXPECT_NE(imported_void_header.at("relativePath").string(),
               imported_ghidra_header->at("relativePath").string());
-    EXPECT_EQ(imported_void_header->at("relativePath").string(), "types/builtins.h");
+    EXPECT_EQ(imported_void_header.at("relativePath").string(), "types/builtins.h");
+    EXPECT_TRUE(std::ranges::any_of(imported_void_header.at("members").array(), [](const auto& member) {
+        return member.at("entityKind").string() == "type" && member.at("entityId").string() == "type.void";
+    }));
 
     // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
     // instruction sources and normalized target address intact after the compact snapshot has been projected.
@@ -1406,7 +1433,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto& name = result.at("name").string();
         return (name == "Entity_" || name.ends_with("::Entity_")) &&
                result.at("category").string() == "struct" &&
-               result.at("navigation").at("typeFileRelativePath").string() ==
+               result.at("navigation").at("generatedFileRelativePath").string() ==
                    "types/ghidra/engine/engine.h";
     })) << searched_type.stringify();
 
@@ -2273,8 +2300,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::filesystem::is_directory(generated_functions_root)) << generated_functions_root.string();
     const auto has_generated_function_source = [&](const JsonValue& tree, std::string_view entry_prefix) {
         return std::ranges::any_of(tree.at("files").array(), [&](const auto& file) {
-            return file.at("kind").string() == "function-source" &&
-                   file.at("entityId").string().starts_with(entry_prefix);
+            return file.at("kind").string() == "implementation" &&
+                   std::ranges::any_of(file.at("members").array(), [&](const auto& member) {
+                       return member.at("entityKind").string() == "function" &&
+                              member.at("role").string() == "definition" &&
+                              member.at("entityId").string().starts_with(entry_prefix);
+                   });
         });
     };
     const auto filler_function_id = function_id_for_address("0x140001000");
@@ -2288,8 +2319,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     const auto filler_source_file = std::ranges::find_if(
         initial_migrated_source_tree.at("files").array(), [&](const auto& file) {
-            return file.at("kind").string() == "function-source" &&
-                   file.at("entityId").string() == filler_function_id;
+            return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", filler_function_id, "definition");
         });
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
     EXPECT_FALSE(filler_source_file->at("materialized").boolean())
@@ -2504,7 +2534,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
 
     const auto canonical_events = (*database)->query_text_rows(
         "SELECT event_type,COUNT(*) FROM event_history WHERE project_id=? AND event_type IN "
-        "('FunctionStateChanged','SymbolStateChanged','TypeStateChanged','TypeFileStateChanged',"
+        "('FunctionStateChanged','SymbolStateChanged','TypeStateChanged','GeneratedSourceFileStateChanged',"
         "'DataObjectStateChanged','ListingChunkPublished') GROUP BY event_type ORDER BY event_type;",
         project_id);
     ASSERT_TRUE(canonical_events.has_value()) << (canonical_events ? "" : canonical_events.error().message);
@@ -2520,7 +2550,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GE(canonical_count("FunctionStateChanged"), static_cast<std::uint64_t>(counts.at("function").integer()));
     EXPECT_GE(canonical_count("SymbolStateChanged"), static_cast<std::uint64_t>(counts.at("symbol").integer()));
     EXPECT_GE(canonical_count("TypeStateChanged"), canonical_type_count);
-    EXPECT_GT(canonical_count("TypeFileStateChanged"), 0U);
+    EXPECT_GT(canonical_count("GeneratedSourceFileStateChanged"), 0U);
     EXPECT_GT(canonical_count("DataObjectStateChanged"), 0U);
     EXPECT_GT(canonical_count("ListingChunkPublished"), 0U);
     EXPECT_EQ((*database)->scalar_u64(
@@ -2548,7 +2578,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                std::ranges::any_of(log.fields, [](const auto& field) {
                    return field.key == "recode.migration.phase" &&
                           std::get_if<std::string>(&field.value) != nullptr &&
-                          *std::get_if<std::string>(&field.value) == "type_file_count";
+                          *std::get_if<std::string>(&field.value) == "generated_source_file_count";
                });
     }));
     EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
@@ -2945,7 +2975,12 @@ TEST_F(BackendServiceIntegrationTest, EntityDependencyRpcResolvesCurrentNamesToS
                                   {"size", std::int64_t{1}},
                                   {"alignment", std::int64_t{1}},
                                   {"fields", JsonValue::Array{}}});
-        return service().handle("type/create", object({{"type", type}, {"relativePath", std::move(relative_path)}}));
+        const auto created = service().handle("type/create", object({{"type", type}}));
+        static_cast<void>(service().handle(
+            "source/entity/location/set",
+            object({{"entityKind", "type"}, {"entityId", created.at("entityId")}, {"role", "declaration"},
+                    {"relativePath", std::move(relative_path)}})));
+        return created;
     };
     static_cast<void>(create_type(type_id, type_name, namespace_path,
                                   "types/entity-dependency-name-" + suffix + ".h"));
@@ -3020,16 +3055,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root))
         << "Project open must not create source files below recode/functions";
     EXPECT_TRUE(std::ranges::none_of(initialized.at("files").array(), [](const auto& file) {
-        const auto kind = file.at("kind").string();
-        return kind == "function-source" || kind == "function-header";
+        return source_file_has_member(file, "function", "declaration") ||
+               source_file_has_member(file, "function", "definition");
     }));
 
     // A direct synchronous source-tree query shares the same analysis gate and cannot bypass deferred generation.
     const auto explicitly_queried_tree = isolated_service.handle("source/tree", object({}));
     EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root));
     EXPECT_TRUE(std::ranges::none_of(explicitly_queried_tree.at("files").array(), [](const auto& file) {
-        const auto kind = file.at("kind").string();
-        return kind == "function-source" || kind == "function-header";
+        return source_file_has_member(file, "function", "declaration") ||
+               source_file_has_member(file, "function", "definition");
     }));
 
     EXPECT_TRUE(std::filesystem::is_regular_file(isolated_root / ".recode" / "project.json"));
@@ -3039,7 +3074,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     const auto writable_bits = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
                                std::filesystem::perms::others_write;
     EXPECT_EQ(std::filesystem::status(generated_file).permissions() & writable_bits, std::filesystem::perms::none);
-    EXPECT_TRUE(isolated_service.handle("type/file/list", object({})).array().size() >= 2U);
+    const auto generic_headers = isolated_service.handle(
+        "source/file/search", object({{"kind", "header"}, {"limit", std::int64_t{100}}}));
+    EXPECT_GE(generic_headers.at("files").array().size(), 2U);
 
     const auto analysis = isolated_service.handle(
         "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));

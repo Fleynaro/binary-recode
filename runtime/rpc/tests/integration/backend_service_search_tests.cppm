@@ -100,7 +100,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
     ASSERT_NE(first_type, response.at("results").array().end());
     EXPECT_EQ(first_type->at("navigation").at("entityId").string(), first_type->at("id").string());
     EXPECT_EQ(first_type->at("navigation").at("entityType").string(), "type");
-    EXPECT_FALSE(first_type->at("navigation").at("typeFileRelativePath").string().empty());
+    EXPECT_FALSE(first_type->at("navigation").at("generatedFileRelativePath").string().empty());
     const auto first_field = std::ranges::find_if(response.at("results").array(), [](const auto& result) {
         return result.at("category").string() == "field";
     });
@@ -111,7 +111,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
     EXPECT_EQ(field_navigation.at("line").integer(), 0);
     EXPECT_EQ(field_navigation.at("entityId").string(), field_id);
     EXPECT_EQ(field_navigation.at("entityType").string(), "field");
-    EXPECT_FALSE(field_navigation.at("typeFileRelativePath").string().empty());
+    EXPECT_FALSE(field_navigation.at("generatedFileRelativePath").string().empty());
     const auto exact_field_search = service().handle(
         "search/global", object({{"query", field_id}, {"filter", "types"}, {"categoryFilter", "field"},
                                   {"limit", std::int64_t{30}}, {"requestId", "rpc-exact-type-field"}}));
@@ -134,14 +134,14 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
     ASSERT_NE(empty_type_search_strategy, empty_type_search->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(empty_type_search_strategy->value));
     EXPECT_EQ(std::get<std::string>(empty_type_search_strategy->value), "ordered_page_and_category_counts");
-    const auto type_file_dependency_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
-        return span.name == "storage.sqlite_entity_query.type_file_paths_for_types";
+    const auto generated_file_lookup_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.generated_source_file_by_id";
     });
     const auto eager_source_map_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "rpc.source.map";
     });
     // Search rows already carry their selected path and identity, so unopened results must not render source files.
-    EXPECT_EQ(type_file_dependency_count, 0U);
+    EXPECT_EQ(generated_file_lookup_count, 0U);
     EXPECT_EQ(eager_source_map_count, 0U);
     EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
 }
@@ -456,11 +456,11 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_EQ(player_navigation.at("line").integer(), 0);
     EXPECT_EQ(player_navigation.at("entityId").string(), player_result.at("id").string());
     EXPECT_EQ(player_navigation.at("entityType").string(), "type");
-    const auto type_file_path = player_navigation.at("typeFileRelativePath").string();
+    const auto type_source_path = player_navigation.at("generatedFileRelativePath").string();
     // Resolve only the selected header after search and verify its precise entity range remains available on demand.
     const auto player_source_map = service().handle(
         "source/map", object({{"documentPath", player_navigation.at("file").string()},
-                               {"typeFileRelativePath", type_file_path}}));
+                               {"generatedFileRelativePath", type_source_path}}));
     EXPECT_FALSE(player_source_map.at("entries").array().empty());
     const auto player_mapping = std::ranges::find_if(
         player_source_map.at("entries").array(), [&](const auto& entry) {
@@ -484,7 +484,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_EQ(field_navigation.at("entityType").string(), "field");
     const auto field_source_map = service().handle(
         "source/map", object({{"documentPath", field_navigation.at("file").string()},
-                               {"typeFileRelativePath", field_navigation.at("typeFileRelativePath").string()}}));
+                               {"generatedFileRelativePath", field_navigation.at("generatedFileRelativePath").string()}}));
     const auto field_mapping = std::ranges::find_if(
         field_source_map.at("entries").array(), [&](const auto& entry) {
             return entry.at("entityId").string() == health_field.at("id").string() &&

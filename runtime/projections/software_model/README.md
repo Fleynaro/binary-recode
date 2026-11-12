@@ -20,7 +20,7 @@ Function, type, and symbol reducers restore legacy or current event spellings in
 - [`model_fingerprint.cppm`](model_fingerprint.cppm) creates bounded,
   versioned content tokens for exact function-entry and instruction-address
   rows, including absent rows, plus complete function, instruction, data-object,
-  symbol, memory-region, data-type, and type-file collections. It consumes
+  symbol, memory-region, data-type, and generic generated-source file collections. It consumes
   identity-ordered 64-row pages from the pinned query, verifies page identity,
   offsets, totals, row variant, exact page length, and cross-page identity order,
   then hashes every query-visible field. Duplicate/empty identities, more than

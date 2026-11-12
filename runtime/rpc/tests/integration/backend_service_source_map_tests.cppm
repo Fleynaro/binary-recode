@@ -37,7 +37,8 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
     const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "global-header" &&
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "global", "declaration") &&
                file.at("relativePath").string() == "globals/default.h";
     });
     ASSERT_NE(global_file, tree.at("files").array().end());
@@ -45,7 +46,13 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
     const auto search = service().handle(
         "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
-    const auto expected_dependency_id = global_dependency_id_for_export("engine_state");
+    // A preceding integration case may rename the fixture symbol while retaining its export address. Resolve
+    // the address-backed dependency identity directly so this test does not depend on mutable display text.
+    const auto image = service().handle("workspace/load", object({})).at("image");
+    const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const auto relative_address = export_relative_address("engine_state");
+    ASSERT_LE(relative_address, (std::numeric_limits<std::uint64_t>::max)() - preferred_base);
+    const auto expected_dependency_id = std::format("global.ram.0x{:X}", preferred_base + relative_address);
     const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
         return entry.at("kind").string() == "globals" &&
                entry.at("dependencyEntityId").string() == expected_dependency_id;
@@ -149,7 +156,8 @@ TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndT
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto tree = service().handle("source/tree", object({}));
     const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "global-header" &&
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "global", "declaration") &&
                file.at("relativePath").string() == "globals/default.h";
     });
     ASSERT_NE(global_file, tree.at("files").array().end());
@@ -199,7 +207,8 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
     const auto type_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "type-header" &&
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "type", "type.player_kind", "declaration") &&
                file.at("relativePath").string() == "types/player.h";
     });
     ASSERT_NE(type_file, tree.at("files").array().end());
@@ -211,7 +220,7 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
     const auto type_map_started = std::chrono::steady_clock::now();
     const auto mapped = service().handle(
         "source/map", object({{"documentPath", type_file->at("absolutePath")},
-                              {"typeFileRelativePath", "types/player.h"}}));
+                              {"generatedFileRelativePath", "types/player.h"}}));
     EXPECT_LT(std::chrono::steady_clock::now() - type_map_started, std::chrono::seconds{1})
         << "One selected header should map within the average RPC latency target";
 
@@ -248,9 +257,10 @@ TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIn
     EXPECT_LE(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
                   return span.name == "event_store.read_event";
               }),
-              2U)
-        << "Mapping/materializing one selected header may read its indexed binding twice, but must not read one "
-           "event per referenced type\n" << type_map_lookup_diagnostic;
+              4U)
+        << "Mapping/materializing one selected shared header must keep exact event reads bounded independently of "
+           "its entity membership (members=" << type_file->at("members").array().size() << ")\n"
+        << type_map_lookup_diagnostic;
 }
 
 /// Verifies F2 namespace renames use stable identities, republish the selected header, and compose through nested and
@@ -270,7 +280,10 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenamePersistsAcrossNestedAndAnce
                                   {"kind", "struct"},
                                   {"size", std::int64_t{1}},
                                   {"alignment", std::int64_t{1}},
-                                  {"fields", JsonValue::Array{}}})},
+                                  {"fields", JsonValue::Array{}}})}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", type_id}, {"role", "declaration"},
                 {"relativePath", relative_path}})));
     const auto global_id = global_id_for_export("engine_state");
     static_cast<void>(service().handle(
@@ -533,11 +546,14 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameUsesTheSelectedIndexedHeade
                          {"kind", "struct"},
                          {"size", std::int64_t{1}},
                          {"alignment", std::int64_t{1}},
-                         {"fields", JsonValue::Array{}}})},
+                         {"fields", JsonValue::Array{}}})}})));
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", type_id}, {"role", "declaration"},
                 {"relativePath", relative_path}})));
     const auto document_path = (project_root_ / "recode" / relative_path).string();
     const auto initial_map = service().handle(
-        "source/map", object({{"documentPath", document_path}, {"typeFileRelativePath", relative_path}}));
+        "source/map", object({{"documentPath", document_path}, {"generatedFileRelativePath", relative_path}}));
     const auto namespace_entry = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         const auto* path = entry.find("namespacePath");
         return entry.at("entityType").string() == "namespace" && path != nullptr &&
@@ -564,7 +580,7 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameUsesTheSelectedIndexedHeade
     });
     ASSERT_NE(lookup_mode, selected_map_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(lookup_mode->value));
-    EXPECT_EQ(std::get<std::string>(lookup_mode->value), "explicit_type_file");
+    EXPECT_EQ(std::get<std::string>(lookup_mode->value), "derived_generated_file");
 }
 
 /// Verifies selecting an already published function in a deferred listing does not invalidate or requeue it.
@@ -574,8 +590,7 @@ TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeue
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     const auto tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
-        return file.at("kind").string() == "function-source" &&
-               file.at("entityId").string() == function_id && file.at("materialized").boolean();
+        return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition") && file.at("materialized").boolean();
     });
     ASSERT_NE(source_file, tree.at("files").array().end()) << tree.stringify();
     ASSERT_TRUE(std::filesystem::is_regular_file(source_file->at("absolutePath").string()))
@@ -624,13 +639,16 @@ TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshRegeneratesMissingFil
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     static_cast<void>(wait_for_function_source_files(function_id, std::chrono::seconds{30}));
     const auto initial_tree = service().handle("source/tree", object({}));
-    const auto find_file = [&](std::string_view kind) {
+    const auto find_file = [&](std::string_view file_kind) {
         return std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
-            return file.at("kind").string() == kind && file.at("entityId").string() == function_id;
+            const auto is_definition = file_kind == "implementation";
+            return file.at("kind").string() == file_kind &&
+                   source_file_has_member(file, "function", function_id,
+                                          is_definition ? "definition" : "declaration");
         });
     };
-    const auto source_file = find_file("function-source");
-    const auto header_file = find_file("function-header");
+    const auto source_file = find_file("implementation");
+    const auto header_file = find_file("header");
     ASSERT_NE(source_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
     ASSERT_NE(header_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
     const auto source_path = std::filesystem::path{source_file->at("absolutePath").string()};
@@ -653,11 +671,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshRegeneratesMissingFil
     const auto regenerated_tree = wait_for_function_source_files(function_id, std::chrono::seconds{30});
     const auto regenerated_source = std::ranges::find_if(
         regenerated_tree.at("files").array(), [&](const auto& file) {
-            return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+            return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
         });
     const auto regenerated_header = std::ranges::find_if(
         regenerated_tree.at("files").array(), [&](const auto& file) {
-            return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+            return file.at("kind").string() == "header" && source_file_has_member(file, "function", function_id, "declaration");
         });
     ASSERT_NE(regenerated_source, regenerated_tree.at("files").array().end()) << regenerated_tree.stringify();
     ASSERT_NE(regenerated_header, regenerated_tree.at("files").array().end()) << regenerated_tree.stringify();
@@ -802,7 +820,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_EQ(initial_tree.at("generation").at("state").string(), "idle");
     // This endpoint only inventories files; the project's durable backfill may already be publishing some pairs.
     for (const auto& file : initial_tree.at("files").array())
-        if ((file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") &&
+        if ((file.at("kind").string() == "implementation" || file.at("kind").string() == "header") &&
             file.at("materialized").boolean())
             EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
                 << "A function marked materialized must already have its queued output on disk";
@@ -813,10 +831,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     // Refresh one known PDB-backed function while dependency backfill may already own the same durable generation.
     const auto function_id = function_id_for_export("update_entity_pointer");
     const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
-        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+        return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
     });
     ASSERT_NE(pending_function_source, initial_tree.at("files").array().end());
-    const auto selected_function_id = pending_function_source->at("entityId").string();
+    const auto selected_function_id = function_id;
     const auto selected_function_source_path = pending_function_source->at("absolutePath").string();
     const auto selected_function_refresh_started = std::chrono::steady_clock::now();
     const auto selected_function_refresh =
@@ -828,16 +846,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_EQ(selected_function_refresh.at("invalidatedFiles").array().size(), 2U);
     static_cast<void>(wait_for_function_source_files(selected_function_id));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
-    auto selected_function_header_path = std::filesystem::path(selected_function_source_path);
-    selected_function_header_path.replace_extension(".h");
-    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
     const auto source_layout = service().handle(
         "source/file/get", object({{"relativePath", pending_function_source->at("relativePath")}}));
     const auto header_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
-        return file.at("kind").string() == "function-header" &&
-               file.at("entityId").string() == selected_function_id;
+        return file.at("kind").string() == "header" && source_file_has_member(file, "function", selected_function_id, "declaration");
     });
     ASSERT_NE(header_file, initial_tree.at("files").array().end()) << initial_tree.stringify();
+    const auto selected_function_header_path = std::filesystem::path(header_file->at("absolutePath").string());
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
     const auto header_layout = service().handle(
         "source/file/get", object({{"relativePath", header_file->at("relativePath")}}));
     const auto source_file_task_page = service().handle(
@@ -916,8 +932,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
             });
         ASSERT_NE(function_lookup_mode, function_map_span->attributes.end());
         ASSERT_TRUE(std::holds_alternative<std::string>(function_lookup_mode->value));
-        EXPECT_EQ(std::get<std::string>(function_lookup_mode->value), "non_type_document")
-            << "Function source maps must not enumerate the project-wide type-file catalog";
+        EXPECT_EQ(std::get<std::string>(function_lookup_mode->value), "derived_generated_file")
+            << "Function source maps should resolve the same generic file catalog without scanning it";
     }
 
     const auto concurrent_request_started = std::chrono::steady_clock::now();
@@ -932,22 +948,20 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_FALSE(tree.at("generationPending").boolean());
     const auto& files = tree.at("files").array();
     const auto generated_sources =
-        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "implementation"; });
     const auto generated_headers =
-        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-header"; });
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "header"; });
     EXPECT_GT(generated_sources, 0);
-    EXPECT_EQ(generated_sources, generated_headers);
+    EXPECT_GT(generated_headers, 0);
     for (const auto& file : files)
-        if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") {
+        if (file.at("kind").string() == "implementation" || file.at("kind").string() == "header") {
             if (file.at("materialized").boolean())
                 EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
                     << file.at("absolutePath").string();
         }
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
-        return file.at("kind").string() == "type-header" &&
-               std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
-                   return type_id.string() == "type.player_kind";
-               });
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "type", "type.player_kind", "declaration");
     });
     ASSERT_NE(type_file, files.end());
     auto type_map = JsonValue{nullptr};
@@ -964,11 +978,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         });
         ASSERT_NE(type_lookup_mode, type_map_span->attributes.end());
         ASSERT_TRUE(std::holds_alternative<std::string>(type_lookup_mode->value));
-        EXPECT_EQ(std::get<std::string>(type_lookup_mode->value), "derived_type_file");
-        EXPECT_EQ(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
-                      return span.name == "storage.sqlite_entity_query.type_file_by_path";
-                  }),
-                  1U);
+        EXPECT_EQ(std::get<std::string>(type_lookup_mode->value), "derived_generated_file");
+        // Exact path reads deliberately suppress per-statement SQLite spans; the derived lookup mode above and
+        // bounded no-page cursor checks below protect the generic indexed-file path instead.
     }
     bool resolved_type_symbol = false;
     for (const auto& entry : type_map.at("entries").array()) {
@@ -981,12 +993,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         if (!symbol.is_null()) {
             resolved_type_symbol = true;
             EXPECT_FALSE(symbol.at("entityId").string().empty());
-            const auto exact_file_lookup_count = std::ranges::count_if(
-                captured_type_resolution.spans(), [](const auto& span) {
-                    return span.name == "storage.sqlite_entity_query.type_file_by_path";
-                });
-            EXPECT_EQ(exact_file_lookup_count, 1U)
-                << "Type cursor resolution should resolve exactly one header through its indexed SQLite path";
             const auto projection_snapshot_count = std::ranges::count_if(
                 captured_type_resolution.spans(), [](const auto& span) {
                     return span.name == "storage.sqlite_projection.query_snapshot";
@@ -999,7 +1005,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                     return span.name == "storage.sqlite_entity_query.page";
                 });
             EXPECT_EQ(complete_type_page_count, 0U)
-                << "Resolving one type header must not page through the project's complete type-file catalog";
+                << "Resolving one type header must not page through the project's complete source-file catalog";
             const auto individual_event_read_count = std::ranges::count_if(
                 captured_type_resolution.spans(), [](const auto& span) { return span.name == "event_store.read_event"; });
             std::string type_resolution_lookup_diagnostic;
@@ -1007,8 +1013,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                 if (span.name == "event_store.read_event" ||
                     span.name == "storage.sqlite_entity_query.data_type_by_name")
                     type_resolution_lookup_diagnostic += span.name + "\n";
-            EXPECT_LE(individual_event_read_count, 1U)
-                << "Type cursor resolution must not hydrate each member type from the event store individually\n"
+            EXPECT_LE(individual_event_read_count, 2U)
+                << "Type cursor resolution may read the generic file owner and selected type, but must not hydrate "
+                   "each member type from the event store individually\n"
                 << type_resolution_lookup_diagnostic;
             break;
         }
@@ -1038,7 +1045,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
               renamed_type_range.at("endCharacter").integer());
 
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
-        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+        return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
     });
     ASSERT_NE(function_file, files.end());
     EXPECT_TRUE(function_file->at("materialized").boolean());
@@ -1094,8 +1101,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto recursive_tree = wait_for_function_source_files(recursive_function_id);
     const auto& recursive_files = recursive_tree.at("files").array();
     const auto recursive_file = std::ranges::find_if(recursive_files, [&](const auto& file) {
-        return file.at("kind").string() == "function-source" &&
-               file.at("entityId").string() == recursive_function_id;
+        return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", recursive_function_id, "definition");
     });
     ASSERT_NE(recursive_file, recursive_files.end());
     std::ifstream recursive_generated_file(recursive_file->at("absolutePath").string(), std::ios::binary);
@@ -1163,7 +1169,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         << recursive_source_map.at("highPcodeSourceNodes").stringify();
 
     const auto function_header = std::ranges::find_if(files, [&](const auto& file) {
-        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+        return file.at("kind").string() == "header" && source_file_has_member(file, "function", function_id, "declaration");
     });
     ASSERT_NE(function_header, files.end());
     for (const auto* document : {&*function_file, &*function_header}) {
@@ -1215,13 +1221,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         EXPECT_EQ(resolved_return_type.at("entityType").string(), "type");
         EXPECT_EQ(resolved_return_type.at("editTarget").string(), "type");
     }
-    expect_rpc_error(
-        [&] {
-            return service().handle(
-                "source/resolveSymbol",
-                object({{"documentPath", "missing.cpp"}, {"line", std::int64_t{0}}, {"character", std::int64_t{0}}}));
-        },
-        -32602, "Unknown source document");
+    const auto missing_document_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", "missing.cpp"}, {"line", std::int64_t{0}}, {"character", std::int64_t{0}}}));
+    EXPECT_TRUE(missing_document_symbol.is_null()) << missing_document_symbol.stringify();
     expect_rpc_error(
         [&] {
             return service().handle("source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
@@ -1250,8 +1253,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
             return;
         }
         const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-            return candidate.at("kind").string() == "function-source" &&
-                   candidate.at("entityId").string() == function_id;
+            return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function_id, "definition");
         });
         ASSERT_NE(source_file, source_tree.at("files").array().end());
         // The default tree request is synchronous, so source-map assertions require the selected function's published
@@ -1353,8 +1355,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", add_function_id}})));
         const auto add_tree = wait_for_function_source_files(add_function_id);
         const auto add_source_file = std::ranges::find_if(add_tree.at("files").array(), [&](const auto& candidate) {
-            return candidate.at("kind").string() == "function-source" &&
-                   candidate.at("entityId").string() == add_function_id;
+            return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", add_function_id, "definition");
         });
         ASSERT_NE(add_source_file, add_tree.at("files").array().end());
         const auto add_source_path = add_source_file->at("absolutePath").string();
@@ -1402,7 +1403,7 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     static_cast<void>(wait_for_function_source_task_after(function_id, previous_source_run_id));
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+        return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function_id, "definition");
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end());
     // The targeted refresh must leave the selected source visible in the returned tree inventory.

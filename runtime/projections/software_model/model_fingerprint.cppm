@@ -509,22 +509,6 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
            field(output, "data_object.provenance", object.provenance);
 }
 
-/// Serializes one generated type-file row and its ordered member identities.
-/// @param output Canonical row bytes being built.
-/// @param file Type-file binding returned by the pinned project query.
-/// @return True when every field fits the individual row budget.
-[[nodiscard]] bool data_type_file_fields(std::string& output, const core::DataTypeFileBinding& file) {
-    if (!field(output, "type_file.id", file.id) || !field(output, "type_file.path", file.relative_path) ||
-        !field(output, "type_file.readonly", file.readonly ? "1" : "0") ||
-        !number_field(output, "type_file.revision", file.revision) ||
-        !number_field(output, "type_file.type_count", file.type_ids.size()))
-        return false;
-    for (std::size_t index = 0; index < file.type_ids.size(); ++index)
-        if (!field(output, "type_file.type." + std::to_string(index), file.type_ids[index]))
-            return false;
-    return true;
-}
-
 /// Serializes every typed descriptor member directly so oversized types stop at the row budget.
 /// @param output Canonical row bytes being built.
 /// @param type Data-type descriptor returned by the pinned project query.
@@ -543,7 +527,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
     if (type.source_archive && !field(output, "data_type.source_archive", *type.source_archive))
         return false;
     if (!field(output, "data_type.declaration", type.declaration) ||
-        !field(output, "data_type.comment", type.comment) || !field(output, "data_type.file_id", type.file_id) ||
+        !field(output, "data_type.comment", type.comment) ||
         !field(output, "data_type.source_priority", std::to_string(type.source_priority)) ||
         !number_field(output, "data_type.revision", type.revision) ||
         !number_field(output, "data_type.field_count", type.fields.size()))
@@ -848,12 +832,6 @@ project_model_enumeration_fingerprint(const contracts::ProjectModelEnumeration& 
             return collection_fingerprint<core::DataTypeDescriptor>(
                 "data-types", enumeration.kind, query, [](const core::DataTypeDescriptor& row) { return row.id; },
                 [](std::string& output, const core::DataTypeDescriptor& row) { return data_type_fields(output, row); });
-        case contracts::ProjectModelEnumerationKind::data_type_files:
-            return collection_fingerprint<core::DataTypeFileBinding>(
-                "data-type-files", enumeration.kind, query, [](const core::DataTypeFileBinding& row) { return row.id; },
-                [](std::string& output, const core::DataTypeFileBinding& row) {
-                    return data_type_file_fields(output, row);
-                });
         default:
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Project-model enumeration collection is not supported"));

@@ -96,7 +96,7 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
         .maximum_entries = 32U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto find = [&](std::string_view id, core::SourceMaterializationRangeRole role) {
@@ -154,7 +154,7 @@ TEST(SourceMaterializationSourceMap, MapsNamespacedTypeForwardDeclarationsToThei
         .source_namespace_name = [](std::string_view) { return std::string{"emitted_game"}; },
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto forward_declaration = std::ranges::find_if(*mapped, [](const auto& entry) {
@@ -190,7 +190,7 @@ TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath
         .current_namespace_path = [](std::string_view) { return std::string{"renamed_game"}; },
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto namespace_entry = std::ranges::find_if(*mapped, [](const auto& entry) {
@@ -363,7 +363,7 @@ TEST(SourceMaterializationSourceMap, MapsCanonicalGzfFieldTypeTokensAtTheCaret) 
         },
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto type_use = std::ranges::find_if(*mapped, [](const auto& entry) {
@@ -418,7 +418,7 @@ TEST(SourceMaterializationSourceMap, MapsGzfFunctionSignatureParameterNamesAndTy
         .file_generation = 3U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto parameter_name = std::ranges::find_if(*mapped, [](const auto& entry) {
@@ -555,7 +555,7 @@ TEST(SourceMaterializationSourceMap, MapsEditableCommentsInGeneratedTypeHeaders)
         .file_generation = 4U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto find_comment = [&](std::string_view entity_id) {
@@ -612,7 +612,7 @@ TEST(SourceMaterializationSourceMap, SeparatesEnumMemberNamesFromSignedNumericVa
         .file_generation = 1U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto find = [&](std::string_view id, std::string_view target) {
@@ -666,7 +666,7 @@ TEST(SourceMaterializationSourceMap, UsesUtf8ByteColumnsForNonAsciiSourceLines) 
         .file_generation = 8U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto field = std::ranges::find_if(*mapped, [](const auto& entry) {
@@ -710,7 +710,7 @@ TEST(SourceMaterializationSourceMap, MapsGlobalDeclarationsAndRejectsOversizedMa
         .file_generation = 1U,
         .maximum_entries = 1U,
     };
-    const auto too_many = source::SourceMapBuilder::map_type_file(
+    const auto too_many = source::SourceMapBuilder::map_type_declarations(
         "// <recode-type id=\"type.player\">\nstruct Player { int value; };\n", types, constrained);
     EXPECT_FALSE(too_many.has_value());
     EXPECT_EQ(too_many.error().code, core::DiagnosticCode::invalid_argument);
@@ -915,7 +915,7 @@ TEST(SourceMaterializationSourceMap, MapsQualifiedFieldTypesAcrossNestedNamespac
         .file_generation = 10U,
     };
 
-    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
 
     ASSERT_TRUE(mapped.has_value());
     const auto field_type = std::ranges::find_if(*mapped, [](const auto& entry) {

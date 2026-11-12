@@ -333,13 +333,6 @@ private:
     mutable std::mutex materialized_type_declaration_cache_mutex_;
     mutable std::optional<MaterializedTypeDeclarationCache> materialized_type_declaration_cache_;
 
-    /// Adds legacy type-file members that are still rendered at the same physical path as a generic layout file.
-    /// Generic file records may own only the entities that were moved or edited after migration, while the legacy
-    /// type binding still contributes additional declarations to the header. The layout must expose both sets.
-    [[nodiscard]] static core::Result<void>
-    merge_legacy_type_file_members(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                   core::GeneratedSourceFile& file);
-
     /// Invalidates cached default.h files when declaration or source dependency-index semantics change.
 
     /// Detects session-local source edits that make a stored generated-text presentation stale for this function.
@@ -419,10 +412,10 @@ public:
     [[nodiscard]] core::Result<void> publish_project_headers();
 
     /// Returns a bounded source-tree summary without enumerating model entities for large projects.
-    /// @param type_file_count Exact count of generated type-file bindings from the indexed projection.
+    /// @param type_count Exact count of canonical data-type records used to bound initial source inventory work.
     /// @param function_count Exact function count from the indexed projection.
     /// @return A summary containing the generated root and source-generation status.
-    [[nodiscard]] JsonValue deferred_source_tree(std::size_t type_file_count, std::size_t function_count);
+    [[nodiscard]] JsonValue deferred_source_tree(std::size_t type_count, std::size_t function_count);
 
     /// Returns a bounded initial workspace tree for projects whose source catalog would require a model-wide read.
     /// @return The ordinary generated tree for small projects, or a bounded summary for large projects.
@@ -441,9 +434,12 @@ public:
     /// Reads one global's editable presentation and indexed generated-file assignment.
     /// Expected work is one stable symbol identity lookup, one member-owner lookup, and bounded type metadata.
     [[nodiscard]] JsonValue global_get(const JsonValue& params) const;
-    [[nodiscard]] JsonValue publish_global_type_header(std::string_view symbol_id) const;
-    [[nodiscard]] ArtifactChangeSet publish_global_file_layout(const core::GeneratedSourceFile& file) const;
-    [[nodiscard]] ArtifactChangeSet publish_type_header(std::string_view entity_id, std::string_view affected_type_id) const;
+    [[nodiscard]] JsonValue publish_global_source_file(std::string_view symbol_id) const;
+    [[nodiscard]] ArtifactChangeSet publish_generated_source_header_file_layout(
+        const core::GeneratedSourceFile& file,
+        std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
+        std::string_view replacement_text = {}, bool queue_missing_function_artifacts = true) const;
+    [[nodiscard]] ArtifactChangeSet publish_generated_source_file(std::string_view file_id) const;
     [[nodiscard]] JsonValue::Array generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols, std::shared_ptr<const core::contracts::IProjectQuery> query, std::shared_ptr<const SourceProjectMetadata> metadata, const core::GeneratedSourceFile* file_layout = nullptr, std::string_view source_override = {}) const;
 
     /// Persists layout settings on the selected physical file and its manual member order.
@@ -512,18 +508,27 @@ public:
     /// Builds synchronous type lookups for generated-source rendering from one canonical query view.
     /// @param project_query Optional caller query shared by nested rendering lookups.
     /// @param metadata Optional descriptor snapshot already loaded for one source-generation revision.
-    /// @param include_type_files Whether to enumerate generated header bindings for renderers that need them.
+    /// @param include_generated_files Whether to load shared file records for renderers that need type include paths.
     /// @return Rendering callbacks backed by the supplied revision snapshot or a bounded per-render type cache.
     [[nodiscard]] source::GeneratedSourceTextContext
     generated_source_text_context(std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
                                   std::shared_ptr<const SourceProjectMetadata> metadata = {},
-                                  bool include_type_files = true, bool index_type_file_paths = false) const;
+                                  bool include_generated_files = true, bool index_type_paths = false) const;
 
-    /// Renders all types bound to one readonly header in stable binding order.
-    /// @param types Data type descriptors to validate or render.
-    /// @param relative_path Project-relative path to use for the generated file.
-    [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
-                                                  std::string_view relative_path) const;
+    /// Resolves generic files that own the declaration members for a bounded set of types.
+    /// @param query Pinned project query used for indexed reverse-owner lookups.
+    /// @param type_ids Type declaration identities whose current file owners are needed.
+    /// @param own_file Optional selected file that must be included even if it contains no type members.
+    /// @return Complete generic file records for the selected owners, ordered by project-relative path.
+    [[nodiscard]] static core::Result<std::vector<core::GeneratedSourceFile>>
+    source_files_for_type_dependencies(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                     std::span<const std::string> type_ids,
+                                     const core::GeneratedSourceFile* own_file = nullptr);
+
+    /// Loads complete generic file records for a bounded set of stable identities.
+    [[nodiscard]] static core::Result<std::vector<core::GeneratedSourceFile>>
+    generated_source_files_by_identity(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                       std::span<const std::string> file_ids);
 
     /// Adapts the pinned project query to the service-owned bounded type dependency traversal.
     static void
@@ -534,66 +539,47 @@ public:
                                      telemetry::Span& span, std::size_t& batch_count, std::size_t& requested_count,
                                      std::size_t& result_count, std::size_t& fallback_lookup_count);
 
-    /// Renders one selected type header using its pinned binding and indexed dependency paths only.
-    /// @param types Canonical descriptors already selected for this generated header.
+    /// Renders one selected generic header from its indexed file record and bounded members.
     /// @param relative_path Exact project-relative path whose source map is being built.
-    /// @param query Immutable project query pinned by the parent Global Search request.
-    /// @param known_binding Optional binding already resolved by the source-map request and borrowed until rendering
+    /// @param query Immutable project query pinned by the parent request.
+    /// @param file_layout Optional generic file record already resolved by the caller and borrowed until rendering
     /// ends.
-    /// @return Generated header text with the same dependency includes as the canonical renderer.
-    /// @throws RpcError when the binding, dependency index, or referenced descriptors cannot be read.
+    /// @return Complete generated header text with the same dependency includes as the canonical renderer.
+    /// @throws RpcError when the file record or referenced descriptors cannot be read.
     [[nodiscard]] std::string
-    generated_type_file(const std::vector<core::DataTypeDescriptor>& types, std::string_view relative_path,
-                        std::shared_ptr<const core::contracts::IProjectQuery> query,
-                        const core::DataTypeFileBinding* known_binding = nullptr,
-                        std::shared_ptr<const SourceProjectMetadata> metadata = {},
-                        std::shared_ptr<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>
-                            shared_type_cache = {},
-                        const core::GeneratedSourceFile* file_layout = nullptr,
-                        core::SourceMaterializedFile* materialized_output = nullptr) const;
+    generated_source_header_content(std::string_view relative_path,
+                                    std::shared_ptr<const core::contracts::IProjectQuery> query,
+                                    const core::GeneratedSourceFile* file_layout = nullptr,
+                                    core::SourceMaterializedFile* materialized_output = nullptr) const;
 
     /// Assigns unbound globals to append-only 1000-member shards and renders those indexed default files.
     /// Existing explicit members retain their current shard, so discovering a new global never renumbers old ones.
-    [[nodiscard]] std::vector<source::SourceTreeGlobalFile>
+    [[nodiscard]] std::vector<source::SourceTreeFile>
     prepare_default_global_sources(const std::map<std::string, GeneratedGlobalSymbol>& symbols,
                                    const std::shared_ptr<const core::contracts::IProjectQuery>& pinned_query,
                                    const std::shared_ptr<const SourceProjectMetadata>& metadata,
                                    const std::map<std::string, std::string>& global_aliases = {}) const;
 
-    /// Renders all discovered globals and imports headers for their effective, possibly overlaid types.
-    /// @param symbols Symbols to resolve, index, or include in the result.
-    /// @param project_query Optional pinned project query reused by nested type rendering lookups.
-    /// @param metadata Optional bounded project metadata snapshot already loaded for this render.
-    [[nodiscard]] std::string
-    generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols,
-                          std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
-                          std::shared_ptr<const SourceProjectMetadata> metadata = {},
-                          std::string_view renamed_symbol_id = {}, std::string_view renamed_symbol_name = {},
-                          const core::GeneratedSourceFile* file_layout = nullptr,
-                          core::SourceMaterializedFile* materialized_output = nullptr) const;
-
-    /// Renders one mixed generated header from the file's indexed members and file-owned ordering settings.
+    /// Renders one generated header from the file's indexed members and file-owned ordering settings.
     /// Types, globals, and function declarations share one namespace-aware member stream. Descriptor and function
     /// reads are limited to the members and dependency closures of this file.
-    /// Captures bounded inputs, delegates mixed-header composition, then publishes the returned bytes.
+    /// Captures bounded inputs, delegates header composition, then publishes the returned bytes.
     /// Database access and filesystem effects stay here; source spelling, grouping, and source-map rules live in the
     /// service.
     [[nodiscard]] ArtifactChangeSet
-    publish_mixed_header_file_layout(const core::GeneratedSourceFile& file,
-                                     std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
-                                     std::string_view replacement_text = {}, bool write_file = true,
-                                     core::SourceMaterializedFile* materialized_output = nullptr,
-                                     bool queue_missing_function_artifacts = true) const;    /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
+    materialize_generated_source_header_file(
+        const core::GeneratedSourceFile& file,
+        std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
+        std::string_view replacement_text = {}, bool write_file = true,
+        core::SourceMaterializedFile* materialized_output = nullptr,
+        bool queue_missing_function_artifacts = true) const;
+
+    /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
     void append_generated_file_namespace_source_map_entries(
         JsonValue::Array& entries, std::string_view source,
         const std::map<std::string, GeneratedGlobalSymbol>& symbols,
         const std::shared_ptr<const core::contracts::IProjectQuery>& query,
         const core::GeneratedSourceFile* file_layout) const;
-
-    /// Selects the same stable address-ordered, 1000-member window used by default global-shard publication.
-    [[nodiscard]] static std::map<std::string, GeneratedGlobalSymbol>
-    generated_global_symbols_for_shard(const std::map<std::string, GeneratedGlobalSymbol>& symbols,
-                                       std::size_t shard_index);
 
     /// Adds project data symbols and identifies IDs that refer to the same address-backed global declaration.
     /// The global-header renderer filters string-backed addresses without removing identities needed by source maps.
@@ -779,7 +765,6 @@ public:
         bool queue_missing_function_artifacts = true,
         const std::unordered_set<std::string>* superseded_function_header_paths = nullptr) const;
     /// Reads marked function blocks, replaces one block, and writes a file in its stored member order.
-    /// Legacy unmarked contents are accepted only for one-member files; this keeps co-located output unambiguous.
     void publish_function_file_layout(const core::GeneratedSourceFile& file,
                                       std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
                                       std::string_view replacement_text = {},

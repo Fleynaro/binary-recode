@@ -1,4 +1,4 @@
-// Module purpose: Owns deterministic generated-header inventories and their small durable reuse manifests.
+// Module purpose: Owns deterministic generated-source inventories and their small durable reuse manifests.
 // It hashes bounded project snapshots and filesystem metadata without coupling to the source RPC coordinator.
 export module recode.runtime.rpc.service.source.generated_header_manifest;
 
@@ -15,19 +15,20 @@ using recode::runtime::rpc::object;
 
 class GeneratedHeaderManifest final {
 public:    /// Bumped whenever source type layout rendering changes in a way that requires existing headers to be rewritten.
-    static constexpr std::int64_t current_type_header_renderer_version{12};
+    static constexpr std::int64_t current_generated_header_renderer_version{13};
 
     /// Hashes the type model and lightweight metadata for every generated header without reading file contents.
-    /// @param generated_root Root directory containing the generated type headers.
+    /// @param generated_root Root directory containing the generated headers.
     /// @param project_id Stable project identity for which the header set is being checked.
     /// @param source_version Project/source revision represented by the generated tree.
-    /// @param bindings Ordered type-file records and their ordered member identities.
+    /// @param files Ordered generic generated-source records and their ordered entity-role memberships.
     /// @param types Ordered canonical type descriptors whose revisions determine rendered content.
     /// @return Fingerprint only when every expected header exists, is readonly, and has readable metadata.
     [[nodiscard]] static std::optional<std::uint64_t>
-    type_header_tree_fingerprint(const std::filesystem::path& generated_root, std::string_view project_id,
-                                 std::uint64_t source_version, std::span<const core::DataTypeFileBinding> bindings,
-                                 std::span<const core::DataTypeDescriptor> types) {
+    generated_header_tree_fingerprint(const std::filesystem::path& generated_root, std::string_view project_id,
+                                      std::uint64_t source_version,
+                                      std::span<const core::GeneratedSourceFile> files,
+                                      std::span<const core::DataTypeDescriptor> types) {
         std::uint64_t fingerprint{14695981039346656037ULL};
         const auto mix_byte = [&fingerprint](unsigned char value) {
             fingerprint ^= value;
@@ -52,26 +53,39 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
         for (const auto& type : types) {
             mix_text(type.id);
             mix_number(type.revision);
-            // Pointer and array wrappers have no standalone generated declaration. The writer skips a binding
+        // Pointer and array wrappers have no standalone generated declaration. The writer skips files
             // that contains only these rows, so the completeness check must apply the same eligibility rule.
             if (type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array)
                 renderable_type_ids.insert(type.id);
         }
-        mix_number(static_cast<std::uint64_t>(bindings.size()));
-        for (const auto& binding : bindings) {
-            mix_text(binding.id);
-            mix_text(binding.relative_path);
-            mix_number(binding.revision);
-            mix_number(static_cast<std::uint64_t>(binding.type_ids.size()));
-            for (const auto& type_id : binding.type_ids)
-                mix_text(type_id);
-            const bool has_renderable_type = std::ranges::any_of(
-                binding.type_ids, [&](const auto& type_id) { return renderable_type_ids.contains(type_id); });
+        mix_number(static_cast<std::uint64_t>(files.size()));
+        for (const auto& file : files) {
+            mix_text(file.id);
+            mix_text(file.relative_path);
+            mix_number(file.revision);
+            mix_number(static_cast<std::uint64_t>(file.kind));
+            mix_number(static_cast<std::uint64_t>(file.order_mode));
+            mix_text(file.sort_key);
+            mix_number(file.group_by_namespace ? 1U : 0U);
+            mix_number(static_cast<std::uint64_t>(file.namespace_order.size()));
+            for (const auto& name_space : file.namespace_order)
+                mix_text(name_space);
+            mix_number(static_cast<std::uint64_t>(file.members.size()));
+            bool has_renderable_type{};
+            for (const auto& member : file.members) {
+                mix_number(static_cast<std::uint64_t>(member.entity_kind));
+                mix_text(member.entity_id);
+                mix_number(static_cast<std::uint64_t>(member.role));
+                if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                    member.role == core::GeneratedSourceEntityRole::declaration &&
+                    renderable_type_ids.contains(member.entity_id))
+                    has_renderable_type = true;
+            }
             if (!has_renderable_type)
                 continue;
 
             std::error_code error;
-            const std::filesystem::directory_entry entry{generated_root / binding.relative_path, error};
+            const std::filesystem::directory_entry entry{generated_root / file.relative_path, error};
             if (error)
                 return std::nullopt;
             const auto file_status = entry.status(error);
@@ -97,19 +111,19 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
     }
 
     /// Describes the generated header files on disk without loading their contents into memory.
-    struct GeneratedTypeHeaderInventorySignature final {
-        /// Stable rolling hash of generated type/global header paths and filesystem metadata.
+    struct GeneratedHeaderInventorySignature final {
+        /// Stable rolling hash of generated-source header paths and filesystem metadata.
         std::uint64_t fingerprint{};
-        /// Number of generated type headers plus the shared global header.
+        /// Number of generated headers plus the shared global header.
         std::size_t file_count{};
     };
 
     /// Builds a bounded-memory inventory signature for previously published generated headers.
     /// @param generated_root Project `recode/` directory containing `types/` and `globals/default.h`.
     /// @return Signature when the existing inventory is complete and readonly; otherwise no reusable inventory.
-    [[nodiscard]] static std::optional<GeneratedTypeHeaderInventorySignature>
-    generated_type_header_inventory_signature(const std::filesystem::path& generated_root) {
-        GeneratedTypeHeaderInventorySignature result;
+    [[nodiscard]] static std::optional<GeneratedHeaderInventorySignature>
+    generated_header_inventory_signature(const std::filesystem::path& generated_root) {
+        GeneratedHeaderInventorySignature result;
         result.fingerprint = 14695981039346656037ULL;
         const auto mix_byte = [&result](unsigned char value) {
             result.fingerprint ^= value;
@@ -193,10 +207,10 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
     /// @param source_version Canonical/source-overlay revision represented by the headers.
     /// @return Persisted model fingerprint when the file inventory is complete and unchanged.
     [[nodiscard]] static std::optional<std::uint64_t>
-    reusable_type_header_fingerprint(const std::filesystem::path& project_root, std::string_view project_id,
+    reusable_generated_header_fingerprint(const std::filesystem::path& project_root, std::string_view project_id,
                                      std::uint64_t source_version, std::uint32_t target_pointer_size,
                                      std::uint32_t target_wchar_size) {
-        const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-source-headers.json";
         std::error_code error;
         const auto marker_size = std::filesystem::file_size(marker_path, error);
         if (error || marker_size > 4U * 1024U * 1024U)
@@ -216,7 +230,7 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
             const auto* stored_renderer_version = marker.find("rendererVersion");
             const auto* stored_pointer_size = marker.find("targetPointerSize");
             const auto* stored_wchar_size = marker.find("targetWcharSize");
-            const auto* stored_type_fingerprint = marker.find("typeHeaderFingerprint");
+            const auto* stored_type_fingerprint = marker.find("generatedHeaderFingerprint");
             const auto* stored_inventory_fingerprint = marker.find("inventoryFingerprint");
             const auto* stored_file_count = marker.find("fileCount");
             if (schema == nullptr || !schema->is_integer() || schema->integer() != 3 || stored_project == nullptr ||
@@ -225,7 +239,7 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
                 stored_source_version == nullptr || !stored_source_version->is_string() ||
                 stored_source_version->string() != std::to_string(source_version) ||
                 stored_renderer_version == nullptr || !stored_renderer_version->is_integer() ||
-                stored_renderer_version->integer() != current_type_header_renderer_version ||
+                stored_renderer_version->integer() != current_generated_header_renderer_version ||
                 stored_pointer_size == nullptr || !stored_pointer_size->is_integer() ||
                 stored_pointer_size->integer() != target_pointer_size || stored_wchar_size == nullptr ||
                 !stored_wchar_size->is_integer() || stored_wchar_size->integer() != target_wchar_size ||
@@ -248,7 +262,7 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
                 type_error != std::errc{} ||
                 type_end != stored_type_fingerprint->string().data() + stored_type_fingerprint->string().size())
                 return std::nullopt;
-            const auto inventory = generated_type_header_inventory_signature(project_root / "recode");
+            const auto inventory = generated_header_inventory_signature(project_root / "recode");
             if (!inventory || inventory->fingerprint != expected_inventory_fingerprint ||
                 inventory->file_count != static_cast<std::size_t>(stored_file_count->integer()))
                 return std::nullopt;
@@ -260,21 +274,21 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
 
     /// Persists the current generated-header inventory after a successful full publication.
     /// @return Success when the small private manifest was written, false when the optional cache could not be stored.
-    [[nodiscard]] static bool persist_type_header_manifest(const std::filesystem::path& project_root,
+    [[nodiscard]] static bool persist_generated_header_manifest(const std::filesystem::path& project_root,
                                                            std::string_view project_id, std::uint64_t source_version,
-                                                           std::uint64_t type_header_fingerprint,
-                                                           const GeneratedTypeHeaderInventorySignature& inventory,
+                                                           std::uint64_t generated_header_fingerprint,
+                                                           const GeneratedHeaderInventorySignature& inventory,
                                                            std::uint32_t target_pointer_size,
                                                            std::uint32_t target_wchar_size) {
-        const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-source-headers.json";
         const auto marker = object({{"schemaVersion", std::int64_t{3}},
                                     {"projectId", std::string{project_id}},
                                     {"projectRoot", project_root.generic_string()},
                                     {"sourceVersion", std::to_string(source_version)},
-                                    {"rendererVersion", current_type_header_renderer_version},
+                                    {"rendererVersion", current_generated_header_renderer_version},
                                     {"targetPointerSize", static_cast<std::int64_t>(target_pointer_size)},
                                     {"targetWcharSize", static_cast<std::int64_t>(target_wchar_size)},
-                                    {"typeHeaderFingerprint", std::to_string(type_header_fingerprint)},
+                                    {"generatedHeaderFingerprint", std::to_string(generated_header_fingerprint)},
                                     {"inventoryFingerprint", std::to_string(inventory.fingerprint)},
                                     {"fileCount", static_cast<std::int64_t>(inventory.file_count)}});
         try {
@@ -401,15 +415,15 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
         }
     }
 
-    /// Reuses type-header manifests whose per-file publications are covered by the durable source-file index.
+    /// Reuses generated-source manifests whose per-file publications are covered by the durable source-file index.
     /// The shared manifest can be older than the latest file revision after an unrelated targeted edit.
     [[nodiscard]] static std::optional<std::uint64_t>
-    reusable_type_header_fingerprint_from_source_index(const std::filesystem::path& project_root,
+    reusable_generated_header_fingerprint_from_source_index(const std::filesystem::path& project_root,
                                                        std::string_view project_id,
                                                        std::uint64_t latest_source_file_revision,
                                                        std::uint32_t target_pointer_size,
                                                        std::uint32_t target_wchar_size) {
-        const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
+        const auto marker_path = project_root / ".recode" / "runtime" / "generated-source-headers.json";
         std::error_code error;
         const auto marker_size = std::filesystem::file_size(marker_path, error);
         if (error || marker_size > 4U * 1024U * 1024U)
@@ -429,7 +443,7 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
             const auto* stored_renderer_version = marker.find("rendererVersion");
             const auto* stored_pointer_size = marker.find("targetPointerSize");
             const auto* stored_wchar_size = marker.find("targetWcharSize");
-            const auto* stored_type_fingerprint = marker.find("typeHeaderFingerprint");
+            const auto* stored_type_fingerprint = marker.find("generatedHeaderFingerprint");
             const auto* stored_file_count = marker.find("fileCount");
             std::uint64_t marker_source_revision{};
             if (stored_source_version == nullptr || !stored_source_version->is_string())
@@ -445,7 +459,7 @@ public:    /// Bumped whenever source type layout rendering changes in a way tha
                 stored_project->string() != project_id || stored_root == nullptr || !stored_root->is_string() ||
                 stored_root->string() != project_root.generic_string() || stored_renderer_version == nullptr ||
                 !stored_renderer_version->is_integer() ||
-                stored_renderer_version->integer() != current_type_header_renderer_version ||
+                stored_renderer_version->integer() != current_generated_header_renderer_version ||
                 stored_pointer_size == nullptr || !stored_pointer_size->is_integer() ||
                 stored_pointer_size->integer() != target_pointer_size || stored_wchar_size == nullptr ||
                 !stored_wchar_size->is_integer() || stored_wchar_size->integer() != target_wchar_size ||

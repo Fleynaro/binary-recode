@@ -30,14 +30,28 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     EXPECT_EQ(core::namespace_path_for_qualified_name("global_function", "engine"), "engine");
 }
 
-[[nodiscard]] core::SourceMaterializationInput make_type_file_input() {
+[[nodiscard]] core::GeneratedSourceFile type_source_file(std::string id, std::string relative_path,
+                                                         std::span<const std::string> type_ids,
+                                                         std::uint64_t revision = 0U) {
+    core::GeneratedSourceFile file;
+    file.id = std::move(id);
+    file.relative_path = std::move(relative_path);
+    file.kind = core::GeneratedSourceFileKind::header;
+    file.revision = revision;
+    file.members.reserve(type_ids.size());
+    for (const auto& type_id : type_ids)
+        file.members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                                core::GeneratedSourceEntityRole::declaration});
+    return file;
+}
+
+[[nodiscard]] core::SourceMaterializationInput make_type_materialization_input() {
     core::DataTypeDescriptor integer;
     integer.id = "type.i32";
     integer.name = "int32";
     integer.kind = core::DataTypeKind::signed_integer;
     integer.size = 4U;
     integer.alignment = 4U;
-    integer.file_id = "types.primitives";
 
     core::DataTypeDescriptor player;
     player.id = "type.player";
@@ -65,9 +79,8 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     input.file.members = {core::GeneratedSourceFileMember{
         core::GeneratedSourceEntityKind::data_type, player.id, core::GeneratedSourceEntityRole::declaration}};
     input.types = {integer, player};
-    input.type_files = {
-        core::DataTypeFileBinding{"types.primitives", "types/builtins.h", {integer.id}, true, 2U},
-    };
+    const std::array primitive_type_ids{integer.id};
+    input.generated_source_files = {type_source_file("types.primitives", "types/builtins.h", primitive_type_ids, 2U)};
     return input;
 }
 
@@ -109,6 +122,8 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     input.paired_header_relative_path = "functions/main.h";
     input.functions = {function};
     input.decompilations = {make_decompilation(function)};
+    if (kind == core::GeneratedSourceFileKind::header)
+        input.function_artifacts = {{function.key.entity.value(), input.decompilations.front().c_source, std::nullopt}};
     return input;
 }
 
@@ -129,7 +144,7 @@ TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSource
                                                          "namespace.engine.types", {}}));
 }
 
-TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeFileAndDemangledNamespace) {
+TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeAndDemangledNamespace) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
     auto& function = input.functions.front();
@@ -137,6 +152,7 @@ TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeFileAn
     function.namespace_name = "`__FrameHandler3::CxxCallCatchBlock'::__l1";
     function.namespace_id = core::NamespaceId{"namespace.frame-handler-filter"};
     input.decompilations.front().c_source = "void filt0(_EXCEPTION_POINTERS* param_1) { return; }\n";
+    input.function_artifacts.front().source = input.decompilations.front().c_source;
 
     core::DataTypeDescriptor exception_pointers;
     exception_pointers.id = "type.exception-pointers";
@@ -144,11 +160,10 @@ TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeFileAn
     exception_pointers.kind = core::DataTypeKind::structure;
     exception_pointers.size = 16U;
     exception_pointers.alignment = 8U;
-    exception_pointers.file_id = "types.exception-pointers";
     input.types.push_back(exception_pointers);
-    input.type_files.push_back(core::DataTypeFileBinding{"types.exception-pointers",
-                                                          "types/ghidra/_root/composite_data_types.h",
-                                                          {exception_pointers.id}, true, 1U});
+    const std::array exception_type_ids{exception_pointers.id};
+    input.generated_source_files.push_back(type_source_file(
+        "types.exception-pointers", "types/ghidra/_root/composite_data_types.h", exception_type_ids, 1U));
 
     const auto result = renderer.materialize(input, {});
 
@@ -160,9 +175,9 @@ TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeFileAn
     EXPECT_EQ(header.find("namespace __FrameHandler3"), std::string::npos) << header;
 }
 
-TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncludeIdentity) {
+TEST(SourceMaterializationService, RendersTypeDeclarationsInGenericFileWithStableMapsDigestAndIncludeIdentity) {
     const service::SourceMaterializationService renderer;
-    const auto input = make_type_file_input();
+    const auto input = make_type_materialization_input();
 
     const auto first = renderer.materialize(input, {});
     const auto second = renderer.materialize(input, {});
@@ -179,8 +194,7 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_TRUE(file.content_digest.starts_with("sha256:"));
     EXPECT_EQ(file.content_digest, second->files.front().content_digest);
     ASSERT_EQ(file.included_source_files.size(), 1U);
-    EXPECT_EQ(file.included_source_files.front(),
-              (core::SourceFileIdentity{core::SourceFileIdentityKind::data_type_binding, "types.primitives"}));
+    EXPECT_EQ(file.included_source_files.front(), core::SourceFileIdentity{"types.primitives"});
     EXPECT_EQ(file.dependency_coverage, core::SourceDependencyCoverage::complete);
     EXPECT_TRUE(std::ranges::contains(file.dependencies,
                                       core::SourceEntityDependency{core::SourceDependencyEntityKind::data_type,
@@ -248,7 +262,7 @@ TEST(SourceMaterializationService, PreservesNamespaceSpellingFromNormalizedTypeO
 
 TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArrayFields) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     input.target_pointer_size = 8U;
 
     core::DataTypeDescriptor byte;
@@ -257,7 +271,6 @@ TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArr
     byte.kind = core::DataTypeKind::signed_integer;
     byte.size = 1U;
     byte.alignment = 1U;
-    byte.file_id = "types.primitives";
 
     core::DataTypeDescriptor pointer;
     pointer.id = "type.int1.pointer";
@@ -291,7 +304,8 @@ TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArr
     input.types.push_back(byte);
     input.types.push_back(pointer);
     input.types.push_back(pointer_array);
-    input.type_files.front().type_ids.push_back(byte.id);
+    input.generated_source_files.front().members.push_back(
+        {core::GeneratedSourceEntityKind::data_type, byte.id, core::GeneratedSourceEntityRole::declaration});
 
     const auto output = renderer.materialize(input, {});
     ASSERT_TRUE(output.has_value());
@@ -305,7 +319,7 @@ TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArr
 
 TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayFields) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     input.target_wchar_size = 2U;
 
     core::DataTypeDescriptor wchar_type;
@@ -316,7 +330,6 @@ TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayField
     wchar_type.size = 1U;
     wchar_type.alignment = 1U;
     wchar_type.source_archive = "ghidra.gzf";
-    wchar_type.file_id = "types.primitives";
 
     core::DataTypeDescriptor wchar_array;
     wchar_array.id = "ghidra.type.wchar.array.64";
@@ -338,7 +351,8 @@ TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayField
                                          .ordinal = 0U}};
     input.types.push_back(wchar_type);
     input.types.push_back(wchar_array);
-    input.type_files.front().type_ids.push_back(wchar_type.id);
+    input.generated_source_files.front().members.push_back(
+        {core::GeneratedSourceEntityKind::data_type, wchar_type.id, core::GeneratedSourceEntityRole::declaration});
 
     const auto output = renderer.materialize(input, {});
     ASSERT_TRUE(output.has_value());
@@ -351,12 +365,12 @@ TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayField
 
 TEST(SourceMaterializationService, ExposesTypedDeclarationAndCompositionMapsThroughTheContract) {
     const service::SourceMaterializationService renderer;
-    const auto input = make_type_file_input();
+    const auto input = make_type_materialization_input();
     const auto rendered = renderer.materialize(input, {});
     ASSERT_TRUE(rendered.has_value());
     ASSERT_EQ(rendered->files.size(), 1U);
 
-    const auto type_map = renderer.map_type_file(core::SourceMaterializationTypeFileMapRequest{
+    const auto type_map = renderer.map_type_declarations(core::SourceMaterializationTypeDeclarationMapRequest{
         .source = rendered->files.front().content,
         .types = input.types,
         .context = core::SourceMaterializationSourceMapContext{
@@ -465,7 +479,7 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
 
 TEST(SourceMaterializationService, SkipsSourceMapWorkWhenTheCallerOnlyPublishesHeaderBytes) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     input.include_source_map = false;
 
     const auto output = renderer.materialize(input, {});
@@ -815,6 +829,7 @@ TEST(SourceMaterializationService, ReportsMissingNativeInputsAndHonorsCancellati
     const service::SourceMaterializationService renderer;
     auto missing_input = make_function_input(core::GeneratedSourceFileKind::header);
     missing_input.decompilations.clear();
+    missing_input.function_artifacts.clear();
     const auto missing = renderer.materialize(missing_input, {});
     ASSERT_TRUE(missing.has_value());
     EXPECT_EQ(missing->readiness, core::SourceMaterializationReadiness::native_refresh_required);
@@ -822,7 +837,7 @@ TEST(SourceMaterializationService, ReportsMissingNativeInputsAndHonorsCancellati
     EXPECT_EQ(missing->native_refresh_entities.front(), "function.main");
     EXPECT_TRUE(missing->files.empty());
 
-    auto oversized_input = make_type_file_input();
+    auto oversized_input = make_type_materialization_input();
     oversized_input.maximum_input_bytes = 1U;
     const auto oversized = renderer.materialize(oversized_input, {});
     ASSERT_FALSE(oversized.has_value());
@@ -830,14 +845,14 @@ TEST(SourceMaterializationService, ReportsMissingNativeInputsAndHonorsCancellati
 
     std::stop_source cancellation;
     cancellation.request_stop();
-    const auto cancelled = renderer.materialize(make_type_file_input(), cancellation.get_token());
+    const auto cancelled = renderer.materialize(make_type_materialization_input(), cancellation.get_token());
     ASSERT_FALSE(cancelled.has_value());
     EXPECT_EQ(cancelled.error().code, core::DiagnosticCode::cancelled);
 }
 
 TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesIncludesAndGenerationPinnedMaps) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     const auto function = make_function();
     core::GeneratedGlobalSymbol global{
         "global.counter", "counter", "type.i32", "ram", 0x5000U, 4U, "game"};
@@ -876,7 +891,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
     const auto type_member_end = file.content.find("// </recode-type>");
     ASSERT_NE(type_guard_end, std::string::npos);
     ASSERT_NE(type_member_end, std::string::npos);
-    EXPECT_LT(type_guard_end, type_member_end) << file.content;
+    EXPECT_LT(type_member_end, type_guard_end) << file.content;
     EXPECT_TRUE(std::ranges::any_of(file.dependencies, [](const auto& dependency) {
         return dependency.entity_kind == core::SourceDependencyEntityKind::memory_region &&
                dependency.entity_id == "ram:0x5000";
@@ -910,7 +925,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
 
 TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     input.types.back().namespace_name = "engine::types";
     input.types.back().namespace_id = core::NamespaceId{"namespace.engine.types"};
     input.file.namespace_order = {"engine::types"};
@@ -951,8 +966,8 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
             .type = core::DataTypeId{"type.artifact_parameter"},
             .id = "parameter.artifact_signature",
         });
-        input.function_artifacts.push_back(core::SourceMaterializationFunctionArtifact{
-            "function.main", "void update(void)\n{\n    return;\n}\n", artifact_signature, {}});
+        input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+            "function.main", "void update(void)\n{\n    return;\n}\n", artifact_signature, {}}};
         return input;
     };
     auto header_input = make_input(core::GeneratedSourceFileKind::header);
@@ -990,7 +1005,7 @@ TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImple
 // A grouped structure header keeps the complete layout ahead of methods and retains one scope for shared namespaces.
 TEST(SourceMaterializationService, GroupsMovedStructureAndAdjacentMemberDeclarationsByTheirRenderedNamespaces) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     auto player_type = std::ranges::find(input.types, "type.player", &core::DataTypeDescriptor::id);
     ASSERT_NE(player_type, input.types.end());
     player_type->name = "Player_";
@@ -1061,7 +1076,7 @@ TEST(SourceMaterializationService, GroupsMovedStructureAndAdjacentMemberDeclarat
 
 TEST(SourceMaterializationService, MixedHeaderReportsMissingFunctionArtifactWithoutPublishingPartialBytes) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     const auto function = make_function();
     input.file.members.push_back(core::GeneratedSourceFileMember{
         core::GeneratedSourceEntityKind::function, function.key.entity.value(),
@@ -1079,9 +1094,10 @@ TEST(SourceMaterializationService, MixedHeaderReportsMissingFunctionArtifactWith
 
 TEST(SourceMaterializationService, PreservesTypesWithMultipleGeneratedHeaderMemberships) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
-    input.type_files.push_back(
-        core::DataTypeFileBinding{"types.legacy", "types/legacy.h", {"type.i32"}, false, 1U});
+    auto input = make_type_materialization_input();
+    const std::array duplicate_type_ids{std::string{"type.i32"}};
+    input.generated_source_files.push_back(
+        type_source_file("types.extra", "types/extra.h", duplicate_type_ids, 1U));
 
     const auto result = renderer.materialize(input, {});
 
@@ -1092,7 +1108,7 @@ TEST(SourceMaterializationService, PreservesTypesWithMultipleGeneratedHeaderMemb
 
 TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStableFileIdentity) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     input.file.id = "globals.index";
     input.file.relative_path = "globals.h";
     input.file.members = {
@@ -1102,7 +1118,9 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
                                         core::GeneratedSourceEntityRole::declaration}};
     input.globals = {core::GeneratedGlobalSymbol{
         "global.counter", "counter", "type.i32", "ram", 0x5000U, 4U, "game"}};
-    input.type_files = {core::DataTypeFileBinding{"types.primitives", "types/builtins.h", {"type.i32"}, true, 2U}};
+    const std::array primitive_type_ids{std::string{"type.i32"}};
+    input.generated_source_files = {
+        type_source_file("types.primitives", "types/builtins.h", primitive_type_ids, 2U)};
     core::GeneratedSourceFile shard;
     shard.id = "globals.shard.1";
     shard.relative_path = "globals/default_0001.h";
@@ -1116,26 +1134,25 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
     ASSERT_EQ(result->files.size(), 1U);
     EXPECT_NE(result->files.front().content.find("#include \"globals/default_0001.h\""), std::string::npos);
     const std::vector<core::SourceFileIdentity> expected_included_files{
-        {core::SourceFileIdentityKind::generated_layout, "globals.shard.1"},
-        {core::SourceFileIdentityKind::data_type_binding, "types.primitives"}};
+        core::SourceFileIdentity{"globals.shard.1"}, core::SourceFileIdentity{"types.primitives"}};
     EXPECT_EQ(result->files.front().included_source_files, expected_included_files);
 }
 
 TEST(SourceMaterializationService, CarriesTypedOwnerChangesEvenWhenTheRenderedBytesDoNotChange) {
     const service::SourceMaterializationService renderer;
-    auto input = make_type_file_input();
+    auto input = make_type_materialization_input();
     const auto old_owner = renderer.materialize(input, {});
     ASSERT_TRUE(old_owner.has_value());
     ASSERT_EQ(old_owner->files.size(), 1U);
 
-    input.source_identity = {core::SourceFileIdentityKind::generated_layout, "layout.types.player"};
+    input.source_identity = {"layout.types.player"};
     const auto new_owner = renderer.materialize(input, {});
 
     ASSERT_TRUE(new_owner.has_value());
     ASSERT_EQ(new_owner->files.size(), 1U);
     EXPECT_EQ(new_owner->files.front().content_digest, old_owner->files.front().content_digest);
     EXPECT_EQ(new_owner->files.front().source_identity,
-              (core::SourceFileIdentity{core::SourceFileIdentityKind::generated_layout, "layout.types.player"}));
+              (core::SourceFileIdentity{"layout.types.player"}));
 }
 
 } // namespace

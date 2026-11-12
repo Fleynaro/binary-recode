@@ -358,9 +358,10 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOvers
         instructions.emplace(address, std::move(instruction));
     }
     std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> types;
-    std::map<std::string, core::DataTypeFileBinding> type_files;
+    std::map<std::string, core::GeneratedSourceFile> generated_source_files;
     const projections::software_model::query::QueryContext context{
-        mutex, revision, modified_at, instructions, functions, data_objects, regions, symbols, types, type_files};
+        mutex, revision, modified_at, instructions, functions, data_objects, regions, symbols, types,
+        generated_source_files};
     const core::contracts::ProjectModelPartition instruction_scope{
         core::contracts::ProjectModelPartitionKind::instruction_range,
         core::Address{},
@@ -429,8 +430,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationKeysAreVersionedAndCanoni
         core::contracts::ProjectModelEnumerationKind::data_objects,
         core::contracts::ProjectModelEnumerationKind::symbols,
         core::contracts::ProjectModelEnumerationKind::memory_regions,
-        core::contracts::ProjectModelEnumerationKind::data_types,
-        core::contracts::ProjectModelEnumerationKind::data_type_files};
+        core::contracts::ProjectModelEnumerationKind::data_types};
     for (const auto kind : kinds) {
         const core::contracts::ProjectModelEnumeration enumeration{kind};
         const auto encoded = core::contracts::encode_project_model_enumeration_key(enumeration);
@@ -538,8 +538,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
         core::contracts::ProjectModelEnumerationKind::data_objects,
         core::contracts::ProjectModelEnumerationKind::symbols,
         core::contracts::ProjectModelEnumerationKind::memory_regions,
-        core::contracts::ProjectModelEnumerationKind::data_types,
-        core::contracts::ProjectModelEnumerationKind::data_type_files};
+        core::contracts::ProjectModelEnumerationKind::data_types};
     std::map<core::contracts::ProjectModelEnumerationKind, core::contracts::AnalyzerPartitionRead> reads;
     for (const auto kind : kinds) {
         const auto key = core::contracts::encode_project_model_enumeration_key({kind});
@@ -602,10 +601,6 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
     type.kind = core::DataTypeKind::structure;
     type.size = 4U;
     type.alignment = 4U;
-    core::DataTypeFileBinding type_file;
-    type_file.id = "enum-type-file";
-    type_file.relative_path = "types/enum-type.h";
-    type_file.type_ids = {type.id};
     std::vector<core::events::EventEnvelope> events;
     events.push_back(make_projection_test_envelope(
         core::events::function_state_changed(project_id, function, core::CorrelationId{"enum-currentness"}, "test"), 1U,
@@ -623,11 +618,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
         core::events::type_state_changed(project_id, type, core::CorrelationId{"enum-currentness"}), 5U,
         "enum-type-five"));
     events.push_back(make_projection_test_envelope(
-        core::events::type_file_state_changed(project_id, type_file, core::CorrelationId{"enum-currentness"}), 6U,
-        "enum-type-file-six"));
-    events.push_back(make_projection_test_envelope(
-        core::events::data_object_state_changed(project_id, data_object, core::CorrelationId{"enum-currentness"}), 7U,
-        "enum-data-object-seven"));
+        core::events::data_object_state_changed(project_id, data_object, core::CorrelationId{"enum-currentness"}), 6U,
+        "enum-data-object-six"));
     ASSERT_TRUE(projection->apply_batch(events));
     const auto populated_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
@@ -676,7 +668,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
                   kind != core::contracts::ProjectModelEnumerationKind::functions &&
                       kind != core::contracts::ProjectModelEnumerationKind::symbols);
 
-    // Removing a type also removes its generated-file membership, so both corresponding enumeration reads stale.
+    // Removing a type invalidates only the type descriptor collection.
     for (auto& [kind, read] : reads) {
         const auto token = analysis::current_analyzer_partition_fingerprint(read, *renamed_symbol_view);
         ASSERT_TRUE(token) << (token ? "" : token.error().message);
@@ -687,9 +679,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
         "enum-type-removed-ten")));
     const auto removed_type_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
-        EXPECT_EQ(is_current(kind, *removed_type_view),
-                  kind != core::contracts::ProjectModelEnumerationKind::data_types &&
-                      kind != core::contracts::ProjectModelEnumerationKind::data_type_files);
+        EXPECT_EQ(is_current(kind, *removed_type_view), kind != core::contracts::ProjectModelEnumerationKind::data_types);
 }
 
 /// Verifies complete collection fingerprints fail closed at both row-count and individual-row byte limits.

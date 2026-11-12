@@ -57,8 +57,6 @@ TEST(GlobalShardOwnershipPlanner, PrefersCanonicalOwnersAndRemovesAliasAndDuplic
     ASSERT_EQ(normalized->files_by_shard.at(2U).members.size(), 1U);
     EXPECT_EQ(normalized->files_by_shard.at(2U).members.front().entity_id, "canonical.orphan");
     EXPECT_TRUE(normalized->files_by_shard.at(3U).members.empty());
-    EXPECT_EQ(normalized->existing_global_owner_ids,
-              (std::set<std::string>{"canonical.orphan", "canonical.player"}));
     EXPECT_EQ(normalized->changed_shards, (std::set<std::size_t>{0U, 2U, 3U}));
 }
 

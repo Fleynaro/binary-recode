@@ -288,7 +288,7 @@ struct SourceMaterializationFunctionMemberAccessMapRequest final {
 };
 
 /// Requests typed mappings for the exact emitted bytes of one generated type header.
-struct SourceMaterializationTypeFileMapRequest final {
+struct SourceMaterializationTypeDeclarationMapRequest final {
     /// Exact UTF-8 source bytes for the selected file generation.
     std::string_view source;
     /// Canonical type descriptors in the selected file and its bounded include closure.
@@ -452,8 +452,8 @@ struct SourceMaterializationInput final {
     std::vector<GeneratedSourceFile> dependency_files;
     /// Relevant type descriptors for this file and its required include closure only.
     std::vector<DataTypeDescriptor> types;
-    /// Type-file bindings required to resolve the selected type/include closure.
-    std::vector<DataTypeFileBinding> type_files;
+    /// Generic physical files required to resolve the selected type/include closure.
+    std::vector<GeneratedSourceFile> generated_source_files;
     /// Globals assigned to this physical file or shard.
     std::vector<GeneratedGlobalSymbol> globals;
     /// Function snapshots assigned to this physical file.
@@ -546,7 +546,7 @@ struct SourceMaterializationGlobalSymbolOverlayRequest final {
     std::function<void(std::string_view, const std::function<bool(std::string_view)>&)> visit_aliases;
 };
 
-/// Requests normalization of legacy/current global shard members against canonical alias identities.
+/// Requests normalization of indexed global shard members against canonical alias identities.
 struct SourceMaterializationGlobalShardOwnershipRequest final {
     /// Selected shard layouts already loaded from indexed generated-source-file queries.
     std::map<std::size_t, GeneratedSourceFile> files_by_shard;
@@ -564,14 +564,12 @@ struct SourceMaterializationGlobalShardPlanRequest final {
     std::size_t candidate_count{};
     /// Visits the caller's existing symbol container without copying its potentially large map into the request.
     std::function<void(const std::function<void(const GeneratedGlobalSymbol&)>&)> visit_candidates;
-    /// Existing global declaration count by shard after the runtime has normalized legacy ownership snapshots.
+    /// Existing global declaration count by shard after the runtime has normalized current memberships.
     std::map<std::size_t, std::size_t> existing_member_counts;
     /// True when the candidate identity is a non-canonical alias and must not receive a declaration.
     std::function<bool(std::string_view)> is_alias;
     /// True when the indexed reverse owner projection already assigns the candidate to any generated file.
     std::function<bool(std::string_view)> has_indexed_owner;
-    /// True when a legacy file layout already owns the candidate despite a missing reverse owner row.
-    std::function<bool(std::string_view)> has_legacy_file_owner;
     /// Maximum number of candidates considered by one bounded planning operation.
     std::size_t maximum_candidates{1000000U};
     /// Maximum global declarations assigned to one shard.

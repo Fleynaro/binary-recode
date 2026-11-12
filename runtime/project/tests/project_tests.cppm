@@ -263,9 +263,7 @@ TEST(ProjectRuntimeTest, TypeBatchCorrelationDoesNotRepeatAfterProjectReopen) {
     type.kind = core::DataTypeKind::structure;
     type.size = 4U;
     type.alignment = 4U;
-    type.file_id = "file.batch-reopen-correlation";
-    core::DataTypeFileBinding binding{type.file_id, "types/reopen_batch.h", {type.id}, true};
-    const auto initial = session->upsert_data_type_with_file(type, binding);
+    const auto initial = session->upsert_data_type(type);
     ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
 
     session->close();
@@ -278,7 +276,7 @@ TEST(ProjectRuntimeTest, TypeBatchCorrelationDoesNotRepeatAfterProjectReopen) {
         auto current = session->query()->data_type(type.id);
         ASSERT_TRUE(current);
         current->name = name;
-        const auto updated = session->upsert_data_type_with_file(std::move(*current), binding);
+        const auto updated = session->upsert_data_type(std::move(*current));
         ASSERT_TRUE(updated) << (updated ? "" : updated.error().message);
     }
     const auto final_type = session->query()->data_type(type.id);

@@ -31,8 +31,8 @@ struct QueryContext final {
     const std::map<core::EntityId, core::Symbol>& symbols;
     /// Immutable data descriptors shared by projection snapshots and indexed by stable type identity.
     const std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>>& types;
-    /// Data-type file bindings indexed by stable binding identity.
-    const std::map<std::string, core::DataTypeFileBinding>& type_files;
+    /// Shared physical source files indexed by stable file identity.
+    const std::map<std::string, core::GeneratedSourceFile>& generated_source_files;
 };
 
 /// Implements immutable-copy project queries over the reducer-owned canonical rows.
@@ -292,18 +292,6 @@ public:
         return iterator == context.types.end() ? std::nullopt : std::optional{*iterator->second};
     }
 
-    /// Returns data-type bindings in deterministic path order rather than map identity order.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    [[nodiscard]] static std::vector<core::DataTypeFileBinding> data_type_files(const QueryContext& context) {
-        const std::shared_lock lock(context.mutex);
-        std::vector<core::DataTypeFileBinding> result;
-        result.reserve(context.type_files.size());
-        for (const auto& [unused, file] : context.type_files)
-            result.push_back(file);
-        std::ranges::sort(result,
-                          [](const auto& left, const auto& right) { return left.relative_path < right.relative_path; });
-        return result;
-    }
 };
 
 } // namespace recode::runtime::projections::software_model::query

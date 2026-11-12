@@ -30,48 +30,5 @@ using undefined4 = ::std::uint32_t;
 
 #endif // RECODE_TYPE_DECL_c2b143135e2d72c1
 
-// Unprototyped decompiler function type used by indirect calls.
-using code = ::std::uint64_t(...);
-
-// Reconstructs the 64-bit value formed from two 32-bit decompiler operands.
-[[nodiscard]] constexpr ::std::uint64_t CONCAT44(::std::uint32_t high, ::std::uint32_t low) noexcept {
-    return (static_cast<::std::uint64_t>(high) << 32U) | static_cast<::std::uint64_t>(low);
-}
-using float4 = float;
-using float8 = double;
-using uint = ::std::uint32_t;
-using ulong = ::std::uint32_t;
-using uchar = ::std::uint8_t;
-using ushort = ::std::uint16_t;
-
-// Ghidra x86 userops that have no modeled effect in its emulation library.
-inline void LOCK() noexcept {}
-inline void UNLOCK() noexcept {}
-
-// The AVX non-temporal store userop preserves the transferred vector value.
-template <typename T>
-[[nodiscard]] inline T vmovntdq_avx(T value) noexcept { return value; }
-
-// Generic x64 IAT call adapter for read-only materialized sources.
-namespace recode_materialized_import_detail {
-struct result {
-    ::std::uint64_t bits;
-    template <typename T>
-        requires (sizeof(T) <= sizeof(::std::uint64_t) &&
-                  (requires(::std::uint64_t value) { static_cast<T>(value); } ||
-                   requires(::std::uint64_t value) { reinterpret_cast<T>(value); }))
-    constexpr operator T() const noexcept {
-        if constexpr (requires { static_cast<T>(bits); })
-            return static_cast<T>(bits);
-        else
-            return reinterpret_cast<T>(bits);
-    }
-};
-static_assert(sizeof(result) == sizeof(::std::uint64_t));
-using function_type = result(...);
-[[nodiscard]] inline function_type* function(void* slot) noexcept {
-    return reinterpret_cast<function_type*>(slot);
-}
-} // namespace recode_materialized_import_detail
 
 ```

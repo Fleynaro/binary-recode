@@ -16,7 +16,8 @@ through bounded 64-descriptor pages and stored under `types/`. Pointer and array
 lowercase sanitized type names, and descriptors that collide after sanitization are combined into one Markdown file.
 Function reports link to reportable return, parameter, and variable types by display name; pointer and array uses stay
 readable without links. Type pages link field and signature uses by name without showing stable IDs, omit revision and
-the `Referenced types` section, and end with C++ rendered by the same type-header builder used for source artifacts.
+the `Referenced types` section, and end with C++ rendered by the same type-header builder used for source artifacts,
+restricted to the report's single type even when its project header is shared with other entities.
 The fixture verifies relative links, collision merging, stale report removal in rewrite mode, and the final generated
 code section for each type.
 The integration executable links `ReCode::RuntimeRpc` so this architecture-level test exercises the runtime report

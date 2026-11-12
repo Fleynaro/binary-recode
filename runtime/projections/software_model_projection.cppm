@@ -11,6 +11,7 @@ import recode.core.contracts.project_query;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
 import recode.core.events.function;
+import recode.core.events.generated_source;
 import recode.core.events.symbol;
 import recode.core.events.type;
 import recode.runtime.storage.projection;
@@ -311,7 +312,7 @@ public:
         const bool has_materialized_rows =
             !instructions_.empty() || !instruction_sequences_.empty() || !instruction_override_addresses_.empty() ||
             !listing_chunk_scopes_.empty() || !functions_.empty() || !data_objects_.empty() || !regions_.empty() ||
-            !symbols_.empty() || !types_.empty() || !type_files_.empty() || !last_modified_at_.empty();
+            !symbols_.empty() || !types_.empty() || !generated_source_files_.empty() || !last_modified_at_.empty();
         if (revision_.value != 0U || last_event_id_ || has_materialized_rows) {
             span.result("in_memory_state_requires_replay");
             return false;
@@ -351,7 +352,7 @@ public:
         const bool has_materialized_rows =
             !instructions_.empty() || !instruction_sequences_.empty() || !instruction_override_addresses_.empty() ||
             !listing_chunk_scopes_.empty() || !functions_.empty() || !data_objects_.empty() || !regions_.empty() ||
-            !symbols_.empty() || !types_.empty() || !type_files_.empty() || !last_modified_at_.empty();
+            !symbols_.empty() || !types_.empty() || !generated_source_files_.empty() || !last_modified_at_.empty();
         if (has_materialized_rows && !durable_checkpoint_only_) {
             span.result("in_memory_rows_require_reducer");
             return false;
@@ -368,7 +369,7 @@ public:
         regions_.clear();
         symbols_.clear();
         types_.clear();
-        type_files_.clear();
+        generated_source_files_.clear();
         last_modified_at_.clear();
         revision_ = checkpoint.revision;
         last_event_id_ = checkpoint.last_event_id;
@@ -395,7 +396,7 @@ public:
         regions_.clear();
         symbols_.clear();
         types_.clear();
-        type_files_.clear();
+        generated_source_files_.clear();
         last_modified_at_.clear();
         last_event_id_.reset();
         revision_ = core::Revision{0};
@@ -436,7 +437,7 @@ public:
         regions_.clear();
         symbols_.clear();
         types_.clear();
-        type_files_.clear();
+        generated_source_files_.clear();
         last_modified_at_.clear();
         last_event_id_.reset();
         revision_ = core::Revision{0};
@@ -831,13 +832,6 @@ public:
                     page.rows = std::move(*rows);
                     break;
                 }
-                case Kind::data_type_files: {
-                    auto rows = decode_rows.template operator()<core::DataTypeFileBinding>(
-                        [](const auto& model) { return model.data_type_files(); });
-                    if (!rows) return std::unexpected(rows.error());
-                    page.rows = std::move(*rows);
-                    break;
-                }
             }
             const auto hydrate_namespace_rows = [this](auto& rows) -> core::Result<void> {
                 using Row = typename std::remove_reference_t<decltype(rows)>::value_type;
@@ -888,11 +882,6 @@ public:
                 Page page{Kind::data_types, offset, types_.size(), std::vector<core::DataTypeDescriptor>{}};
                 if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model data-type page offset is out of range"));
                 std::get<std::vector<core::DataTypeDescriptor>>(page.rows) = copy_type_map_page(types_, offset, limit); return page;
-            }
-            case Kind::data_type_files: {
-                Page page{Kind::data_type_files, offset, type_files_.size(), std::vector<core::DataTypeFileBinding>{}};
-                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model type-file page offset is out of range"));
-                std::get<std::vector<core::DataTypeFileBinding>>(page.rows) = copy_stable_map_page(type_files_, offset, limit); return page;
             }
             default:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, "Project-model enumeration page family is not supported"));
@@ -4290,77 +4279,18 @@ public:
             "Maximum type-size lookup requires the indexed SQLite entity query"));
     }
 
-    /// Returns all generated type-file bindings in deterministic path order.
-    [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
-        return read_all_enumeration_rows<core::DataTypeFileBinding>(
-            core::contracts::ProjectModelEnumerationKind::data_type_files, "data_type_files");
-    }
-
-    /// Resolves one generated type-file binding by stable identity through the current entity index.
-    /// @param id Stable identity of the generated header binding selected by a type descriptor.
-    /// @return The verified current binding, no value when absent, or an index/history/decode diagnostic.
-    [[nodiscard]] core::Result<std::optional<core::DataTypeFileBinding>>
-    data_type_file(std::string_view id) const override {
-        if (id.empty() || id.size() > 4096U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Project-model type-file identity is outside its supported bounds"));
-        const auto entity_query = entity_query_handle();
-        if (!entity_query)
-            return std::unexpected(entity_query.error());
-        auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::data_type_files, id);
-        if (!event) {
-            log_entity_query_failure("data_type_file", event.error());
-            return std::unexpected(event.error());
-        }
-        if (!*event)
-            return std::optional<core::DataTypeFileBinding>{};
-        auto decoded = decode_entity_row<core::DataTypeFileBinding>(
-            **event, [](const auto& model) { return model.data_type_files(); });
-        if (!decoded) {
-            log_entity_query_failure("data_type_file_decode", decoded.error());
-            return std::unexpected(decoded.error());
-        }
-        if (decoded->id != id)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "Type-file identity index returned a binding outside the requested identity"));
-        return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
-    }
-
-    /// Resolves one generated type-file binding through the indexed SQLite path lookup.
-    /// @param relative_path Canonical project-relative header path selected by Global Search.
-    /// @return The current binding, no value for an unbound path, or a storage/event diagnostic.
-    [[nodiscard]] core::Result<std::optional<core::DataTypeFileBinding>>
-    data_type_file_by_path(std::string_view relative_path) const override {
-        if (relative_path.empty() || relative_path.size() > 4096U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Project-model type-file path is outside its supported bounds"));
-        const auto entity_query = entity_query_handle();
-        if (!entity_query)
-            return std::unexpected(entity_query.error());
-        auto event = (*entity_query)->type_file_by_path(relative_path);
-        if (!event) {
-            log_entity_query_failure("data_type_file_by_path", event.error());
-            return std::unexpected(event.error());
-        }
-        if (!*event)
-            return std::optional<core::DataTypeFileBinding>{};
-        auto decoded = decode_entity_row<core::DataTypeFileBinding>(
-            **event, [](const auto& model) { return model.data_type_files(); });
-        if (!decoded) {
-            log_entity_query_failure("data_type_file_by_path_decode", decoded.error());
-            return std::unexpected(decoded.error());
-        }
-        if (decoded->relative_path != relative_path)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "Type-file path index returned a binding outside the requested canonical path"));
-        return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
-    }
-
     /// Resolves one generated-source file and its complete file-local layout from the indexed file identity.
     [[nodiscard]] core::Result<std::optional<core::GeneratedSourceFile>>
     generated_source_file(std::string_view id) const override {
+        // Standalone reducer tests and explicitly in-memory projections have no durable provider; the exact-ID map
+        // still supports a bounded lookup without copying the complete file inventory into the query path.
+        if (!reference_store_ && !pinned_entity_query_) {
+            std::shared_lock lock(mutex_);
+            const auto file = generated_source_files_.find(std::string{id});
+            if (file == generated_source_files_.end())
+                return std::optional<core::GeneratedSourceFile>{};
+            return std::optional<core::GeneratedSourceFile>{file->second};
+        }
         const auto entity_query = entity_query_handle();
         if (!entity_query)
             return std::unexpected(entity_query.error());
@@ -4441,29 +4371,6 @@ public:
         if (!page)
             log_entity_query_failure("generated_source_file_page", page.error());
         return page;
-    }
-
-    /// Resolves only the generated-header memberships required by selected source descriptors.
-    /// @param type_ids Type identities whose generated include paths are needed by the renderer.
-    /// @return Indexed current type-to-header mappings, or an argument, storage, or integrity diagnostic.
-    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelTypeFilePath>>
-    data_type_file_paths_for_types(std::span<const std::string> type_ids) const override {
-        if (type_ids.size() > core::contracts::maximum_project_model_type_file_path_lookup_count)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "Project-model generated-header lookup exceeds its supported type-identity bound"));
-        const auto entity_query = entity_query_handle();
-        if (!entity_query)
-            return std::unexpected(entity_query.error());
-        auto paths = (*entity_query)->type_file_paths_for_types(type_ids);
-        if (!paths) {
-            log_entity_query_failure("data_type_file_paths_for_types", paths.error());
-            return std::unexpected(paths.error());
-        }
-        std::ranges::sort(*paths, [](const auto& left, const auto& right) {
-            return std::tie(left.type_id, left.relative_path) < std::tie(right.type_id, right.relative_path);
-        });
-        return paths;
     }
 
     /// Returns the currently replayed chunk scopes owned by one producer/candidate for rerun invalidation.
@@ -5711,8 +5618,6 @@ public:
             rows = model_query::SoftwareModelQuery::memory_regions(context);
         else if constexpr (std::same_as<Row, core::DataTypeDescriptor>)
             rows = model_query::SoftwareModelQuery::data_types(context);
-        else if constexpr (std::same_as<Row, core::DataTypeFileBinding>)
-            rows = model_query::SoftwareModelQuery::data_type_files(context);
         else
             static_assert(!sizeof(Row), "Unsupported project-model entity row type");
         if (rows.size() != 1U)
@@ -5793,14 +5698,14 @@ public:
         snapshot.symbols_ = symbols_;
         // Snapshot copies share immutable nested type graphs instead of duplicating every field and parameter vector.
         snapshot.types_ = types_;
-        snapshot.type_files_ = type_files_;
+        snapshot.generated_source_files_ = generated_source_files_;
         snapshot.last_modified_at_ = last_modified_at_;
     }
 
     /// Creates a borrowed read view for non-reference project rows protected by the projection lock.
     [[nodiscard]] model_query::QueryContext query_context() const {
         return {mutex_, revision_, last_modified_at_, instructions_, functions_, data_objects_, regions_, symbols_, types_,
-                type_files_};
+                generated_source_files_};
     }
 
     /// Reports whether the live query head intentionally keeps canonical rows only in SQLite.
@@ -6032,23 +5937,24 @@ public:
             if (!id)
                 return std::unexpected(id.error());
             erase_row(types_, *id, journal);
-            for (auto binding = type_files_.begin(); binding != type_files_.end();) {
-                const auto current = binding++;
-                if (std::ranges::find(current->second.type_ids, *id) == current->second.type_ids.end())
-                    continue;
-                // Type removal updates only bindings that actually mention the type, preserving every unrelated row.
-                auto replacement = current->second;
-                replacement.type_ids.erase(
-                    std::remove(replacement.type_ids.begin(), replacement.type_ids.end(), *id),
-                    replacement.type_ids.end());
-                const auto binding_id = current->first;
-                replace_row(type_files_, binding_id, std::move(replacement), journal);
-            }
-        } else if (event.event_type == "TypeFileRemoved") {
-            auto id = require("id");
-            if (!id)
-                return std::unexpected(id.error());
-            erase_row(type_files_, *id, journal);
+            if (!reference_store_ || !durable_checkpoint_only_)
+                for (auto source_file = generated_source_files_.begin(); source_file != generated_source_files_.end();) {
+                    const auto current = source_file++;
+                    const auto has_type = std::ranges::any_of(current->second.members, [&](const auto& member) {
+                        return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                               member.entity_id == *id;
+                    });
+                    if (!has_type)
+                        continue;
+                    // A type tombstone only adjusts matching member rows in the shared file model.
+                    auto replacement = current->second;
+                    std::erase_if(replacement.members, [&](const auto& member) {
+                        return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                               member.entity_id == *id;
+                    });
+                    const auto file_id = current->first;
+                    replace_row(generated_source_files_, file_id, std::move(replacement), journal);
+                }
         } else if (event.event_type == "TypeStateChanged") {
             if (!core::events::has_supported_type_event_schema(event.schema_version, fields))
                 return std::unexpected(core::Error::make(
@@ -6090,7 +5996,6 @@ public:
                 type.source_archive = fields.at("source_archive");
             type.declaration = fields.contains("declaration") ? fields.at("declaration") : "";
             type.comment = fields.contains("comment") ? fields.at("comment") : "";
-            type.file_id = fields.contains("file_id") ? fields.at("file_id") : "";
             if (fields.contains("source_priority")) {
                 std::int64_t priority{};
                 const auto value = fields.at("source_priority");
@@ -6174,32 +6079,80 @@ public:
             const auto type_id = type.id;
             auto immutable_type = std::make_shared<const core::DataTypeDescriptor>(std::move(type));
             replace_row(types_, type_id, std::move(immutable_type), journal);
-        } else if (event.event_type == "TypeFileStateChanged") {
+        } else if (event.event_type == "GeneratedSourceFileStateChanged") {
+            if (event.aggregate_kind != "generated_source_file" ||
+                event.schema_version != core::events::generated_source_file_event_schema_version)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source file event identity or schema is invalid"));
+            auto file = core::events::decode_generated_source_file_fields(fields);
+            if (!file || file->id != event.aggregate_id)
+                return std::unexpected(file ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                 "Generated-source file event identity is inconsistent")
+                                            : file.error());
+            if (fields.at("membership_snapshot") == "0") {
+                if (const auto current = generated_source_files_.find(file->id);
+                    current != generated_source_files_.end())
+                    file->members = current->second.members;
+            }
+            if (!reference_store_) {
+                // Preserve the key before moving the decoded record; argument evaluation could otherwise observe its
+                // moved-from ID and place the row under an empty identity.
+                const auto file_id = file->id;
+                replace_row(generated_source_files_, file_id, std::move(*file), journal);
+            }
+        } else if (event.event_type == "GeneratedSourceFileRemoved") {
             auto id = require("id");
-            auto path = require("relative_path");
-            auto count = number("type_count");
-            if (!id || !path || !count)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid type-file state event"));
-            core::DataTypeFileBinding file;
-            file.id = std::move(*id);
-            file.relative_path = std::move(*path);
-            file.readonly = !fields.contains("readonly") || fields.at("readonly") == "1";
-            if (fields.contains("revision")) {
-                const auto revision = number("revision");
-                if (!revision)
-                    return std::unexpected(revision.error());
-                file.revision = *revision;
+            if (!id || event.aggregate_kind != "generated_source_file" ||
+                event.schema_version != core::events::event_schema_versions::generated_source_file_removed ||
+                fields.size() != 1U || *id != event.aggregate_id)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source removal identity or payload is invalid"));
+            if (!reference_store_)
+                erase_row(generated_source_files_, *id, journal);
+        } else if (event.event_type == "GeneratedSourceMemberStateChanged" ||
+                   event.event_type == "GeneratedSourceMemberRemoved") {
+            const bool state_changed = event.event_type == "GeneratedSourceMemberStateChanged";
+            const auto expected_schema = state_changed
+                                             ? core::events::event_schema_versions::generated_source_member_state_changed
+                                             : core::events::event_schema_versions::generated_source_member_removed;
+            if (event.aggregate_kind != "generated_source_member" || event.schema_version != expected_schema ||
+                !(state_changed ? core::events::has_supported_generated_source_member_state_fields_v1(fields)
+                                : core::events::has_supported_generated_source_member_removed_fields_v1(fields)) ||
+                fields.at("file_id") != event.aggregate_id)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source member event identity or payload is invalid"));
+            if (!reference_store_) {
+                const auto file = generated_source_files_.find(fields.at("file_id"));
+                if (file == generated_source_files_.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        std::format("Generated-source member references missing file '{}' at event {} ({}).",
+                                    fields.at("file_id"), event.global_sequence, event.event_type)));
+                const auto kind = core::generated_source_entity_kind_from_name(fields.at("entity_kind"));
+                const auto role = core::generated_source_entity_role_from_name(fields.at("role"));
+                if (!kind || !role)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Generated-source member has an invalid kind or role"));
+                const core::GeneratedSourceFileMember member{*kind, fields.at("entity_id"), *role};
+                auto replacement = file->second;
+                const auto current = std::ranges::find(replacement.members, member);
+                std::size_t ordinal{};
+                if (state_changed) {
+                    auto parsed_ordinal = required_number("ordinal");
+                    if (!parsed_ordinal || *parsed_ordinal > replacement.members.size())
+                        return std::unexpected(parsed_ordinal ? core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "Generated-source member ordinal is out of range")
+                                                              : parsed_ordinal.error());
+                    ordinal = static_cast<std::size_t>(*parsed_ordinal);
+                }
+                if (current != replacement.members.end())
+                    replacement.members.erase(current);
+                if (state_changed)
+                    replacement.members.insert(replacement.members.begin() + static_cast<std::ptrdiff_t>(ordinal),
+                                               member);
+                const auto file_id = replacement.id;
+                replace_row(generated_source_files_, file_id, std::move(replacement), journal);
             }
-            for (std::uint64_t index = 0; index < *count; ++index) {
-                const auto iterator = fields.find("type." + std::to_string(index));
-                if (iterator == fields.end())
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::event_corrupt, "Type-file event is missing a member"));
-                file.type_ids.push_back(iterator->second);
-            }
-            const auto file_id = file.id;
-            replace_row(type_files_, file_id, std::move(file), journal);
         } else if (event.event_type == "DataObjectStateChanged") {
             if (event.schema_version != core::events::data_object_event_schema_version ||
                 !core::events::has_supported_data_object_event_fields_v1(fields))
@@ -6841,8 +6794,8 @@ public:
     std::optional<core::Error> listing_query_error_;
     /// Immutable data-type descriptors shared by projection snapshots and indexed by stable type identity.
     std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> types_;
-    /// Generated data-type file bindings indexed by file identity.
-    std::map<std::string, core::DataTypeFileBinding> type_files_;
+    /// Generic generated-source file records indexed by stable file identity.
+    std::map<std::string, core::GeneratedSourceFile> generated_source_files_;
     /// Revision at which each data type was last modified.
     std::map<std::string, std::uint64_t> last_modified_at_;
 };

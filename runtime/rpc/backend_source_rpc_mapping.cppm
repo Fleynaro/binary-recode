@@ -394,11 +394,11 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     if (!search_request_id.empty())
         span.attribute("recode.search.request_id", search_request_id);
     const auto path = required_string(params, "documentPath");
-    const auto* type_file_path_value = params.find("typeFileRelativePath");
-    if (type_file_path_value != nullptr &&
-        (!type_file_path_value->is_string() || type_file_path_value->string().empty() ||
-         type_file_path_value->string().size() > 4096U))
-        throw RpcError{-32602, "typeFileRelativePath must be a nonempty project-relative path"};
+    const auto* generated_file_path_value = params.find("generatedFileRelativePath");
+    if (generated_file_path_value != nullptr &&
+        (!generated_file_path_value->is_string() || generated_file_path_value->string().empty() ||
+         generated_file_path_value->string().size() > 4096U))
+        throw RpcError{-32602, "generatedFileRelativePath must be a nonempty project-relative path"};
     const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
     if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
         throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
@@ -461,29 +461,32 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     if ((selected_global_id != nullptr || selected_function_id != nullptr || !selected_function_ids.empty()) &&
         !query)
         throw RpcError{-32001, "A project must be open to map selected generated entities."};
-    // Only generated type headers need a type-file binding; function and global maps use separate snapshots.
-    const auto selected_type_file_path = type_file_path_value != nullptr
-                                             ? std::optional<std::string>{type_file_path_value->string()}
-                                             : GeneratedSourceRepository::type_header_relative_path(
-                                                   path, context_.project_state.descriptor.rootPath);
-    const auto lookup_mode = !query                                ? "no_project_query"
-                             : type_file_path_value != nullptr     ? "explicit_type_file"
-                             : selected_type_file_path.has_value() ? "derived_type_file"
-                                                                   : "non_type_document";
+    const auto selected_generated_file_path = generated_file_path_value != nullptr
+                                                  ? GeneratedSourceRepository::generated_source_relative_path(
+                                                        generated_file_path_value->string(),
+                                                        context_.project_state.descriptor.rootPath)
+                                                  : GeneratedSourceRepository::generated_source_relative_path(
+                                                        path, context_.project_state.descriptor.rootPath);
+    const auto lookup_mode = !query                                      ? "no_project_query"
+                             : generated_file_path_value != nullptr        ? "explicit_generated_file"
+                             : selected_generated_file_path.has_value() ? "derived_generated_file"
+                                                                        : "external_document";
     span.attribute("recode.rpc.source.map.lookup_mode", lookup_mode);
-    std::vector<core::DataTypeFileBinding> data_type_files;
-    if (query && selected_type_file_path) {
-        // Resolve one selected header by its SQLite index instead of copying every generated type-file binding.
-        auto selected_file = query->data_type_file_by_path(*selected_type_file_path);
+    std::vector<core::GeneratedSourceFile> generated_source_files;
+    if (query && selected_generated_file_path) {
+        // Resolve only the selected physical file and its complete member list through the path index.
+        auto selected_file = query->generated_source_file_by_path(*selected_generated_file_path);
         if (!selected_file)
-            throw RpcError{-32001,
-                           "Unable to resolve the selected generated type file: " + selected_file.error().message};
+            throw RpcError{-32001, "Unable to resolve the selected generated source file: " +
+                                       selected_file.error().message};
         if (*selected_file) {
-            if ((**selected_file).relative_path != *selected_type_file_path)
-                throw RpcError{-32602, "The selected generated type path does not match its indexed binding."};
-            data_type_files.push_back(std::move(**selected_file));
+            if ((**selected_file).relative_path != *selected_generated_file_path)
+                throw RpcError{-32602, "The selected generated path does not match its indexed file."};
+            generated_source_files.push_back(std::move(**selected_file));
+            const auto& selected_layout = generated_source_files.empty() ? std::optional<core::GeneratedSourceFile>{}
+                                                                          : std::optional<core::GeneratedSourceFile>{generated_source_files.back()};
             const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                data_type_files.back().relative_path;
+                                *selected_generated_file_path;
             std::error_code file_error;
             const bool materialized = std::filesystem::is_regular_file(target, file_error);
             // On Windows, filesystem status helpers report a missing path through `ec` instead of returning
@@ -492,15 +495,12 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 file_error.clear();
             if (file_error)
                 throw RpcError{-32001,
-                               "Unable to inspect the selected generated type header: " + file_error.message()};
-            if (!materialized) {
-                // A deferred source/tree inventory may omit a valid indexed header. Publish only its owning
-                // binding so F12 does not trigger a project-wide source-tree walk.
-                static_cast<void>(publish_type_header(data_type_files.back().id, {}));
-                span.attribute("recode.source.map.type_header_materialized_on_demand", true);
+                               "Unable to inspect the selected generated source file: " + file_error.message()};
+            if (!materialized && selected_layout) {
+                // A deferred source/tree inventory may omit a valid indexed file. Publish only the selected file.
+                static_cast<void>(publish_generated_source_file(selected_layout->id));
+                span.attribute("recode.source.map.file_materialized_on_demand", true);
             }
-        } else {
-            throw RpcError{-32602, "No indexed generated type header owns the selected path."};
         }
     }
     if (query && selected_global_id != nullptr) {
@@ -623,7 +623,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
         if (!declaration) {
             // The global search can select a canonical symbol before an untyped declaration has been added to
             // the shared header. Publish only that identity, then resolve its marker in the generated file.
-            static_cast<void>(publish_global_type_header(selected_global_id->string()));
+            static_cast<void>(publish_global_source_file(selected_global_id->string()));
             declaration = find_declaration();
             span.attribute("recode.rpc.source.map.global_header_materialized_on_demand", true);
         }
@@ -670,14 +670,14 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                     TypeRendering::qualified_source_name_start(declaration->second, *type_position);
                 const auto qualified_type_end = *type_position + type_token.size();
                 std::string definition_type_path;
-                const std::array requested_type_ids{concrete_type->id};
-                const auto memberships = query->data_type_file_paths_for_types(requested_type_ids);
-                if (memberships) {
-                    const auto membership = std::ranges::find(*memberships, concrete_type->id,
-                                                              &core::contracts::ProjectModelTypeFilePath::type_id);
-                    if (membership != memberships->end())
-                        definition_type_path = membership->relative_path;
-                }
+                const auto membership = query->generated_source_file_for_member(
+                    core::GeneratedSourceEntityKind::data_type, concrete_type->id,
+                    core::GeneratedSourceEntityRole::declaration);
+                if (!membership)
+                    throw RpcError{-32001, "Unable to resolve generated type source ownership: " +
+                                               membership.error().message};
+                if (membership->has_value())
+                    definition_type_path = membership->value().relative_path;
                 auto type_edit =
                     object({{"range", source_range(declaration->first,
                                                    static_cast<std::uint32_t>(qualified_type_start),
@@ -823,16 +823,28 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     std::size_t type_descriptor_requested_count{};
     std::size_t type_descriptor_result_count{};
     std::size_t type_descriptor_fallback_lookup_count{};
-    if (query && !data_type_files.empty()) {
+    std::vector<core::GeneratedSourceFile> selected_source_files;
+    if (selected_generated_layout && query) {
+        const auto has_type_declarations = std::ranges::any_of(
+            selected_generated_layout->members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            });
+        if (has_type_declarations)
+            selected_source_files.push_back(*selected_generated_layout);
+    }
+    if (query && !selected_source_files.empty()) {
         telemetry::Span prefetch_span{"source.map.type_descriptor_prefetch", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "source"};
-        const auto& selected_file = data_type_files.front();
+        const auto& selected_file = selected_source_files.front();
         std::unordered_set<std::string> owner_type_ids;
-        owner_type_ids.reserve(selected_file.type_ids.size());
-        for (const auto& type_id : selected_file.type_ids)
-            if (!type_id.empty())
-                owner_type_ids.emplace(type_id);
-        std::vector<std::string> pending_type_ids(selected_file.type_ids.begin(), selected_file.type_ids.end());
+        std::vector<std::string> pending_type_ids;
+        for (const auto& member : selected_file.members)
+            if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                member.role == core::GeneratedSourceEntityRole::declaration) {
+                owner_type_ids.emplace(member.entity_id);
+                pending_type_ids.push_back(member.entity_id);
+            }
         prefetch_type_descriptor_closure(query, owner_type_ids, std::move(pending_type_ids), *type_lookup_cache,
                                          prefetch_span, type_descriptor_batch_count,
                                          type_descriptor_requested_count, type_descriptor_result_count,
@@ -851,7 +863,14 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     }
     span.attribute(
         "recode.rpc.source.map.type_descriptor.owner_count",
-        static_cast<std::int64_t>(data_type_files.empty() ? 0U : data_type_files.front().type_ids.size()));
+        static_cast<std::int64_t>(selected_source_files.empty()
+                                      ? 0U
+                                      : std::ranges::count_if(selected_source_files.front().members,
+                                                              [](const auto& member) {
+                                                                  return member.entity_kind ==
+                                                                             core::GeneratedSourceEntityKind::data_type &&
+                                                                         member.role == core::GeneratedSourceEntityRole::declaration;
+                                                              })));
     span.attribute("recode.rpc.source.map.type_descriptor.requested_count",
                    static_cast<std::int64_t>(type_descriptor_requested_count));
     span.attribute("recode.rpc.source.map.type_descriptor.batch_count",
@@ -923,7 +942,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
         .source_version = source_version(),
         .materialization_service = context_.materialization_service.get(),
         .project_open = query != nullptr,
-        .data_type_files = std::span<const core::DataTypeFileBinding>{data_type_files},
+        .generated_source_files = std::span<const core::GeneratedSourceFile>{selected_source_files},
         .functions = source_map_functions,
         .function_layout_count = context_.query_state.project_function_count,
         .functions_match_document = functions_match_document,
@@ -949,16 +968,15 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 auto type = query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
                 return type_lookup_cache->emplace(key, std::move(type)).first->second;
             },
-        .render_type_file =
-            [this, query, &data_type_files, type_lookup_cache,
-             selected_generated_layout](const auto& types, std::string_view relative_path) {
+        .render_type_declarations =
+            [this, query, selected_generated_layout](const auto&, std::string_view relative_path) {
                 std::optional<core::GeneratedSourceFile> generic_layout;
                 if (selected_generated_layout && selected_generated_layout->relative_path == relative_path) {
                     generic_layout = selected_generated_layout;
                 } else {
                     const auto layout_result = query->generated_source_file_by_path(relative_path);
                     if (!layout_result)
-                        throw RpcError{-32001, "Unable to resolve source-map type-header layout: " +
+                        throw RpcError{-32001, "Unable to resolve source-map file layout: " +
                                                    layout_result.error().message};
                     generic_layout = std::move(*layout_result);
                 }
@@ -966,42 +984,36 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 if (selected_relative_path.is_absolute() || selected_relative_path.has_root_name() ||
                     std::ranges::any_of(selected_relative_path,
                                         [](const auto& component) { return component == ".."; }))
-                    throw RpcError{-32001, "Generated type source-map path is not a safe project-relative path"};
+                    throw RpcError{-32001, "Generated source-map path is not a safe project-relative path"};
                 const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                     selected_relative_path;
                 std::error_code source_status_error;
                 const bool source_exists = std::filesystem::exists(target, source_status_error);
                 if (source_status_error)
-                    throw RpcError{-32001, "Unable to inspect the current generated type header: " +
+                        throw RpcError{-32001, "Unable to inspect the current generated source header: " +
                                                source_status_error.message()};
                 if (source_exists) {
                     std::error_code file_size_error;
                     const auto file_size = std::filesystem::file_size(target, file_size_error);
                     if (file_size_error)
-                        throw RpcError{-32001, "Unable to size the current generated type header: " +
+                        throw RpcError{-32001, "Unable to size the current generated source header: " +
                                                    file_size_error.message()};
                     constexpr std::uintmax_t maximum_type_map_source_bytes = 16U * 1024U * 1024U;
                     if (file_size > maximum_type_map_source_bytes)
-                        throw RpcError{-32001, "Current generated type header exceeds the 16 MiB source-map limit"};
+                        throw RpcError{-32001, "Current generated source header exceeds the 16 MiB source-map limit"};
                     std::ifstream input{target, std::ios::binary};
                     if (!input)
-                        throw RpcError{-32001, "Unable to open the current generated type header for mapping"};
+                        throw RpcError{-32001, "Unable to open the current generated source header for mapping"};
                     std::string current_source(static_cast<std::size_t>(file_size), '\0');
                     if (file_size != 0U) {
                         input.read(current_source.data(), static_cast<std::streamsize>(file_size));
                         if (input.gcount() != static_cast<std::streamsize>(file_size))
-                            throw RpcError{-32001, "Current generated type header changed while being mapped"};
+                            throw RpcError{-32001, "Current generated source header changed while being mapped"};
                     }
                     return current_source;
                 }
-                const auto binding =
-                    std::ranges::find(data_type_files, relative_path, &core::DataTypeFileBinding::relative_path);
-                if (binding == data_type_files.end())
-                    return generated_type_file(types, relative_path, query, nullptr, {}, type_lookup_cache,
-                                               generic_layout ? std::addressof(*generic_layout) : nullptr);
-                return generated_type_file(types, relative_path, query, std::addressof(*binding), {},
-                                           type_lookup_cache,
-                                           generic_layout ? std::addressof(*generic_layout) : nullptr);
+                return generated_source_header_content(
+                    relative_path, query, generic_layout ? std::addressof(*generic_layout) : nullptr);
             },
         .global_entries =
             [this, query, include_global_entries, selected_generated_layout](std::string_view path) {

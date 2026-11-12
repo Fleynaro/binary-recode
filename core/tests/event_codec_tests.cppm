@@ -256,18 +256,11 @@ TEST(CoreEventTest, FunctionAndTypeNamesAreNormalizedWhileOriginalSpellingsStayI
     const auto type_event = events::type_state_changed(
         ProjectId{"codec-project"}, type, CorrelationId{"codec-correlation-ns"});
     const auto type_fields = events::decode_fields(type_event.payload);
-    EXPECT_EQ(type_event.schema_version, 4U);
+    EXPECT_EQ(type_event.schema_version, events::type_event_schema_version);
     EXPECT_EQ(type_fields.at("namespace_id"), "namespace-types");
     EXPECT_EQ(type_fields.at("name"), "lambda_captured_state");
     EXPECT_EQ(type_fields.at("source_name"), "lambda<captured_state>");
-    EXPECT_TRUE(events::has_supported_type_event_fields_v4(type_fields));
     EXPECT_TRUE(events::has_supported_type_event_schema(type_event.schema_version, type_fields));
-    auto legacy_type_v3_fields = type_fields;
-    legacy_type_v3_fields.erase("namespace_id");
-    EXPECT_TRUE(events::has_supported_type_event_schema(3U, legacy_type_v3_fields));
-    auto legacy_type_fields = legacy_type_v3_fields;
-    legacy_type_fields.erase("source_name");
-    EXPECT_TRUE(events::has_supported_type_event_schema(2U, legacy_type_fields));
 
     Symbol symbol;
     symbol.id = EntityId{"symbol-namespaced"};
@@ -285,7 +278,7 @@ TEST(CoreEventTest, FunctionAndTypeNamesAreNormalizedWhileOriginalSpellingsStayI
     legacy_symbol_fields.erase("namespace_id");
     EXPECT_TRUE(events::has_supported_symbol_event_schema(4U, legacy_symbol_fields));
     EXPECT_TRUE(events::validate_active_event_schema("FunctionStateChanged", 3U));
-    EXPECT_TRUE(events::validate_active_event_schema("TypeStateChanged", 2U));
+    EXPECT_TRUE(events::validate_active_event_schema("TypeStateChanged", events::type_event_schema_version));
 }
 
 /// Verifies point listing events preserve typed operands and cross-space flow facts through the core wire codec.

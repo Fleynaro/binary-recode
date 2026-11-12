@@ -160,13 +160,10 @@ public:
             selected_global_id = selected_global->string();
         }
         bool known_document = false;
-        const bool selected_global_header =
-            !selected_global_id.empty() && std::filesystem::path{normalized_path}.extension() == ".h";
-        if (GeneratedSourceRepository::is_global_source_path(normalized_path, context_.project_root) ||
-            selected_global_header) {
+        if (!selected_global_id.empty() && std::filesystem::path{normalized_path}.extension() == ".h") {
             known_document = true;
             // A nearby generated marker limits the map to one declaration instead of rebuilding every global range.
-            // The selected-identity path also supports custom mixed headers; source/map validates that the global's
+            // The selected-identity path also supports shared generated headers; source/map validates that the global's
             // indexed file owner matches this exact .h path before returning a declaration range.
             JsonValue::Object source_map_params{{"documentPath", path}};
             if (!selected_global_id.empty()) {
@@ -194,37 +191,17 @@ public:
                 return JsonValue{std::move(result)};
             }
         }
-        auto type_relative_path = GeneratedSourceRepository::type_header_relative_path(
+        const auto extension = std::filesystem::path{normalized_path}.extension();
+        const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
             normalized_path, context_.project_root);
-        bool selected_generic_type_header{};
-        if (!type_relative_path && context_.query && std::filesystem::path{normalized_path}.extension() == ".h") {
-            // Grouped types can live in any managed generated header. Classify a custom path only after an exact,
-            // indexed membership lookup confirms that this file owns a type declaration.
-            const auto generated_relative_path = GeneratedSourceRepository::generated_source_relative_path(
-                normalized_path, context_.project_root);
-            if (generated_relative_path) {
-                const auto generated_file = context_.query->generated_source_file_by_path(*generated_relative_path);
-                if (!generated_file)
-                    throw RpcError{-32000, generated_file.error().message};
-                if (generated_file->has_value() &&
-                    std::ranges::any_of(generated_file->value().members, [](const auto& member) {
-                        return member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
-                               member.role == core::GeneratedSourceEntityRole::declaration;
-                    })) {
-                    type_relative_path = *generated_relative_path;
-                    selected_generic_type_header = true;
-                }
-            }
-        }
-        if (context_.query && type_relative_path) {
-            // source/map performs the indexed file lookup and builds ranges from the same current bytes. Reusing that
-            // one response avoids a second data_type_file_by_path query for every cursor request.
+        if (context_.query && relative_path && (extension == ".h" || extension == ".cpp")) {
+            // Resolve every materialized C++ path through the same indexed physical-file record, independent of
+            // whether it contains types, functions, globals, or a mixture.
             if (static_cast<std::uint64_t>(line) > std::numeric_limits<std::uint32_t>::max() ||
                 static_cast<std::uint64_t>(character) > std::numeric_limits<std::uint32_t>::max())
                 throw RpcError{-32602, "Source cursor exceeds the supported 32-bit coordinate range"};
-            JsonValue::Object source_map_params{{"documentPath", path}};
-            if (selected_generic_type_header)
-                source_map_params.emplace("typeFileRelativePath", *type_relative_path);
+            JsonValue::Object source_map_params{{"documentPath", path},
+                                                {"generatedFileRelativePath", *relative_path}};
             if (!selected_function_id.empty())
                 source_map_params.emplace("functionId", selected_function_id);
             const auto source_map = context_.source_map(
@@ -316,23 +293,15 @@ public:
                     return JsonValue{std::move(result)};
                 }
 
-                // Grouped headers can contain both type layouts and method declarations; after a type-map miss,
-                // continue to the explicitly selected function instead of treating the entire file as type-only.
+                // A mixed file may contain a function alongside other mapped entities; continue to the explicitly
+                // selected member when its own source range did not match this cursor.
                 if (selected_function_id.empty())
                     return JsonValue{};
             }
 
-            // Empty maps are uncommon, but distinguish a valid declaration-free header from an unknown source path.
-            // This fallback is intentionally skipped whenever source/map found any entities in the selected header.
-            const auto file_lookup = context_.query->data_type_file_by_path(*type_relative_path);
-            if (!file_lookup)
-                throw RpcError{-32000, file_lookup.error().message};
-            if (file_lookup->has_value()) {
-                known_document = true;
-                // Keep function prototypes in mixed generated headers reachable when the type map is empty here.
-                if (selected_function_id.empty())
-                    return JsonValue{};
-            }
+            known_document = true;
+            if (selected_function_id.empty())
+                return JsonValue{};
         }
         std::optional<core::FunctionSnapshot> selected_function;
         if (!selected_function_id.empty()) {

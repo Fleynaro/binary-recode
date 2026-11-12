@@ -51,11 +51,6 @@ public:
         }
 
         core::SourceMaterializationGlobalShardOwnership result;
-        for (const auto& [id, owner] : owners) {
-            static_cast<void>(owner);
-            result.existing_global_owner_ids.insert(id);
-        }
-
         for (auto& [shard, file] : request.files_by_shard) {
             std::vector<core::GeneratedSourceFileMember> normalized_members;
             normalized_members.reserve(file.members.size());

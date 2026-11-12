@@ -49,12 +49,12 @@ namespace core = recode::core;
 namespace storage = recode::runtime::storage;
 namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
+
 /// Whitelists event families that leave function identity and input snapshots unchanged.
 /// Function, instruction, memory, object, analysis, and migration events deliberately require backfill.
 [[nodiscard]] bool preserves_function_registry_revision(std::span<const core::events::EventDraft> drafts) noexcept {
     return !drafts.empty() && std::ranges::all_of(drafts, [](const auto& draft) {
         return draft.event_type == "TypeStateChanged" || draft.event_type == "TypeRemoved" ||
-               draft.event_type == "TypeFileStateChanged" || draft.event_type == "TypeFileRemoved" ||
                draft.event_type == "SymbolStateChanged" || draft.event_type == "SymbolRemoved" ||
                draft.event_type == "NamespaceCreated" || draft.event_type == "NamespaceRenamed" ||
                draft.event_type == "GeneratedSourceFileStateChanged" ||
@@ -431,7 +431,6 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     type.element_count = model.value("element_count", 0U);
     type.declaration = model.value("declaration", std::string{});
     type.comment = model.value("comment", std::string{});
-    type.file_id = model.value("file_id", std::string{});
     if (model.contains("source_archive") && model["source_archive"].is_string())
         type.source_archive = model["source_archive"].get<std::string>();
     if (model.contains("fields")) {
@@ -502,31 +501,62 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     return promote_migration_type(*model);
 }
 
-/// Converts an imported header membership row into the canonical project type-file binding.
-/// @param entity View of a normalized type-file record.
-/// @return Type-file binding or an integrity diagnostic.
-[[nodiscard]] core::Result<core::DataTypeFileBinding> promote_migration_data_type_file(
+/// Converts one imported physical source record into the canonical shared file model.
+/// @param entity View of a normalized generated-source file record.
+/// @return Validated source file and entity memberships or an integrity diagnostic.
+[[nodiscard]] core::Result<core::GeneratedSourceFile> promote_migration_generated_source_file(
     const MigrationEntityView& entity) {
-    if (const auto error = validate_migration_entity(entity, "data_type_file"))
+    if (const auto error = validate_migration_entity(entity, "generated_source_file"))
         return std::unexpected(*error);
     const auto model = entity.payload.find("model");
     if (model == entity.payload.end() || !model->is_object() || !model->contains("id") || !(*model)["id"].is_string() ||
         !model->contains("relative_path") || !(*model)["relative_path"].is_string() ||
-        !model->contains("type_ids") || !(*model)["type_ids"].is_array())
-        return std::unexpected(migration_entity_error("A normalized type-file binding is malformed"));
-    core::DataTypeFileBinding binding;
-    binding.id = (*model)["id"].get<std::string>();
-    binding.relative_path = (*model)["relative_path"].get<std::string>();
-    binding.readonly = model->value("readonly", true);
-    binding.revision = model->value("revision", std::uint64_t{});
-    for (const auto& id : (*model)["type_ids"]) {
-        if (!id.is_string() || id.get_ref<const std::string&>().empty())
-            return std::unexpected(migration_entity_error("A normalized type-file member identity is invalid"));
-        binding.type_ids.push_back(id.get<std::string>());
+        !model->contains("kind") || !(*model)["kind"].is_string() || !model->contains("members") ||
+        !(*model)["members"].is_array())
+        return std::unexpected(migration_entity_error("A normalized generated-source file is malformed"));
+    core::GeneratedSourceFile file;
+    file.id = (*model)["id"].get<std::string>();
+    file.relative_path = (*model)["relative_path"].get<std::string>();
+    const auto raw_kind = (*model)["kind"].get<std::string>();
+    if (raw_kind == "header")
+        file.kind = core::GeneratedSourceFileKind::header;
+    else if (raw_kind == "implementation")
+        file.kind = core::GeneratedSourceFileKind::implementation;
+    else
+        return std::unexpected(migration_entity_error("A normalized generated-source file has an unknown kind"));
+    const auto raw_order = model->value("order_mode", std::string{"manual"});
+    if (raw_order == "automatic")
+        file.order_mode = core::GeneratedSourceOrderMode::automatic;
+    else if (raw_order == "manual")
+        file.order_mode = core::GeneratedSourceOrderMode::manual;
+    else
+        return std::unexpected(migration_entity_error("A normalized generated-source file has an unknown order mode"));
+    file.sort_key = model->value("sort_key", std::string{"name"});
+    file.group_by_namespace = model->value("group_by_namespace", false);
+    file.revision = model->value("revision", std::uint64_t{});
+    if (model->contains("namespace_order")) {
+        if (!(*model)["namespace_order"].is_array())
+            return std::unexpected(migration_entity_error("A normalized generated-source namespace order is invalid"));
+        for (const auto& item : (*model)["namespace_order"]) {
+            if (!item.is_string())
+                return std::unexpected(migration_entity_error("A normalized generated-source namespace is invalid"));
+            file.namespace_order.push_back(item.get<std::string>());
+        }
     }
-    if (binding.id.empty() || binding.relative_path.empty() || binding.type_ids.empty())
-        return std::unexpected(migration_entity_error("A normalized type-file binding is empty"));
-    return binding;
+    for (const auto& member : (*model)["members"]) {
+        if (!member.is_object() || !member.contains("entity_kind") || !member["entity_kind"].is_string() ||
+            !member.contains("entity_id") || !member["entity_id"].is_string() ||
+            !member.contains("role") || !member["role"].is_string())
+            return std::unexpected(migration_entity_error("A normalized generated-source member is malformed"));
+        const auto kind = core::generated_source_entity_kind_from_name(member["entity_kind"].get_ref<const std::string&>());
+        const auto role = core::generated_source_entity_role_from_name(member["role"].get_ref<const std::string&>());
+        if (!kind || !role)
+            return std::unexpected(migration_entity_error("A normalized generated-source member has an unknown kind or role"));
+        file.members.push_back({*kind, member["entity_id"].get<std::string>(), *role});
+    }
+    if (const auto invalid = core::validate_generated_source_file(file))
+        return std::unexpected(migration_entity_error(*invalid));
+    return file;
 }
 
 /// Converts one normalized instruction into the normal listing chunk instruction model.
@@ -696,7 +726,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
 /// Holds one normalized stream entity after its payload has been parsed and its typed value promoted.
 using PromotedMigrationEntity =
     std::variant<std::monostate, core::Instruction, core::FunctionSnapshot, core::Symbol,
-                 core::DataTypeDescriptor, core::DataTypeFileBinding, std::optional<core::DataObject>, core::Reference,
+                 core::DataTypeDescriptor, core::GeneratedSourceFile, std::optional<core::DataObject>, core::Reference,
                  core::ListingBookmark>;
 
 struct PreparedMigrationEntity final {
@@ -824,7 +854,7 @@ struct PreparedMigrationEntity final {
         return prepared;
     }
     const bool supported = source.kind == "instruction" || source.kind == "function" || source.kind == "symbol" ||
-                           source.kind == "data_type" || source.kind == "data_type_file" ||
+                           source.kind == "data_type" || source.kind == "generated_source_file" ||
                            source.kind == "string" || source.kind == "reference" || source.kind == "bookmark";
     if (!supported)
         return prepared;
@@ -872,10 +902,10 @@ struct PreparedMigrationEntity final {
         if (!promoted)
             return fail(promoted.error(), "decode_data_type");
         prepared.value = std::move(*promoted);
-    } else if (kind == "data_type_file") {
-        auto promoted = promote_migration_data_type_file(entity);
+    } else if (kind == "generated_source_file") {
+        auto promoted = promote_migration_generated_source_file(entity);
         if (!promoted)
-            return fail(promoted.error(), "decode_data_type_file");
+            return fail(promoted.error(), "decode_generated_source_file");
         prepared.value = std::move(*promoted);
     } else if (kind == "string") {
         auto promoted = promote_migration_string(entity);
@@ -1407,8 +1437,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         page.push_back({{"identity", function.function_identity}, {"fingerprint", function.input_fingerprint}});
     nlohmann::json source_files = nlohmann::json::array();
     for (const auto& identity : task.page_source_files)
-        source_files.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
-    return nlohmann::json{{"schemaVersion", 1},
+        source_files.push_back(identity.id);
+    return nlohmann::json{{"schemaVersion", 2},
                           {"projectRevision", task.project_revision},
                           {"worklistRunId", task.worklist_run_id},
                           {"completedFunctions", task.completed_functions},
@@ -1420,7 +1450,6 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                           {"pageEnqueued", task.page_enqueued},
                           {"forceAll", task.force_all},
                           {"functionScanComplete", task.function_scan_complete},
-                          {"sourceFileCursorKind", static_cast<std::uint8_t>(task.source_file_cursor.kind)},
                           {"sourceFileCursorId", task.source_file_cursor.id},
                           {"pageSourceFiles", std::move(source_files)},
                           {"sourceFilePageEnqueued", task.source_file_page_enqueued},
@@ -1435,7 +1464,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 [[nodiscard]] std::optional<DecompileAllFunctionsTask> parse_decompile_all_task(std::string_view payload_json) {
     const auto json = nlohmann::json::parse(payload_json, nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 2 ||
         !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
         !json.contains("worklistRunId") || !json["worklistRunId"].is_number_unsigned() ||
         !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
@@ -1452,10 +1481,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     for (const auto name : {"completedSourceFiles", "failedSourceFiles"})
         if (!json.contains(name) || !json[name].is_number_unsigned())
             return std::nullopt;
-    if (!json.contains("sourceFileCursorKind") || !json["sourceFileCursorKind"].is_number_unsigned() ||
-        json["sourceFileCursorKind"].get<std::uint64_t>() >
-            static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
-        !json.contains("sourceFileCursorId") || !json["sourceFileCursorId"].is_string() ||
+    if (!json.contains("sourceFileCursorId") || !json["sourceFileCursorId"].is_string() ||
         json["sourceFileCursorId"].get_ref<const std::string&>().size() > 4096U ||
         !json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
         json["pageSourceFiles"].size() > maximum_decompile_all_source_file_page_size)
@@ -1475,23 +1501,16 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     task.page_enqueued = json["pageEnqueued"].get<bool>();
     task.force_all = json["forceAll"].get<bool>();
     task.function_scan_complete = json["functionScanComplete"].get<bool>();
-    task.source_file_cursor = {static_cast<core::SourceFileIdentityKind>(json["sourceFileCursorKind"].get<std::uint8_t>()),
-                               json["sourceFileCursorId"].get<std::string>()};
+    task.source_file_cursor = {json["sourceFileCursorId"].get<std::string>()};
     task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
     task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
     task.failed_source_files = json["failedSourceFiles"].get<std::uint64_t>();
     task.source_files_complete = json["sourceFilesComplete"].get<bool>();
     for (const auto& source_file : json["pageSourceFiles"]) {
-        if (!source_file.is_object() || !source_file.contains("kind") || !source_file["kind"].is_number_unsigned() ||
-            source_file["kind"].get<std::uint64_t>() >
-                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
-            !source_file.contains("id") || !source_file["id"].is_string() ||
-            source_file["id"].get_ref<const std::string&>().empty() ||
-            source_file["id"].get_ref<const std::string&>().size() > 4096U)
+        if (!source_file.is_string() || source_file.get_ref<const std::string&>().empty() ||
+            source_file.get_ref<const std::string&>().size() > 4096U)
             return std::nullopt;
-        task.page_source_files.push_back(
-            {static_cast<core::SourceFileIdentityKind>(source_file["kind"].get<std::uint8_t>()),
-             source_file["id"].get<std::string>()});
+        task.page_source_files.push_back({source_file.get<std::string>()});
     }
     if (json.contains("signatureArtifactRunCeiling"))
         task.artifact_source_run_id_exclusive_ceiling = json["signatureArtifactRunCeiling"].get<std::int64_t>();
@@ -1561,11 +1580,11 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     const auto serialize_files = [](std::span<const core::SourceFileIdentity> identities) {
         nlohmann::json result = nlohmann::json::array();
         for (const auto& identity : identities)
-            result.push_back({{"kind", static_cast<std::uint8_t>(identity.kind)}, {"id", identity.id}});
+            result.push_back(identity.id);
         return result;
     };
     const auto state = nlohmann::json{
-        {"schemaVersion", 1}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
+        {"schemaVersion", 2}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
         {"includeFiles", serialize_files(task.include_file_seeds)},
         {"sourceFiles", serialize_files(task.source_file_seeds)},
         {"sourceFileSeedsEnqueued", task.source_file_seeds_enqueued},
@@ -1581,13 +1600,9 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         {"discoveredFunctions", task.discovered_functions}, {"completedFunctions", task.completed_functions},
         {"functionErrorCount", task.function_error_count},
         {"functionCoverageIncomplete", task.function_coverage_incomplete},
-        {"entityFileCursorKind", static_cast<std::uint8_t>(task.entity_file_cursor.kind)},
         {"entityFileCursorId", task.entity_file_cursor.id},
-        {"includeFileCursorKind", static_cast<std::uint8_t>(task.include_file_cursor.kind)},
         {"includeFileCursorId", task.include_file_cursor.id},
-        {"pendingFileCursorKind", static_cast<std::uint8_t>(task.pending_file_cursor.kind)},
         {"pendingFileCursorId", task.pending_file_cursor.id},
-        {"fileWorkCursorKind", static_cast<std::uint8_t>(task.file_work_cursor.kind)},
         {"fileWorkCursorId", task.file_work_cursor.id}, {"pageSourceFiles", serialize_files(task.page_source_files)},
         {"sourceFileSeedsStaged", task.source_file_seeds_staged},
         {"entityFileDiscoveryComplete", task.entity_file_discovery_complete},
@@ -1600,13 +1615,13 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         {"completedSourceFiles", task.completed_source_files},
         {"sourceFileErrorCount", task.source_file_error_count},
         {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
-    return "source-refresh-impact-v1;" + state.dump();
+    return "source-refresh-impact-v2;" + state.dump();
 }
 
 /// Parses a bounded impact-scope coordinator state without accepting unbounded persisted pages or seed lists.
 [[nodiscard]] std::optional<SourceRefreshImpactTask>
 parse_source_refresh_impact_task(std::string_view payload) {
-    constexpr std::string_view prefix{"source-refresh-impact-v1;"};
+    constexpr std::string_view prefix{"source-refresh-impact-v2;"};
     constexpr std::size_t maximum_seeds{256U};
     constexpr std::size_t maximum_page_size{500U};
     constexpr std::size_t maximum_identity_bytes{4096U};
@@ -1614,7 +1629,7 @@ parse_source_refresh_impact_task(std::string_view payload) {
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1)
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 2)
         return std::nullopt;
     const auto is_u64 = [&json](std::string_view name) {
         return json.contains(name) && json[std::string{name}].is_number_unsigned();
@@ -1697,14 +1712,10 @@ parse_source_refresh_impact_task(std::string_view payload) {
                              entry["id"].get<std::string>(), entry["facet"].get<std::string>()});
     }
     const auto parse_identity = [](const nlohmann::json& entry) -> std::optional<core::SourceFileIdentity> {
-        if (!entry.is_object() || !entry.contains("kind") || !entry["kind"].is_number_unsigned() ||
-            entry["kind"].get<std::uint64_t>() >
-                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
-            !entry.contains("id") || !entry["id"].is_string() || entry["id"].get_ref<const std::string&>().empty() ||
-            entry["id"].get_ref<const std::string&>().size() > maximum_identity_bytes)
+        if (!entry.is_string() || entry.get_ref<const std::string&>().empty() ||
+            entry.get_ref<const std::string&>().size() > maximum_identity_bytes)
             return std::nullopt;
-        return core::SourceFileIdentity{static_cast<core::SourceFileIdentityKind>(entry["kind"].get<std::uint8_t>()),
-                                        entry["id"].get<std::string>()};
+        return core::SourceFileIdentity{entry.get<std::string>()};
     };
     const auto parse_files = [&parse_identity](const nlohmann::json& array,
                                                 std::vector<core::SourceFileIdentity>& target) {
@@ -1732,22 +1743,17 @@ parse_source_refresh_impact_task(std::string_view payload) {
             return std::nullopt;
         task.page_functions.push_back(identity.get<std::string>());
     }
-    const auto read_cursor = [&json](std::string_view kind_key, std::string_view id_key,
-                                     core::SourceFileIdentity& target) {
-        if (!json.contains(kind_key) || !json[std::string{kind_key}].is_number_unsigned() ||
-            json[std::string{kind_key}].get<std::uint64_t>() >
-                static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout) ||
-            !json.contains(id_key) || !json[std::string{id_key}].is_string() ||
+    const auto read_cursor = [&json](std::string_view id_key, core::SourceFileIdentity& target) {
+        if (!json.contains(id_key) || !json[std::string{id_key}].is_string() ||
             json[std::string{id_key}].get_ref<const std::string&>().size() > maximum_identity_bytes)
             return false;
-        target = {static_cast<core::SourceFileIdentityKind>(json[std::string{kind_key}].get<std::uint8_t>()),
-                  json[std::string{id_key}].get<std::string>()};
+        target = {json[std::string{id_key}].get<std::string>()};
         return true;
     };
-    if (!read_cursor("entityFileCursorKind", "entityFileCursorId", task.entity_file_cursor) ||
-        !read_cursor("includeFileCursorKind", "includeFileCursorId", task.include_file_cursor) ||
-        !read_cursor("pendingFileCursorKind", "pendingFileCursorId", task.pending_file_cursor) ||
-        !read_cursor("fileWorkCursorKind", "fileWorkCursorId", task.file_work_cursor) ||
+    if (!read_cursor("entityFileCursorId", task.entity_file_cursor) ||
+        !read_cursor("includeFileCursorId", task.include_file_cursor) ||
+        !read_cursor("pendingFileCursorId", task.pending_file_cursor) ||
+        !read_cursor("fileWorkCursorId", task.file_work_cursor) ||
         !std::ranges::is_sorted(task.keys, [](const auto& left, const auto& right) {
             return std::tie(left.entity_kind, left.entity_id, left.facet) <
                    std::tie(right.entity_kind, right.entity_id, right.facet);
@@ -1774,22 +1780,19 @@ parse_source_refresh_impact_task(std::string_view payload) {
     for (auto key : {"functionDiscoveryCursor", "functionWorkCursor", "pageFunctions", "functionSeedsStaged",
                      "functionDiscoveryComplete", "functionsComplete", "functionPageEnqueued", "discoveredFunctions",
                      "completedFunctions", "functionErrorCount", "functionCoverageIncomplete", "worklistRunId",
-                     "entityFileCursorKind", "entityFileCursorId",
-                     "includeFileCursorKind", "includeFileCursorId", "pendingFileCursorKind", "pendingFileCursorId",
-                     "fileWorkCursorKind", "fileWorkCursorId", "pageSourceFiles", "sourceFileSeedsStaged",
+                     "entityFileCursorId", "includeFileCursorId", "pendingFileCursorId", "fileWorkCursorId",
+                     "pageSourceFiles", "sourceFileSeedsStaged",
                      "entityFileDiscoveryComplete", "includeFileDiscoveryComplete", "pendingFileDiscoveryStarted",
                      "pendingFileDiscoveryComplete", "sourceFilesComplete", "sourceFilePageEnqueued",
                      "discoveredSourceFiles", "completedSourceFiles", "sourceFileErrorCount",
                      "sourceFileCoverageIncomplete"})
         json.erase(key);
-    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v1;" + json.dump());
+    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v2;" + json.dump());
 }
 
-/// Builds a compact resource key that preserves owner-table identity in all durable file-task lookups.
+/// Builds a compact stable key for one physical file in all durable source-task lookups.
 [[nodiscard]] std::string source_file_task_resource_key(const recode::core::SourceFileIdentity& identity) {
-    std::string material{"source-file-resource-v1;"};
-    material += std::to_string(static_cast<std::uint8_t>(identity.kind));
-    material.push_back(';');
+    std::string material{"source-file-resource-v2;"};
     material += std::to_string(identity.id.size());
     material.push_back(':');
     material += identity.id;
@@ -1808,55 +1811,42 @@ parse_source_refresh_impact_task(std::string_view payload) {
                                            std::to_string(forced_generation_id));
 }
 
-/// Serializes execution data for one typed source-file regeneration; cache scope is mutable input, not task identity.
+/// Serializes execution data for one generated-file regeneration; cache scope is execution-only state.
 [[nodiscard]] std::string serialize_regenerate_source_file_task(const RegenerateSourceFileTask& task) {
-    const nlohmann::json payload{{"schemaVersion", 2},
-                                 {"sourceKind", static_cast<std::uint8_t>(task.identity.kind)},
-                                 {"sourceId", task.identity.id},
+    const nlohmann::json payload{{"schemaVersion", 3},
+                                 {"fileId", task.identity.id},
                                  {"sourceCacheGenerationId", task.source_cache_generation_id}};
-    return "regenerate-source-file-v2;" + payload.dump();
+    return "regenerate-source-file-v3;" + payload.dump();
 }
 
-/// Parses stable file identity plus optional execution-only cache scope, accepting older identity-only payloads.
+/// Parses the current file identity plus optional execution-only cache scope.
 [[nodiscard]] std::optional<RegenerateSourceFileTask>
 parse_regenerate_source_file_task(std::string_view payload) {
-    constexpr std::string_view legacy_prefix{"regenerate-source-file-v1;"};
-    constexpr std::string_view current_prefix{"regenerate-source-file-v2;"};
-    const bool legacy_payload = payload.starts_with(legacy_prefix);
-    const auto prefix = legacy_payload ? legacy_prefix : current_prefix;
-    if (!legacy_payload && !payload.starts_with(current_prefix))
+    constexpr std::string_view prefix{"regenerate-source-file-v3;"};
+    if (!payload.starts_with(prefix))
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() ||
-        json["schemaVersion"].get<int>() != (legacy_payload ? 1 : 2) ||
-        !json.contains("sourceKind") || !json["sourceKind"].is_number_unsigned() ||
-        json["sourceKind"].get<std::uint64_t>() >
-            static_cast<std::uint8_t>(recode::core::SourceFileIdentityKind::function_layout) ||
-        !json.contains("sourceId") || !json["sourceId"].is_string() ||
-        json["sourceId"].get_ref<const std::string&>().empty() ||
-        json["sourceId"].get_ref<const std::string&>().size() > 4096U)
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 3 ||
+        !json.contains("fileId") || !json["fileId"].is_string() ||
+        json["fileId"].get_ref<const std::string&>().empty() ||
+        json["fileId"].get_ref<const std::string&>().size() > 4096U)
         return std::nullopt;
     std::uint64_t source_cache_generation_id{};
-    if (!legacy_payload) {
-        if (!json.contains("sourceCacheGenerationId"))
+    if (!json.contains("sourceCacheGenerationId"))
+        return std::nullopt;
+    const auto& generation = json["sourceCacheGenerationId"];
+    if (generation.is_number_unsigned())
+        source_cache_generation_id = generation.get<std::uint64_t>();
+    else if (generation.is_number_integer()) {
+        const auto value = generation.get<std::int64_t>();
+        if (value < 0)
             return std::nullopt;
-        const auto& generation = json["sourceCacheGenerationId"];
-        if (generation.is_number_unsigned())
-            source_cache_generation_id = generation.get<std::uint64_t>();
-        else if (generation.is_number_integer()) {
-            const auto value = generation.get<std::int64_t>();
-            if (value < 0)
-                return std::nullopt;
-            source_cache_generation_id = static_cast<std::uint64_t>(value);
-        } else {
-            return std::nullopt;
-        }
+        source_cache_generation_id = static_cast<std::uint64_t>(value);
+    } else {
+        return std::nullopt;
     }
-    return RegenerateSourceFileTask{{static_cast<recode::core::SourceFileIdentityKind>(
-                                        json["sourceKind"].get<std::uint8_t>()),
-                                    json["sourceId"].get<std::string>()},
-                                   source_cache_generation_id};
+    return RegenerateSourceFileTask{{json["fileId"].get<std::string>()}, source_cache_generation_id};
 }
 
 /// Reads the shared source-cache generation from a queued file task; older persisted rows safely use generation zero.
@@ -1867,9 +1857,7 @@ parse_source_file_cache_generation(std::string_view parameters_json) {
     const auto json = nlohmann::json::parse(parameters_json, nullptr, false);
     if (json.is_discarded() || !json.is_object())
         return std::nullopt;
-    const auto generation_key = json.contains("sourceCacheGenerationId")
-                                    ? std::string_view{"sourceCacheGenerationId"}
-                                    : std::string_view{"sourceGenerationId"};
+    const auto generation_key = std::string_view{"sourceCacheGenerationId"};
     if (!json.contains(generation_key))
         return std::uint64_t{};
     const auto& generation = json[generation_key];
@@ -1893,8 +1881,7 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
                                          std::uint64_t forced_generation_id = 0U,
                                          std::uint64_t source_cache_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
-    const nlohmann::json parameters{{"sourceKind", static_cast<std::uint8_t>(task.identity.kind)},
-                                    {"sourceId", task.identity.id}};
+    const nlohmann::json parameters{{"fileId", task.identity.id}};
     return {.queue_name = "decompilation",
             .task_kind = "regenerate_source_file",
             .deduplication_key = resource_key,
@@ -3291,7 +3278,7 @@ public:
         return dependency_index_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
-    /// Rebuilds the type/field page index after migration publishes generated type-file bindings.
+    /// Rebuilds the type/field page index after migration publishes generated-source member records.
     [[nodiscard]] core::Result<void> rebuild_type_search_page_projection() {
         std::scoped_lock lock{mutex_};
         if (state_.status == ProjectStatus::closed || !projection_store_)
@@ -3974,9 +3961,10 @@ public:
                         auto& type = std::get<core::DataTypeDescriptor>(entity.value);
                         promoted = queue_event(core::events::type_state_changed(config_.id, type, correlation),
                                                entity.kind, 1U);
-                    } else if (entity.kind == "data_type_file") {
-                        auto& file = std::get<core::DataTypeFileBinding>(entity.value);
-                        promoted = queue_event(core::events::type_file_state_changed(config_.id, file, correlation),
+                    } else if (entity.kind == "generated_source_file") {
+                        auto& file = std::get<core::GeneratedSourceFile>(entity.value);
+                        promoted = queue_event(core::events::generated_source_file_state_changed(
+                                                   config_.id, file, correlation, true),
                                                entity.kind, 1U);
                     } else if (entity.kind == "string") {
                         auto& string = std::get<std::optional<core::DataObject>>(entity.value);
@@ -4014,7 +4002,7 @@ public:
                         return std::unexpected(promoted.error());
                     }
                     if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
-                        entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
+                        entity.kind == "data_type" || entity.kind == "generated_source_file" || string_materialized ||
                         entity.kind == "reference" || entity.kind == "bookmark" || entity.kind == "memory_bytes")
                         materialized_entity_count = source_record_count >
                                                            std::numeric_limits<std::uint64_t>::max() -
@@ -4023,7 +4011,7 @@ public:
                                                        : materialized_entity_count + source_record_count;
                     if (entity.kind != "instruction" && entity.kind != "reference" &&
                         entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
-                        entity.kind != "data_type_file" && entity.kind != "bookmark" &&
+                        entity.kind != "generated_source_file" && entity.kind != "bookmark" &&
                         entity.kind != "memory_bytes" && !string_materialized) {
                         const auto family = projection_entity_indices.find(entity.kind);
                         if (family != projection_entity_indices.end())
@@ -5184,7 +5172,7 @@ private:
             std::vector<core::SourceFileIdentity> identities;
             identities.reserve(owners->size());
             for (const auto& owner : *owners)
-                identities.push_back({core::SourceFileIdentityKind::generated_layout, owner.file_id});
+                identities.push_back({owner.file_id});
             if (const auto staged = dependency_index_->stage_source_refresh_files(task_id, worklist_run_id,
                                                                                    identities);
                 !staged)
@@ -5705,7 +5693,7 @@ private:
         const auto source_cache_generation = parsed->source_cache_generation_id != 0U
                                                  ? parsed->source_cache_generation_id
                                                  : *legacy_source_cache_generation;
-        span.attribute("recode.source.file.identity_kind", static_cast<std::int64_t>(parsed->identity.kind));
+        span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
         span.attribute("recode.source.file.cache_generation_id",
                        static_cast<std::int64_t>(source_cache_generation));
@@ -6371,127 +6359,6 @@ public:
         return committed->committed_revision;
     }
 
-    /// Commits a type snapshot and its generated-file binding in one event batch.
-    /// @param type Data type descriptor to validate, persist, or render.
-    /// @param file Generated data-type file binding to create, update, or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
-                               std::optional<core::Revision> expected = std::nullopt,
-                               bool regenerate_source_file = false) {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
-        const auto correlation = core::CorrelationId{core::make_identifier("type-batch", next_operation_++)};
-        const auto count = file ? 2U : 1U;
-        const auto requested_name = type.name;
-        const auto current_type = projection_->data_type(type.id);
-        if (type.source_name.empty())
-            type.source_name = current_type && requested_name == current_type->name
-                                   ? current_type->source_name
-                                   : requested_name;
-        else if (current_type && requested_name != current_type->name &&
-                 requested_name != core::events::source_data_type_identifier(type.source_name, type.kind))
-            type.source_name = requested_name;
-        if (type.source_name.empty())
-            type.source_name = requested_name;
-        type.name = core::events::source_data_type_identifier(type.source_name, type.kind);
-        type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
-        auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
-        std::vector<core::SourceFileIdentity> include_file_seeds;
-        std::vector<core::SourceFileIdentity> source_file_regeneration_seeds;
-        if (file) {
-            const auto existing = projection_->data_type_file(file->id);
-            if (!existing)
-                return std::unexpected(existing.error());
-            const bool source_file_changed =
-                !existing->has_value() || existing->value().relative_path != file->relative_path ||
-                existing->value().type_ids != file->type_ids || existing->value().readonly != file->readonly;
-            file->revision = !existing->has_value() ? state_.revision.value + count
-                                                     : existing->value().revision + 1U;
-            const auto add_owner = [&](std::string_view file_id, std::string_view path) {
-                if (file_id.empty() || path.empty())
-                    return;
-                include_file_seeds.push_back({core::SourceFileIdentityKind::data_type_binding,
-                                              std::string{file_id}});
-                const auto layout = projection_->generated_source_file_by_path(path);
-                if (layout && layout->has_value())
-                    include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout,
-                                                  layout->value().id});
-            };
-            if (current_type && current_type->file_id != file->id) {
-                const auto previous = projection_->data_type_file(current_type->file_id);
-                if (!previous)
-                    return std::unexpected(previous.error());
-                if (previous->has_value()) {
-                    add_owner(previous->value().id, previous->value().relative_path);
-                    source_file_regeneration_seeds.push_back(
-                        {core::SourceFileIdentityKind::data_type_binding, previous->value().id});
-                }
-                add_owner(file->id, file->relative_path);
-            } else if (existing->has_value() && existing->value().relative_path != file->relative_path) {
-                add_owner(file->id, existing->value().relative_path);
-                add_owner(file->id, file->relative_path);
-            }
-            if (source_file_changed)
-                source_file_regeneration_seeds.push_back(
-                    {core::SourceFileIdentityKind::data_type_binding, file->id});
-            else if (regenerate_source_file)
-                source_file_regeneration_seeds.push_back(
-                    {core::SourceFileIdentityKind::data_type_binding, file->id});
-        }
-        std::vector<core::events::EventDraft> events;
-        events.push_back(core::events::type_state_changed(config_.id, type, correlation));
-        if (file)
-            events.push_back(core::events::type_file_state_changed(config_.id, *file, correlation));
-        const auto committed = commit(events, expected, std::move(refresh_keys), {}, std::move(include_file_seeds),
-                                      std::move(source_file_regeneration_seeds));
-        if (!committed)
-            return std::unexpected(committed.error());
-        return committed->committed_revision;
-    }
-
-    /// Commits an ordered generated type-file binding through the event log.
-    /// @param file Generated data-type file binding to create, update, or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
-        const auto current = projection_->data_type_file(file.id);
-        if (!current)
-            return std::unexpected(current.error());
-        file.revision = current->has_value() ? current->value().revision + 1U : state_.revision.value + 1U;
-        const auto correlation = core::CorrelationId{core::make_identifier("type-file", next_operation_++)};
-        const auto event = core::events::type_file_state_changed(config_.id, file, correlation);
-        std::vector<core::SourceFileIdentity> include_file_seeds;
-        std::vector<core::SourceFileIdentity> source_file_regeneration_seeds;
-        const bool source_file_changed =
-            !current->has_value() || current->value().relative_path != file.relative_path ||
-            current->value().type_ids != file.type_ids || current->value().readonly != file.readonly;
-        if (source_file_changed)
-            source_file_regeneration_seeds.push_back(
-                {core::SourceFileIdentityKind::data_type_binding, file.id});
-        if (current->has_value() && current->value().relative_path != file.relative_path) {
-            include_file_seeds.push_back({core::SourceFileIdentityKind::data_type_binding, file.id});
-            for (const auto path : {std::string_view{current->value().relative_path},
-                                    std::string_view{file.relative_path}}) {
-                const auto layout = projection_->generated_source_file_by_path(path);
-                if (!layout)
-                    return std::unexpected(layout.error());
-                if (layout->has_value())
-                    include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout,
-                                                  layout->value().id});
-            }
-        }
-        const auto committed = commit(std::span{&event, 1}, expected, {}, {}, std::move(include_file_seeds),
-                                      std::move(source_file_regeneration_seeds));
-        if (!committed)
-            return std::unexpected(committed.error());
-        return committed->committed_revision;
-    }
-
     /// Commits related generated-source file layout and membership snapshots as one synchronous event batch.
     /// @param files Complete target file snapshots ordered so removed ownership is cleared before reassignment.
     /// @param removals Existing file identities whose membership has already been moved elsewhere.
@@ -6597,14 +6464,14 @@ public:
         }
 
         // Release retired paths first so a mutation can safely reuse a path without violating the unique path index.
-        // Their old memberships are restored below only when the target set assigns them to another file.
+        // The tombstone removes every member row owned by that file as part of the same projection batch.
         for (const auto& id : removals)
             events.push_back(core::events::generated_source_file_removed(config_.id, id, correlation));
 
-        // Release every old owner before changed file snapshots insert target memberships. The database's unique
-        // entity-role key then guarantees a single current owner throughout the resulting projection batch.
+        // Release only changed memberships from surviving files before assigning them elsewhere. Rows for a file
+        // being removed are cleared by its tombstone and must not receive a later member event.
         for (const auto& [file_id, current] : previous_files) {
-            if (!current || std::ranges::contains(removals, file_id))
+            if (!current || removed_file_ids.contains(file_id))
                 continue;
             for (const auto& member : current->members) {
                 const auto target = target_members.find(member);
@@ -6614,9 +6481,6 @@ public:
                                                                                correlation));
             }
         }
-
-        // File settings are independent of membership. Each physical file event stays small; indexed member deltas
-        // below change only assignments and manual ordinals that actually differ.
         for (const auto& file : files) {
             const auto& current = previous_files.at(file.id);
             bool membership_changed = !current;
@@ -6637,13 +6501,15 @@ public:
                                           current->namespace_order != file.namespace_order;
             if (settings_changed)
                 events.push_back(core::events::generated_source_file_state_changed(config_.id, file, correlation,
-                                                                                    membership_changed));
+                                                                                    !current));
         }
 
+        // Existing files update only the changed membership and ordinal rows. A new file carries one bounded initial
+        // membership snapshot because there is no prior file record against which to apply member deltas.
         for (const auto& file : files) {
             const auto& current = previous_files.at(file.id);
             if (!current)
-                continue; // New file snapshots already persist their bounded initial member set.
+                continue;
             std::map<core::GeneratedSourceFileMember, std::uint64_t> prior_ordinals;
             for (std::size_t ordinal = 0; ordinal < current->members.size(); ++ordinal)
                 prior_ordinals.emplace(current->members[ordinal], static_cast<std::uint64_t>(ordinal));
@@ -6696,10 +6562,10 @@ public:
                 const auto previous = previous_files.find(file.id);
                 if (previous == previous_files.end() || !previous->second ||
                     previous->second->relative_path != file.relative_path)
-                    include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, file.id});
+                    include_file_seeds.push_back({file.id});
             }
             for (const auto& id : removals)
-                include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout, id});
+                include_file_seeds.push_back({id});
         }
         std::ranges::sort(include_file_seeds);
         include_file_seeds.erase(std::unique(include_file_seeds.begin(), include_file_seeds.end()),
@@ -6709,7 +6575,7 @@ public:
             return std::unexpected(committed.error());
         for (const auto& id : removals) {
             const auto removed = dependency_index_->remove_source_file(
-                {core::SourceFileIdentityKind::generated_layout, id});
+                {id});
             if (!removed)
                 return std::unexpected(removed.error());
         }
@@ -6748,45 +6614,6 @@ public:
         const auto committed = commit(std::span{&event, 1}, expected, std::move(refresh_keys));
         if (!committed)
             return std::unexpected(committed.error());
-        return committed->committed_revision;
-    }
-
-    /// Commits a generated type-file removal through the event log.
-    /// @param file_id Stable identity of the generated file to update or remove.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    [[nodiscard]] core::Result<core::Revision>
-    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt,
-                          bool regenerate_source_file = false) {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
-        const auto current = projection_->data_type_file(file_id);
-        if (!current)
-            return std::unexpected(current.error());
-        std::vector<core::SourceFileIdentity> include_file_seeds;
-        std::vector<core::SourceFileIdentity> source_file_regeneration_seeds;
-        if (current->has_value()) {
-            include_file_seeds.push_back({core::SourceFileIdentityKind::data_type_binding, file_id});
-            if (regenerate_source_file)
-                source_file_regeneration_seeds.push_back(
-                    {core::SourceFileIdentityKind::data_type_binding, file_id});
-            const auto layout = projection_->generated_source_file_by_path(current->value().relative_path);
-            if (!layout)
-                return std::unexpected(layout.error());
-            if (layout->has_value())
-                include_file_seeds.push_back({core::SourceFileIdentityKind::generated_layout,
-                                              layout->value().id});
-        }
-        const auto correlation = core::CorrelationId{core::make_identifier("type-file-remove", next_operation_++)};
-        const auto event = core::events::type_file_removed(config_.id, std::move(file_id), correlation);
-        const auto committed = commit(std::span{&event, 1}, expected, {}, {}, std::move(include_file_seeds),
-                                      std::move(source_file_regeneration_seeds));
-        if (!committed)
-            return std::unexpected(committed.error());
-        if (current->has_value())
-            if (const auto removed = dependency_index_->remove_source_file(
-                    {core::SourceFileIdentityKind::data_type_binding, current->value().id}); !removed)
-                return std::unexpected(removed.error());
         return committed->committed_revision;
     }
 
@@ -7810,9 +7637,7 @@ private:
             output.erase(std::unique(output.begin(), output.end()), output.end());
             if (output.size() > maximum_seed_count ||
                 std::ranges::any_of(output, [](const auto& identity) {
-                    return identity.id.empty() || identity.id.size() > 4096U ||
-                           static_cast<std::uint8_t>(identity.kind) >
-                               static_cast<std::uint8_t>(core::SourceFileIdentityKind::function_layout);
+                return identity.id.empty() || identity.id.size() > 4096U;
                 }))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          std::string{description} + " has an invalid or oversized seed set"));
@@ -8638,7 +8463,21 @@ private:
                 return std::unexpected(owners.error());
             for (const auto& owner : *owners)
                 source_file_regeneration_seeds.push_back(
-                    {core::SourceFileIdentityKind::generated_layout, owner.file_id});
+                    {owner.file_id});
+        }
+        for (std::size_t offset{}; offset < type_ids.size(); offset += source_member_owner_batch_size) {
+            const auto count = std::min(source_member_owner_batch_size, type_ids.size() - offset);
+            std::vector<core::GeneratedSourceFileMember> members;
+            members.reserve(count);
+            for (const auto& type_id : std::span<const std::string>{type_ids}.subspan(offset, count))
+                members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                                   core::GeneratedSourceEntityRole::declaration});
+            const auto owners = projection_->generated_source_member_owners(members);
+            if (!owners)
+                return std::unexpected(owners.error());
+            for (const auto& owner : *owners)
+                source_file_regeneration_seeds.push_back(
+                    {owner.file_id});
         }
 
         for (const auto& assignment : assignments) {
@@ -8688,9 +8527,6 @@ private:
                 type.name = assigned->second;
                 type.source_name = assigned->second;
                 ++type.revision;
-                if (!type.file_id.empty())
-                    source_file_regeneration_seeds.push_back(
-                        {core::SourceFileIdentityKind::data_type_binding, type.file_id});
                 auto type_keys = project_session_detail::type_refresh_keys(&current->second, &type);
                 affected_keys.insert(affected_keys.end(), type_keys.begin(), type_keys.end());
                 auto correction = core::events::type_state_changed(config_.id, type, event_correlation);

@@ -33,6 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 
 #include "types/builtins.h"
+#include "types/player.h"
 
 // <recode-type id="type.player_callback">
 // Parameter player: No comment

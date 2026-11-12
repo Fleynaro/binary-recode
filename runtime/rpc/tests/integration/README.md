@@ -26,7 +26,7 @@ In-process backend fixtures resolve SQLite settings from the test process and pa
 - [`backend_service_source_map_tests.cppm`](backend_service_source_map_tests.cppm) covers generated source maps, source breakpoints, markers, and settings.
 - [`backend_service_source_mutation_tests.cppm`](backend_service_source_mutation_tests.cppm) covers generated parameter/local edits, source identity, call mappings, and global rename propagation.
 - [`backend_service_type_model_tests.cppm`](backend_service_type_model_tests.cppm) covers type CRUD, layout validation, bit fields, and generated ABI compilation.
-- [`backend_service_type_file_tests.cppm`](backend_service_type_file_tests.cppm) covers type-file ordering, ownership, path safety, canonical type mutations, and compiler-ABI sizing for imported wchar arrays.
+- [`backend_service_source_file_tests.cppm`](backend_service_source_file_tests.cppm) covers generic file ownership and lookup, mixed type/global headers, path safety, and compiler-ABI sizing for imported wchar arrays.
 - [`backend_service_source_artifact_tests.cppm`](backend_service_source_artifact_tests.cppm) covers generated headers, runtime-patch artifacts, type dependencies, and primitive aliases.
 - [`backend_service_type_edit_tests.cppm`](backend_service_type_edit_tests.cppm) covers prototype repair, imported pointer types, bit-field access, and analyzer fixture structures.
 - [`backend_service_search_tests.cppm`](backend_service_search_tests.cppm) covers stable global-search categories, cursors, ordering, and validation.

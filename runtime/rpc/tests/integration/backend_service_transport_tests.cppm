@@ -32,15 +32,16 @@ namespace {
 /// Verifies framed dispatch, request correlation, and source-change notification publication for real mutations.
 TEST_F(BackendServiceIntegrationTest, FramedServerCorrelatesMutationAndNotification) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto type_id = "type.rpc.framed";
+    constexpr std::string_view type_id{"type.rpc.framed-notification"};
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", std::string{type_id}}, {"name", "RpcFramedNotification"},
+                                                {"kind", "struct"}, {"size", std::int64_t{4}},
+                                                {"alignment", std::int64_t{4}}})}})));
     const auto request_body = object({{"jsonrpc", "2.0"},
                                       {"id", std::int64_t{71}},
-                                      {"method", "type/create"},
-                                      {"params", object({{"type", object({{"id", type_id},
-                                                                          {"name", "RpcFramed"},
-                                                                          {"kind", "struct"},
-                                                                          {"size", std::int64_t{1}},
-                                                                          {"alignment", std::int64_t{1}}})},
+                                      {"method", "source/entity/location/set"},
+                                      {"params", object({{"entityKind", "type"}, {"entityId", std::string{type_id}},
+                                                         {"role", "declaration"},
                                                          {"relativePath", "types/rpc-framed.h"}})}});
     const auto body = request_body.stringify();
     std::ostringstream framed;
@@ -52,7 +53,7 @@ TEST_F(BackendServiceIntegrationTest, FramedServerCorrelatesMutationAndNotificat
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service().handle(method, params); }};
     server.set_write_completed_hook([&](std::string_view method, const JsonValue& result) {
-        if (method == "type/create")
+        if (method == "source/entity/location/set")
             server.notify("source/changed", object({{"changedFiles", result.at("changedFiles")},
                                                     {"removedFiles", result.at("removedFiles")},
                                                     {"invalidatedFiles", result.at("invalidatedFiles")},

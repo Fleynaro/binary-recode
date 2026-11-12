@@ -386,13 +386,15 @@ public:
         return directory;
     }
 
-    /// Returns the pre-sharding default path used by earlier generated-source revisions.
+    /// Returns the deterministic include spelling emitted by the function artifact renderer before layout overrides.
     /// @param function Canonical function snapshot whose entry address determines the stable directory.
-    /// @return Legacy nested address-prefix directory, used only to recognize and migrate old automatic assignments.
+    /// @param function_count Number of functions considered by the current default project layout.
+    /// @return The renderer's default header path, which publication replaces with the assigned file path.
     [[nodiscard]] static std::filesystem::path
-    legacy_function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension) {
-        return function_source_directory_relative_path(function, default_function_directory_member_limit + 1U) /
-               (function_source_name(function) + std::string(extension));
+    function_artifact_default_include_path(const recode::core::FunctionSnapshot& function,
+                                           std::size_t function_count = 0U) {
+        return function_source_relative_path(function, ".h",
+                                             std::max(function_count, default_function_directory_member_limit + 1U));
     }
 
     /// Returns one project-relative generated source path for a function and extension.
@@ -440,33 +442,6 @@ public:
         return generated_source_repository_detail::path_starts_with(path, relative_prefix) ||
                generated_source_repository_detail::path_starts_with(path, recode_prefix) ||
                generated_source_repository_detail::path_starts_with(path, absolute_prefix);
-    }
-
-    /// Converts a recognized generated type-header path into the exact SQLite type-file key.
-    /// @param path Absolute, `recode`-prefixed, or project-relative generated type-header path.
-    /// @param project_root Absolute root directory recorded for the open project.
-    /// @return Canonical `types/...h` key when the path is within the generated type directory.
-    [[nodiscard]] static std::optional<std::string> type_header_relative_path(std::string path,
-                                                                              std::string_view project_root) {
-        std::ranges::replace(path, '\\', '/');
-        if (!path.ends_with(".h"))
-            return std::nullopt;
-        const auto absolute_prefix =
-            (std::filesystem::path(project_root) / "recode" / "types").generic_string() + "/";
-        std::string relative_path;
-        if (generated_source_repository_detail::path_starts_with(path, absolute_prefix))
-            relative_path = "types/" + path.substr(absolute_prefix.size());
-        else if (generated_source_repository_detail::path_starts_with(path, "recode/types/"))
-            relative_path = path.substr(std::string_view{"recode/"}.size());
-        else if (generated_source_repository_detail::path_starts_with(path, "types/"))
-            relative_path = std::move(path);
-        else
-            return std::nullopt;
-
-        const auto normalized = std::filesystem::path(relative_path).lexically_normal().generic_string();
-        if (normalized != relative_path || !normalized.starts_with("types/") || normalized == "types/")
-            return std::nullopt;
-        return normalized;
     }
 
     /// Converts a generated-source document path into its exact project-relative key.
@@ -632,11 +607,6 @@ public:
         if (error != std::errc{} || end != digits.data() + digits.size() || index == 0U)
             return std::nullopt;
         return index;
-    }
-
-    /// Matches any default generated global shard path.
-    [[nodiscard]] static bool is_global_source_path(std::string_view path, std::string_view project_root) {
-        return global_shard_index_from_path(path, project_root).has_value();
     }
 
     /// Matches the historical first generated global header.

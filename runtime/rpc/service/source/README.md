@@ -9,7 +9,7 @@ implementation and injects the contract into `BackendSourceRpcService` and
 source-map adaptation. Runtime source RPC modules do not import or instantiate
 the concrete renderer or its private `SourceMapBuilder` implementation.
 `BackendSourceRpcService` captures bounded query results and delegates selected
-type-header rendering, mixed type/global/function header composition, and
+type-declaration rendering, mixed type/global/function header composition, and
 grouped function implementation composition to that service. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. Generated-source ABI parsing and recovery policy, address-based global declaration selection, and deterministic append-only global-shard assignment also live in the service; runtime supplies bounded indexed callbacks and retains recovered signatures and alias indexes in its revision-scoped state. This package owns function-artifact construction, project and task orchestration, persistence,
 and RPC wire adaptation. Function prototype, signature-type, parameter-name,
 and comment ranges are built by the service from a bounded batch of signature
@@ -26,8 +26,9 @@ process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and explicit generated-root cleanup. Normal project close releases
 process-local state but preserves durable function source files for later workspace reopen.
-[`generated_header_manifest.cppm`](generated_header_manifest.cppm) owns the separate generated type/global header cache
-manifests, renderer-version checks, and bounded file-inventory fingerprints. It hashes ordered project snapshots and
+[`generated_header_manifest.cppm`](generated_header_manifest.cppm) owns freshness manifests for materialized header
+outputs, renderer-version checks, and bounded file-inventory fingerprints. These manifests track rendered bytes and do
+not define a separate ownership model for type, function, or global declarations. It hashes ordered project snapshots and
 readonly filesystem metadata without reading complete generated files; `BackendSourceRpcService` decides when to reuse
 or refresh headers and supplies the selected project revision and ABI widths. On open, it can also reuse a manifest at
 an older revision when the trigger-maintained source-index summary reports zero pending or incomplete files and the
@@ -118,7 +119,7 @@ batch of semantic entity keys, direct include targets, function seeds, and
 explicit file seeds. The coordinator reads function reverse-index pages of at
 most 500 identities and waits for global `decompile_function` artifact tasks.
 It then combines owner files, semantic file dependents, direct includers, and
-explicit file seeds in one SQLite worklist. Each distinct typed file identity
+explicit file seeds in one SQLite worklist. Each distinct physical file identity
 gets one global `regenerate_source_file` task. Include edges still use their
 dedicated reverse index, but include-only refresh follows the same coordinator
 and file phase without decompiling functions. Mutations do not enumerate
@@ -136,7 +137,7 @@ tasks and restart only failed ones. Pending publications are recovered from
 the indexed `pending` file rows in bounded pages. Background recovery keeps up
 to the configured lane concurrency in flight instead of waiting for each
 function before queuing the next.
-`SourceMappingService` owns source-map DTO assembly and delegates type-header
+`SourceMappingService` owns source-map DTO assembly and delegates type-declaration
 cursor range selection to `SourceMaterializationService` over its typed map
 entries. `SourceResolutionService` owns path validation, function/global
 resolution, and instruction-address resolution, while adapting the selected
@@ -171,12 +172,14 @@ address is also a local function entry. It resolves only the addresses in that
 shard through bounded batches of the indexed function-entry query, preventing
 misclassified code/data overlaps from redeclaring a function while preserving
 the original symbol records and identities in the project.
-Each datatype binding renders to its own category-preserving header; a shared
-identity-to-header index keeps cross-type include resolution bounded as the type
-catalog grows. Pointer and array wrapper headers document their canonical type
-identity so every imported type-file navigation path resolves to a real file.
-Migration seeds the fixed native built-in descriptors through exact ID lookups
-and publishes their `types/builtins.h` binding before shared headers, so
+Types, globals, and functions share one generated-source file catalog and one
+ordered membership relation. A header can contain declarations of any of those
+entity kinds; a file's extension determines only whether it is a header or an
+implementation. Cross-file type includes resolve through generic type-member
+owners. Pointer and array declarations retain their canonical entity identity
+in the shared file membership and source maps. Ghidra import seeds the fixed
+native built-in descriptors through exact ID lookups and publishes their
+`types/builtins.h` generic file membership before other headers, so
 primitive aliases and their source-map targets are available to migrated
 projects without enumerating the imported type catalog. GZF built-in integer,
 floating-point, void, and undefined aliases that match those descriptors share their canonical
@@ -277,10 +280,10 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   single-entry 256 MiB cache. It never retains a project query or reads the filesystem; `BackendSourceRpcService`
   supplies the pinned query plus current project/session identity and keeps request orchestration.
 - [`text_builder.cppm`](text_builder.cppm) re-exports the implementation in
-  [`services/source_materialization/src/text_builder.cppm`](../../../../services/source_materialization/src/text_builder.cppm), which owns deterministic type-header and
-  global-header C++ text generation. Adjacent nested global namespaces retain
-  their common open parent scopes. Its context borrows canonical type-file
-  bindings and type-resolution/rendering callbacks for one synchronous call;
+  [`services/source_materialization/src/text_builder.cppm`](../../../../services/source_materialization/src/text_builder.cppm), which owns deterministic type-declaration and
+  C++ declaration text generation for types and globals. Adjacent nested global namespaces retain
+  their common open parent scopes. Its context borrows generic file-membership
+  records and type-resolution/rendering callbacks for one synchronous call;
   the builder owns no project, cache, or filesystem state.
 - [`function_artifact_builder.cppm`](function_artifact_builder.cppm) converts
   one completed native decompilation into generated C text, High P-Code values
@@ -305,9 +308,9 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   updates commit through `ProjectFacade`; short-lived callbacks preserve model
   refresh, type-impact response, generated-artifact, and cache-invalidation
   ordering under the backend request lock.
-- [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated global,
-  type, and function documents. It receives canonical query spans and narrow
-  callbacks for type/function rendering and cached global entries. Type-file
+- [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated files
+  containing global, type, and function declarations. It receives canonical query spans and narrow
+  callbacks for type/function rendering and cached global entries. Type declaration
   ranges are built from the exact current generated header bytes on disk under a
   16 MiB read cap, so editor cursor coordinates do not silently use a regenerated
   preview with different line layout or declaration text.

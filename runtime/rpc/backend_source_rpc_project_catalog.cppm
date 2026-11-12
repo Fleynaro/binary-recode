@@ -384,7 +384,7 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             // a pending physical publication makes the header reuse decision unsafe.
             if (file_index_summary && latest_file_revision && file_index_summary->pending_files == 0U) {
                 const auto indexed_type_headers =
-                    source::GeneratedHeaderManifest::reusable_type_header_fingerprint_from_source_index(
+                    source::GeneratedHeaderManifest::reusable_generated_header_fingerprint_from_source_index(
                         std::filesystem::path{project_root}, project_id, *latest_file_revision,
                         target_pointer_size(), target_wchar_size());
                 const auto indexed_global_count =
@@ -405,14 +405,14 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                     }
                     {
                         const std::scoped_lock fingerprint_lock{
-                            context_.source_state.type_header_fingerprint_mutex};
-                        context_.source_state.type_header_fingerprint = *indexed_type_headers;
+                            context_.source_state.generated_header_fingerprint_mutex};
+                        context_.source_state.generated_header_fingerprint = *indexed_type_headers;
                     }
                     span.attribute("recode.source.headers.reused_existing", true);
                     span.attribute("recode.source.headers.reused_from_source_index", true);
                     span.attribute("recode.source.headers.source_index_latest_revision",
                                    static_cast<std::int64_t>(*latest_file_revision));
-                    span.attribute("recode.source.headers.type_header_fingerprint",
+                    span.attribute("recode.source.headers.generated_header_fingerprint",
                                    static_cast<std::int64_t>(*indexed_type_headers & 0x7fffffffffffffffULL));
                     span.attribute("recode.source.headers.global_count",
                                    static_cast<std::int64_t>(*indexed_global_count));
@@ -422,7 +422,7 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             }
         }
         const auto reusable_type_headers =
-            source::GeneratedHeaderManifest::reusable_type_header_fingerprint(std::filesystem::path{project_root}, project_id, source_revision,
+            source::GeneratedHeaderManifest::reusable_generated_header_fingerprint(std::filesystem::path{project_root}, project_id, source_revision,
                                              target_pointer_size(), target_wchar_size());
         const auto reusable_global_count =
             source::GeneratedHeaderManifest::reusable_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision);
@@ -440,11 +440,11 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 }
             }
             {
-                const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
-                context_.source_state.type_header_fingerprint = *reusable_type_headers;
+                const std::scoped_lock fingerprint_lock{context_.source_state.generated_header_fingerprint_mutex};
+                context_.source_state.generated_header_fingerprint = *reusable_type_headers;
             }
             span.attribute("recode.source.headers.reused_existing", true);
-            span.attribute("recode.source.headers.type_header_fingerprint",
+            span.attribute("recode.source.headers.generated_header_fingerprint",
                            static_cast<std::int64_t>(*reusable_type_headers & 0x7fffffffffffffffULL));
             span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(*reusable_global_count));
             span.result("reused_existing_headers");
@@ -495,20 +495,21 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             std::set<std::string> active_global_paths;
             std::uint64_t global_file_bytes{};
             for (const auto& file : global_files) {
-                active_global_paths.emplace(file.relative_path);
-                global_file_bytes += file.source.size();
+                active_global_paths.emplace(file.file.relative_path);
+                if (file.materialized)
+                    global_file_bytes += file.materialized->content.size();
             }
             constexpr std::array<std::string_view, 1> global_extensions{".h"};
             static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
                 root, root / "globals", global_extensions, active_global_paths, true));
             std::error_code global_error;
             for (const auto& file : global_files) {
-                const auto global_path = root / file.relative_path;
+                const auto global_path = root / file.file.relative_path;
                 std::filesystem::create_directories(global_path.parent_path(), global_error);
                 if (!global_error) {
                     if (!file.materialized)
                         throw RpcError{-32001, "Global header repair omitted source dependencies for " +
-                                                   file.relative_path};
+                                                   file.file.relative_path};
                     publish_materialized_source_file(*file.materialized);
                 }
                 if (global_error)
@@ -524,10 +525,10 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             const bool global_manifest_persisted =
                 source::GeneratedHeaderManifest::persist_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
                                                globals.size() - global_aliases.size());
-            const auto repaired_inventory = source::GeneratedHeaderManifest::generated_type_header_inventory_signature(root);
+            const auto repaired_inventory = source::GeneratedHeaderManifest::generated_header_inventory_signature(root);
             const bool type_manifest_persisted =
                 repaired_inventory &&
-                source::GeneratedHeaderManifest::persist_type_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
+                source::GeneratedHeaderManifest::persist_generated_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
                                              *existing_tree_fingerprint, *repaired_inventory, target_pointer_size(),
                                              target_wchar_size());
             publication_lock.unlock();
@@ -544,8 +545,8 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 }
             }
             {
-                const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
-                context_.source_state.type_header_fingerprint = *existing_tree_fingerprint;
+                const std::scoped_lock fingerprint_lock{context_.source_state.generated_header_fingerprint_mutex};
+                context_.source_state.generated_header_fingerprint = *existing_tree_fingerprint;
             }
             span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(globals.size()));
             span.attribute("recode.source.headers.global_file_count",
@@ -592,66 +593,42 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             throw RpcError{-32001,
                            "Project type or symbol data changed while initial generated headers were being prepared."};
         auto text_context = generated_source_text_context(query, metadata, true, true);
-        const auto type_file_dependency_plan =
-            source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(
-                metadata->data_type_files, metadata->data_types, text_context.type_file_paths_by_id);
-        text_context.omitted_type_file_dependencies = type_file_dependency_plan.omitted_dependencies;
+        const auto type_dependency_plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(
+            metadata->generated_source_files, metadata->data_types, text_context.type_source_paths_by_id);
+        text_context.omitted_header_dependencies = type_dependency_plan.omitted_dependencies;
 
         // The immutable query and metadata snapshot now contain every input needed for publication. Release the
         // backend state lock before rendering/writing tens of thousands of imported headers, so workspace and
         // search RPCs can continue while startup decompilation waits behind this publication barrier.
         if (owns_state_lock)
             state_lock.unlock();
-        telemetry::Span type_render_span{"source.project_headers.render_type_files",
+        telemetry::Span type_render_span{"source.project_headers.render_generated_files",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                          "source"};
-        type_render_span.attribute("recode.source.headers.input_binding_count",
-                                   static_cast<std::int64_t>(metadata->data_type_files.size()));
+        type_render_span.attribute("recode.source.headers.input_file_count",
+                                   static_cast<std::int64_t>(metadata->generated_source_files.size()));
         const auto type_render_started_at = std::chrono::steady_clock::now();
         std::size_t rendered_type_count{};
-        std::size_t written_type_file_count{};
-        std::size_t scanned_binding_count{};
-        std::size_t layout_lookup_batch_count{};
-        std::uint64_t type_file_bytes{};
+        std::size_t written_generated_file_count{};
+        std::size_t scanned_generated_file_count{};
+        std::uint64_t generated_file_bytes{};
         std::chrono::microseconds type_membership_selection_elapsed{};
-        std::chrono::microseconds layout_lookup_elapsed{};
         std::chrono::microseconds directory_prepare_elapsed{};
         std::chrono::microseconds type_render_elapsed{};
         std::chrono::microseconds type_write_elapsed{};
-        constexpr std::size_t binding_progress_interval{8'192U};
-        constexpr std::size_t layout_batch_size =
-            core::contracts::maximum_generated_source_file_identity_batch_size;
-        for (std::size_t batch_offset{}; batch_offset < metadata->data_type_files.size();
-             batch_offset += layout_batch_size) {
-            const auto batch_count = std::min(layout_batch_size, metadata->data_type_files.size() - batch_offset);
-            std::vector<std::string> file_ids;
-            file_ids.reserve(batch_count);
-            for (std::size_t index{}; index < batch_count; ++index)
-                file_ids.push_back(metadata->data_type_files[batch_offset + index].id);
-
-            const auto layout_lookup_started_at = std::chrono::steady_clock::now();
-            auto layouts_result = query->generated_source_files_by_identity(file_ids);
-            if (!layouts_result)
-                return std::unexpected(layouts_result.error());
-            std::unordered_map<std::string, core::GeneratedSourceFile> layouts_by_id;
-            layouts_by_id.reserve(layouts_result->size());
-            for (auto& layout : *layouts_result)
-                layouts_by_id.emplace(layout.id, std::move(layout));
-            layout_lookup_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - layout_lookup_started_at);
-            ++layout_lookup_batch_count;
-
-            // Batch size is capped by the query API at 250 files and 50,000 total members. Drop this bounded
-            // layout working set before loading the next batch; do not retain project-wide layout payloads.
-            for (std::size_t index{}; index < batch_count; ++index) {
-                const auto& binding = metadata->data_type_files[batch_offset + index];
-                ++scanned_binding_count;
+        constexpr std::size_t generated_file_progress_interval{8'192U};
+        for (const auto& file : metadata->generated_source_files) {
+                ++scanned_generated_file_count;
                 const auto membership_selection_started_at = std::chrono::steady_clock::now();
                 std::vector<core::DataTypeDescriptor> bound_types;
-                bound_types.reserve(binding.type_ids.size());
+                bound_types.reserve(file.members.size());
                 std::unordered_set<std::string_view> inserted_type_ids;
-                inserted_type_ids.reserve(binding.type_ids.size());
-                for (const auto& type_id : binding.type_ids) {
+                inserted_type_ids.reserve(file.members.size());
+                for (const auto& member : file.members) {
+                    if (member.entity_kind != core::GeneratedSourceEntityKind::data_type ||
+                        member.role != core::GeneratedSourceEntityRole::declaration)
+                        continue;
+                    const auto& type_id = member.entity_id;
                     const auto found = metadata->type_indices.find(type_id);
                     if (found == metadata->type_indices.end() || !inserted_type_ids.emplace(type_id).second)
                         continue;
@@ -663,16 +640,12 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 }
                 type_membership_selection_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - membership_selection_started_at);
-                const auto layout = layouts_by_id.find(binding.id);
-                const auto* generic_layout =
-                    layout == layouts_by_id.end() ? nullptr : std::addressof(layout->second);
-                const bool has_non_type_members = generic_layout != nullptr &&
-                    std::ranges::any_of(generic_layout->members, [](const auto& member) {
-                        return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
-                    });
-                if (bound_types.empty() && !has_non_type_members)
+                const bool has_other_members = std::ranges::any_of(file.members, [](const auto& member) {
+                    return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                });
+                if (bound_types.empty() && !has_other_members)
                     continue;
-                const auto target = root / binding.relative_path;
+                const auto target = root / file.relative_path;
                 std::error_code error;
                 const auto directory_started_at = std::chrono::steady_clock::now();
                 std::filesystem::create_directories(target.parent_path(), error);
@@ -681,31 +654,14 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 if (error) {
                     const auto diagnostic =
                         core::Error::make(core::DiagnosticCode::io_failure,
-                                          "Unable to create a generated type-header directory", error.message());
-                    span.fail(diagnostic, "type_directory");
+                                          "Unable to create a generated-source directory", error.message());
+                    span.fail(diagnostic, "generated_source_directory");
                     return std::unexpected(diagnostic);
                 }
                 const auto type_render_started_at = std::chrono::steady_clock::now();
                 core::SourceMaterializedFile materialized;
-                if (has_non_type_members) {
-                    static_cast<void>(publish_mixed_header_file_layout(*generic_layout, std::nullopt, {}, false,
-                                                                      std::addressof(materialized)));
-                } else {
-                    const auto source_text = source::GeneratedSourceTextBuilder::render_type_file(
-                        bound_types, binding.relative_path, text_context, generic_layout);
-                    const auto snapshot_layout = generic_layout != nullptr
-                                                     ? *generic_layout
-                                                     : source::GeneratedSourceTextBuilder::
-                                                           manual_layout_from_type_file_binding(binding);
-                    const auto identity = generic_layout != nullptr
-                                              ? core::SourceFileIdentity{
-                                                    core::SourceFileIdentityKind::generated_layout,
-                                                    generic_layout->id}
-                                              : core::SourceFileIdentity{
-                                                    core::SourceFileIdentityKind::data_type_binding, binding.id};
-                    materialized = raw_source_file_snapshot(snapshot_layout, source_text, query, bound_types, {},
-                                                            identity, metadata);
-                }
+                static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
+                                                                  std::addressof(materialized)));
                 const auto& source_text = materialized.content;
                 type_render_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - type_render_started_at);
@@ -717,64 +673,61 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                     const auto diagnostic =
                         core::Error::make(core::DiagnosticCode::io_failure,
                                           "Unable to publish an initial generated type header", error.message());
-                    span.fail(diagnostic, "type_write");
+                    span.fail(diagnostic, "generated_source_write");
                     return std::unexpected(diagnostic);
                 }
                 rendered_type_count += bound_types.size();
-                ++written_type_file_count;
-                type_file_bytes += source_text.size();
-                if (scanned_binding_count % binding_progress_interval == 0U) {
+                ++written_generated_file_count;
+                generated_file_bytes += source_text.size();
+                if (scanned_generated_file_count % generated_file_progress_interval == 0U) {
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                              std::chrono::steady_clock::now() - type_render_started_at)
                                              .count();
                     telemetry::log(
-                        telemetry::Severity::info, "source", "Generated type-header publication is progressing",
-                        std::array{telemetry::Field{"recode.source.headers.scanned_binding_count",
-                                                    static_cast<std::int64_t>(scanned_binding_count)},
-                                   telemetry::Field{"recode.source.headers.input_binding_count",
-                                                    static_cast<std::int64_t>(metadata->data_type_files.size())},
+                        telemetry::Severity::info, "source", "Generated-source publication is progressing",
+                        std::array{telemetry::Field{"recode.source.headers.scanned_file_count",
+                                                    static_cast<std::int64_t>(scanned_generated_file_count)},
+                                   telemetry::Field{"recode.source.headers.input_file_count",
+                                                    static_cast<std::int64_t>(metadata->generated_source_files.size())},
                                    telemetry::Field{"recode.source.headers.written_file_count",
-                                                    static_cast<std::int64_t>(written_type_file_count)},
+                                                    static_cast<std::int64_t>(written_generated_file_count)},
                                    telemetry::Field{"recode.source.headers.elapsed_ms", elapsed}});
                 }
-            }
         }
-        type_render_span.attribute("recode.source.headers.layout_lookup_batch_count",
-                                   static_cast<std::int64_t>(layout_lookup_batch_count));
-        type_render_span.attribute("recode.source.headers.layout_lookup_elapsed_us", layout_lookup_elapsed.count());
         type_render_span.attribute("recode.source.headers.type_membership_selection_elapsed_us",
                                    type_membership_selection_elapsed.count());
         type_render_span.attribute("recode.source.headers.directory_prepare_elapsed_us",
                                    directory_prepare_elapsed.count());
         type_render_span.attribute("recode.source.headers.type_render_elapsed_us", type_render_elapsed.count());
         type_render_span.attribute("recode.source.headers.type_write_elapsed_us", type_write_elapsed.count());
-        type_render_span.attribute("recode.source.headers.scanned_binding_count",
-                                   static_cast<std::int64_t>(scanned_binding_count));
+        type_render_span.attribute("recode.source.headers.scanned_file_count",
+                                   static_cast<std::int64_t>(scanned_generated_file_count));
         type_render_span.attribute("recode.source.headers.written_file_count",
-                                   static_cast<std::int64_t>(written_type_file_count));
+                                   static_cast<std::int64_t>(written_generated_file_count));
         type_render_span.attribute("recode.source.headers.rendered_type_count",
                                    static_cast<std::int64_t>(rendered_type_count));
         type_render_span.attribute("recode.source.headers.output_bytes",
-                                   static_cast<std::int64_t>(type_file_bytes));
+                                   static_cast<std::int64_t>(generated_file_bytes));
         type_render_span.result("published");
 
         std::set<std::string> active_global_paths;
         std::uint64_t global_file_bytes{};
         for (const auto& file : global_files) {
-            active_global_paths.emplace(file.relative_path);
-            global_file_bytes += file.source.size();
+            active_global_paths.emplace(file.file.relative_path);
+            if (file.materialized)
+                global_file_bytes += file.materialized->content.size();
         }
         constexpr std::array<std::string_view, 1> global_extensions{".h"};
         static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
             root, root / "globals", global_extensions, active_global_paths, true));
         std::error_code error;
         for (const auto& file : global_files) {
-            const auto global_path = root / file.relative_path;
+            const auto global_path = root / file.file.relative_path;
             std::filesystem::create_directories(global_path.parent_path(), error);
             if (!error) {
                 if (!file.materialized)
                     throw RpcError{-32001, "Initial global-header publication omitted source dependencies for " +
-                                               file.relative_path};
+                                               file.file.relative_path};
                 publish_materialized_source_file(*file.materialized);
             }
             if (error)
@@ -795,10 +748,10 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             telemetry::log(telemetry::Severity::warning, "source",
                            "Generated global-header currentness marker could not be persisted",
                            std::array{telemetry::Field{"recode.project.id", project_id}});
-        const auto header_fingerprint = source::GeneratedHeaderManifest::type_header_tree_fingerprint(
-            root, project_id, source_revision, metadata->data_type_files, metadata->data_types);
+        const auto header_fingerprint = source::GeneratedHeaderManifest::generated_header_tree_fingerprint(
+            root, project_id, source_revision, metadata->generated_source_files, metadata->data_types);
         const auto header_inventory =
-            header_fingerprint ? source::GeneratedHeaderManifest::generated_type_header_inventory_signature(root) : std::nullopt;
+            header_fingerprint ? source::GeneratedHeaderManifest::generated_header_inventory_signature(root) : std::nullopt;
         publication_lock.unlock();
         if (owns_state_lock) {
             state_lock.lock();
@@ -812,9 +765,9 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             }
         }
         if (header_fingerprint && header_inventory) {
-            const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
-            context_.source_state.type_header_fingerprint = header_fingerprint;
-            const bool persisted = source::GeneratedHeaderManifest::persist_type_header_manifest(
+            const std::scoped_lock fingerprint_lock{context_.source_state.generated_header_fingerprint_mutex};
+            context_.source_state.generated_header_fingerprint = header_fingerprint;
+            const bool persisted = source::GeneratedHeaderManifest::persist_generated_header_manifest(
                 std::filesystem::path{project_root}, project_id, source_revision, *header_fingerprint,
                 *header_inventory, target_pointer_size(), target_wchar_size());
             span.attribute("recode.source.headers.manifest_persisted", persisted);
@@ -826,10 +779,11 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             span.attribute("recode.source.headers.manifest_persisted", false);
         }
         span.attribute("recode.source.headers.type_count", static_cast<std::int64_t>(rendered_type_count));
-        span.attribute("recode.source.headers.type_file_count", static_cast<std::int64_t>(written_type_file_count));
+        span.attribute("recode.source.headers.generated_file_count",
+                       static_cast<std::int64_t>(written_generated_file_count));
         span.attribute("recode.source.headers.global_count", static_cast<std::int64_t>(globals.size()));
         span.attribute("recode.source.headers.global_file_count", static_cast<std::int64_t>(global_files.size()));
-        span.attribute("recode.source.headers.type_file_bytes", static_cast<std::int64_t>(type_file_bytes));
+        span.attribute("recode.source.headers.generated_file_bytes", static_cast<std::int64_t>(generated_file_bytes));
         span.attribute("recode.source.headers.global_file_bytes", static_cast<std::int64_t>(global_file_bytes));
         span.result("published_before_decompilation");
         return {};

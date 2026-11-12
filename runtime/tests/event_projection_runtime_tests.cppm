@@ -2787,7 +2787,7 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
                 "'symbols_by_name_namespace','symbols_by_namespace_name','symbols_by_scope_address','symbols_by_address',"
                 "'project_namespaces_by_search_path','project_namespaces_by_leaf_name',"
                 "'regions_by_address','function_current_by_namespace_name',"
-            "'data_objects_by_range','data_objects_by_string_identity','data_type_files_by_path',"
+            "'data_objects_by_range','data_objects_by_string_identity','generated_source_files_by_path',"
                 "'data_type_search_by_category','data_type_search_by_unqualified_name');");
     };
     auto secondary_index_count = deferred_index_count();
@@ -3228,20 +3228,25 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRo
     type.kind = core::DataTypeKind::structure;
     type.size = 4U;
     type.alignment = 4U;
-    core::DataTypeFileBinding type_file;
-    type_file.id = "projection-exception-type-file";
-    type_file.relative_path = "types/exception-type.h";
-    type_file.type_ids = {type.id};
+    core::GeneratedSourceFile source_file;
+    source_file.id = "projection-exception-source-file";
+    source_file.relative_path = "types/exception-type.h";
+    source_file.kind = core::GeneratedSourceFileKind::header;
+    source_file.members = {{core::GeneratedSourceEntityKind::data_type, type.id,
+                            core::GeneratedSourceEntityRole::declaration}};
     const std::array seed{
         make_projection_test_envelope(
             core::events::symbol_state_changed(project, original, correlation), 1U, "projection-exception-seed"),
         make_projection_test_envelope(
             core::events::type_state_changed(project, type, correlation), 2U, "projection-exception-type-seed"),
-        make_projection_test_envelope(
-            core::events::type_file_state_changed(project, type_file, correlation), 3U,
-            "projection-exception-file-seed"),
+        make_projection_test_envelope(core::events::generated_source_file_state_changed(
+                                          project, source_file, correlation, true),
+                                      3U, "projection-exception-file-seed"),
     };
     ASSERT_TRUE(projection->apply_batch(seed));
+    const auto seeded_file = projection->generated_source_file(source_file.id);
+    ASSERT_TRUE(seeded_file) << (seeded_file ? "" : seeded_file.error().message);
+    ASSERT_TRUE(seeded_file->has_value());
 
     auto replacement = original;
     replacement.name = "tentative-batch-value";
@@ -3271,10 +3276,11 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRo
     const auto restored_types = projection->data_types();
     ASSERT_EQ(restored_types.size(), 1U);
     EXPECT_EQ(restored_types.front().id, type.id);
-    const auto restored_type_files = projection->data_type_files();
-    ASSERT_EQ(restored_type_files.size(), 1U);
-    ASSERT_EQ(restored_type_files.front().type_ids.size(), 1U);
-    EXPECT_EQ(restored_type_files.front().type_ids.front(), type.id);
+    const auto restored_file = projection->generated_source_file(source_file.id);
+    ASSERT_TRUE(restored_file) << (restored_file ? "" : restored_file.error().message);
+    ASSERT_TRUE(restored_file->has_value());
+    ASSERT_EQ(restored_file->value().members.size(), 1U);
+    EXPECT_EQ(restored_file->value().members.front().entity_id, type.id);
 
     // Retrying both successful prefixes proves rollback removed their event IDs and restored dependent type rows.
     ASSERT_TRUE(projection->apply(first));
@@ -3288,9 +3294,10 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRo
     ASSERT_TRUE(projection->apply(removal));
     EXPECT_EQ(projection->checkpoint().value, 5U);
     EXPECT_TRUE(projection->data_types().empty());
-    const auto removed_type_files = projection->data_type_files();
-    ASSERT_EQ(removed_type_files.size(), 1U);
-    EXPECT_TRUE(removed_type_files.front().type_ids.empty());
+    const auto removed_file = projection->generated_source_file(source_file.id);
+    ASSERT_TRUE(removed_file);
+    ASSERT_TRUE(removed_file->has_value());
+    EXPECT_TRUE(removed_file->value().members.empty());
 }
 
 /// Confirms a pre-cancelled projection batch returns the cancellation category without publishing any row or revision.
@@ -3916,12 +3923,17 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     removed_type.size = 4U;
     removed_type.alignment = 4U;
     initial_events.push_back(core::events::type_state_changed(project, removed_type, correlation));
-    core::DataTypeFileBinding type_file;
-    type_file.id = "indexed-type-file";
-    type_file.relative_path = "types/indexed.h";
-    type_file.type_ids = {type.id, removed_type.id};
-    type_file.revision = 9U;
-    initial_events.push_back(core::events::type_file_state_changed(project, type_file, correlation));
+    core::GeneratedSourceFile source_file;
+    source_file.id = "indexed-source-file";
+    source_file.relative_path = "types/indexed.h";
+    source_file.kind = core::GeneratedSourceFileKind::header;
+    source_file.revision = 9U;
+    source_file.members = {
+        {core::GeneratedSourceEntityKind::data_type, type.id, core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, removed_type.id,
+         core::GeneratedSourceEntityRole::declaration},
+    };
+    initial_events.push_back(core::events::generated_source_file_state_changed(project, source_file, correlation, true));
     const auto initial_commit = coordinator.commit(project, initial_events);
     ASSERT_TRUE(initial_commit) << (initial_commit ? "" : initial_commit.error().message);
 
@@ -4118,10 +4130,10 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         "SELECT length(payload) FROM data_types WHERE entity_id='indexed-type';");
     ASSERT_TRUE(type_payload_size);
     EXPECT_EQ(*type_payload_size, 0U);
-    const auto type_file_payload_size = (*sqlite)->scalar_u64(
-        "SELECT length(payload) FROM data_type_files WHERE entity_id='indexed-type-file';");
-    ASSERT_TRUE(type_file_payload_size);
-    EXPECT_EQ(*type_file_payload_size, 0U);
+    const auto source_file_payload_size = (*sqlite)->scalar_u64(
+        "SELECT length(payload) FROM generated_source_files WHERE file_id='indexed-source-file';");
+    ASSERT_TRUE(source_file_payload_size);
+    EXPECT_EQ(*source_file_payload_size, 0U);
     const auto prototype_id_size = (*sqlite)->scalar_u64(
         "SELECT length(signature_id) FROM function_current_prototypes WHERE entity_id='indexed-function';");
     ASSERT_TRUE(prototype_id_size);
@@ -4316,9 +4328,10 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     const auto pinned_type = pinned->data_type(type.id);
     ASSERT_TRUE(pinned_type);
     EXPECT_EQ(pinned_type->name, type.name);
-    const auto pinned_type_files = pinned->data_type_files();
-    ASSERT_EQ(pinned_type_files.size(), 1U);
-    ASSERT_EQ(pinned_type_files.front().type_ids.size(), 2U);
+    const auto pinned_source_file = pinned->generated_source_file(source_file.id);
+    ASSERT_TRUE(pinned_source_file);
+    ASSERT_TRUE(pinned_source_file->has_value());
+    ASSERT_EQ(pinned_source_file->value().members.size(), 2U);
     EXPECT_EQ(pinned->instruction_at(instruction.key.address)->mnemonic, instruction.mnemonic);
 
     const core::contracts::ProjectModelPartition instruction_scope{
@@ -4382,12 +4395,15 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     EXPECT_EQ(updated_symbol->name, core::source_symbol_identifier("updated-indexed-name"));
     EXPECT_TRUE(pinned->data_type(removed_type.id));
     EXPECT_FALSE(projection->data_type(removed_type.id));
-    const auto stable_type_files = pinned->data_type_files();
-    ASSERT_EQ(stable_type_files.size(), 1U);
-    EXPECT_EQ(stable_type_files.front().type_ids.size(), 2U);
-    const auto current_type_files = projection->data_type_files();
-    ASSERT_EQ(current_type_files.size(), 1U);
-    EXPECT_EQ(current_type_files.front().type_ids, std::vector<std::string>{type.id});
+    const auto stable_source_file = pinned->generated_source_file(source_file.id);
+    ASSERT_TRUE(stable_source_file);
+    ASSERT_TRUE(stable_source_file->has_value());
+    EXPECT_EQ(stable_source_file->value().members.size(), 2U);
+    const auto current_source_file = projection->generated_source_file(source_file.id);
+    ASSERT_TRUE(current_source_file);
+    ASSERT_TRUE(current_source_file->has_value());
+    ASSERT_EQ(current_source_file->value().members.size(), 1U);
+    EXPECT_EQ(current_source_file->value().members.front().entity_id, type.id);
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);
@@ -5056,76 +5072,75 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies large type-file bindings replace membership rows through a bounded bulk projection write.
-TEST(RuntimeInfrastructureTest, SqliteTypeFileMembershipBatchReplacesLatestFileRows) {
-    const auto directory = temporary_project_path("sqlite-type-file-membership-batch");
-    const core::ProjectId project{"sqlite-type-file-membership-batch-project"};
-    const core::CorrelationId correlation{"sqlite-type-file-membership-batch-correlation"};
+/// Verifies one generated-source file stores mixed member kinds and replaces them through its generic projection.
+TEST(RuntimeInfrastructureTest, SqliteGeneratedSourceFileReplacesMixedMemberships) {
+    const auto directory = temporary_project_path("sqlite-generated-source-membership");
+    const core::ProjectId project{"sqlite-generated-source-membership-project"};
+    const core::CorrelationId correlation{"sqlite-generated-source-membership-correlation"};
     storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
     ASSERT_TRUE(projection_store.open(project));
 
-    core::DataTypeFileBinding initial;
-    initial.id = "batched-type-file-a";
-    initial.relative_path = "types/before.h";
-    initial.type_ids = {"type-a", "type-b"};
+    core::GeneratedSourceFile initial;
+    initial.id = "source-file-a";
+    initial.relative_path = "shared/before.h";
+    initial.kind = core::GeneratedSourceFileKind::header;
+    initial.members = {
+        {core::GeneratedSourceEntityKind::data_type, "type-a", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::function, "function-a", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global-a", core::GeneratedSourceEntityRole::declaration},
+    };
     auto replacement = initial;
-    replacement.relative_path = "types/after.h";
-    replacement.type_ids = {"type-b", "type-c", "type-d"};
-    core::DataTypeFileBinding other;
-    other.id = "batched-type-file-b";
-    other.relative_path = "types/other.h";
-    other.type_ids = {"type-z"};
+    replacement.relative_path = "shared/after.h";
+    replacement.members = {
+        {core::GeneratedSourceEntityKind::data_type, "type-b", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type-c", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type-d", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::function, "function-a", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global-a", core::GeneratedSourceEntityRole::declaration},
+    };
+    core::GeneratedSourceFile other;
+    other.id = "source-file-b";
+    other.relative_path = "shared/other.h";
+    other.kind = core::GeneratedSourceFileKind::header;
+    other.members = {{core::GeneratedSourceEntityKind::data_type, "type-z",
+                      core::GeneratedSourceEntityRole::declaration}};
     const std::array events{
         make_projection_test_envelope(
-            core::events::type_file_state_changed(project, initial, correlation), 1U, "type-file-batch-first"),
+            core::events::generated_source_file_state_changed(project, initial, correlation, true), 1U,
+            "generated-source-file-first"),
         make_projection_test_envelope(
-            core::events::type_file_state_changed(project, other, correlation), 2U, "type-file-batch-other"),
+            core::events::generated_source_file_state_changed(project, other, correlation, true), 2U,
+            "generated-source-file-other"),
         make_projection_test_envelope(
-            core::events::type_file_state_changed(project, replacement, correlation), 3U, "type-file-batch-latest"),
+            core::events::generated_source_file_state_changed(project, replacement, correlation, true), 3U,
+            "generated-source-file-latest"),
     };
-    std::vector<telemetry::CapturedSpanRecord> captured_batch_spans;
-    {
-        telemetry::SpanCaptureScope captured_spans{"storage.sqlite_projection.persist_batch"};
-        const auto persisted = projection_store.persist_batch(events);
-        ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
-        captured_batch_spans = captured_spans.spans();
-        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
-    }
-    ASSERT_EQ(captured_batch_spans.size(), 1U);
-    const auto& attributes = captured_batch_spans.front().attributes;
-    const auto batch_enabled = std::ranges::find_if(attributes, [](const auto& attribute) {
-        return attribute.key == "recode.storage.sqlite.type_file_membership_batch";
-    });
-    ASSERT_NE(batch_enabled, attributes.end());
-    ASSERT_TRUE(std::holds_alternative<bool>(batch_enabled->value));
-    EXPECT_TRUE(std::get<bool>(batch_enabled->value));
-    const auto member_count = std::ranges::find_if(attributes, [](const auto& attribute) {
-        return attribute.key == "recode.storage.sqlite.type_file_membership_batch_member_count";
-    });
-    ASSERT_NE(member_count, attributes.end());
-    ASSERT_TRUE(std::holds_alternative<std::int64_t>(member_count->value));
-    EXPECT_EQ(std::get<std::int64_t>(member_count->value), 4);
+    const auto persisted = projection_store.persist_batch(events);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
 
     const auto reader = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
     ASSERT_TRUE(reader);
     const std::vector<std::string> project_parameter{project.value()};
     const auto memberships = (*reader)->query_text_rows(
-        "SELECT file_id,CAST(ordinal AS TEXT),type_id FROM current_type_file_members "
+        "SELECT file_id,entity_kind,CAST(ordinal AS TEXT),entity_id FROM current_generated_source_members "
         "WHERE project_id=? ORDER BY file_id,ordinal;",
         project_parameter);
     ASSERT_TRUE(memberships);
-    ASSERT_EQ(memberships->size(), 4U);
-    EXPECT_EQ((*memberships)[0], (std::vector<std::string>{"batched-type-file-a", "0", "type-b"}));
-    EXPECT_EQ((*memberships)[1], (std::vector<std::string>{"batched-type-file-a", "1", "type-c"}));
-    EXPECT_EQ((*memberships)[2], (std::vector<std::string>{"batched-type-file-a", "2", "type-d"}));
-    EXPECT_EQ((*memberships)[3], (std::vector<std::string>{"batched-type-file-b", "0", "type-z"}));
+    ASSERT_EQ(memberships->size(), 6U);
+    EXPECT_EQ((*memberships)[0], (std::vector<std::string>{"source-file-a", "type", "0", "type-b"}));
+    EXPECT_EQ((*memberships)[1], (std::vector<std::string>{"source-file-a", "type", "1", "type-c"}));
+    EXPECT_EQ((*memberships)[2], (std::vector<std::string>{"source-file-a", "type", "2", "type-d"}));
+    EXPECT_EQ((*memberships)[3], (std::vector<std::string>{"source-file-a", "function", "3", "function-a"}));
+    EXPECT_EQ((*memberships)[4], (std::vector<std::string>{"source-file-a", "global", "4", "global-a"}));
+    EXPECT_EQ((*memberships)[5], (std::vector<std::string>{"source-file-b", "type", "0", "type-z"}));
 
-    const std::vector<std::string> file_parameter{initial.id};
+    const std::array file_query_parameters{project.value(), initial.id};
     const auto current_file = (*reader)->query_text_rows(
-        "SELECT relative_path FROM data_type_files WHERE entity_id=?;", file_parameter);
+        "SELECT relative_path FROM generated_source_files WHERE project_id=? AND file_id=?;",
+        file_query_parameters);
     ASSERT_TRUE(current_file);
     ASSERT_EQ(current_file->size(), 1U);
-    EXPECT_EQ(current_file->front().front(), "types/after.h");
+    EXPECT_EQ(current_file->front().front(), "shared/after.h");
     const auto event_count = (*reader)->scalar_u64("SELECT COUNT(*) FROM event_history;");
     ASSERT_TRUE(event_count);
     EXPECT_EQ(*event_count, 3U);

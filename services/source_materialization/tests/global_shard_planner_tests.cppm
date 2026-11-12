@@ -49,11 +49,10 @@ TEST(GlobalShardPlanner, AppendsInStableAddressOrderAndKeepsExistingAssignments)
     EXPECT_EQ(plan->assignments[2].shard_index, 2U);
 }
 
-TEST(GlobalShardPlanner, SkipsAliasesAndBothIndexedAndLegacyOwners) {
+TEST(GlobalShardPlanner, SkipsAliasesAndIndexedOwners) {
     const std::vector<core::GeneratedGlobalSymbol> symbols{
         symbol("alias.global", "alias", 0x10U),
         symbol("indexed.global", "indexed", 0x20U),
-        symbol("legacy.global", "legacy", 0x30U),
         symbol("new.global", "new", 0x40U),
     };
     SourceMaterializationService service;
@@ -65,7 +64,6 @@ TEST(GlobalShardPlanner, SkipsAliasesAndBothIndexedAndLegacyOwners) {
         },
         .is_alias = [](std::string_view id) { return id == "alias.global"; },
         .has_indexed_owner = [](std::string_view id) { return id == "indexed.global"; },
-        .has_legacy_file_owner = [](std::string_view id) { return id == "legacy.global"; },
     });
 
     ASSERT_TRUE(plan.has_value());
