@@ -263,25 +263,12 @@ struct alignas(8) _TEB {
     void_t *WinSockData; // offset 5944 | No comment
     uint4 GdiBatchCount; // offset 5952 | No comment
     union {
-        struct {
-            _PROCESSOR_NUMBER CurrentIdealProcessor; // offset 5956 | No comment
-        };
-        struct {
-            uint4 IdealProcessorValue; // offset 5956 | No comment
-        };
+        _PROCESSOR_NUMBER CurrentIdealProcessor; // offset 5956 | No comment
+        uint4 IdealProcessorValue; // offset 5956 | No comment
         struct {
             uint1 ReservedPad0; // offset 5956 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_1[1];
             uint1 ReservedPad1; // offset 5957 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_2[2];
             uint1 ReservedPad2; // offset 5958 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_3[3];
             uint1 IdealProcessor; // offset 5959 | No comment
         };
     };
@@ -295,7 +282,7 @@ struct alignas(8) _TEB {
     uint8 ReservedForCodeCoverage; // offset 6000 | No comment
     void_t *ThreadPoolData; // offset 6008 | No comment
     void_t **TlsExpansionSlots; // offset 6016 | No comment
-    ::std::uint8_t recode_padding_4[8]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[8]; // layout gap (synthetic)
     void_t *Unused; // offset 6032 | No comment
     uint4 MuiGeneration; // offset 6040 | No comment
     uint4 IsImpersonating; // offset 6044 | No comment
@@ -314,9 +301,7 @@ struct alignas(8) _TEB {
         struct {
             ::std::uint16_t SpareCrossTebBits : 16; // offset 6124 | bit offset 0 | No comment
         };
-        struct {
-            uint2 CrossTebFlags; // offset 6124 | No comment
-        };
+        uint2 CrossTebFlags; // offset 6124 | No comment
     };
     union {
         struct {
@@ -337,9 +322,7 @@ struct alignas(8) _TEB {
             ::std::uint16_t SkipLoaderInit : 1; // offset 6126 | bit offset 14 | No comment
             ::std::uint16_t SkipFileAPIBrokering : 1; // offset 6126 | bit offset 15 | No comment
         };
-        struct {
-            uint2 SameTebFlags; // offset 6126 | No comment
-        };
+        uint2 SameTebFlags; // offset 6126 | No comment
     };
     void_t *TxnScopeEnterCallback; // offset 6128 | No comment
     void_t *TxnScopeExitCallback; // offset 6136 | No comment

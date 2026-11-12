@@ -54,9 +54,7 @@ struct alignas(1) HandlerTypeHeader_ {
             ::std::uint8_t contAddr : 2; // offset 0 | bit offset 4 | No comment
             ::std::uint8_t unused : 2; // offset 0 | bit offset 6 | No comment
         };
-        struct {
-            uint1 value; // offset 0 | No comment
-        };
+        uint1 value; // offset 0 | No comment
     };
 };
 #pragma pack(pop)

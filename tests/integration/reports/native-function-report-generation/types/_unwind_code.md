@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.eb1d50b2875356c6f518b1c02dd90b136a96dacf50418c8b272c71c132e9ba9e`
 - **Name:** `_UNWIND_CODE`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `2 bytes`
 - **Alignment:** `2 bytes`
@@ -18,6 +18,8 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `CodeOffset` | [`uint1`](uint1.md) | `1 bytes` |  |
 | 1 | `0x0` | `FrameOffset` | [`uint2`](uint2.md) | `2 bytes` |  |
+| 2 | `0x1` | `OpInfo` | [`uint1`](uint1.md) | `1 bytes, bits 4..7` |  |
+| 3 | `0x1` | `UnwindOp` | [`uint1`](uint1.md) | `1 bytes, bits 0..3` |  |
 
 ## Generated C++
 
@@ -28,7 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union _UNWIND_CODE;
+struct _UNWIND_CODE;
 
 #include "types/builtins.h"
 
@@ -36,10 +38,19 @@ union _UNWIND_CODE;
 #ifndef RECODE_TYPE_DECL_c610ffe8eb8d7158
 #define RECODE_TYPE_DECL_c610ffe8eb8d7158
 #pragma pack(push, 1)
-union alignas(2) _UNWIND_CODE {
-    uint1 CodeOffset; // offset 0 | No comment
-    uint2 FrameOffset; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[2]; // union storage extent (synthetic)
+struct alignas(2) _UNWIND_CODE {
+    union {
+        struct {
+            ::std::uint8_t recode_padding_0[1];
+            ::std::uint8_t UnwindOp : 4; // offset 1 | bit offset 0 | No comment
+            ::std::uint8_t OpInfo : 4; // offset 1 | bit offset 4 | No comment
+        };
+        struct {
+            uint1 CodeOffset; // offset 0 | No comment
+            ::std::uint8_t recode_padding_1[1]; // alternative extent (synthetic)
+        };
+        uint2 FrameOffset; // offset 0 | No comment
+    };
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

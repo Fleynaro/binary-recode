@@ -46,14 +46,9 @@ struct alignas(8) _OVERLAPPED {
     union {
         struct {
             uint4 Offset; // offset 16 | No comment
-        };
-        struct {
-            void_t *Pointer; // offset 16 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_0[4];
             uint4 OffsetHigh; // offset 20 | No comment
         };
+        void_t *Pointer; // offset 16 | No comment
     };
     void_t *hEvent; // offset 24 | No comment
 };

@@ -51,16 +51,15 @@ struct alignas(8) tagVARDESC {
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     wchar_t *lpstrSchema; // offset 8 | No comment
     union {
-        struct {
-            tagVARIANT *lpvarValue; // offset 16 | No comment
-        };
+        tagVARIANT *lpvarValue; // offset 16 | No comment
         struct {
             uint4 oInst; // offset 16 | No comment
+            ::std::uint8_t recode_padding_1[4]; // alternative extent (synthetic)
         };
     };
     tagELEMDESC elemdescVar; // offset 24 | No comment
     uint2 wVarFlags; // offset 56 | No comment
-    ::std::uint8_t recode_padding_1[2]; // layout gap (synthetic)
+    ::std::uint8_t recode_padding_2[2]; // layout gap (synthetic)
     tagVARKIND varkind; // offset 60 | No comment
 };
 #pragma pack(pop)

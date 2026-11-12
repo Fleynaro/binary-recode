@@ -2352,7 +2352,7 @@ TEST(SourceMaterializationTypeRendering, GroupsPartialOverlapsAndSynthesizesAlte
         },
     };
     const std::array declarations{int2, uint2, int4, partial, short_long, nested, overlapping_bitfields};
-    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/ghidra/OverlayLayouts.h", context);
 
     EXPECT_NE(header.find("union {"), std::string::npos) << header;

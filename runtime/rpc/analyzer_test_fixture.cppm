@@ -201,7 +201,10 @@ using recode::runtime::api::ProjectFacade;
                             "type.integration.texture_asset");
     add_integration_pointer("type.integration.script_asset_pointer", "ScriptAssetPointer",
                             "type.integration.script_asset");
-    const auto existing_types = facade.query()->data_types();
+    // Read existing types and generated-file memberships from the same immutable revision. Automatic analysis may
+    // commit while fixture seeding is in progress; a fresh query for each file could otherwise straddle revisions.
+    const auto fixture_query = facade.query()->pinned_snapshot();
+    const auto existing_types = fixture_query->data_types();
     for (const auto& type : types) {
         // Existing stable IDs may contain user edits, so fixture seeding only fills identities that are still absent.
         if (std::ranges::any_of(existing_types, [&](const auto& existing) { return existing.id == type.id; }))
@@ -217,9 +220,10 @@ using recode::runtime::api::ProjectFacade;
     /// @param type_ids Fixture type identities that must belong to this file.
     /// @return Empty value when membership is complete or a diagnostic when persistence fails.
     /// @post Existing type membership remains in its original order and only missing IDs are appended.
-    const auto ensure_fixture_file = [&facade](std::string id, std::string relative_path,
-                                                std::vector<std::string> type_ids) -> std::expected<void, std::string> {
-        auto current = facade.query()->generated_source_file(id);
+    const auto ensure_fixture_file = [&facade, &fixture_query](std::string id, std::string relative_path,
+                                                               std::vector<std::string> type_ids)
+        -> std::expected<void, std::string> {
+        auto current = fixture_query->generated_source_file(id);
         if (!current)
             return std::unexpected("Unable to read analyzer integration generated file: " + current.error().message);
         const bool create_file = !current->has_value();

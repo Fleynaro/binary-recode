@@ -49,11 +49,10 @@ struct alignas(8) _NT_TIB {
     void_t *StackLimit; // offset 16 | No comment
     void_t *SubSystemTib; // offset 24 | No comment
     union {
-        struct {
-            void_t *FiberData; // offset 32 | No comment
-        };
+        void_t *FiberData; // offset 32 | No comment
         struct {
             uint4 Version; // offset 32 | No comment
+            ::std::uint8_t recode_padding_0[4]; // alternative extent (synthetic)
         };
     };
     void_t *ArbitraryUserPointer; // offset 40 | No comment

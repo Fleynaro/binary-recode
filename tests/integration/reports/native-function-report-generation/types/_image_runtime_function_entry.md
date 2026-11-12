@@ -42,12 +42,8 @@ struct alignas(4) _IMAGE_RUNTIME_FUNCTION_ENTRY {
     uint4 BeginAddress; // offset 0 | No comment
     uint4 EndAddress; // offset 4 | No comment
     union {
-        struct {
-            uint4 UnwindData; // offset 8 | No comment
-        };
-        struct {
-            uint4 UnwindInfoAddress; // offset 8 | No comment
-        };
+        uint4 UnwindData; // offset 8 | No comment
+        uint4 UnwindInfoAddress; // offset 8 | No comment
     };
 };
 #pragma pack(pop)

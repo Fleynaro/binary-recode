@@ -143,15 +143,15 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union _LARGE_INTEGER;
+struct _LARGE_INTEGER;
 struct _LIST_ENTRY;
 struct _PEB;
 struct _PEB_LDR_DATA;
 struct _RTL_BITMAP;
 struct _RTL_CRITICAL_SECTION;
 struct _RTL_USER_PROCESS_PARAMETERS;
-union _SLIST_HEADER;
-union _ULARGE_INTEGER;
+struct _SLIST_HEADER;
+struct _ULARGE_INTEGER;
 struct _UNICODE_STRING;
 
 #include "types/builtins.h"
@@ -180,9 +180,7 @@ struct alignas(8) _PEB {
             ::std::uint8_t IsProtectedProcessLight : 1; // offset 3 | bit offset 6 | No comment
             ::std::uint8_t IsLongPathAwareProcess : 1; // offset 3 | bit offset 7 | No comment
         };
-        struct {
-            uint1 BitField; // offset 3 | No comment
-        };
+        uint1 BitField; // offset 3 | No comment
     };
     uint1 Padding0[4]; // offset 4 | No comment
     void_t *Mutant; // offset 8 | No comment
@@ -206,18 +204,12 @@ struct alignas(8) _PEB {
             ::std::uint32_t ProcessImagesHotPatched : 1; // offset 80 | bit offset 7 | No comment
             ::std::uint32_t ReservedBits0 : 24; // offset 80 | bit offset 8 | No comment
         };
-        struct {
-            uint4 CrossProcessFlags; // offset 80 | No comment
-        };
+        uint4 CrossProcessFlags; // offset 80 | No comment
     };
     uint1 Padding1[4]; // offset 84 | No comment
     union {
-        struct {
-            void_t *KernelCallbackTable; // offset 88 | No comment
-        };
-        struct {
-            void_t *UserSharedInfoPtr; // offset 88 | No comment
-        };
+        void_t *KernelCallbackTable; // offset 88 | No comment
+        void_t *UserSharedInfoPtr; // offset 88 | No comment
     };
     uint4 SystemReserved; // offset 96 | No comment
     uint4 AtlThunkSListPtr32; // offset 100 | No comment
@@ -291,9 +283,7 @@ struct alignas(8) _PEB {
             ::std::uint32_t LibLoaderTracingEnabled : 1; // offset 888 | bit offset 2 | No comment
             ::std::uint32_t SpareTracingBits : 29; // offset 888 | bit offset 3 | No comment
         };
-        struct {
-            uint4 TracingFlags; // offset 888 | No comment
-        };
+        uint4 TracingFlags; // offset 888 | No comment
     };
     uint1 Padding6[4]; // offset 892 | No comment
     uint8 CsrServerReadOnlySharedMemoryBase; // offset 896 | No comment
@@ -311,9 +301,7 @@ struct alignas(8) _PEB {
             ::std::uint32_t SixtySecondEnabled : 1; // offset 1984 | bit offset 0 | No comment
             ::std::uint32_t Reserved : 31; // offset 1984 | bit offset 1 | No comment
         };
-        struct {
-            uint4 LeapSecondFlags; // offset 1984 | No comment
-        };
+        uint4 LeapSecondFlags; // offset 1984 | No comment
     };
     uint4 NtGlobalFlag2; // offset 1988 | No comment
     uint8 ExtendedFeatureDisableMask; // offset 1992 | No comment

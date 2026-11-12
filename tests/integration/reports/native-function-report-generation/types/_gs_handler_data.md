@@ -29,7 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union PdbNestedType_10143;
+struct PdbNestedType_10143;
 struct _GS_HANDLER_DATA;
 
 #include "types/builtins.h"

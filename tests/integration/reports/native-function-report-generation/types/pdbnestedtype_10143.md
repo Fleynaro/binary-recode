@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.e2410a85c9d5742e735ea83bd791b85b9880be4910d23e87f8df6eec80c5af6d`
 - **Name:** `PdbNestedType_10143`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
 - **Alignment:** `4 bytes`
@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union PdbNestedType_10143;
+struct PdbNestedType_10143;
 
 #include "types/builtins.h"
 
@@ -37,9 +37,8 @@ union PdbNestedType_10143;
 #ifndef RECODE_TYPE_DECL_59ab6b8306918a72
 #define RECODE_TYPE_DECL_59ab6b8306918a72
 #pragma pack(push, 1)
-union alignas(4) PdbNestedType_10143 {
+struct alignas(4) PdbNestedType_10143 {
     int4 CookieOffset; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

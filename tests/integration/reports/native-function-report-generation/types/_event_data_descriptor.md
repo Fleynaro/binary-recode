@@ -44,18 +44,10 @@ struct alignas(8) _EVENT_DATA_DESCRIPTOR {
     uint8 Ptr; // offset 0 | No comment
     uint4 Size; // offset 8 | No comment
     union {
-        struct {
-            uint4 Reserved; // offset 12 | No comment
-        };
+        uint4 Reserved; // offset 12 | No comment
         struct {
             uint1 Type; // offset 12 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_0[1];
             uint1 Reserved1; // offset 13 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_1[2];
             uint2 Reserved2; // offset 14 | No comment
         };
     };

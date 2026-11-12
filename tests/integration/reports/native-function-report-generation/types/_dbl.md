@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.83d62a16f085e31e98ad1ef333ef708b5619bbf8992a0508ceb804b007afd730`
 - **Name:** `_dbl`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union _dbl;
+struct _dbl;
 
 #include "types/builtins.h"
 
@@ -36,10 +36,11 @@ union _dbl;
 #ifndef RECODE_TYPE_DECL_829e5058ae670948
 #define RECODE_TYPE_DECL_829e5058ae670948
 #pragma pack(push, 1)
-union alignas(8) _dbl {
-    double dbl; // offset 0 | No comment
-    int4 lng[2]; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
+struct alignas(8) _dbl {
+    union {
+        double dbl; // offset 0 | No comment
+        int4 lng[2]; // offset 0 | No comment
+    };
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

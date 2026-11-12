@@ -39,7 +39,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _FILETIME;
 struct _GUID;
-union _ULARGE_INTEGER;
+struct _ULARGE_INTEGER;
 struct tagSTATSTG;
 
 #include "types/builtins.h"

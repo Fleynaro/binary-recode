@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.8e95e79b5de10941ed09a88611e31fc65f61dd77c06d3e2cb04aa8f2b2b205b0`
 - **Name:** `tagCY`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -29,7 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union tagCY;
+struct tagCY;
 
 #include "types/builtins.h"
 
@@ -37,14 +37,14 @@ union tagCY;
 #ifndef RECODE_TYPE_DECL_501675dd029e5f1b
 #define RECODE_TYPE_DECL_501675dd029e5f1b
 #pragma pack(push, 1)
-union alignas(8) tagCY {
-    uint4 Lo; // offset 0 | No comment
-    int8 int64; // offset 0 | No comment
-    struct {
-        ::std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
-        int4 Hi; // offset 4 | No comment
+struct alignas(8) tagCY {
+    union {
+        struct {
+            uint4 Lo; // offset 0 | No comment
+            int4 Hi; // offset 4 | No comment
+        };
+        int8 int64; // offset 0 | No comment
     };
-    ::std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

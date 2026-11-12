@@ -29,7 +29,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagCACY;
-union tagCY;
+struct tagCY;
 
 #include "types/builtins.h"
 

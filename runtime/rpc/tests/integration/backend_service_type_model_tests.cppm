@@ -555,21 +555,24 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
     EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
 
+    // Overlapping bit alternatives are valid composite-layout alternatives and materialize as a C++ union.
     const auto overlapping_fields = JsonValue::Array{
         bitfield("field.rpc.flags.bad.first", "first", 0, 3, ""),
         bitfield("field.rpc.flags.bad.second", "second", 2, 2, ""),
     };
-    expect_rpc_error(
-        [&] {
-            return service().handle("type/create",
-                                    object({{"type", object({{"id", "type.rpc.flags.overlap"},
-                                                             {"name", "OverlappingFlags"},
-                                                             {"kind", "struct"},
-                                                             {"size", std::int64_t{4}},
-                                                             {"alignment", std::int64_t{4}},
-                                                             {"fields", JsonValue{overlapping_fields}}})}}));
-        },
-        -32602, "Bit-fields");
+    const auto overlapping_type = service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.flags.overlap"},
+                                                  {"name", "OverlappingFlags"},
+                                                  {"kind", "struct"},
+                                                  {"size", std::int64_t{4}},
+                                                  {"alignment", std::int64_t{4}},
+                                                  {"fields", JsonValue{overlapping_fields}}})}}));
+    EXPECT_EQ(overlapping_type.at("entityId").string(), "type.rpc.flags.overlap");
+    const auto overlapping_detail =
+        service().handle("type/get", object({{"typeId", "type.rpc.flags.overlap"}}));
+    ASSERT_EQ(overlapping_detail.at("fields").array().size(), 2U);
+    EXPECT_EQ(overlapping_detail.at("fields").array()[0].at("bitOffset").integer(), 0);
+    EXPECT_EQ(overlapping_detail.at("fields").array()[1].at("bitOffset").integer(), 2);
 
     const auto out_of_storage_range = JsonValue::Array{bitfield("field.rpc.flags.bad.range", "range", 31, 2, "")};
     expect_rpc_error(

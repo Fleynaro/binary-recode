@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.de152fc3bc10a8878677fd17c44ae633d9ebf7370ef73db7c018c14da142bba4`
 - **Name:** `FT`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union FT;
+struct FT;
 struct _FILETIME;
 
 #include "types/builtins.h"
@@ -38,10 +38,11 @@ struct _FILETIME;
 #ifndef RECODE_TYPE_DECL_ca111df5e5b68614
 #define RECODE_TYPE_DECL_ca111df5e5b68614
 #pragma pack(push, 1)
-union alignas(8) FT {
-    uint8 ft_scalar; // offset 0 | No comment
-    _FILETIME ft_struct; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
+struct alignas(8) FT {
+    union {
+        uint8 ft_scalar; // offset 0 | No comment
+        _FILETIME ft_struct; // offset 0 | No comment
+    };
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

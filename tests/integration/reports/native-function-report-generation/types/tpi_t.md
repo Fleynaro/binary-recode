@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.b5445579a75a7acdb206d56f31dc44d159cf0c3f5a21d0db394c76e641865aca`
 - **Name:** `TPI_t`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
 - **Alignment:** `4 bytes`
@@ -16,7 +16,12 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `index_` | [`uint4`](uint4.md) | `4 bytes` |  |
+| 0 | `0x0` | `cumulative_parent_number_` | [`uint4`](uint4.md) | `4 bytes, bits 20..29` |  |
+| 1 | `0x0` | `index_` | [`uint4`](uint4.md) | `4 bytes` |  |
+| 2 | `0x0` | `is_generic_` | [`uint4`](uint4.md) | `4 bytes, bits 30..30` |  |
+| 3 | `0x0` | `is_mvar_` | [`uint4`](uint4.md) | `4 bytes, bits 31..31` |  |
+| 4 | `0x0` | `nesting_` | [`uint4`](uint4.md) | `4 bytes, bits 12..19` |  |
+| 5 | `0x0` | `number_` | [`uint4`](uint4.md) | `4 bytes, bits 0..11` |  |
 
 ## Generated C++
 
@@ -27,7 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-union TPI_t;
+struct TPI_t;
 
 #include "types/builtins.h"
 
@@ -35,9 +40,17 @@ union TPI_t;
 #ifndef RECODE_TYPE_DECL_0dc13a6608df1b83
 #define RECODE_TYPE_DECL_0dc13a6608df1b83
 #pragma pack(push, 1)
-union alignas(4) TPI_t {
-    uint4 index_; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
+struct alignas(4) TPI_t {
+    union {
+        struct {
+            ::std::uint32_t number_ : 12; // offset 0 | bit offset 0 | No comment
+            ::std::uint32_t nesting_ : 8; // offset 0 | bit offset 12 | No comment
+            ::std::uint32_t cumulative_parent_number_ : 10; // offset 0 | bit offset 20 | No comment
+            ::std::uint32_t is_generic_ : 1; // offset 0 | bit offset 30 | No comment
+            ::std::uint32_t is_mvar_ : 1; // offset 0 | bit offset 31 | No comment
+        };
+        uint4 index_; // offset 0 | No comment
+    };
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.5be79252e409529ade51348da34e62ea69488db25e09c7feb0629c8478290b85`
 - **Name:** `_SLIST_HEADER`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `16 bytes`
 - **Alignment:** `8 bytes`
@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_7025;
-union _SLIST_HEADER;
+struct _SLIST_HEADER;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbNestedType_7025_dfa9a6ccea28.h"
@@ -39,14 +39,14 @@ union _SLIST_HEADER;
 #ifndef RECODE_TYPE_DECL_b3bcbce553f04151
 #define RECODE_TYPE_DECL_b3bcbce553f04151
 #pragma pack(push, 1)
-union alignas(8) _SLIST_HEADER {
-    uint8 Alignment; // offset 0 | No comment
-    PdbNestedType_7025 HeaderX64; // offset 0 | No comment
-    struct {
-        ::std::uint8_t recode_padding_0[8]; // union member offset (synthetic)
-        uint8 Region; // offset 8 | No comment
+struct alignas(8) _SLIST_HEADER {
+    union {
+        struct {
+            uint8 Alignment; // offset 0 | No comment
+            uint8 Region; // offset 8 | No comment
+        };
+        PdbNestedType_7025 HeaderX64; // offset 0 | No comment
     };
-    ::std::uint8_t recode_padding_1[16]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

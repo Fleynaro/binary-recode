@@ -81,7 +81,7 @@
 struct IDispatch;
 struct IRecordInfo;
 struct IUnknown;
-union tagCY;
+struct tagCY;
 struct tagDEC;
 struct tagSAFEARRAY;
 struct tagVARIANT;
@@ -96,206 +96,204 @@ struct tagVARIANT;
 #pragma pack(push, 1)
 struct alignas(8) tagVARIANT {
     union {
-        struct {
-            tagDEC decVal; // offset 0 | No comment
-        };
+        tagDEC decVal; // offset 0 | No comment
         struct {
             uint2 vt; // offset 0 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_0[2];
             uint2 wReserved1; // offset 2 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_1[4];
             uint2 wReserved2; // offset 4 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_2[6];
             uint2 wReserved3; // offset 6 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_3[8];
             int2 __OBSOLETE__VARIANT_BOOL; // offset 8 | No comment
+            ::std::uint8_t recode_padding_0[6]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_4[8];
+            ::std::uint8_t recode_padding_1[8]; // alternative gap (synthetic)
             int2 *__OBSOLETE__VARIANT_PBOOL; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_5[8];
+            ::std::uint8_t recode_padding_2[8]; // alternative gap (synthetic)
             uint1 bVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_3[7]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_6[8];
+            ::std::uint8_t recode_padding_4[8]; // alternative gap (synthetic)
             int2 boolVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_5[6]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_7[8];
+            ::std::uint8_t recode_padding_6[8]; // alternative gap (synthetic)
             wchar_t *bstrVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_8[8];
+            ::std::uint8_t recode_padding_7[8]; // alternative gap (synthetic)
             void_t *byref; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_9[8];
+            ::std::uint8_t recode_padding_8[8]; // alternative gap (synthetic)
             int1 cVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_9[7]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_10[8];
+            ::std::uint8_t recode_padding_10[8]; // alternative gap (synthetic)
             tagCY cyVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_11[8];
+            ::std::uint8_t recode_padding_11[8]; // alternative gap (synthetic)
             double date; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_12[8];
+            ::std::uint8_t recode_padding_12[8]; // alternative gap (synthetic)
             double dblVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_13[8];
+            ::std::uint8_t recode_padding_13[8]; // alternative gap (synthetic)
             float fltVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_14[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_14[8];
+            ::std::uint8_t recode_padding_15[8]; // alternative gap (synthetic)
             int2 iVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_16[6]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_15[8];
+            ::std::uint8_t recode_padding_17[8]; // alternative gap (synthetic)
             int4 intVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_18[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_16[8];
+            ::std::uint8_t recode_padding_19[8]; // alternative gap (synthetic)
             int4 lVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_20[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_17[8];
+            ::std::uint8_t recode_padding_21[8]; // alternative gap (synthetic)
             int8 llVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_18[8];
+            ::std::uint8_t recode_padding_22[8]; // alternative gap (synthetic)
             tagSAFEARRAY *parray; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_19[8];
+            ::std::uint8_t recode_padding_23[8]; // alternative gap (synthetic)
             uint1 *pbVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_20[8];
+            ::std::uint8_t recode_padding_24[8]; // alternative gap (synthetic)
             int2 *pboolVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_21[8];
+            ::std::uint8_t recode_padding_25[8]; // alternative gap (synthetic)
             wchar_t **pbstrVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_22[8];
+            ::std::uint8_t recode_padding_26[8]; // alternative gap (synthetic)
             int1 *pcVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_23[8];
+            ::std::uint8_t recode_padding_27[8]; // alternative gap (synthetic)
             tagCY *pcyVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_24[8];
+            ::std::uint8_t recode_padding_28[8]; // alternative gap (synthetic)
             double *pdate; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_25[8];
+            ::std::uint8_t recode_padding_29[8]; // alternative gap (synthetic)
             double *pdblVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_26[8];
+            ::std::uint8_t recode_padding_30[8]; // alternative gap (synthetic)
             tagDEC *pdecVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_27[8];
+            ::std::uint8_t recode_padding_31[8]; // alternative gap (synthetic)
             IDispatch *pdispVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_28[8];
+            ::std::uint8_t recode_padding_32[8]; // alternative gap (synthetic)
             float *pfltVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_29[8];
+            ::std::uint8_t recode_padding_33[8]; // alternative gap (synthetic)
             int2 *piVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_30[8];
+            ::std::uint8_t recode_padding_34[8]; // alternative gap (synthetic)
             int4 *pintVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_31[8];
+            ::std::uint8_t recode_padding_35[8]; // alternative gap (synthetic)
             int4 *plVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_32[8];
+            ::std::uint8_t recode_padding_36[8]; // alternative gap (synthetic)
             int8 *pllVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_33[8];
+            ::std::uint8_t recode_padding_37[8]; // alternative gap (synthetic)
             tagSAFEARRAY **pparray; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_34[8];
+            ::std::uint8_t recode_padding_38[8]; // alternative gap (synthetic)
             IDispatch **ppdispVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_35[8];
+            ::std::uint8_t recode_padding_39[8]; // alternative gap (synthetic)
             IUnknown **ppunkVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_36[8];
+            ::std::uint8_t recode_padding_40[8]; // alternative gap (synthetic)
             int4 *pscode; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_37[8];
+            ::std::uint8_t recode_padding_41[8]; // alternative gap (synthetic)
             uint2 *puiVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_38[8];
+            ::std::uint8_t recode_padding_42[8]; // alternative gap (synthetic)
             uint4 *puintVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_39[8];
+            ::std::uint8_t recode_padding_43[8]; // alternative gap (synthetic)
             uint4 *pulVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_40[8];
+            ::std::uint8_t recode_padding_44[8]; // alternative gap (synthetic)
             uint8 *pullVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_41[8];
+            ::std::uint8_t recode_padding_45[8]; // alternative gap (synthetic)
             IUnknown *punkVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_42[8];
+            ::std::uint8_t recode_padding_46[8]; // alternative gap (synthetic)
             void_t *pvRecord; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_43[8];
+            ::std::uint8_t recode_padding_47[8]; // alternative gap (synthetic)
             tagVARIANT *pvarVal; // offset 8 | No comment
         };
         struct {
-            ::std::uint8_t recode_padding_44[8];
+            ::std::uint8_t recode_padding_48[8]; // alternative gap (synthetic)
             int4 scode; // offset 8 | No comment
+            ::std::uint8_t recode_padding_49[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_45[8];
+            ::std::uint8_t recode_padding_50[8]; // alternative gap (synthetic)
             uint2 uiVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_51[6]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_46[8];
+            ::std::uint8_t recode_padding_52[8]; // alternative gap (synthetic)
             uint4 uintVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_53[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_47[8];
+            ::std::uint8_t recode_padding_54[8]; // alternative gap (synthetic)
             uint4 ulVal; // offset 8 | No comment
+            ::std::uint8_t recode_padding_55[4]; // alternative extent (synthetic)
         };
         struct {
-            ::std::uint8_t recode_padding_48[8];
+            ::std::uint8_t recode_padding_56[8]; // alternative gap (synthetic)
             uint8 ullVal; // offset 8 | No comment
         };
     };

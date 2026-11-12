@@ -47,27 +47,17 @@ struct alignas(8) tagDEC {
     union {
         struct {
             uint1 scale; // offset 2 | No comment
-        };
-        struct {
-            uint2 signscale; // offset 2 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_0[1];
             uint1 sign; // offset 3 | No comment
         };
+        uint2 signscale; // offset 2 | No comment
     };
     uint4 Hi32; // offset 4 | No comment
     union {
         struct {
             uint4 Lo32; // offset 8 | No comment
-        };
-        struct {
-            uint8 Lo64; // offset 8 | No comment
-        };
-        struct {
-            ::std::uint8_t recode_padding_1[4];
             uint4 Mid32; // offset 12 | No comment
         };
+        uint8 Lo64; // offset 8 | No comment
     };
 };
 #pragma pack(pop)

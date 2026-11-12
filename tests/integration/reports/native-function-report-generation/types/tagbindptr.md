@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.783db0e3cf9a07f5e7b520f58b9a95012c27727d10a9ec8ff8e7465d1785178e`
 - **Name:** `tagBINDPTR`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct ITypeComp;
-union tagBINDPTR;
+struct tagBINDPTR;
 struct tagFUNCDESC;
 struct tagVARDESC;
 
@@ -39,11 +39,12 @@ struct tagVARDESC;
 #ifndef RECODE_TYPE_DECL_63271c6aa47f9400
 #define RECODE_TYPE_DECL_63271c6aa47f9400
 #pragma pack(push, 1)
-union alignas(8) tagBINDPTR {
-    tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
-    ITypeComp *lptcomp; // offset 0 | No comment
-    tagVARDESC *lpvardesc; // offset 0 | No comment
-    ::std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
+struct alignas(8) tagBINDPTR {
+    union {
+        tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
+        ITypeComp *lptcomp; // offset 0 | No comment
+        tagVARDESC *lpvardesc; // offset 0 | No comment
+    };
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -45,12 +45,8 @@ struct tagTYPEDESC;
 struct alignas(8) tagELEMDESC {
     tagTYPEDESC tdesc; // offset 0 | No comment
     union {
-        struct {
-            tagIDLDESC idldesc; // offset 16 | No comment
-        };
-        struct {
-            tagPARAMDESC paramdesc; // offset 16 | No comment
-        };
+        tagIDLDESC idldesc; // offset 16 | No comment
+        tagPARAMDESC paramdesc; // offset 16 | No comment
     };
 };
 #pragma pack(pop)

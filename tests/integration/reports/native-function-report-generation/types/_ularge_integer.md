@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.ec87f6a0d8aacfa1f98f4046c354b921aa516f3c0152378ae8de1885aa05fa3f`
 - **Name:** `_ULARGE_INTEGER`
 - **Namespace:** `Global`
-- **Kind:** `union`
+- **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -31,7 +31,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_7034;
-union _ULARGE_INTEGER;
+struct _ULARGE_INTEGER;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbNestedType_7034_52816c4c406f.h"
@@ -40,15 +40,15 @@ union _ULARGE_INTEGER;
 #ifndef RECODE_TYPE_DECL_c50756e129b3c069
 #define RECODE_TYPE_DECL_c50756e129b3c069
 #pragma pack(push, 1)
-union alignas(8) _ULARGE_INTEGER {
-    uint4 LowPart; // offset 0 | No comment
-    uint8 QuadPart; // offset 0 | No comment
-    PdbNestedType_7034 u; // offset 0 | No comment
-    struct {
-        ::std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
-        uint4 HighPart; // offset 4 | No comment
+struct alignas(8) _ULARGE_INTEGER {
+    union {
+        struct {
+            uint4 LowPart; // offset 0 | No comment
+            uint4 HighPart; // offset 4 | No comment
+        };
+        uint8 QuadPart; // offset 0 | No comment
+        PdbNestedType_7034 u; // offset 0 | No comment
     };
-    ::std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

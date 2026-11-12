@@ -43,16 +43,13 @@ struct alignas(4) tagTYPEDESC {
     union {
         struct {
             uint4 hreftype; // offset 0 | No comment
+            ::std::uint8_t recode_padding_0[4]; // alternative extent (synthetic)
         };
-        struct {
-            tagARRAYDESC *lpadesc; // offset 0 | No comment
-        };
-        struct {
-            tagTYPEDESC *lptdesc; // offset 0 | No comment
-        };
+        tagARRAYDESC *lpadesc; // offset 0 | No comment
+        tagTYPEDESC *lptdesc; // offset 0 | No comment
     };
     uint2 vt; // offset 8 | No comment
-    ::std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
+    ::std::uint8_t recode_padding_1[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

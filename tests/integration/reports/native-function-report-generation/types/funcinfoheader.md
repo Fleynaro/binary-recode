@@ -58,9 +58,7 @@ struct alignas(1) FuncInfoHeader {
             ::std::uint8_t NoExcept : 1; // offset 0 | bit offset 6 | No comment
             ::std::uint8_t reserved : 1; // offset 0 | bit offset 7 | No comment
         };
-        struct {
-            uint1 value; // offset 0 | No comment
-        };
+        uint1 value; // offset 0 | No comment
     };
 };
 #pragma pack(pop)
