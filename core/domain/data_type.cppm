@@ -20,14 +20,13 @@ enum class DataTypeKind : std::uint8_t {
     pointer,
     array,
     structure,
-    union_type,
     typedef_type,
     enumeration,
     function_definition,
     unknown,
 };
 
-/// Describes one field in a structure or union descriptor.
+/// Describes one named field in an aggregate descriptor; overlapping byte ranges encode alternatives.
 struct DataTypeField {
     /// Stable identity retained across ordinal changes and renames.
     std::string id;
@@ -143,7 +142,7 @@ struct DataTypeDescriptor {
     NamespaceId namespace_id;
 };
 
-/// Validates type alignment, enum width/range, composite storage, bit ranges, and layout overlap.
+/// Validates type alignment, enum width/range, composite storage, bit ranges, and layout bounds.
 /// Returns an English diagnostic when the proposed descriptor is internally inconsistent.
 /// @param type Data type descriptor to validate, persist, or render.
 [[nodiscard]] inline std::optional<std::string> validate_data_type_layout(const DataTypeDescriptor& type) {
@@ -184,18 +183,13 @@ struct DataTypeDescriptor {
         }
         return std::nullopt;
     }
-    if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
+    if (type.kind != DataTypeKind::structure)
         return std::nullopt;
-    if (type.kind == DataTypeKind::union_type &&
-        std::ranges::any_of(type.fields, [](const auto& field) { return field.bit_size != 0; }))
-        return "Bit-fields are not supported in unions";
     std::uint64_t maximum_end = 0;
     std::set<std::string> field_names;
     for (const auto& field : type.fields) {
         if (!field_names.insert(field.name).second)
             return "Composite field name '" + field.name + "' is duplicated";
-        if (type.kind == DataTypeKind::union_type && field.offset != 0)
-            return "Union field '" + field.name + "' must start at byte offset zero";
         if (field.length == 0)
             return "Field '" + field.name + "' must have a positive storage length";
         if (field.bit_size == 0 && field.bit_offset != 0)
@@ -207,29 +201,6 @@ struct DataTypeDescriptor {
             return "Bit-field '" + field.name + "' exceeds its storage length";
         if (type.size != 0 && end > type.size)
             return "Field '" + field.name + "' extends beyond the declared type size";
-    }
-    if (type.kind == DataTypeKind::structure) {
-        for (std::size_t left = 0; left < type.fields.size(); ++left) {
-            const auto left_end = static_cast<std::uint64_t>(type.fields[left].offset) + type.fields[left].length;
-            for (std::size_t right = left + 1; right < type.fields.size(); ++right) {
-                const auto right_end =
-                    static_cast<std::uint64_t>(type.fields[right].offset) + type.fields[right].length;
-                if (type.fields[left].offset >= right_end || type.fields[right].offset >= left_end)
-                    continue;
-                const auto& left_field = type.fields[left];
-                const auto& right_field = type.fields[right];
-                if (left_field.bit_size == 0 || right_field.bit_size == 0 || left_field.offset != right_field.offset ||
-                    left_field.length != right_field.length || left_field.type_id != right_field.type_id)
-                    return "Structure fields '" + left_field.name + "' and '" + right_field.name + "' overlap";
-                const auto left_bit_start = static_cast<std::uint64_t>(left_field.offset) * 8U + left_field.bit_offset;
-                const auto right_bit_start =
-                    static_cast<std::uint64_t>(right_field.offset) * 8U + right_field.bit_offset;
-                const auto left_bit_end = left_bit_start + left_field.bit_size;
-                const auto right_bit_end = right_bit_start + right_field.bit_size;
-                if (left_bit_start < right_bit_end && right_bit_start < left_bit_end)
-                    return "Bit-fields '" + left_field.name + "' and '" + right_field.name + "' overlap";
-            }
-        }
     }
     if (type.size != 0 && maximum_end > type.size)
         return "Structure layout exceeds the declared type size";

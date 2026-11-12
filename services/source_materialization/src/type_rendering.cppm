@@ -603,8 +603,6 @@ public:
                 return "array";
             case core::DataTypeKind::structure:
                 return "struct";
-            case core::DataTypeKind::union_type:
-                return "union";
             case core::DataTypeKind::typedef_type:
                 return "typedef";
             case core::DataTypeKind::enumeration:
@@ -632,7 +630,6 @@ public:
             {"array", core::DataTypeKind::array},
             {"struct", core::DataTypeKind::structure},
             {"structure", core::DataTypeKind::structure},
-            {"union", core::DataTypeKind::union_type},
             {"typedef", core::DataTypeKind::typedef_type},
             {"enum", core::DataTypeKind::enumeration},
             {"enumeration", core::DataTypeKind::enumeration},

@@ -349,7 +349,7 @@ enum class DependencyEntityKind : std::uint8_t {
 
 /// Identifies an ordered semantic step in a decompiler-derived access path.
 enum class AccessPathSegmentKind : std::uint8_t {
-    field,               ///< A stable structure or union field at this path depth.
+    field,               ///< A stable aggregate field at this path depth.
     pointer_dereference, ///< A pointer traversal step with no independent field identity.
     array_index,         ///< An array traversal with a constant or dynamic index expression.
 };

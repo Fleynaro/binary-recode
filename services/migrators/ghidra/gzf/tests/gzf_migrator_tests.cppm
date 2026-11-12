@@ -1164,7 +1164,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
-            if (model.at("kind") == "structure" || model.at("kind") == "union") {
+            if (model.at("kind") == "structure") {
                 for (const auto& field : model.at("fields"))
                     EXPECT_NE(field.value("name", std::string{}), "_padding_") << model.dump();
             }
@@ -1524,6 +1524,37 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_EQ(callback_signature.at("function_signature").at("parameters").size(), 2U);
     EXPECT_EQ(callback_signature.at("source_archive"), "ghidra.gzf");
     EXPECT_TRUE(data_type_kinds.contains("structure"));
+    EXPECT_FALSE(data_type_kinds.contains("union"));
+    bool imported_overlapping_structure_found{};
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        static_cast<void>(type_id);
+        if (model.value("kind", std::string{}) != "structure" || !model.contains("fields"))
+            continue;
+        const auto& fields = model.at("fields");
+        for (std::size_t left_index{}; left_index < fields.size() && !imported_overlapping_structure_found;
+             ++left_index) {
+            const auto& left = fields[left_index];
+            if (left.value("bit_size", 0U) != 0U)
+                continue;
+            const auto left_start = left.value("offset", 0U);
+            const auto left_end = static_cast<std::uint64_t>(left_start) + left.value("length", 0U);
+            for (std::size_t right_index = left_index + 1U; right_index < fields.size(); ++right_index) {
+                const auto& right = fields[right_index];
+                if (right.value("bit_size", 0U) != 0U)
+                    continue;
+                const auto right_start = right.value("offset", 0U);
+                const auto right_end = static_cast<std::uint64_t>(right_start) + right.value("length", 0U);
+                if (left_start < right_end && right_start < left_end) {
+                    imported_overlapping_structure_found = true;
+                    break;
+                }
+            }
+        }
+        if (imported_overlapping_structure_found)
+            break;
+    }
+    EXPECT_TRUE(imported_overlapping_structure_found)
+        << "A source union must survive migration as a structure with overlapping ordinary fields";
     EXPECT_TRUE(data_type_kinds.contains("enumeration"));
     EXPECT_TRUE(data_type_kinds.contains("function_definition"));
     EXPECT_TRUE(data_type_kinds.contains("typedef"));

@@ -6930,10 +6930,8 @@ private:
         } else if (table_name == "Pointers") {
             kind = "pointer";
         } else if (table_name == "Composite Data Types") {
-            kind = field_value(row.fields_json, "Is Union").is_boolean() &&
-                           field_value(row.fields_json, "Is Union").get<bool>()
-                       ? "union"
-                       : "structure";
+            // Both Ghidra composite kinds enter the canonical model as structures; member ranges preserve overlays.
+            kind = "structure";
         } else if (table_name == "Enumeration Data Types") {
             kind = "enumeration";
         } else if (table_name == "Function Definitions") {

@@ -3762,8 +3762,6 @@ private:
                 return recode::decompiler::TypeKind::array;
             case core::DataTypeKind::structure:
                 return recode::decompiler::TypeKind::structure;
-            case core::DataTypeKind::union_type:
-                return recode::decompiler::TypeKind::union_type;
             case core::DataTypeKind::typedef_type:
                 return recode::decompiler::TypeKind::typedef_type;
             case core::DataTypeKind::enumeration:

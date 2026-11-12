@@ -164,7 +164,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     std::vector<std::string> unbound_global_pdb_types;
     for (const auto& type : type_summaries.array()) {
         const auto kind = type.at("kind").string();
-        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        const bool declaration = kind == "struct" || kind == "enum" || kind == "typedef";
         if (type.at("id").string().starts_with("type.pdb.named.") &&
             type.at("namespaceName").string().empty() && declaration &&
             is_cpp_identifier(type.at("name").string()) &&
@@ -360,7 +360,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     std::set<std::string> sourceable_global_pdb_file_ids;
     for (const auto& type : type_summaries.array()) {
         const auto kind = type.at("kind").string();
-        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        const bool declaration = kind == "struct" || kind == "enum" || kind == "typedef";
         if (type.at("id").string().starts_with("type.pdb.named.") &&
             type.at("namespaceName").string().empty() && declaration &&
             is_cpp_identifier(type.at("name").string()) && type.at("sourceFile").is_object())

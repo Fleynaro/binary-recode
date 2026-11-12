@@ -214,6 +214,7 @@ private:
                 dispatch_enabled = dispatch_enabled_;
             }
             if (!dispatch_enabled) {
+                record_idle_state("dispatch_paused", worker_index);
                 wait_for_wake(stop);
                 continue;
             }
@@ -229,6 +230,7 @@ private:
             }
             if (!claimed->has_value()) {
                 release_claim_slot(worker_index);
+                record_idle_state("no_claimable_task", worker_index);
                 wait_for_wake(stop);
                 continue;
             }
@@ -760,6 +762,60 @@ private:
                                   "Durable task dispatcher could not " + std::string(stage), error);
     }
 
+    /// Emits one dispatcher-idle diagnostic on state changes and at most once per 15 seconds otherwise.
+    void record_idle_state(std::string_view state, std::size_t worker_index) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::scoped_lock lock{idle_telemetry_mutex_};
+            if (state == last_idle_state_ && now - last_idle_report_ < std::chrono::seconds{15})
+                return;
+            last_idle_state_ = state;
+            last_idle_report_ = now;
+        }
+        telemetry::Span span{"task_queue.dispatcher_idle", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        const auto counts = queue_->counts(queue_name_);
+        span.attribute("recode.task_queue.name", queue_name_);
+        span.attribute("recode.task_queue.session_id", session_id_);
+        span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+        span.attribute("recode.task_queue.dispatcher.idle_state", state);
+        span.attribute("recode.task_queue.counts_available", counts.has_value());
+        if (counts) {
+            span.attribute("recode.task_queue.pending_count", static_cast<std::int64_t>(counts->pending));
+            span.attribute("recode.task_queue.running_count", static_cast<std::int64_t>(counts->running));
+            span.attribute("recode.task_queue.retry_wait_count", static_cast<std::int64_t>(counts->retry_wait));
+            span.attribute("recode.task_queue.paused_count", static_cast<std::int64_t>(counts->paused));
+            span.attribute("recode.task_queue.active_worker_count",
+                           static_cast<std::int64_t>(counts->active_workers));
+        } else {
+            span.attribute("recode.task_queue.counts_error", counts.error().message);
+        }
+        span.result(state);
+        if (counts) {
+            telemetry::log(telemetry::Severity::info, "task_queue", "Durable task dispatcher is idle",
+                           std::array{telemetry::Field{"recode.task_queue.name", queue_name_},
+                                      telemetry::Field{"recode.task_queue.session_id", session_id_},
+                                      telemetry::Field{"recode.task_queue.worker_index",
+                                                       static_cast<std::int64_t>(worker_index)},
+                                      telemetry::Field{"recode.task_queue.dispatcher.idle_state",
+                                                       std::string{state}},
+                                      telemetry::Field{"recode.task_queue.pending_count",
+                                                       static_cast<std::int64_t>(counts->pending)},
+                                      telemetry::Field{"recode.task_queue.running_count",
+                                                       static_cast<std::int64_t>(counts->running)},
+                                      telemetry::Field{"recode.task_queue.retry_wait_count",
+                                                       static_cast<std::int64_t>(counts->retry_wait)},
+                                      telemetry::Field{"recode.task_queue.paused_count",
+                                                       static_cast<std::int64_t>(counts->paused)},
+                                      telemetry::Field{"recode.task_queue.active_worker_count",
+                                                       static_cast<std::int64_t>(counts->active_workers)}});
+        } else {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "task_queue",
+                                      "Durable task dispatcher could not read queue counts while idle",
+                                      counts.error());
+        }
+    }
+
     /// Durable store that owns the claim/lease/status state machine.
     std::shared_ptr<SqliteTaskQueue> queue_;
     /// Queue name whose concurrency and priority policy are applied by claims.
@@ -772,6 +828,10 @@ private:
     Handler handler_;
     /// Idle poll bound for durable inserts performed by another process or session.
     std::chrono::milliseconds poll_interval_;
+    /// Shared idle-state limiter prevents one event per polling worker or poll interval.
+    std::mutex idle_telemetry_mutex_;
+    std::string last_idle_state_;
+    std::chrono::steady_clock::time_point last_idle_report_{};
     /// Protects thread start, move-out, and join ownership from concurrent lifecycle calls.
     std::mutex lifecycle_mutex_;
     /// Remains false while startup replays authoritative events and rebuilds the disposable projection.

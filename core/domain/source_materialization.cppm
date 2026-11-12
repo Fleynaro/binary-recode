@@ -21,7 +21,7 @@ enum class SourceDependencyEntityKind : std::uint8_t {
     function, ///< A function identity whose declaration or generated body is used by this file.
     global_symbol, ///< A global symbol identity used by a declaration or generated body.
     data_type, ///< A data type identity appearing in this file's declaration or type closure.
-    structure_field, ///< A stable structure or union field identity rendered or referenced by this file.
+    structure_field, ///< A stable structure field identity rendered or referenced by this file.
     enum_value, ///< A stable enumerator identity rendered or referenced by this file.
     function_parameter, ///< A stable parameter identity in a generated function declaration or body.
     function_return, ///< A function identity whose return-type facet is rendered by this file.

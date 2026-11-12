@@ -155,7 +155,6 @@ public:
                         return;
                     }
                     const bool aggregate = dependency.kind == core::DataTypeKind::structure ||
-                                           dependency.kind == core::DataTypeKind::union_type ||
                                            dependency.kind == core::DataTypeKind::enumeration;
                     if (!by_value && aggregate)
                         return;
@@ -320,7 +319,6 @@ public:
             }
             dependencies.insert(type->id);
             const bool aggregate = type->kind == core::DataTypeKind::structure ||
-                                   type->kind == core::DataTypeKind::union_type ||
                                    type->kind == core::DataTypeKind::enumeration;
             if (by_value || !aggregate)
                 include_dependencies.insert(type->id);
@@ -387,7 +385,6 @@ public:
                     return;
                 }
                 const bool aggregate = dependency->kind == core::DataTypeKind::structure ||
-                                       dependency->kind == core::DataTypeKind::union_type ||
                                        dependency->kind == core::DataTypeKind::enumeration;
                 if ((!aggregate || !indirect) && dependency->id != type.id &&
                     declarations_by_id.contains(dependency->id))
@@ -509,7 +506,7 @@ public:
         // requiring a complete object layout at include time.
         std::map<std::string, const core::DataTypeDescriptor*, std::less<>> forward_declarations;
         const auto add_forward_declaration = [&](const core::DataTypeDescriptor& type) {
-            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type &&
+            if (type.kind != core::DataTypeKind::structure &&
                 type.kind != core::DataTypeKind::enumeration)
                 return;
             const auto type_namespace = context.source_namespace_name
@@ -533,8 +530,6 @@ public:
             const auto type_name = source_type_name(context, *type);
             if (type->kind == core::DataTypeKind::structure)
                 result += "struct " + type_name + ";\n";
-            else if (type->kind == core::DataTypeKind::union_type)
-                result += "union " + type_name + ";\n";
             else {
                 const auto underlying = type->signed_value ? "int" : "uint";
                 result +=
@@ -594,11 +589,9 @@ public:
             result += "#ifndef " + declaration_guard + "\n#define " + declaration_guard + "\n";
             // Namespace blocks keep the declaration identifier itself valid C++ while preserving its PDB scope.
             switch (type.kind) {
-                case core::DataTypeKind::structure:
-                case core::DataTypeKind::union_type: {
-                    const bool is_structure = type.kind == core::DataTypeKind::structure;
+                case core::DataTypeKind::structure: {
                     result += "#pragma pack(push, 1)\n";
-                    result += is_structure ? "struct " : "union ";
+                    result += "struct ";
                     if (type.alignment != 0)
                         result += "alignas(" + std::to_string(type.alignment) + ") ";
                     result += type_name + " {\n";
@@ -666,7 +659,6 @@ public:
                         else if (field_type->kind == core::DataTypeKind::typedef_type)
                             invalid = !has_declaration || self(self, field_type->element_type, active);
                         else if (field_type->kind == core::DataTypeKind::structure ||
-                                 field_type->kind == core::DataTypeKind::union_type ||
                                  field_type->kind == core::DataTypeKind::enumeration) {
                             const auto local_definition = local_definition_order.find(field_type->id);
                             invalid = !has_declaration || (local_definition != local_definition_order.end() &&
@@ -887,12 +879,18 @@ public:
                     std::size_t index = 0U;
                     const auto component_field_extent = [&](const core::DataTypeField* field) {
                         auto extent = std::max<std::uint64_t>(1U, field->length);
-                        if (is_structure && field->bit_size == 0U && field->length != 0U) {
+                        if (field->bit_size == 0U && field->length != 0U) {
                             const auto& layout = member_layouts.at(field);
-                            if (layout.natural_size && layout.natural_size_is_reliable)
+                            if (!layout.invalid_type && layout.natural_size && layout.natural_size_is_reliable)
                                 extent = std::max<std::uint64_t>(extent, *layout.natural_size);
                         }
                         return extent;
+                    };
+                    const auto emitted_member_extent = [&](const core::DataTypeField* field) {
+                        const auto& layout = member_layouts.at(field);
+                        if (layout.natural_size && layout.natural_size_is_reliable)
+                            return static_cast<std::uint64_t>(*layout.natural_size);
+                        return std::max<std::uint64_t>(1U, field->length);
                     };
                     while (index < ordered_fields.size()) {
                         const auto component_start = static_cast<std::uint64_t>(ordered_fields[index]->offset);
@@ -907,7 +905,7 @@ public:
                                              component_field_extent(ordered_fields[component_limit]));
                             ++component_limit;
                         }
-                        if (is_structure && component_end > type.size)
+                        if (component_end > type.size)
                             layout_assertions_valid = false;
                         std::vector<const core::DataTypeField*> bit_fields;
                         std::vector<const core::DataTypeField*> ordinary_fields;
@@ -915,82 +913,136 @@ public:
                             const auto* candidate = ordered_fields[member];
                             (candidate->bit_size != 0U ? bit_fields : ordinary_fields).push_back(candidate);
                         }
-                        if (is_structure && component_start > cursor) {
+                        if (component_start > cursor) {
                             emit_padding(component_start - cursor, "layout gap");
                             cursor = component_start;
                         }
                         const bool overlapping = component_limit - index > 1U;
+                        auto bit_fields_by_range = bit_fields;
+                        std::ranges::stable_sort(bit_fields_by_range, [](const auto* left, const auto* right) {
+                            return left->bit_offset < right->bit_offset ||
+                                   (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
+                        });
+                        std::uint64_t bit_range_cursor{};
+                        bool bit_ranges_are_disjoint = true;
+                        for (const auto* bit_field : bit_fields_by_range) {
+                            if (bit_field->bit_offset < bit_range_cursor)
+                                bit_ranges_are_disjoint = false;
+                            bit_range_cursor = std::max<std::uint64_t>(
+                                bit_range_cursor, static_cast<std::uint64_t>(bit_field->bit_offset) + bit_field->bit_size);
+                        }
                         const bool one_bitfield_storage =
-                            ordinary_fields.empty() && !bit_fields.empty() &&
-                            std::ranges::all_of(bit_fields, [first_offset = bit_fields.front()->offset](const auto* f) {
-                                return f->offset == first_offset;
+                            ordinary_fields.empty() && !bit_fields.empty() && bit_ranges_are_disjoint &&
+                            std::ranges::all_of(bit_fields, [first = bit_fields.front()](const auto* field) {
+                                return field->offset == first->offset && field->length == first->length &&
+                                       field->type_id == first->type_id;
                             });
-                        const bool needs_storage_union = is_structure && overlapping && !one_bitfield_storage;
+                        const bool needs_storage_union = overlapping && !one_bitfield_storage;
                         if (needs_storage_union)
                             result += "    union {\n";
                         const auto branch_indent =
                             needs_storage_union ? std::string_view{"        "} : std::string_view{"    "};
                         if (needs_storage_union) {
-                            std::map<std::uint32_t, std::vector<const core::DataTypeField*>> bit_groups;
+                            using BitStorageKey = std::tuple<std::uint32_t, std::uint32_t, std::string>;
+                            std::map<BitStorageKey, std::vector<const core::DataTypeField*>> bit_groups;
                             for (const auto* bit_field : bit_fields)
-                                bit_groups[bit_field->offset].push_back(bit_field);
-                            for (const auto& [offset, fields_at_offset] : bit_groups) {
-                                result += std::string{branch_indent} + "struct {\n";
-                                if (offset > component_start)
-                                    result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
-                                              "[" + std::to_string(offset - component_start) + "];\n";
-                                emit_bitfield_storage(fields_at_offset, std::string{branch_indent} + "    ");
-                                result += std::string{branch_indent} + "};\n";
+                                bit_groups[{bit_field->offset, bit_field->length, bit_field->type_id}].push_back(bit_field);
+                            for (const auto& [storage, fields_at_offset] : bit_groups) {
+                                const auto offset = std::get<0>(storage);
+                                std::vector<const core::DataTypeField*> ordered_storage_fields = fields_at_offset;
+                                std::ranges::stable_sort(ordered_storage_fields, [](const auto* left, const auto* right) {
+                                    return left->bit_offset < right->bit_offset ||
+                                           (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
+                                });
+                                std::vector<std::vector<const core::DataTypeField*>> bit_alternatives;
+                                std::vector<std::uint64_t> bit_alternative_ends;
+                                for (const auto* field : ordered_storage_fields) {
+                                    const auto bit_start = static_cast<std::uint64_t>(field->bit_offset);
+                                    const auto bit_end = bit_start + field->bit_size;
+                                    auto branch = std::ranges::find_if(bit_alternative_ends,
+                                                                      [bit_start](std::uint64_t end) {
+                                                                          return end <= bit_start;
+                                                                      });
+                                    const auto branch_index =
+                                        static_cast<std::size_t>(branch - bit_alternative_ends.begin());
+                                    if (branch == bit_alternative_ends.end()) {
+                                        bit_alternatives.emplace_back();
+                                        bit_alternative_ends.push_back(bit_end);
+                                    } else {
+                                        *branch = bit_end;
+                                    }
+                                    bit_alternatives[branch_index].push_back(field);
+                                }
+                                for (const auto& alternative : bit_alternatives) {
+                                    result += std::string{branch_indent} + "struct {\n";
+                                    if (offset > component_start)
+                                        result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
+                                                  "[" + std::to_string(offset - component_start) + "];\n";
+                                    emit_bitfield_storage(alternative, std::string{branch_indent} + "    ");
+                                    const auto branch_end = static_cast<std::uint64_t>(offset) +
+                                                            std::get<1>(storage);
+                                    if (branch_end < component_end)
+                                        result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
+                                                  "[" + std::to_string(component_end - branch_end) +
+                                                  "]; // alternative extent (synthetic)\n";
+                                    result += std::string{branch_indent} + "};\n";
+                                }
                             }
-                            for (const auto* ordinary_field : ordinary_fields) {
+
+                            // Interval coloring packs every set of disjoint fields into one recovered struct
+                            // alternative. A wider overlapping field occupies another branch, with synthetic gaps
+                            // making every branch span the same component extent in the emitted union.
+                            std::vector<std::vector<const core::DataTypeField*>> alternatives;
+                            std::vector<std::uint64_t> alternative_ends;
+                            for (const auto* field : ordinary_fields) {
+                                const auto field_start = static_cast<std::uint64_t>(field->offset);
+                                const auto field_end = field_start + component_field_extent(field);
+                                auto branch = std::ranges::find_if(alternative_ends, [field_start](std::uint64_t end) {
+                                    return end <= field_start;
+                                });
+                                const auto branch_index = static_cast<std::size_t>(branch - alternative_ends.begin());
+                                if (branch == alternative_ends.end()) {
+                                    alternatives.emplace_back();
+                                    alternative_ends.push_back(field_end);
+                                } else {
+                                    *branch = field_end;
+                                }
+                                alternatives[branch_index].push_back(field);
+                            }
+                            for (const auto& alternative : alternatives) {
+                                if (alternative.size() == 1U) {
+                                    const auto* field = alternative.front();
+                                    const auto field_start = static_cast<std::uint64_t>(field->offset);
+                                    if (field_start == component_start &&
+                                        field_start + emitted_member_extent(field) == component_end) {
+                                        emit_member_storage(field, branch_indent, true);
+                                        continue;
+                                    }
+                                }
                                 result += std::string{branch_indent} + "struct {\n";
-                                if (ordinary_field->offset > component_start)
+                                auto branch_cursor = component_start;
+                                for (const auto* field : alternative) {
+                                    const auto field_start = static_cast<std::uint64_t>(field->offset);
+                                    if (field_start > branch_cursor)
+                                        result += std::string{branch_indent} + "    std::uint8_t " +
+                                                  next_padding_name() + "[" +
+                                                  std::to_string(field_start - branch_cursor) +
+                                                  "]; // alternative gap (synthetic)\n";
+                                    emit_member_storage(field, std::string{branch_indent} + "    ", true);
+                                    branch_cursor = field_start + emitted_member_extent(field);
+                                }
+                                if (branch_cursor < component_end)
                                     result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
-                                              "[" + std::to_string(ordinary_field->offset - component_start) + "];\n";
-                                emit_member_storage(ordinary_field, std::string{branch_indent} + "    ");
+                                              "[" + std::to_string(component_end - branch_cursor) +
+                                              "]; // alternative extent (synthetic)\n";
                                 result += std::string{branch_indent} + "};\n";
                             }
                             result += "    };\n";
-                        } else if (is_structure && !bit_fields.empty()) {
-                            emit_bitfield_storage(bit_fields, branch_indent);
                         } else if (!bit_fields.empty()) {
-                            std::map<std::uint32_t, std::vector<const core::DataTypeField*>> bit_groups;
-                            for (const auto* bit_field : bit_fields)
-                                bit_groups[bit_field->offset].push_back(bit_field);
-                            for (const auto& [offset, fields_at_offset] : bit_groups) {
-                                if (offset != 0U) {
-                                    result += "    struct {\n";
-                                    const auto padding_name = next_padding_name();
-                                    result += "        std::uint8_t " + padding_name + "[" + std::to_string(offset) +
-                                              "]; // union bit-field offset (synthetic)\n";
-                                    emit_bitfield_storage(fields_at_offset, "        ");
-                                    result += "    };\n";
-                                } else {
-                                    emit_bitfield_storage(fields_at_offset, "    ");
-                                }
-                            }
-                        }
-                        if (!is_structure) {
-                            for (const auto* ordinary_field : ordinary_fields) {
-                                if (ordinary_field->offset != 0U) {
-                                    result += "    struct {\n";
-                                    const auto padding_name = next_padding_name();
-                                    result += "        std::uint8_t " + padding_name + "[" +
-                                              std::to_string(ordinary_field->offset) +
-                                              "]; // union member offset (synthetic)\n";
-                                    emit_member_storage(ordinary_field, "        ");
-                                    result += "    };\n";
-                                } else {
-                                    emit_member_storage(ordinary_field, "    ");
-                                }
-                                if (ordinary_field->length == 0U ||
-                                    static_cast<std::uint64_t>(ordinary_field->offset) + ordinary_field->length >
-                                        type.size)
-                                    layout_assertions_valid = false;
-                            }
+                            emit_bitfield_storage(bit_fields, branch_indent);
                         }
                         bool standalone_member_uses_layout_gap = false;
-                        if (is_structure && !overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
+                        if (!overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
                             const auto* field = ordinary_fields.front();
                             const auto& layout = member_layouts.at(field);
                             standalone_member_uses_layout_gap =
@@ -998,27 +1050,19 @@ public:
                                 static_cast<std::uint64_t>(field->offset) + *layout.natural_size <= type.size;
                             emit_member_storage(field, branch_indent, standalone_member_uses_layout_gap);
                         }
-                        if (is_structure) {
-                            auto emitted_component_end = component_end;
-                            if (!overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
-                                const auto* field = ordinary_fields.front();
-                                const auto& layout = member_layouts.at(field);
-                                if (standalone_member_uses_layout_gap)
-                                    emitted_component_end = static_cast<std::uint64_t>(field->offset) +
-                                                            *layout.natural_size;
-                            }
-                            cursor = std::max(cursor, emitted_component_end);
+                        auto emitted_component_end = component_end;
+                        if (!overlapping && bit_fields.empty() && ordinary_fields.size() == 1U) {
+                            const auto* field = ordinary_fields.front();
+                            const auto& layout = member_layouts.at(field);
+                            if (standalone_member_uses_layout_gap)
+                                emitted_component_end = static_cast<std::uint64_t>(field->offset) +
+                                                        *layout.natural_size;
                         }
+                        cursor = std::max(cursor, emitted_component_end);
                         index = component_limit;
                     }
-                    if (is_structure && type.size > cursor)
+                    if (type.size > cursor)
                         emit_padding(static_cast<std::uint64_t>(type.size) - cursor, "trailing layout gap");
-                    if (!is_structure) {
-                        if (type.size != 0U)
-                            // Union members overlap at byte zero, so a backing byte-array member must span the
-                            // complete declared extent even when every recovered member is smaller.
-                            emit_padding(type.size, "union storage extent");
-                    }
                     result += "};\n#pragma pack(pop)\n";
                     if (layout_assertions_valid) {
                         result += "#ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT\n";

@@ -198,7 +198,7 @@ public:
             return value == "export" || value == "import" || value == "internal";
         };
         const auto is_type_category = [](std::string_view value) {
-            return value == "primitive" || value == "struct" || value == "union" || value == "enum" ||
+            return value == "primitive" || value == "struct" || value == "enum" ||
                    value == "typedef" || value == "pointer" || value == "array" || value == "function-signature" ||
                    value == "field";
         };
@@ -830,8 +830,6 @@ public:
                     return "array";
                 case core::DataTypeKind::structure:
                     return "struct";
-                case core::DataTypeKind::union_type:
-                    return "union";
                 case core::DataTypeKind::enumeration:
                     return "enum";
                 case core::DataTypeKind::typedef_type:

@@ -1299,7 +1299,7 @@ public:
                 const auto* type = request.find_type(current_type_id);
                 if (type == nullptr)
                     return std::nullopt;
-                if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+                if (type->kind == core::DataTypeKind::structure) {
                     if (field_offset && (*field_offset < 0 || static_cast<std::uint64_t>(*field_offset) >
                                                                   std::numeric_limits<std::uint32_t>::max()))
                         return std::nullopt;

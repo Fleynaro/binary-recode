@@ -669,8 +669,6 @@ public:
                     static_cast<std::uint64_t>(offset->integer()) > maximum_field_value)
                     throw RpcError{-32602, "Bit-field offsets and sizes must be within the unsigned 32-bit range"};
                 if (bit_size != 0) {
-                    if (type.kind == core::DataTypeKind::union_type)
-                        throw RpcError{-32602, "Bit-fields are supported only in structures"};
                     std::set<std::string> active_type_ids;
                     const auto storage_bits = integer_bitfield_type_width(field_type, active_type_ids);
                     if (!storage_bits)

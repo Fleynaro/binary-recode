@@ -122,7 +122,7 @@ struct SourceMaterializationFunctionFieldMapping final {
     std::string name;
     /// Canonical field data type identity.
     std::string type_id;
-    /// Owning structure or union type identity after wrapper resolution.
+    /// Owning structure type identity after wrapper resolution.
     std::string owner_type_id;
 };
 

@@ -2265,12 +2265,125 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_NE(header.find("uint4 narrow;"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 wide; // offset 0 | No comment"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 narrow; // offset 0 | No comment"), std::string::npos) << header;
-    EXPECT_NE(header.find("std::uint8_t recode_padding_0[8];"), std::string::npos) << header;
+    EXPECT_NE(header.find("alternative extent (synthetic)"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t void_storage[1];"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t unresolved_storage[1];"), std::string::npos) << header;
     EXPECT_EQ(header.find("void void_storage;"), std::string::npos) << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
     EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
+}
+
+/// Verifies overlap components combine disjoint recovered fields into one struct alternative and size-pad short branches.
+TEST(SourceMaterializationTypeRendering, GroupsPartialOverlapsAndSynthesizesAlternativePadding) {
+    core::DataTypeDescriptor int2;
+    int2.id = "type.int2";
+    int2.name = "int2";
+    int2.kind = core::DataTypeKind::signed_integer;
+    int2.size = 2U;
+    int2.alignment = 2U;
+    int2.signed_value = true;
+    core::DataTypeDescriptor uint2;
+    uint2.id = "type.uint2";
+    uint2.name = "uint2";
+    uint2.kind = core::DataTypeKind::unsigned_integer;
+    uint2.size = 2U;
+    uint2.alignment = 2U;
+    core::DataTypeDescriptor int4 = int2;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.size = 4U;
+    int4.alignment = 4U;
+
+    core::DataTypeDescriptor partial;
+    partial.id = "type.partial-overlap";
+    partial.name = "PartialOverlap";
+    partial.kind = core::DataTypeKind::structure;
+    partial.size = 20U;
+    partial.alignment = 1U;
+    partial.fields = {
+        {"field.low", "low", int2.id, 16U, 2U, 0U, 0U, 0U, {}},
+        {"field.high", "high", uint2.id, 18U, 2U, 0U, 0U, 1U, {}},
+        {"field.whole", "whole", int4.id, 16U, 4U, 0U, 0U, 2U, {}},
+    };
+
+    core::DataTypeDescriptor short_long;
+    short_long.id = "type.short-long-overlap";
+    short_long.name = "ShortLongOverlap";
+    short_long.kind = core::DataTypeKind::structure;
+    short_long.size = 20U;
+    short_long.alignment = 1U;
+    short_long.fields = {{"field.short", "short_value", int2.id, 16U, 2U, 0U, 0U, 0U, {}},
+                         {"field.long", "long_value", int4.id, 16U, 4U, 0U, 0U, 1U, {}}};
+
+    core::DataTypeDescriptor nested;
+    nested.id = "type.nested-overlap";
+    nested.name = "NestedOverlap";
+    nested.kind = core::DataTypeKind::structure;
+    nested.size = 20U;
+    nested.alignment = 1U;
+    nested.fields = {{"field.inner", "inner", short_long.id, 0U, 20U, 0U, 0U, 0U, {}},
+                     {"field.outer", "outer", int4.id, 0U, 4U, 0U, 0U, 1U, {}}};
+
+    core::DataTypeDescriptor overlapping_bitfields;
+    overlapping_bitfields.id = "type.overlapping-bitfields";
+    overlapping_bitfields.name = "OverlappingBitfields";
+    overlapping_bitfields.kind = core::DataTypeKind::structure;
+    overlapping_bitfields.size = 4U;
+    overlapping_bitfields.alignment = 4U;
+    overlapping_bitfields.fields = {
+        {"field.first-bits", "first_bits", int4.id, 0U, 4U, 0U, 3U, 0U, {}},
+        {"field.second-bits", "second_bits", int4.id, 0U, 4U, 2U, 2U, 1U, {}},
+    };
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    for (const auto& type : {int2, uint2, int4, partial, short_long, nested, overlapping_bitfields})
+        types.emplace(type.id, type);
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    const std::array declarations{int2, uint2, int4, partial, short_long, nested, overlapping_bitfields};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/OverlayLayouts.h", context);
+
+    EXPECT_NE(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int2 low; // offset 16"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint2 high; // offset 18"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 whole; // offset 16"), std::string::npos) << header;
+    EXPECT_NE(header.find("        int4 long_value; // offset 16"), std::string::npos) << header;
+    EXPECT_EQ(header.find("            int4 long_value; // offset 16"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t recode_padding_") , std::string::npos) << header;
+    EXPECT_NE(header.find("[2]; // alternative extent (synthetic)"), std::string::npos) << header;
+    EXPECT_NE(header.find("[16]; // alternative extent (synthetic)"), std::string::npos) << header;
+    EXPECT_NE(header.find("first_bits : 3;"), std::string::npos) << header;
+    EXPECT_NE(header.find("second_bits : 2;"), std::string::npos) << header;
+    const auto low_member = header.find("int2 low; // offset 16");
+    const auto high_member = header.find("uint2 high; // offset 18");
+    const auto whole_member = header.find("int4 whole; // offset 16");
+    ASSERT_NE(low_member, std::string::npos) << header;
+    ASSERT_NE(high_member, std::string::npos) << header;
+    ASSERT_NE(whole_member, std::string::npos) << header;
+    EXPECT_LT(low_member, high_member) << header;
+    EXPECT_LT(high_member, header.find("};", low_member)) << header;
+    EXPECT_LT(header.find("};", low_member), whole_member) << header;
+    const auto first_union = header.find("union {");
+    ASSERT_NE(first_union, std::string::npos) << header;
+    EXPECT_NE(header.find("union {", first_union + 1U), std::string::npos) << header;
+    std::size_t union_count{};
+    for (auto position = header.find("union {"); position != std::string::npos;
+         position = header.find("union {", position + 1U))
+        ++union_count;
+    EXPECT_GE(union_count, 4U) << header;
+    EXPECT_NE(header.find("ShortLongOverlap inner;"), std::string::npos) << header;
 }
 
 /// Verifies imported bitfield ranges render as named fields without overlapping ordinary-byte union alternatives.

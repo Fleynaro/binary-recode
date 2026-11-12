@@ -1085,7 +1085,7 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
                                            "Type-candidate search page exceeds its global row bound"));
 
     static constexpr std::array<std::string_view, 9> known_categories{
-        "primitive", "struct", "union", "enum", "typedef", "pointer", "array", "function-signature", "field"};
+        "primitive", "struct", "enum", "typedef", "pointer", "array", "function-signature", "field"};
     for (const auto& [category, count] : page.category_counts) {
         static_cast<void>(count);
         const bool known = request.filter == "types"

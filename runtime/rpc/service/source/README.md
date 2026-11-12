@@ -78,7 +78,7 @@ storage extent matches the member's natural target C++ size. Runtime supplies
 the target pointer and wchar widths, and the type renderer resolves pointer, array, and
 typedef extents when imported descriptors omit their size. Byte overlays remain
 when that natural size cannot be determined or differs from the recovered
-extent; anonymous unions remain for recovered field overlaps and union types.
+extent; anonymous unions are inferred from recovered field overlaps.
 `GeneratedFunctionArtifactBuilder` turns a completed
 decompilation into generated source and mapping values. Backend
 `decompile_function` tasks persist only the native artifact and dependency rows

@@ -412,7 +412,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         {"signed_integer", core::DataTypeKind::signed_integer}, {"unsigned_integer", core::DataTypeKind::unsigned_integer},
         {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
         {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
-        {"union", core::DataTypeKind::union_type}, {"typedef", core::DataTypeKind::typedef_type},
+        {"typedef", core::DataTypeKind::typedef_type},
         {"enumeration", core::DataTypeKind::enumeration}, {"function_definition", core::DataTypeKind::function_definition},
         {"unknown", core::DataTypeKind::unknown}};
     const auto kind = kinds.find(model["kind"].get_ref<const std::string&>());
@@ -2827,6 +2827,13 @@ public:
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.task_queue.decompilation.deferred", !decompilation_dispatch_enabled_.load());
+        span.attribute("recode.task_queue.activation_requested", true);
+        span.attribute("recode.task_queue.initial_backfill_ready",
+                       initial_decompilation_backfill_ready_.load(std::memory_order_acquire));
+        span.attribute("recode.task_queue.decompilation_dispatch_enabled",
+                       decompilation_dispatch_enabled_.load(std::memory_order_acquire));
+        span.attribute("recode.source.generated_project_headers_published",
+                       generated_project_headers_published_.load(std::memory_order_acquire));
         span.result("retained");
         return {};
     }
@@ -4358,25 +4365,29 @@ private:
         std::scoped_lock activation_lock{decompilation_activation_mutex_};
         if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
             return true;
-        if (!decompilation_activation_requested_.load(std::memory_order_acquire))
+        if (!decompilation_activation_requested_.load(std::memory_order_acquire)) {
+            report_decompilation_gate_wait("activation_not_requested");
             return false;
+        }
 
         {
             // Analysis owns this mutex while publishing canonical changes, so a ready check cannot race a commit wave.
             std::scoped_lock session_lock{mutex_};
             if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
                 state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
-                return false;
+                { report_decompilation_gate_wait("analysis_or_project_lifecycle_active"); return false; }
             // Preserve the same session-then-mailbox lock order used by analysis completion and event callbacks.
             std::scoped_lock trigger_lock{automatic_analysis_mutex_};
             if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
                 automatic_analysis_full_refresh_required_)
-                return false;
+                { report_decompilation_gate_wait("automatic_analysis_pending"); return false; }
         }
         if (source_regeneration_enabled()) {
             std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
-            if (!generated_project_headers_publisher_)
+            if (!generated_project_headers_publisher_) {
+                report_decompilation_gate_wait("generated_header_publisher_missing");
                 return false;
+            }
         }
 
         if (source_regeneration_enabled() &&
@@ -4386,8 +4397,10 @@ private:
                 std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
                 publisher = generated_project_headers_publisher_;
             }
-            if (!publisher)
+            if (!publisher) {
+                report_decompilation_gate_wait("generated_header_publisher_missing");
                 return false;
+            }
             try {
                 const auto published = publisher();
                 if (!published) {
@@ -4395,7 +4408,7 @@ private:
                         telemetry::log_diagnostic(telemetry::Severity::warning, "source",
                                                   "Initial generated project headers could not be published",
                                                   published.error());
-                    return false;
+                    { report_decompilation_gate_wait("generated_header_publication_failed"); return false; }
                 }
                 generated_project_headers_failure_reported_.store(false, std::memory_order_release);
                 generated_project_headers_published_.store(true, std::memory_order_release);
@@ -4407,7 +4420,7 @@ private:
                     telemetry::log_diagnostic(telemetry::Severity::warning, "source",
                                               "Initial generated project headers could not be published", diagnostic);
                 }
-                return false;
+                { report_decompilation_gate_wait("generated_header_publication_failed"); return false; }
             } catch (...) {
                 if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel)) {
                     const auto diagnostic = core::Error::make(
@@ -4416,7 +4429,7 @@ private:
                     telemetry::log_diagnostic(telemetry::Severity::warning, "source",
                                               "Initial generated project headers could not be published", diagnostic);
                 }
-                return false;
+                { report_decompilation_gate_wait("generated_header_publication_failed"); return false; }
             }
         }
         // Mutation hooks can now enqueue current work, but the durable lane stays paused until the scanner has
@@ -4432,17 +4445,33 @@ private:
         if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
             return true;
         if (!initial_decompilation_backfill_ready_.load(std::memory_order_acquire) || !dependency_index_ ||
-            !projection_ || !task_dispatcher_)
+            !projection_ || !task_dispatcher_) {
+            report_decompilation_gate_wait("backfill_prerequisite_unavailable");
             return false;
+        }
         if (source_regeneration_enabled() &&
-            !generated_project_headers_published_.load(std::memory_order_acquire))
+            !generated_project_headers_published_.load(std::memory_order_acquire)) {
+            report_decompilation_gate_wait("generated_headers_not_published");
             return false;
+        }
 
         const auto progress = dependency_index_->backfill_progress();
-        if (!progress || !progress->has_value() || !progress->value().registry_initialized ||
-            progress->value().extractor_version != project_session_detail::dependency_extractor_version ||
-            !progress->value().enumeration_complete)
+        if (!progress || !progress->has_value()) {
+            report_decompilation_gate_wait("backfill_progress_unavailable");
             return false;
+        }
+        if (!progress->value().registry_initialized) {
+            report_decompilation_gate_wait("backfill_registry_not_initialized");
+            return false;
+        }
+        if (progress->value().extractor_version != project_session_detail::dependency_extractor_version) {
+            report_decompilation_gate_wait("backfill_extractor_version_mismatch");
+            return false;
+        }
+        if (!progress->value().enumeration_complete) {
+            report_decompilation_gate_wait("backfill_enumeration_incomplete");
+            return false;
+        }
         const auto completed_revision = progress->value().project_revision;
 
         bool enabled{};
@@ -4451,14 +4480,17 @@ private:
             std::scoped_lock session_lock{mutex_};
             if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
                 state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
-                return false;
+                { report_decompilation_gate_wait("analysis_or_project_lifecycle_active"); return false; }
             std::scoped_lock trigger_lock{automatic_analysis_mutex_};
             if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
                 automatic_analysis_full_refresh_required_)
-                return false;
+                { report_decompilation_gate_wait("automatic_analysis_pending"); return false; }
             const auto snapshot = projection_->pinned_snapshot();
-            if (!snapshot || snapshot->current_revision().value != completed_revision)
+            if (!snapshot || snapshot->current_revision().value != completed_revision) {
+                report_decompilation_gate_wait("project_revision_not_stable", completed_revision,
+                                               snapshot ? snapshot->current_revision().value : 0U);
                 return false;
+            }
             enabled = !decompilation_dispatch_enabled_.exchange(true, std::memory_order_acq_rel);
         }
         if (!enabled)
@@ -4470,7 +4502,53 @@ private:
                        std::array{telemetry::Field{"recode.program.id", config_.id.value()},
                                   telemetry::Field{"recode.project.revision",
                                                    static_cast<std::int64_t>(completed_revision)}});
+        telemetry::Span span{"project.decompilation.dispatch_enabled", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(completed_revision));
+        span.result("enabled");
         return true;
+    }
+
+    /// Emits a rate-limited diagnostic describing why the startup dispatch gate cannot open.
+    void report_decompilation_gate_wait(std::string_view reason, std::uint64_t indexed_revision = 0U,
+                                        std::uint64_t current_revision = 0U) const {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::scoped_lock lock{decompilation_gate_telemetry_mutex_};
+            if (reason == last_decompilation_gate_reason_ &&
+                now - last_decompilation_gate_report_ < std::chrono::seconds{15})
+                return;
+            last_decompilation_gate_reason_ = reason;
+            last_decompilation_gate_report_ = now;
+        }
+        telemetry::Span span{"project.decompilation.dispatch_gate_wait", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task_queue.dispatch_gate.reason", reason);
+        span.attribute("recode.task_queue.activation_requested",
+                       decompilation_activation_requested_.load(std::memory_order_acquire));
+        span.attribute("recode.task_queue.initial_backfill_ready",
+                       initial_decompilation_backfill_ready_.load(std::memory_order_acquire));
+        span.attribute("recode.source.generated_project_headers_published",
+                       generated_project_headers_published_.load(std::memory_order_acquire));
+        span.attribute("recode.dependency.backfill.indexed_revision", static_cast<std::int64_t>(indexed_revision));
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(current_revision));
+        span.result("waiting");
+        telemetry::log(telemetry::Severity::info, "task_queue",
+                       "Decompilation dispatcher is waiting for its startup gate",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.task_queue.dispatch_gate.reason", std::string{reason}},
+                                  telemetry::Field{"recode.task_queue.activation_requested",
+                                                   decompilation_activation_requested_.load()},
+                                  telemetry::Field{"recode.task_queue.initial_backfill_ready",
+                                                   initial_decompilation_backfill_ready_.load()},
+                                  telemetry::Field{"recode.source.generated_project_headers_published",
+                                                   generated_project_headers_published_.load()},
+                                  telemetry::Field{"recode.dependency.backfill.indexed_revision",
+                                                   static_cast<std::int64_t>(indexed_revision)},
+                                  telemetry::Field{"recode.project.revision",
+                                                   static_cast<std::int64_t>(current_revision)}});
     }
 
     /// Stops and joins the project-owned scanner before closing its SQLite and projection resources.
@@ -7523,6 +7601,14 @@ private:
                        static_cast<std::int64_t>(include_file_seeds.size()));
         span.attribute("recode.mutation.refresh.source_file_regeneration_seed_count",
                        static_cast<std::int64_t>(source_file_regeneration_seeds.size()));
+        span.attribute("recode.task_queue.activation_requested",
+                       decompilation_activation_requested_.load(std::memory_order_acquire));
+        span.attribute("recode.task_queue.initial_backfill_ready",
+                       initial_decompilation_backfill_ready_.load(std::memory_order_acquire));
+        span.attribute("recode.task_queue.decompilation_dispatch_enabled",
+                       decompilation_dispatch_enabled_.load(std::memory_order_acquire));
+        span.attribute("recode.source.generated_project_headers_published",
+                       generated_project_headers_published_.load(std::memory_order_acquire));
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Project runtime task storage is unavailable",
@@ -10036,6 +10122,10 @@ private:
     std::shared_ptr<workers::OperationControl> active_analysis_operation_;
     /// Serializes startup activation across worker threads, including the shared-header publication prerequisite.
     std::mutex decompilation_activation_mutex_;
+    /// Rate-limits repeated startup-gate diagnostics while still reporting a changed blocking reason immediately.
+    mutable std::mutex decompilation_gate_telemetry_mutex_;
+    mutable std::string last_decompilation_gate_reason_;
+    mutable std::chrono::steady_clock::time_point last_decompilation_gate_report_{};
     /// Records that backend composition has requested initial decompilation after initialization.
     std::atomic_bool decompilation_activation_requested_{false};
     /// Opens mutation refresh admission after startup analysis and shared-header publication are ready.
