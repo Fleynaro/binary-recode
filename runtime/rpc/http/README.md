@@ -15,6 +15,7 @@ dependency.
 - [`authentication.cppm`](authentication.cppm) compares supplied and expected
   bearer values without returning early on the first differing byte. Token
   creation, storage, and HTTP response policy remain with the listener.
+- [`../http_server.cppm`](../http_server.cppm) owns the authenticated loopback listener, discovery manifest, and bounded notification replay buffer. `notifications/next` waits at most 500 ms and reports cursor gaps; concurrent HTTP requests keep pollers from blocking ordinary RPC calls.
 - [`../tests/rpc_tests.cppm`](../tests/unit/rpc_tests.cppm) covers parser framing,
   size boundaries, normalization, and token-match outcomes.
 - [`../CMakeLists.txt`](../CMakeLists.txt) registers both modules in the RPC

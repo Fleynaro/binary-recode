@@ -98,6 +98,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"listing/xrefs"},
         std::string_view{"listing/resolvePosition"},
         std::string_view{"listing/resolvePositions"},
+        std::string_view{"notifications/next"},
         std::string_view{"pcodeSnapshot/test"},
         std::string_view{"listing/settings/get"},
         std::string_view{"listing/settings/set"},

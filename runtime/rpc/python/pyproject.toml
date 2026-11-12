@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "recode-rpc-client"
+version = "0.1.0"
+description = "Typed asynchronous HTTP JSON-RPC client for ReCode runtime"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "ReCode contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: AsyncIO",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = [
+  "httpx>=0.28,<1",
+  "pydantic>=2.11,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2,<2",
+  "pyright>=1.1.390,<2",
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.24,<1",
+  "ruff>=0.9,<1",
+]
+
+[project.urls]
+Repository = "https://github.com/Fleynaro/binary-recode"
+Documentation = "https://github.com/Fleynaro/binary-recode/tree/main/runtime/rpc/python"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/recode_rpc_client"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/recode_rpc_client/**", "README.md", "CHANGELOG.md", "LICENSE", "docs/**", "schema/**", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+force-exclude = true
+extend-exclude = ["src/recode_rpc_client/_generated.py", "src/recode_rpc_client/_rpc.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ANN"]
+ignore = ["D203", "D213"]
+
+[tool.ruff.lint.per-file-ignores]
+"tools/generate_contract.py" = ["E501"]
+"src/recode_rpc_client/_rpc.py" = ["E501", "F403"]
+"src/recode_rpc_client/models/__init__.py" = ["F403"]

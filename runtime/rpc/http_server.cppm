@@ -279,7 +279,14 @@ class HttpServer final {
 public:
     /// Retains the shared JSON-RPC dispatcher without taking ownership of it.
     /// @param server RPC server instance being configured.
-    explicit HttpServer(Server& server) : server_(server) {}
+    explicit HttpServer(Server& server) : server_(server) {
+        server_.set_notification_hook([this](const JsonValue& notification) {
+            retain_notification(notification);
+        });
+        server_.set_notification_poller([this](const JsonValue& params) {
+            return poll_notifications(params);
+        });
+    }
 
     /// Stops the listener and removes only this server's discovery record.
     ~HttpServer() {
@@ -321,16 +328,22 @@ public:
 
     /// Stops accepting requests, waits for the active request, and removes the owned manifest.
     void stop() noexcept {
-        if (!started_ && listener_ == invalid_socket)
+        if (!started_ && listener_ == invalid_socket) {
+            server_.set_notification_hook({});
+            server_.set_notification_poller({});
             return;
+        }
         telemetry::Span span{"rpc.http.stop", {}, telemetry::SpanKind::internal, "rpc.http"};
         stopping_.store(true, std::memory_order_release);
+        notification_changed_.notify_all();
         if (serving_thread_.joinable())
             serving_thread_.join();
         close_socket(listener_);
         listener_ = invalid_socket;
         remove_manifest();
         cleanup_sockets();
+        server_.set_notification_hook({});
+        server_.set_notification_poller({});
         started_ = false;
         telemetry::log(telemetry::Severity::info, "rpc.http", "HTTP JSON-RPC listener stopped",
                        std::array{telemetry::Field{"recode.instance_id", instance_id_}});
@@ -338,6 +351,115 @@ public:
     }
 
 private:
+    /// One retained notification with bounded serialized-size accounting.
+    struct RetainedNotification final {
+        std::uint64_t sequence{};
+        JsonValue value;
+        std::size_t bytes{};
+    };
+
+    /// Copies one published event into the count- and byte-bounded HTTP replay window.
+    /// @param notification Complete JSON-RPC notification emitted by the native server.
+    void retain_notification(const JsonValue& notification) {
+        const auto encoded_size = notification.stringify().size();
+        constexpr std::size_t maximum_notification_bytes = 512U * 1024U;
+        constexpr std::size_t maximum_retained_bytes = 8U * 1024U * 1024U;
+        constexpr std::size_t maximum_retained_count = 2048U;
+        const std::scoped_lock lock{notification_mutex_};
+        const auto sequence = next_notification_sequence_++;
+        if (encoded_size > maximum_notification_bytes)
+            return;
+        while (!notifications_.empty() &&
+               (notifications_.size() >= maximum_retained_count ||
+                retained_notification_bytes_ + encoded_size > maximum_retained_bytes)) {
+            retained_notification_bytes_ -= notifications_.front().bytes;
+            notifications_.pop_front();
+        }
+        notifications_.push_back(RetainedNotification{sequence, notification, encoded_size});
+        retained_notification_bytes_ += encoded_size;
+        notification_changed_.notify_all();
+    }
+
+    /// Validates and serves one bounded cursor-based notification long poll.
+    /// @param params JSON object containing the cursor, wait duration, and requested event limit.
+    /// @return A page with a stable cursor and explicit replay-gap metadata.
+    [[nodiscard]] JsonValue poll_notifications(const JsonValue& params) {
+        if (!params.is_object())
+            throw RpcError{-32602, "notifications/next params must be an object"};
+        const auto* wait_value = params.find("waitMs");
+        const auto* limit_value = params.find("limit");
+        if ((wait_value != nullptr && !wait_value->is_integer()) ||
+            (limit_value != nullptr && !limit_value->is_integer()))
+            throw RpcError{-32602, "notifications/next waitMs must be 0-500 and limit must be 1-64"};
+        const auto wait_ms = wait_value == nullptr ? std::int64_t{0} : wait_value->integer();
+        const auto limit = limit_value == nullptr ? std::int64_t{64} : limit_value->integer();
+        if (wait_ms < 0 || wait_ms > 500 || limit < 1 || limit > 64)
+            throw RpcError{-32602, "notifications/next waitMs must be 0-500 and limit must be 1-64"};
+
+        const auto* cursor_value = params.find("afterSequence");
+        std::optional<std::uint64_t> requested_cursor;
+        if (cursor_value != nullptr) {
+            if (!cursor_value->is_string() || cursor_value->string().empty())
+                throw RpcError{-32602, "afterSequence must be a non-empty decimal string"};
+            std::uint64_t parsed{};
+            const auto& encoded = cursor_value->string();
+            const auto [end, error] =
+                std::from_chars(encoded.data(), encoded.data() + encoded.size(), parsed);
+            if (error != std::errc{} || end != encoded.data() + encoded.size())
+                throw RpcError{-32602, "afterSequence must be a non-empty decimal string"};
+            requested_cursor = parsed;
+        }
+
+        std::unique_lock lock{notification_mutex_};
+        const auto checkpoint = requested_cursor.value_or(next_notification_sequence_ - 1U);
+        if (!requested_cursor || wait_ms == 0) {
+            return notification_page(checkpoint, static_cast<std::size_t>(limit), false);
+        }
+        const auto ready = notification_changed_.wait_for(
+            lock, std::chrono::milliseconds{wait_ms}, [&] {
+                return stopping_.load(std::memory_order_acquire) ||
+                       (!notifications_.empty() && notifications_.back().sequence > checkpoint);
+            });
+        return notification_page(checkpoint, static_cast<std::size_t>(limit), !ready);
+    }
+
+    /// Builds one bounded JSON result while holding the notification queue lock.
+    /// @param cursor Highest sequence already consumed by this caller.
+    /// @param limit Maximum event count requested by the client.
+    /// @param timed_out Whether the bounded wait elapsed without a newer event.
+    [[nodiscard]] JsonValue notification_page(std::uint64_t cursor, std::size_t limit, bool timed_out) const {
+        const auto oldest = notifications_.empty() ? next_notification_sequence_ : notifications_.front().sequence;
+        bool gap = cursor + (cursor != std::numeric_limits<std::uint64_t>::max() ? 1U : 0U) < oldest;
+        const auto first_sequence = gap ? oldest : cursor + 1U;
+        JsonValue::Array events;
+        auto next_sequence = cursor;
+        std::size_t result_bytes{};
+        constexpr std::size_t maximum_result_bytes = 1024U * 1024U;
+        for (const auto& event : notifications_) {
+            if (event.sequence < first_sequence)
+                continue;
+            if (event.sequence > next_sequence +
+                                     (next_sequence != std::numeric_limits<std::uint64_t>::max() ? 1U : 0U))
+                gap = true;
+            if (events.size() >= limit || event.bytes > maximum_result_bytes - 512U - result_bytes)
+                break;
+            const auto* method = event.value.find("method");
+            const auto* event_params = event.value.find("params");
+            if (method == nullptr || event_params == nullptr)
+                continue;
+            events.push_back(object({{"sequence", std::to_string(event.sequence)},
+                                     {"method", *method},
+                                     {"params", *event_params}}));
+            next_sequence = event.sequence;
+            result_bytes += event.bytes;
+        }
+        return object({{"events", JsonValue{std::move(events)}},
+                       {"nextSequence", std::to_string(next_sequence)},
+                       {"timedOut", timed_out},
+                       {"gap", gap},
+                       {"oldestAvailableSequence", std::to_string(oldest)}});
+    }
+
     /// Carries bounded rejection counts for one HTTP diagnostic category.
     struct HttpDiagnosticSnapshot final {
         /// Number of times this category has occurred in this listener instance.
@@ -570,9 +692,23 @@ private:
         manifest_path_.clear();
     }
 
-    /// Accepts and serves one bounded HTTP request at a time until shutdown begins.
+    /// Accepts requests into a fixed-size worker set until shutdown begins.
     void serve() noexcept {
+        struct Worker final {
+            std::thread thread;
+            std::shared_ptr<std::atomic_bool> complete;
+        };
+        constexpr std::size_t maximum_workers = 8U;
+        std::vector<Worker> workers;
+        workers.reserve(maximum_workers);
         while (!stopping_.load(std::memory_order_acquire)) {
+            std::erase_if(workers, [](Worker& worker) {
+                if (!worker.complete->load(std::memory_order_acquire))
+                    return false;
+                if (worker.thread.joinable())
+                    worker.thread.join();
+                return true;
+            });
             fd_set readable;
             FD_ZERO(&readable);
             FD_SET(listener_, &readable);
@@ -606,8 +742,31 @@ private:
                                                 std::string{socket_error_name(socket_error())}}});
                 continue;
             }
-            serve_client(client);
-            close_socket(client);
+            if (workers.size() >= maximum_workers) {
+                try {
+                    write_response(client, 503, "Service Unavailable",
+                                   R"({"error":"The HTTP request limit has been reached"})");
+                } catch (...) {
+                }
+                close_socket(client);
+                continue;
+            }
+            auto complete = std::make_shared<std::atomic_bool>(false);
+            try {
+                workers.push_back(Worker{std::thread([this, client, complete] {
+                    serve_client(client);
+                    close_socket(client);
+                    complete->store(true, std::memory_order_release);
+                }), complete});
+            } catch (...) {
+                close_socket(client);
+                telemetry::log(telemetry::Severity::error, "rpc.http", "HTTP request worker could not be started",
+                               std::array{telemetry::Field{"recode.result", std::string{"worker_start_failed"}}});
+            }
+        }
+        for (auto& worker : workers) {
+            if (worker.thread.joinable())
+                worker.thread.join();
         }
     }
 
@@ -783,6 +942,16 @@ private:
     std::uint16_t port_{};
     /// Bound TCP socket that accepts HTTP client connections.
     NativeSocket listener_{invalid_socket};
+    /// Synchronizes event publication with cursor-based HTTP polling.
+    mutable std::mutex notification_mutex_;
+    /// Releases bounded long-poll requests when a notification arrives or the server stops.
+    mutable std::condition_variable notification_changed_;
+    /// Retains the bounded replay window for asynchronous runtime notifications.
+    std::deque<RetainedNotification> notifications_;
+    /// Bytes retained across the current notification window.
+    std::size_t retained_notification_bytes_{};
+    /// Next monotonically increasing event sequence for this listener lifetime.
+    std::uint64_t next_notification_sequence_{1U};
     /// Thread that accepts connections and serves HTTP requests.
     std::thread serving_thread_;
     /// Whether the server is stopping and rejecting new requests.

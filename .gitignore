@@ -107,6 +107,12 @@ vcpkg-downloads/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+
+# Local development environment and build/check outputs for the public RPC client.
+/runtime/rpc/python/.venv/
+/runtime/rpc/python/dist/
+/runtime/rpc/python/pyright-output.txt
 
 # Clang and static-analysis caches
 .clang-tidy-cache/

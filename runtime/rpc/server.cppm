@@ -103,7 +103,7 @@ public:
                                                   static_cast<std::int64_t>(body->size()), &response_context)) {
                     // Reattach the caller's trace while the response is serialized and flushed to stdio.
                     telemetry::ContextScope response_context_scope{response_context};
-                    transport_.write(*response);
+                    write_transport(*response);
                 }
             } catch (const RpcError& error) {
                 telemetry::Span span{"rpc.parse", telemetry::make_operation_id(), telemetry::SpanKind::server, "rpc"};
@@ -116,7 +116,7 @@ public:
                 span.result("invalid_json");
                 if (diagnostic.emit_log)
                     transport_.log(error.what());
-                transport_.write(error_response(nullptr, error));
+                write_transport(error_response(nullptr, error));
             } catch (const std::exception& error) {
                 telemetry::Span span{"rpc.parse", telemetry::make_operation_id(), telemetry::SpanKind::server, "rpc"};
                 span.exception("json.parse_error", "JSON-RPC input is not valid JSON");
@@ -138,7 +138,7 @@ public:
                                                                static_cast<std::int64_t>(diagnostic.suppressed_count)}});
                     transport_.log(error.what());
                 }
-                transport_.write(error_response(nullptr, RpcError{-32700, error.what()}));
+                write_transport(error_response(nullptr, RpcError{-32700, error.what()}));
             }
         }
         return 0;
@@ -297,7 +297,13 @@ public:
         // The outer RPC span covers dispatch and response shaping; retain handler-only time for low-cost log queries.
         const auto handler_started_at = std::chrono::steady_clock::now();
         try {
-            const auto result = handler_(method->string(), actual_params);
+            JsonValue result;
+            if (method->string() == "notifications/next" && notification_poller_) {
+                result = notification_poller_(actual_params);
+            } else {
+                const std::scoped_lock dispatch_lock{dispatch_mutex_};
+                result = handler_(method->string(), actual_params);
+            }
             const auto handler_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                 std::chrono::steady_clock::now() - handler_started_at)
                                                 .count();
@@ -464,11 +470,32 @@ public:
     /// @param method RPC method name or HTTP verb selected for dispatch.
     /// @param params JSON-RPC parameter object supplied by the caller.
     void notify(std::string_view method, JsonValue params) {
-        transport_.write(object({
+        auto notification = object({
             {"jsonrpc", "2.0"},
             {"method", std::string(method)},
             {"params", std::move(params)},
-        }));
+        });
+        if (notification_hook_) {
+            try {
+                notification_hook_(notification);
+            } catch (...) {
+                telemetry::log(telemetry::Severity::warning, "rpc", "HTTP notification queue rejected an event",
+                               std::array{telemetry::Field{"recode.result", std::string{"notification_dropped"}}});
+            }
+        }
+        write_transport(notification);
+    }
+
+    /// Registers the bounded HTTP notification poller independently from the stdio publisher.
+    /// @param handler Builds a notifications/next page from one validated request parameter object.
+    void set_notification_poller(std::function<JsonValue(const JsonValue&)> handler) {
+        notification_poller_ = std::move(handler);
+    }
+
+    /// Observes published notifications so the active HTTP server can retain them for its clients.
+    /// @param hook Callback receiving the complete JSON-RPC notification object.
+    void set_notification_hook(std::function<void(const JsonValue&)> hook) {
+        notification_hook_ = std::move(hook);
     }
 
     /// Registers a hook for successful writes before the request response is returned.
@@ -478,6 +505,13 @@ public:
     }
 
 private:
+    /// Serializes writes shared by request responses and asynchronous notification publishers.
+    /// @param value JSON-RPC response or notification to write through the bound transport.
+    void write_transport(const JsonValue& value) {
+        const std::scoped_lock lock{transport_write_mutex_};
+        transport_.write(value);
+    }
+
     /// Carries the repeated-request count and warning-sampling decision for one ingress diagnostic.
     struct IngressDiagnosticSnapshot final {
         /// Total occurrences of the bounded rejection category in this server instance.
@@ -559,6 +593,14 @@ private:
     Transport& transport_;
     /// Method dispatcher that handles each decoded JSON-RPC request.
     Handler handler_;
+    /// Preserves the pre-existing one-request-at-a-time backend service contract under HTTP concurrency.
+    std::mutex dispatch_mutex_;
+    /// Protects stdio response framing when background threads publish notifications concurrently.
+    std::mutex transport_write_mutex_;
+    /// Handles the HTTP-only notifications/next method when an HTTP listener is active.
+    std::function<JsonValue(const JsonValue&)> notification_poller_;
+    /// Mirrors published events into the HTTP listener's bounded replay queue.
+    std::function<void(const JsonValue&)> notification_hook_;
     /// Optional callback invoked after a write request completes successfully.
     std::function<void(std::string_view, const JsonValue&)> write_completed_hook_;
     /// Counts malformed parsed envelopes so repeated input does not flood warning logs.
