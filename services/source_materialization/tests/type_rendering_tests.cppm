@@ -2350,6 +2350,8 @@ TEST(SourceMaterializationTypeRendering, GroupsPartialOverlapsAndSynthesizesAlte
     EXPECT_NE(header.find("int2 low; // offset 16"), std::string::npos) << header;
     EXPECT_NE(header.find("uint2 high; // offset 18"), std::string::npos) << header;
     EXPECT_NE(header.find("int4 whole; // offset 16"), std::string::npos) << header;
+    EXPECT_NE(header.find("        int4 long_value; // offset 16"), std::string::npos) << header;
+    EXPECT_EQ(header.find("            int4 long_value; // offset 16"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t recode_padding_") , std::string::npos) << header;
     EXPECT_NE(header.find("[2]; // alternative extent (synthetic)"), std::string::npos) << header;
     EXPECT_NE(header.find("[16]; // alternative extent (synthetic)"), std::string::npos) << header;

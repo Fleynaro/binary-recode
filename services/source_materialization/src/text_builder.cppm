@@ -1019,6 +1019,15 @@ public:
                                 alternatives[branch_index].push_back(field);
                             }
                             for (const auto& alternative : alternatives) {
+                                if (alternative.size() == 1U) {
+                                    const auto* field = alternative.front();
+                                    const auto field_start = static_cast<std::uint64_t>(field->offset);
+                                    if (field_start == component_start &&
+                                        field_start + emitted_member_extent(field) == component_end) {
+                                        emit_member_storage(field, branch_indent, true);
+                                        continue;
+                                    }
+                                }
                                 result += std::string{branch_indent} + "struct {\n";
                                 auto branch_cursor = component_start;
                                 for (const auto* field : alternative) {
