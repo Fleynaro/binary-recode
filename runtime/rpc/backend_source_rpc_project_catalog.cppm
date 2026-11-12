@@ -572,6 +572,12 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         // Preserve the normal state-lock -> publication-lock order for user mutations. A task publisher that
         // bypassed the state lock to satisfy an RPC waiting on its task still takes only the publication lock.
         std::unique_lock publication_lock{context_.source_publication_mutex};
+        // Global shard assignment and header materialization can walk tens of thousands of imported symbols and
+        // take minutes on a large migration. The project query and metadata are already pinned, and this path
+        // already supports publishing without the state lock when an RPC waiter is present, so do not keep
+        // interactive RPCs behind the full startup publication pass.
+        if (owns_state_lock)
+            state_lock.unlock();
         auto globals = collect_generated_global_symbols();
         const auto global_aliases = merge_project_global_symbols(globals, *metadata);
         context_.source_state.repository.set_generated_global_symbols(globals);
@@ -600,7 +606,7 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         // The immutable query and metadata snapshot now contain every input needed for publication. Release the
         // backend state lock before rendering/writing tens of thousands of imported headers, so workspace and
         // search RPCs can continue while startup decompilation waits behind this publication barrier.
-        if (owns_state_lock)
+        if (owns_state_lock && state_lock.owns_lock())
             state_lock.unlock();
         telemetry::Span type_render_span{"source.project_headers.render_generated_files",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
