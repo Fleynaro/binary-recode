@@ -473,62 +473,6 @@ struct NamespaceWrapperLine final {
     return source.substr(0U, name_position).ends_with(expected_prefix);
 }
 
-/// Inline helper used only in translation units with call sites whose decompiler arity conflicts with the prototype.
-[[nodiscard]] std::string_view recovered_call_arity_adapter_source() noexcept {
-    return R"cpp(#include <utility>
-
-namespace recode_materialized_call_detail {
-template <typename>
-struct function_pointer_traits;
-
-#if defined(_MSC_VER)
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (__cdecl *)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (__cdecl *)(...);
-};
-#if defined(_M_X64)
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (__vectorcall *)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (__vectorcall *)(...);
-};
-#else
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (__stdcall *)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (__stdcall *)(...);
-};
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (__fastcall *)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (__fastcall *)(...);
-};
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (__thiscall *)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (__thiscall *)(...);
-};
-#endif
-#else
-template <typename Return, typename... Parameters>
-struct function_pointer_traits<Return (*)(Parameters...)> {
-    using result_type = Return;
-    using variadic_pointer = Return (*)(...);
-};
-#endif
-
-template <typename Function, typename... Arguments>
-inline auto invoke(Function function, Arguments&&... arguments)
-    -> typename function_pointer_traits<Function>::result_type {
-    using Traits = function_pointer_traits<Function>;
-    using VariadicPointer = typename Traits::variadic_pointer;
-    return reinterpret_cast<VariadicPointer>(function)(::std::forward<Arguments>(arguments)...);
-}
-} // namespace recode_materialized_call_detail
-)cpp";
-}
-
 /// Locates the contiguous lexicographic range for one function-scoped identity prefix.
 /// These maps retain entries across generated functions, so iterating the whole map per build scales with project size.
 template <typename Map>
@@ -1698,7 +1642,6 @@ public:
         const auto function_body_search_start = function_body_open == std::string::npos
                                                     ? function_declaration_search_start
                                                     : function_body_open + 1U;
-        bool has_mismatched_call_arity{};
         if (function_body_open != std::string::npos) {
             for (const auto& callee : callees) {
                 const auto source_qualified_name = context.source_qualified_function_name
@@ -1707,17 +1650,9 @@ public:
                 if (source_qualified_name != callee.name)
                     context.materialization_service->qualify_namespaced_calls(artifact.source, function_body_open + 1U,
                                                                               callee, source_qualified_name);
-                has_mismatched_call_arity =
-                    context.materialization_service->rewrite_mismatched_direct_call_arities(
-                        artifact.source, function_body_open + 1U, callee, context.function_source_name(callee)) ||
-                    has_mismatched_call_arity;
+                static_cast<void>(context.materialization_service->rewrite_mismatched_direct_call_arities(
+                    artifact.source, function_body_open + 1U, callee, context.function_source_name(callee)));
             }
-        }
-        if (has_mismatched_call_arity) {
-            const auto adapter = function_artifact_builder_detail::recovered_call_arity_adapter_source();
-            artifact.source.insert(0U, adapter);
-            source_body_offset += adapter.size();
-            function_declaration_search_start += adapter.size();
         }
 
         // Source-text reads and queued file publication consume only finalized translation-unit text and ABI. Keep
