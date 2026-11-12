@@ -123,6 +123,9 @@ struct SourceProjectMetadata final {
     std::set<std::pair<std::string, std::uint64_t>> string_global_addresses;
     /// Generic source files that contain selected data-type declarations and their include dependencies.
     std::vector<core::GeneratedSourceFile> generated_source_files;
+    /// Stable data-type identity to owning generated-source-file index for cached source-only resolution.
+    std::unordered_map<std::string, std::size_t, SourceMetadataStringHash, std::equal_to<>>
+        generated_source_file_indices_by_type;
     /// Stable type identity to descriptor index, allowing nested field resolution without repeated linear scans.
     std::unordered_map<std::string, std::size_t, SourceMetadataStringHash, std::equal_to<>> type_indices;
     /// Sparse aliases for project-global type names reserved by the Windows/MSVC toolchain.
@@ -559,9 +562,26 @@ public:
                 throw RpcError{-32001, "Unable to read generated source files: " + source_files.error().message};
             }
             metadata->generated_source_files = std::move(*source_files);
-            for (const auto& file : metadata->generated_source_files)
+            for (std::size_t file_index{}; file_index < metadata->generated_source_files.size(); ++file_index) {
+                const auto& file = metadata->generated_source_files[file_index];
                 metadata->estimated_bytes = add_estimated_bytes(
                     metadata->estimated_bytes, estimate_generated_source_file_bytes(file));
+                for (const auto& member : file.members) {
+                    if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                        member.role == core::GeneratedSourceEntityRole::declaration)
+                        metadata->generated_source_file_indices_by_type.try_emplace(member.entity_id, file_index);
+                }
+            }
+            metadata->estimated_bytes = add_estimated_bytes(
+                metadata->estimated_bytes,
+                metadata->generated_source_file_indices_by_type.bucket_count() * sizeof(void*) +
+                    metadata->generated_source_file_indices_by_type.size() *
+                        (sizeof(std::pair<const std::string, std::size_t>) + 48U));
+            for (const auto& [type_id, unused_index] : metadata->generated_source_file_indices_by_type) {
+                static_cast<void>(unused_index);
+                metadata->estimated_bytes =
+                    add_estimated_bytes(metadata->estimated_bytes, type_id.capacity());
+            }
         } else {
             telemetry::Span closure_span{"source.project_metadata.global_type_dependencies",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};

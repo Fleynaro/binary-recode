@@ -58,4 +58,29 @@ Added targeted recursive batch splitting to [`runtime/rpc/service/source/project
 
 ## Final Outcome
 
-Pending compile and rerun. Completion requires a successful migration within 15 minutes and successful key RPC checks.
+Pending optimized migration and fresh-project RPC validation. Completion requires a successful migration within 15 minutes and successful key RPC checks.
+
+## Progress Update — 2026-11-12 18:30 UTC
+
+### Screenshot evidence
+
+The user supplied a screenshot of the completed migration report showing 100% completion with elapsed time `00:18:57`, 46 progress types, `events.log` at 681 MiB, projections at 7.44 GiB, entity store at 222 MiB, and project total at 12.0 GiB. This confirms the third run exceeded the 15-minute threshold.
+
+### Additional execution timeline
+
+- 18:12:32.043 UTC — The third run completed in 18m56.24s. It imported 11,314,024 entities; the projection was 7,990,493,184 bytes, event log 714,577,358 bytes, and snapshot 11,900,420,482 bytes.
+- 18:14 UTC — `project/status`, `search/global` for functions/types/globals, `function/get`, `listing/info`, and `listing/range` all succeeded against the migrated project.
+- 18:15 UTC — Grafana/Loki showed 9 rejected event appends caused by exceeding the supported frame event count. One SQLite projection persistence took 28.7s. The last event-commit log was at 18:06:39 and migration completed at 18:12:32, leaving a 5m53s quiet tail. Tempo returned only 6,100 spans, ending during early normalization, so the tail's internal spans were not available.
+- 18:18 UTC — Located repeated per-header queries in `publish_project_headers`: it already held all 82,201 type descriptors and 206 generated source files, yet independently reloaded type descriptors, dependency closure, and source-file ownership for each header.
+- 18:20 UTC — Added a migration-publication fast path using the immutable metadata snapshot and a type-to-source-file owner index. The index is bounded by imported type memberships, estimated at several MiB for this project, is included in the metadata cache estimate, and creates no persistent disk growth. It removes repeated per-header SQLite reads while preserving the query-based path for other call sites.
+- 18:26 UTC — A bare CMake build lacked the Visual Studio developer include environment (`sstream` and `float.h`); the profile build initializes it correctly. The first profile retry also found the prior isolated backend holding build DLLs open. Stopped that task's VS Code/backend tree.
+- 18:27:02 UTC — Fresh migration operation `op_d0b786d4-d13d-4564-93a5-65cfa759de30` began after closing the prior profile and deleting `C:\RE\projects\gta5`. The profile build succeeded. At 18:29:21 UTC extraction was 49.6% complete, with no logged failures; the time limit expires at 18:42:02 UTC.
+- 18:33:44 UTC — Extraction reached 88.2% at 5m56s elapsed; the progress phases continued without errors. C: had 45.3 GB free.
+- 18:36:17 UTC — Extraction reached 96.2% at 8m28s elapsed. Backend RPC discovery showed the migration process live; C: had 43.8 GB free. No migration error logs were found.
+
+### Validation and reflection update
+
+- `cmake --build build --target recode-backend --parallel 8` ran twice and failed due to missing MSVC developer-environment include paths. The profile build then compiled the changed C++ modules and backend successfully in its configured developer environment.
+- `pnpm run dev:extension:gta5` had one 8.5s failure while the prior backend held its DLLs, one successful ~30s build that opened ready mode because the old destination still existed, then a successful 8.8s fresh-migration launch after closing the isolated profile and removing the read-only generated outputs and project directory.
+- No standalone test suite was run; the real GTA5 migration is the requested large-project integration check. RPC validation against the prior project passed; fresh RPC validation remains pending.
+- Grafana's full-trace fetch was too large (>1 MB) and capped at 6,100 spans. Focused Loki queries provided the event-commit timings and the final quiet interval. This was the main tooling delay; the profile build also needed the isolated host to release locked DLLs.

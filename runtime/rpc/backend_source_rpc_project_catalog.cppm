@@ -661,7 +661,8 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 const auto type_render_started_at = std::chrono::steady_clock::now();
                 core::SourceMaterializedFile materialized;
                 static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
-                                                                  std::addressof(materialized)));
+                                                                  std::addressof(materialized), true,
+                                                                  metadata.get()));
                 const auto& source_text = materialized.content;
                 type_render_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - type_render_started_at);

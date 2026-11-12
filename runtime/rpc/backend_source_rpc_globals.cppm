@@ -54,13 +54,35 @@ BackendSourceRpcService::generated_source_files_by_identity(
 [[nodiscard]] core::Result<std::vector<core::GeneratedSourceFile>>
 BackendSourceRpcService::source_files_for_type_dependencies(
     const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::span<const std::string> type_ids,
-    const core::GeneratedSourceFile* own_file) {
+    const core::GeneratedSourceFile* own_file, const SourceProjectMetadata* metadata) {
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Project query is required to resolve type source files"));
     std::set<std::string, std::less<>> file_ids;
     if (own_file != nullptr && !own_file->id.empty())
         file_ids.emplace(own_file->id);
+    if (metadata != nullptr && metadata->all_data_types_loaded) {
+        std::unordered_set<std::size_t> selected_file_indices;
+        selected_file_indices.reserve(type_ids.size() + 1U);
+        for (const auto& type_id : type_ids) {
+            const auto owner = metadata->generated_source_file_indices_by_type.find(type_id);
+            if (owner != metadata->generated_source_file_indices_by_type.end())
+                selected_file_indices.emplace(owner->second);
+        }
+        std::vector<core::GeneratedSourceFile> files;
+        files.reserve(selected_file_indices.size() + (own_file == nullptr ? 0U : 1U));
+        for (const auto index : selected_file_indices)
+            if (index < metadata->generated_source_files.size())
+                files.push_back(metadata->generated_source_files[index]);
+        if (own_file != nullptr && std::ranges::none_of(files, [&](const auto& file) {
+                return file.id == own_file->id;
+            }))
+            files.push_back(*own_file);
+        std::ranges::sort(files, [](const auto& left, const auto& right) {
+            return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);
+        });
+        return files;
+    }
     std::vector<core::GeneratedSourceFileMember> members;
     members.reserve(std::min(type_ids.size(), core::contracts::maximum_generated_source_member_owner_batch_size));
     constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
@@ -247,13 +269,36 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
             }};
 }
 
-void BackendSourceRpcService::prefetch_type_descriptor_closure(const std::shared_ptr<const core::contracts::IProjectQuery>& query, const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids, std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache, telemetry::Span& span, std::size_t& batch_count, std::size_t& requested_count, std::size_t& result_count, std::size_t& fallback_lookup_count) {
+void BackendSourceRpcService::prefetch_type_descriptor_closure(
+    const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+    const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids,
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache, telemetry::Span& span,
+    std::size_t& batch_count, std::size_t& requested_count, std::size_t& result_count,
+    std::size_t& fallback_lookup_count, const SourceProjectMetadata* metadata) {
     if (!query || pending_type_ids.empty())
         return;
     const auto result = TypeDependencyClosure::resolve(
         owner_type_ids, std::move(pending_type_ids), cache,
-        [query](std::span<const std::string> ids) { return query->data_types_by_identity_checked(ids); },
-        [query](std::string_view type_id) { return query->data_type(type_id); });
+        [query, metadata](std::span<const std::string> ids) {
+            if (metadata == nullptr)
+                return query->data_types_by_identity_checked(ids);
+            std::vector<core::DataTypeDescriptor> descriptors;
+            descriptors.reserve(ids.size());
+            for (const auto& id : ids) {
+                const auto found = metadata->type_indices.find(id);
+                if (found != metadata->type_indices.end() && found->second < metadata->data_types.size())
+                    descriptors.push_back(metadata->data_types[found->second]);
+            }
+            return core::Result<std::vector<core::DataTypeDescriptor>>{std::move(descriptors)};
+        },
+        [query, metadata](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            if (metadata == nullptr)
+                return query->data_type(type_id);
+            const auto found = metadata->type_indices.find(type_id);
+            if (found == metadata->type_indices.end() || found->second >= metadata->data_types.size())
+                return std::nullopt;
+            return metadata->data_types[found->second];
+        });
     if (!result) {
         const auto& error = result.error();
         if (error.code != core::DiagnosticCode::invalid_argument)
@@ -533,7 +578,10 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
 }
 
 [[nodiscard]] ArtifactChangeSet
-BackendSourceRpcService::materialize_generated_source_header_file(const core::GeneratedSourceFile& file, std::optional<core::GeneratedSourceFileMember> replacement_member, std::string_view replacement_text, bool write_file, core::SourceMaterializedFile* materialized_output, bool queue_missing_function_artifacts) const {
+BackendSourceRpcService::materialize_generated_source_header_file(
+    const core::GeneratedSourceFile& file, std::optional<core::GeneratedSourceFileMember> replacement_member,
+    std::string_view replacement_text, bool write_file, core::SourceMaterializedFile* materialized_output,
+    bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata) const {
         telemetry::Span prepare_span{"source.header_file.prepare", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
         prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
@@ -578,15 +626,23 @@ BackendSourceRpcService::materialize_generated_source_header_file(const core::Ge
         constexpr auto descriptor_batch_size = core::contracts::maximum_project_model_type_descriptor_lookup_count;
         std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
         type_cache.reserve(type_ids.size() + function_ids.size() * 3U + 32U);
-        for (std::size_t offset{}; offset < type_ids.size(); offset += descriptor_batch_size) {
-            const auto count = std::min(descriptor_batch_size, type_ids.size() - offset);
-            const auto descriptors =
-                query->data_types_by_identity_checked(std::span<const std::string>{type_ids}.subspan(offset, count));
-            if (!descriptors)
-                throw RpcError{-32001,
-                               "Unable to read types owned by the generated header: " + descriptors.error().message};
-            for (const auto& descriptor : *descriptors)
-                type_cache.insert_or_assign(descriptor.id, descriptor);
+        if (metadata != nullptr && metadata->all_data_types_loaded) {
+            for (const auto& type_id : type_ids) {
+                const auto found = metadata->type_indices.find(type_id);
+                if (found != metadata->type_indices.end() && found->second < metadata->data_types.size())
+                    type_cache.insert_or_assign(type_id, metadata->data_types[found->second]);
+            }
+        } else {
+            for (std::size_t offset{}; offset < type_ids.size(); offset += descriptor_batch_size) {
+                const auto count = std::min(descriptor_batch_size, type_ids.size() - offset);
+                const auto descriptors = query->data_types_by_identity_checked(
+                    std::span<const std::string>{type_ids}.subspan(offset, count));
+                if (!descriptors)
+                    throw RpcError{-32001,
+                                   "Unable to read types owned by the generated header: " + descriptors.error().message};
+                for (const auto& descriptor : *descriptors)
+                    type_cache.insert_or_assign(descriptor.id, descriptor);
+            }
         }
         if (type_cache.size() < type_ids.size())
             throw RpcError{-32001, "A type assigned to the generated header no longer exists."};
@@ -718,7 +774,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(const core::Ge
         std::size_t result_count{};
         std::size_t fallback_lookup_count{};
         prefetch_type_descriptor_closure(query, owner_type_ids, pending_type_ids, type_cache, dependency_span,
-                                         batch_count, requested_count, result_count, fallback_lookup_count);
+                                         batch_count, requested_count, result_count, fallback_lookup_count, metadata);
         dependency_span.attribute("recode.source.type_dependency.requested_count",
                                   static_cast<std::int64_t>(requested_count));
         dependency_span.attribute("recode.source.type_dependency.result_count",
@@ -743,7 +799,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(const core::Ge
         std::ranges::sort(emitted_type_ids);
         emitted_type_ids.erase(std::unique(emitted_type_ids.begin(), emitted_type_ids.end()), emitted_type_ids.end());
 
-        auto source_files = source_files_for_type_dependencies(query, emitted_type_ids, std::addressof(file));
+        auto source_files = source_files_for_type_dependencies(query, emitted_type_ids, std::addressof(file),
+                                                               metadata);
         if (!source_files)
             throw RpcError{-32001, "Unable to resolve generated type dependencies for the shared header: " +
                                        source_files.error().message};
@@ -757,11 +814,12 @@ BackendSourceRpcService::materialize_generated_source_header_file(const core::Ge
             source_files->push_back(std::move(**primitive));
         input.generated_source_files = std::move(*source_files);
 
-        const auto metadata = cached_source_project_metadata(query);
-        if (metadata) {
+        const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
+        const auto* string_metadata = metadata != nullptr ? metadata : cached_metadata.get();
+        if (string_metadata != nullptr) {
             for (const auto& [id, symbol] : globals) {
                 static_cast<void>(id);
-                if (metadata->string_global_addresses.contains(std::pair{symbol.space, symbol.address}))
+                if (string_metadata->string_global_addresses.contains(std::pair{symbol.space, symbol.address}))
                     input.string_data_addresses.push_back({symbol.space, symbol.address});
             }
         }

@@ -523,7 +523,8 @@ public:
     [[nodiscard]] static core::Result<std::vector<core::GeneratedSourceFile>>
     source_files_for_type_dependencies(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
                                      std::span<const std::string> type_ids,
-                                     const core::GeneratedSourceFile* own_file = nullptr);
+                                     const core::GeneratedSourceFile* own_file = nullptr,
+                                     const SourceProjectMetadata* metadata = nullptr);
 
     /// Loads complete generic file records for a bounded set of stable identities.
     [[nodiscard]] static core::Result<std::vector<core::GeneratedSourceFile>>
@@ -537,7 +538,8 @@ public:
                                      std::vector<std::string> pending_type_ids,
                                      std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache,
                                      telemetry::Span& span, std::size_t& batch_count, std::size_t& requested_count,
-                                     std::size_t& result_count, std::size_t& fallback_lookup_count);
+                                     std::size_t& result_count, std::size_t& fallback_lookup_count,
+                                     const SourceProjectMetadata* metadata = nullptr);
 
     /// Renders one selected generic header from its indexed file record and bounded members.
     /// @param relative_path Exact project-relative path whose source map is being built.
@@ -572,7 +574,8 @@ public:
         std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
         std::string_view replacement_text = {}, bool write_file = true,
         core::SourceMaterializedFile* materialized_output = nullptr,
-        bool queue_missing_function_artifacts = true) const;
+        bool queue_missing_function_artifacts = true,
+        const SourceProjectMetadata* metadata = nullptr) const;
 
     /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
     void append_generated_file_namespace_source_map_entries(
