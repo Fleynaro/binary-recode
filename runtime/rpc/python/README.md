@@ -9,6 +9,8 @@ The supported API has two layers:
 
 The project runner injects a client into `async def main(client)`. See the [quickstart](docs/quickstart.md), [API reference](docs/api-reference.md), and [events guide](docs/events.md).
 
+The higher-level API includes exact bounded name lookup (`client.functions.find_one()` and `client.types.find_one()`), per-function decompilation and source readiness (`function.decompile()` / `function.wait_for_source()`), typed structure method grouping (`structure.group_methods()`), project-wide queued decompilation (`client.tasks.start_decompile_all()`), and safe project-relative filesystem access (`project.path("recode/functions/...")`). These are thin helpers over the existing HTTP RPC methods; the generated `client.rpc` layer remains available for every wire operation.
+
 ## Install
 
 ```sh

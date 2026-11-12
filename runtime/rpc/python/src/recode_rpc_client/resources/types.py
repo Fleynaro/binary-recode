@@ -7,15 +7,23 @@ A handle keeps its last server snapshot and local draft separate; reads and edit
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from recode_rpc_client.errors import RevisionConflictError, RpcError, UnsavedChangesError
+from pydantic import BaseModel, ConfigDict, Field
+
+from recode_rpc_client.errors import (
+    EntityNotFoundError,
+    RevisionConflictError,
+    RpcError,
+    UnsavedChangesError,
+)
 
 if TYPE_CHECKING:
     from recode_rpc_client.client import ReCodeClient
 
 from recode_rpc_client.models._generated import (
+    SourceCollectStructureMethodsParams,
     SourceEntityLocationSetParams,
     TypeCreateParams,
     TypeCreateResult,
@@ -26,6 +34,7 @@ from recode_rpc_client.models._generated import (
     TypesGetResultItemSourceFile,
     TypeUpdateParams,
 )
+from recode_rpc_client.resources._search import find_exact_search_results
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +48,22 @@ class PushResult:
 
     changed: bool
     revision: int | None
+
+
+class StructureMethodsResult(BaseModel):
+    """Validated summary returned after grouping methods for one structure."""
+
+    model_config = ConfigDict(frozen=True, populate_by_name=True, extra="ignore")
+
+    entity_id: str = Field(alias="entityId")
+    source_version: int = Field(alias="sourceVersion")
+    changed_files: list[str] = Field(alias="changedFiles")
+    removed_files: list[str] = Field(alias="removedFiles")
+    invalidated_files: list[str] = Field(alias="invalidatedFiles")
+    function_count: int = Field(alias="functionCount")
+    candidate_function_count: int = Field(alias="candidateFunctionCount")
+    skipped_function_count: int = Field(alias="skippedFunctionCount")
+    index_coverage: Literal["complete", "partial", "unknown"] = Field(alias="indexCoverage")
 
 
 class DataType:
@@ -212,6 +237,28 @@ class DataType:
             await self._assign_initial_location()
         return PushResult(changed=True, revision=self.revision)
 
+    async def group_methods(self, *, relative_path: str | None = None) -> StructureMethodsResult:
+        """Collect methods that use this structure as their first parameter.
+
+        The operation moves eligible declarations and the structure declaration into one generated
+        header, with an adjacent implementation file when definitions are available.
+
+        Args:
+            relative_path: Optional header path relative to generated `recode/`, such as
+                `classes/engine/Entity_/Entity_.h`. The backend selects its default when omitted.
+        Returns:
+            Typed counts, source changes, and coverage status from the grouping operation.
+        Raises:
+            ValueError: This handle is unsaved or does not describe a structure.
+            RpcError: The backend rejects an unsafe destination or invalid grouping request.
+        """
+        if self.id is None or self.kind != "struct":
+            raise ValueError("Only a saved structure can group its methods")
+        response = await self._client.rpc.source.collect_structure_methods(
+            SourceCollectStructureMethodsParams(typeId=self.id, relativePath=relative_path)
+        )
+        return StructureMethodsResult.model_validate(response)
+
     async def _assign_initial_location(self) -> None:
         """Assign a new type's declaration through the shared source-file membership API."""
         if not isinstance(self._state, TypeGetResult) or self._relative_path is None:
@@ -309,6 +356,42 @@ class TypeCollection:
         """
         state = await self._client.rpc.type.get(TypeGetParams(typeId=type_id))
         return DataType(self._client, state, is_new=False)
+
+    async def find_one(
+        self,
+        name: str,
+        *,
+        namespace: str | None = None,
+        kind: Literal["struct"] = "struct",
+    ) -> DataType:
+        """Find one exact structure name and load its editable descriptor.
+
+        Args:
+            name: Exact type name, such as `Entity_` or `engine::Entity_`.
+            namespace: Optional namespace path used to qualify an unqualified name.
+            kind: Data type category to search; currently intended for `struct` resources.
+        Returns:
+            Local type handle; properties are cached until `pull()` and edits are staged until
+            `push()`.
+        Raises:
+            LookupError: No exact match exists, search coverage is incomplete, or the name is
+                ambiguous without a namespace.
+        """
+        if namespace is not None and "::" in name:
+            raise ValueError("Pass either a qualified type name or a namespace, not both")
+        query = f"{namespace}::{name}" if namespace else name
+        results = await find_exact_search_results(
+            self._client,
+            query=query,
+            entity_kind="types",
+            category_filter=kind,
+        )
+        if not results:
+            raise EntityNotFoundError(f"No {kind} type exactly named {query!r} was found")
+        if len(results) > 1:
+            choices = ", ".join(sorted(result.name for result in results[:5]))
+            raise LookupError(f"Type name {query!r} is ambiguous: {choices}")
+        return await self.get(results[0].id)
 
     def new_struct(
         self,

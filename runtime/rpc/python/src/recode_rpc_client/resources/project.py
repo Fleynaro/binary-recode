@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from recode_rpc_client.models._generated import (
@@ -45,6 +46,41 @@ class ProjectSnapshot:
     def descriptor(self) -> WorkspaceInitializeParamsProject | None:
         """Return the immutable project descriptor from the cached snapshot."""
         return self._state.project
+
+    def path(self, relative_path: str) -> Path:
+        """Resolve a project-relative path safely under the open project root.
+
+        This performs no RPC. It accepts forward-slash paths such as
+        `recode/functions/fixture_entry.cpp` and rejects absolute paths, parent traversal, and
+        existing symlinks that escape the project directory.
+
+        Args:
+            relative_path: Non-empty path relative to the project's root directory.
+        Returns:
+            Native platform `Path`, whether or not the target file currently exists.
+        Raises:
+            ValueError: The path is absolute, empty, traverses above the project, or the project
+                is closed.
+        """
+        descriptor = self.descriptor
+        if self.state != "open" or descriptor is None:
+            raise ValueError("Project paths require an open project")
+        if not relative_path or "\\" in relative_path:
+            raise ValueError("Pass a non-empty project-relative path using forward slashes")
+        posix_path = PurePosixPath(relative_path)
+        windows_path = PureWindowsPath(relative_path)
+        if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive:
+            raise ValueError("Project paths must be relative")
+        if ".." in posix_path.parts:
+            raise ValueError("Project paths cannot traverse outside the project root")
+
+        root = Path(descriptor.root_path).resolve(strict=True)
+        candidate = (root / Path(*posix_path.parts)).resolve(strict=False)
+        try:
+            candidate.relative_to(root)
+        except ValueError as error:
+            raise ValueError("Project path resolves outside the project root") from error
+        return candidate
 
     async def pull(self) -> ProjectSnapshot:
         """Refresh the project status with one explicit `project/status` call.

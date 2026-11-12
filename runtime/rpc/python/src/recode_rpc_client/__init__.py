@@ -10,6 +10,7 @@ from recode_rpc_client.errors import (
     AmbiguousInstanceError,
     AuthenticationError,
     DiscoveryError,
+    EntityNotFoundError,
     EventGapError,
     ReCodeClientError,
     RequestTimeoutError,
@@ -31,7 +32,12 @@ from recode_rpc_client.resources.trace import (
     TraceRecorderClient,
     TraceRecordingSession,
 )
-from recode_rpc_client.resources.types import DataType, PushResult, TypeCollection
+from recode_rpc_client.resources.types import (
+    DataType,
+    PushResult,
+    StructureMethodsResult,
+    TypeCollection,
+)
 
 __all__ = [
     "AmbiguousInstanceError",
@@ -40,6 +46,7 @@ __all__ = [
     "AuthenticationError",
     "DataType",
     "DiscoveryError",
+    "EntityNotFoundError",
     "DebugCollection",
     "DebugSession",
     "EventGapError",
@@ -52,6 +59,7 @@ __all__ = [
     "SourceCollection",
     "SourceFile",
     "TaskQueueClient",
+    "StructureMethodsResult",
     "TraceAnalysisClient",
     "TraceRecorderClient",
     "TraceRecordingSession",

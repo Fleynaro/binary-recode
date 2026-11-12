@@ -9,6 +9,7 @@ from typing import Literal, cast
 from recode_rpc_client.client import ReCodeClient
 from recode_rpc_client.errors import UnsavedChangesError
 from recode_rpc_client.models._generated import (
+    SourceCollectStructureMethodsParams,
     SourceEntityLocationSetParams,
     TypeCreateParams,
     TypeCreateResult,
@@ -94,11 +95,29 @@ class FakeSourceRpc:
 
     def __init__(self) -> None:
         self.location_calls: list[SourceEntityLocationSetParams] = []
+        self.group_calls: list[SourceCollectStructureMethodsParams] = []
 
     async def entity_location_set(self, params: SourceEntityLocationSetParams) -> dict[str, str]:
         """Capture one generic declaration-location assignment."""
         self.location_calls.append(params)
         return {"fileId": "generated-source:types/test.h"}
+
+    async def collect_structure_methods(
+        self, params: SourceCollectStructureMethodsParams
+    ) -> dict[str, object]:
+        """Capture one structure-method grouping call and return its documented result shape."""
+        self.group_calls.append(params)
+        return {
+            "entityId": params.type_id,
+            "sourceVersion": 2,
+            "changedFiles": ["classes/engine/Entity_/Entity_.h"],
+            "removedFiles": [],
+            "invalidatedFiles": [],
+            "functionCount": 3,
+            "candidateFunctionCount": 4,
+            "skippedFunctionCount": 1,
+            "indexCoverage": "complete",
+        }
 
 
 class DataTypePushTests(unittest.IsolatedAsyncioTestCase):
@@ -156,6 +175,28 @@ class DataTypePushTests(unittest.IsolatedAsyncioTestCase):
         loaded.name = "StagedName"
         with self.assertRaises(UnsavedChangesError):
             await loaded.pull()
+
+    async def test_structure_groups_methods_with_one_typed_source_mutation(self) -> None:
+        """Grouping a saved struct delegates once and validates its result DTO."""
+        source_rpc = FakeSourceRpc()
+        client = SimpleNamespace(rpc=SimpleNamespace(source=source_rpc))
+        structure = DataType(
+            cast(ReCodeClient, client),
+            make_type(type_id="engine-entity", name="Entity_", kind="struct", size=8, alignment=8),
+            is_new=False,
+        )
+
+        result = await structure.group_methods(relative_path="classes/engine/Entity_/Entity_.h")
+
+        self.assertEqual(len(source_rpc.group_calls), 1)
+        self.assertEqual(source_rpc.group_calls[0].type_id, "engine-entity")
+        self.assertEqual(
+            source_rpc.group_calls[0].relative_path,
+            "classes/engine/Entity_/Entity_.h",
+        )
+        self.assertEqual(result.function_count, 3)
+        self.assertEqual(result.skipped_function_count, 1)
+        self.assertEqual(result.index_coverage, "complete")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,12 @@ from recode_rpc_client.resources.trace import (
     TraceRecorderClient,
     TraceRecordingSession,
 )
-from recode_rpc_client.resources.types import DataType, PushResult, TypeCollection
+from recode_rpc_client.resources.types import (
+    DataType,
+    PushResult,
+    StructureMethodsResult,
+    TypeCollection,
+)
 
 __all__ = [
     "Bookmark",
@@ -27,6 +32,7 @@ __all__ = [
     "SourceCollection",
     "SourceFile",
     "TaskQueueClient",
+    "StructureMethodsResult",
     "TraceAnalysisClient",
     "TraceRecorderClient",
     "TraceRecordingSession",

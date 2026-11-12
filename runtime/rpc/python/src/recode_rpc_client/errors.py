@@ -72,5 +72,9 @@ class UnsavedChangesError(ReCodeClientError):
     """Raised when a pull would discard local edits without explicit consent."""
 
 
+class EntityNotFoundError(ReCodeClientError, LookupError):
+    """Raised when an exact function or data-type lookup has no matching entity."""
+
+
 class EventGapError(ReCodeClientError):
     """Raised when bounded event retention no longer contains the subscriber cursor."""
