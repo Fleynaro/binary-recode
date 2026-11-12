@@ -497,8 +497,8 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     EXPECT_EQ(std::get<std::string>(result_attribute->value), "references_unavailable");
 }
 
-/// Verifies unified flow overlays follow the selected instruction candidate and collapse duplicate logical routes.
-TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
+/// Verifies unified flow overlays resolve off-window branch addresses exactly and collapse duplicate logical routes.
+TEST(RuntimeRpcListing, EdgesResolveOffWindowSourcesAndDeduplicateRoutes) {
     const core::Address source{core::AddressSpaceId{"ram"}, 0x1000U};
     const core::Address selected_target{core::AddressSpaceId{"ram"}, 0x1010U};
     const core::Address hidden_target{core::AddressSpaceId{"ram"}, 0x1020U};
@@ -510,11 +510,15 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
     core::Instruction selected_destination;
     selected_destination.key = core::InstructionKey{core::EntityId{"instruction.destination"}, selected_target};
     selected_destination.length = 1U;
+    core::Instruction intervening_instruction;
+    intervening_instruction.key = core::InstructionKey{
+        core::EntityId{"instruction.intervening"}, core::Address{core::AddressSpaceId{"ram"}, 0x1008U}};
+    intervening_instruction.length = 1U;
     core::Instruction hidden_destination;
     hidden_destination.key = core::InstructionKey{core::EntityId{"instruction.hidden-destination"}, hidden_target};
     hidden_destination.length = 1U;
     const std::vector<core::Instruction> visible_instructions{
-        selected_instruction, selected_destination, hidden_destination};
+        selected_instruction, intervening_instruction, selected_destination, hidden_destination};
     const core::FunctionSnapshot destination_function{
         .key = core::FunctionKey{core::EntityId{"function.selected-destination"}, selected_target},
         .name = "selected_destination",
@@ -554,23 +558,23 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
                         .target = selected_target, .kind = core::ReferenceKind::conditional_jump},
         core::Reference{.id = core::EntityId{"reference.selected-b"}, .source = source,
                         .target = selected_target, .kind = core::ReferenceKind::conditional_jump},
-        core::Reference{.id = core::EntityId{"reference.hidden-candidate"}, .source = source,
-                        .target = hidden_target, .kind = core::ReferenceKind::conditional_jump},
     };
-    const auto read_reference_pages = [&candidates, source](std::span<const core::Address> addresses,
-                                                             std::size_t offset, std::size_t limit)
+    // Returning references by either indexed endpoint lets this viewport discover a source that is not in its row page.
+    const auto read_control_flow_pages = [&candidates](std::span<const core::Address> addresses,
+                                                        std::size_t offset, std::size_t limit)
         -> core::Result<std::vector<core::ReferencePage>> {
         std::vector<core::ReferencePage> pages;
         pages.reserve(addresses.size());
         for (const auto& address : addresses) {
             core::ReferencePage page{.offset = offset};
-            if (address == source) {
-                page.total_count = candidates.size();
-                const auto begin = std::min(offset, candidates.size());
-                const auto end = std::min(candidates.size(), begin + limit);
-                page.references.insert(page.references.end(), candidates.begin() + static_cast<std::ptrdiff_t>(begin),
-                                        candidates.begin() + static_cast<std::ptrdiff_t>(end));
-            }
+            std::vector<core::Reference> matching;
+            for (const auto& reference : candidates)
+                if (reference.source == address || reference.target == address) matching.push_back(reference);
+            page.total_count = matching.size();
+            const auto begin = std::min(offset, matching.size());
+            const auto end = std::min(matching.size(), begin + limit);
+            page.references.insert(page.references.end(), matching.begin() + static_cast<std::ptrdiff_t>(begin),
+                                   matching.begin() + static_cast<std::ptrdiff_t>(end));
             pages.push_back(std::move(page));
         }
         return pages;
@@ -617,25 +621,37 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
         {},
         {},
         {},
-        [&visible_rows](bool) { return core::Result<std::size_t>{visible_rows.size()}; },
+        [](bool) { return core::Result<std::size_t>{5U}; },
         mixed_page,
-        {},
+        // The indexed resolver returns the true logical source position instead of an edge-window boundary row.
+        [source, selected_target, hidden_target](std::span<const core::Address> addresses, bool) {
+            std::vector<std::optional<std::size_t>> positions;
+            positions.reserve(addresses.size());
+            for (const auto& address : addresses) {
+                positions.push_back(address == source ? std::optional<std::size_t>{0U}
+                                  : address == selected_target ? std::optional<std::size_t>{3U}
+                                  : address == hidden_target ? std::optional<std::size_t>{4U}
+                                                             : std::nullopt);
+            }
+            return core::Result<std::vector<std::optional<std::size_t>>>{std::move(positions)};
+        },
         [](bool) {
             return core::Result<std::vector<core::contracts::ListingViewSegment>>{
                 std::vector<core::contracts::ListingViewSegment>{}};
         },
-        {},
-        read_reference_pages,
+        read_control_flow_pages,
+        read_control_flow_pages,
     }};
 
     const auto response = endpoint.listing_edges(
-        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"endPosition", std::int64_t{4}}}));
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{2}}, {"endPosition", std::int64_t{5}}}));
 
     ASSERT_EQ(response.at("edges").array().size(), 1U);
     EXPECT_EQ(response.at("edges").array().front().at("sourceAddress").string(), core::format_address(source));
+    EXPECT_EQ(response.at("edges").array().front().at("sourcePosition").integer(), 0);
     EXPECT_EQ(response.at("edges").array().front().at("targetAddress").string(),
               core::format_address(selected_target));
-    EXPECT_EQ(response.at("edges").array().front().at("targetPosition").integer(), 2);
+    EXPECT_EQ(response.at("edges").array().front().at("targetPosition").integer(), 3);
     EXPECT_EQ(response.at("edges").array().front().at("targetId").string(),
               "entry." + core::format_address(selected_target));
 }

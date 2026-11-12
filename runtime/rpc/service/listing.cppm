@@ -1741,8 +1741,6 @@ public:
             std::map<core::Address, core::FlowInfo> visible_instruction_flows;
             std::map<core::Address, std::size_t> visible_positions;
             std::map<core::Address, std::uint8_t> visible_row_priorities;
-            std::optional<core::Address> first_visible_address;
-            std::optional<core::Address> last_visible_address;
             for (std::size_t row_index{}; row_index < page->rows.size(); ++row_index) {
                 const auto& row = page->rows[row_index];
                 // Headers are before their entry instruction in the mixed-row document. For edge targets, keep
@@ -1762,9 +1760,6 @@ public:
                     const auto previous_position = visible_positions.find(row.address);
                     if (previous_position == visible_positions.end() || replace_visible)
                         visible_positions.insert_or_assign(row.address, range_start + row_index);
-                    if (!first_visible_address)
-                        first_visible_address = row.address;
-                    last_visible_address = row.address;
                     target_addresses.insert(row.address);
                 }
                 if (row.kind == Kind::instruction) {
@@ -1880,26 +1875,13 @@ public:
             std::vector<core::Address> endpoints(endpoint_set.begin(), endpoint_set.end());
             std::map<core::Address, std::size_t> positions_by_address;
             std::set<core::Address> unresolved_visible_endpoints;
-            const auto address_less = [](const core::Address& left, const core::Address& right) {
-                if (left.space.name() != right.space.name())
-                    return left.space.name() < right.space.name();
-                return left.offset < right.offset;
-            };
             for (const auto& address : endpoints) {
                 if (const auto visible = visible_positions.find(address); visible != visible_positions.end()) {
                     positions_by_address.emplace(address, visible->second);
                     continue;
                 }
-                if (first_visible_address && address_less(address, *first_visible_address)) {
-                    if (range_start > 0U)
-                        positions_by_address.emplace(address, range_start - 1U);
-                    continue;
-                }
-                if (last_visible_address && address_less(*last_visible_address, address)) {
-                    if (range_end < total)
-                        positions_by_address.emplace(address, range_end);
-                    continue;
-                }
+                // A viewport-boundary sentinel can coincide with a visible instruction when the edge page
+                // and viewport are offset by one row, attaching an offscreen branch to an unrelated opcode.
                 unresolved_visible_endpoints.insert(address);
             }
             if (!reference_error && context_.mixed_listing_positions && !unresolved_visible_endpoints.empty()) {
