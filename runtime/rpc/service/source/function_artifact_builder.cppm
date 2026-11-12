@@ -2516,7 +2516,6 @@ private:
         if (signature && !signature->return_type.empty()) {
             if (const auto* result_type = type_descriptor(context, signature->return_type.value());
                 result_type != nullptr && result_type->kind != core::DataTypeKind::structure &&
-                result_type->kind != core::DataTypeKind::union_type &&
                 result_type->kind != core::DataTypeKind::typedef_type)
                 return false;
         }

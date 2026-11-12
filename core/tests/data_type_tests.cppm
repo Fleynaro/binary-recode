@@ -45,9 +45,8 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
     EXPECT_EQ(fields.at("file_id"), "type-file.player");
 }
 
-/// Verifies that adjacent bit ranges may share storage while actual bit overlap and ordinary-field overlap remain
-/// invalid.
-TEST(CoreDataTypeTest, CompositeLayoutAllowsDisjointBitFieldsToShareStorage) {
+/// Verifies bitfields sharing storage, overlapping bit alternatives, and overlapping ordinary fields remain valid data.
+TEST(CoreDataTypeTest, CompositeLayoutAllowsBitFieldAndOrdinaryOverlapAlternatives) {
     DataTypeDescriptor type;
     type.id = "type.flags";
     type.name = "Flags";
@@ -63,13 +62,11 @@ TEST(CoreDataTypeTest, CompositeLayoutAllowsDisjointBitFieldsToShareStorage) {
     EXPECT_FALSE(validate_data_type_layout(type).has_value());
 
     type.fields[1].bit_offset = 0;
-    ASSERT_TRUE(validate_data_type_layout(type).has_value());
-    EXPECT_NE(validate_data_type_layout(type)->find("overlap"), std::string::npos);
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
 
     type.fields[1].bit_size = 0;
     type.fields[1].bit_offset = 0;
-    ASSERT_TRUE(validate_data_type_layout(type).has_value());
-    EXPECT_NE(validate_data_type_layout(type)->find("overlap"), std::string::npos);
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
 }
 
 /// Verifies that generated file bindings preserve multiple type order and readonly policy in events.
@@ -147,8 +144,8 @@ TEST(CoreGeneratedSourceTest, FileLayoutRejectsEscapesAndInvalidFunctionRoles) {
     ASSERT_TRUE(validate_generated_source_file(file).has_value());
 }
 
-/// Verifies that structure fields cannot overlap or extend beyond an explicitly declared size.
-TEST(CoreDataTypeTest, CompositeLayoutRejectsOverlapsAndOutOfBoundsFields) {
+/// Verifies same-structure overlapping ranges are retained as alternative views while out-of-bounds fields fail.
+TEST(CoreDataTypeTest, CompositeLayoutAllowsOverlapsAndRejectsOutOfBoundsFields) {
     DataTypeDescriptor type;
     type.id = "type.layout";
     type.name = "Layout";
@@ -158,9 +155,7 @@ TEST(CoreDataTypeTest, CompositeLayoutRejectsOverlapsAndOutOfBoundsFields) {
         {"field.first", "first", "type.uint32", 0, 4, 0, 0, 0, ""},
         {"field.second", "second", "type.uint32", 2, 4, 0, 0, 1, ""},
     };
-    const auto overlap = validate_data_type_layout(type);
-    ASSERT_TRUE(overlap.has_value());
-    EXPECT_NE(overlap->find("overlap"), std::string::npos);
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
 
     type.fields[1].offset = 6;
     const auto out_of_bounds = validate_data_type_layout(type);
@@ -169,21 +164,6 @@ TEST(CoreDataTypeTest, CompositeLayoutRejectsOverlapsAndOutOfBoundsFields) {
 
     type.fields[1].offset = 4;
     EXPECT_FALSE(validate_data_type_layout(type).has_value());
-}
-
-/// Verifies union bitfields are rejected consistently with the runtime provider and structure-only editor.
-TEST(CoreDataTypeTest, UnionLayoutRejectsBitFields) {
-    DataTypeDescriptor type;
-    type.id = "type.union-flags";
-    type.name = "UnionFlags";
-    type.kind = DataTypeKind::union_type;
-    type.size = 4;
-    type.alignment = 4;
-    type.fields = {DataTypeField{"field.ready", "ready", "type.uint4", 0, 4, 0, 1, 0, "Ready flag"}};
-
-    const auto validation = validate_data_type_layout(type);
-    ASSERT_TRUE(validation.has_value());
-    EXPECT_NE(validation->find("not supported in unions"), std::string::npos);
 }
 
 /// Verifies enum values are checked against their declared signed underlying width and duplicate identifiers fail.
@@ -226,8 +206,8 @@ TEST(CoreDataTypeTest, EnumValidationRejectsUnsupportedWidthAndNegativeUnsignedV
     EXPECT_NE(validate_data_type_layout(type)->find("unsigned underlying type range"), std::string::npos);
 }
 
-/// Verifies fields that overlap in bytes cannot claim separate bitfield storage units inside one composite.
-TEST(CoreDataTypeTest, CompositeLayoutRejectsBitFieldsFromDifferentOverlappingStorageUnits) {
+/// Verifies separately recovered bitfields with overlapping storage extents are retained as alternate views.
+TEST(CoreDataTypeTest, CompositeLayoutAllowsOverlappingBitFieldStorageAlternatives) {
     DataTypeDescriptor type;
     type.id = "type.storage-units";
     type.name = "StorageUnits";
@@ -238,23 +218,7 @@ TEST(CoreDataTypeTest, CompositeLayoutRejectsBitFieldsFromDifferentOverlappingSt
         {"field.low", "low", "type.uint32", 0, 4, 0, 1, 0, ""},
         {"field.high", "high", "type.uint32", 1, 4, 0, 1, 1, ""},
     };
-    const auto validation = validate_data_type_layout(type);
-    ASSERT_TRUE(validation.has_value());
-    EXPECT_NE(validation->find("overlap"), std::string::npos);
-}
-
-/// Verifies union members retain the common zero offset required by a C++ union declaration.
-TEST(CoreDataTypeTest, UnionLayoutRejectsNonzeroMemberOffset) {
-    DataTypeDescriptor type;
-    type.id = "type.offset-union";
-    type.name = "OffsetUnion";
-    type.kind = DataTypeKind::union_type;
-    type.size = 8;
-    type.alignment = 4;
-    type.fields = {{"field.member", "member", "type.uint32", 4, 4, 0, 0, 0, ""}};
-    const auto validation = validate_data_type_layout(type);
-    ASSERT_TRUE(validation.has_value());
-    EXPECT_NE(validation->find("offset zero"), std::string::npos);
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
 }
 
 } // namespace

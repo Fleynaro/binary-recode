@@ -295,20 +295,20 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                                                  {"elementCount", std::int64_t{4}},
                                                                  {"fileId", "type-file.rpc.array"}})}}));
     EXPECT_EQ(array_create.at("type").at("elementCount").integer(), 4);
-    const auto union_field = object({{"id", "field.rpc.union"},
+    const auto overlay_field = object({{"id", "field.rpc.overlay"},
                                      {"name", "value"},
                                      {"typeId", "type.uint32"},
                                      {"offset", std::int64_t{0}},
                                      {"length", std::int64_t{4}}});
-    const auto union_create =
-        service().handle("type/create", object({{"type", object({{"id", "type.rpc.union"},
-                                                                 {"name", "RpcUnion"},
-                                                                 {"kind", "union"},
+    const auto overlay_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.overlay"},
+                                                                 {"name", "RpcOverlay"},
+                                                                 {"kind", "struct"},
                                                                  {"size", std::int64_t{4}},
                                                                  {"alignment", std::int64_t{4}},
-                                                                 {"fields", JsonValue{JsonValue::Array{union_field}}},
-                                                                 {"fileId", "type-file.rpc.union"}})}}));
-    EXPECT_EQ(union_create.at("type").at("kind").string(), "union");
+                                                                 {"fields", JsonValue{JsonValue::Array{overlay_field}}},
+                                                                 {"fileId", "type-file.rpc.overlay"}})}}));
+    EXPECT_EQ(overlay_create.at("type").at("kind").string(), "struct");
 
     const auto old_revision = struct_detail.at("revision").integer();
     expect_rpc_error(
@@ -366,7 +366,7 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                      "Unknown data type");
 }
 
-/// Verifies contradictory field storage, enum representations, and union layouts are rejected at the RPC boundary.
+/// Verifies contradictory field storage and enum representations fail while overlapping structure layouts are accepted.
 TEST_F(BackendServiceIntegrationTest, TypeMutationRejectsContradictoryLayoutsAndDerivesFieldStorage) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     /// Creates a uniquely identified test type through the same descriptor path used by the editor.
@@ -406,20 +406,22 @@ TEST_F(BackendServiceIntegrationTest, TypeMutationRejectsContradictoryLayoutsAnd
         },
         -32602, "cannot contain itself by value");
 
-    expect_rpc_error(
-        [&] {
-            return create_type(object({{"id", "type.rpc.nonzero-union"},
-                                       {"name", "RpcNonzeroUnion"},
-                                       {"kind", "union"},
-                                       {"size", std::int64_t{8}},
-                                       {"alignment", std::int64_t{4}},
-                                       {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.nonzero-union"},
-                                                                                     {"name", "value"},
-                                                                                     {"typeId", "type.uint32"},
-                                                                                     {"offset", std::int64_t{4}}})}}}}),
-                               "types/rpc-nonzero-union.h");
-        },
-        -32602, "must start at byte offset zero");
+    const auto overlap = create_type(
+        object({{"id", "type.rpc.overlap"},
+                {"name", "RpcOverlap"},
+                {"kind", "struct"},
+                {"size", std::int64_t{8}},
+                {"alignment", std::int64_t{4}},
+                {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.overlap.wide"},
+                                                               {"name", "wide"},
+                                                               {"typeId", "type.uint32"},
+                                                               {"offset", std::int64_t{0}}}),
+                                                    object({{"id", "field.rpc.overlap.narrow"},
+                                                            {"name", "narrow"},
+                                                            {"typeId", "type.uint2"},
+                                                            {"offset", std::int64_t{0}}})}}}}),
+        "types/rpc-overlap.h");
+    EXPECT_EQ(overlap.at("type").at("kind").string(), "struct");
 
     expect_rpc_error(
         [&] {
@@ -461,8 +463,7 @@ TEST_F(BackendServiceIntegrationTest, TypeMutationRejectsContradictoryLayoutsAnd
         -32602, "unsigned underlying type range");
 }
 
-/// Verifies RPC bit-field creation, width/layout edits, persistence, generated C++ syntax, and invalid-layout
-/// diagnostics.
+/// Verifies RPC bit-field creation, width/layout edits, persistence, generated alternatives, and invalid-width diagnostics.
 TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     /// Builds one stable, explicit field record for the RPC create/update requests below.
@@ -512,12 +513,11 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
     EXPECT_NE(initial_header.find("bit offset 1 | Mode bits"), std::string::npos) << initial_header;
 
-    expect_rpc_error(
-        [&] {
-            return service().handle("source/setBitFieldSize",
-                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
-        },
-        -32602, "overlap");
+    const auto overlapping_width = service().handle(
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
+    EXPECT_EQ(overlapping_width.at("entityId").string(), "field.rpc.flags.ready");
+    EXPECT_FALSE(overlapping_width.at("changedFiles").array().empty());
+    EXPECT_NE(read_header().find("union {"), std::string::npos);
 
     const auto width_edit = service().handle(
         "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"}, {"bitSize", std::int64_t{2}}}));
@@ -556,6 +556,8 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
                                                 {"type", object({{"fields", JsonValue{edited_fields}}})}}));
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitOffset").integer(), 4);
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);
+    // type/update invalidates its generated header; explicitly refresh before inspecting its bytes.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", "type.rpc.flags"}})));
     const auto edited_header = read_header();
     EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
     EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
@@ -564,18 +566,15 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
         bitfield("field.rpc.flags.bad.first", "first", 0, 3, ""),
         bitfield("field.rpc.flags.bad.second", "second", 2, 2, ""),
     };
-    expect_rpc_error(
-        [&] {
-            return service().handle("type/create",
-                                    object({{"type", object({{"id", "type.rpc.flags.overlap"},
-                                                             {"name", "OverlappingFlags"},
-                                                             {"kind", "struct"},
-                                                             {"size", std::int64_t{4}},
-                                                             {"alignment", std::int64_t{4}},
-                                                             {"fields", JsonValue{overlapping_fields}}})},
-                                            {"relativePath", "types/rpc-flags-overlap.h"}}));
-        },
-        -32602, "Bit-fields");
+    const auto overlapping_flags = service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.flags.overlap"},
+                                                 {"name", "OverlappingFlags"},
+                                                 {"kind", "struct"},
+                                                 {"size", std::int64_t{4}},
+                                                 {"alignment", std::int64_t{4}},
+                                                 {"fields", JsonValue{overlapping_fields}}})},
+                                {"relativePath", "types/rpc-flags-overlap.h"}}));
+    EXPECT_EQ(overlapping_flags.at("type").at("kind").string(), "struct");
 
     const auto out_of_storage_range = JsonValue::Array{bitfield("field.rpc.flags.bad.range", "range", 31, 2, "")};
     expect_rpc_error(
@@ -643,17 +642,51 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                                      make_field("field.rpc.layout.outer.words", "words", "type.rpc.layout.words", 8),
                                      make_field("field.rpc.layout.outer.tail", "tail", "type.uint4", 20)}}}});
     static_cast<void>(create_type(outer, "types/rpc-layout-outer.h"));
-    const auto union_type =
-        object({{"id", "type.rpc.layout.union"},
-                {"name", "RpcLayoutUnion"},
-                {"kind", "union"},
+    const auto overlap_type =
+        object({{"id", "type.rpc.layout.overlap"},
+                {"name", "RpcLayoutOverlap"},
+                {"kind", "struct"},
                 {"size", std::int64_t{8}},
                 {"alignment", std::int64_t{4}},
-                {"fileId", "type-file.rpc.layout.union"},
+                {"fileId", "type-file.rpc.layout.overlap"},
                 {"fields",
-                 JsonValue{JsonValue::Array{make_field("field.rpc.layout.union.wide", "wide", "type.uint4", 0),
-                                            make_field("field.rpc.layout.union.narrow", "narrow", "type.uint2", 0)}}}});
-    static_cast<void>(create_type(union_type, "types/rpc-layout-union.h"));
+                 JsonValue{JsonValue::Array{make_field("field.rpc.layout.overlap.wide", "wide", "type.uint4", 0),
+                                            make_field("field.rpc.layout.overlap.narrow", "narrow", "type.uint2", 0)}}}});
+    static_cast<void>(create_type(overlap_type, "types/rpc-layout-overlap.h"));
+    const auto partial_overlap = object(
+        {{"id", "type.rpc.layout.partial-overlap"},
+         {"name", "RpcLayoutPartialOverlap"},
+         {"kind", "struct"},
+         {"size", std::int64_t{20}},
+         {"alignment", std::int64_t{4}},
+         {"fileId", "type-file.rpc.layout.partial-overlap"},
+         {"fields", JsonValue{JsonValue::Array{make_field("field.rpc.layout.partial.low", "low", "type.int2", 16),
+                                               make_field("field.rpc.layout.partial.high", "high", "type.uint2", 18),
+                                               make_field("field.rpc.layout.partial.whole", "whole", "type.int4", 16)}}}});
+    static_cast<void>(create_type(partial_overlap, "types/rpc-layout-partial-overlap.h"));
+    const auto short_long_overlap = object(
+        {{"id", "type.rpc.layout.short-long-overlap"},
+         {"name", "RpcLayoutShortLongOverlap"},
+         {"kind", "struct"},
+         {"size", std::int64_t{20}},
+         {"alignment", std::int64_t{4}},
+         {"fileId", "type-file.rpc.layout.short-long-overlap"},
+         {"fields", JsonValue{JsonValue::Array{make_field("field.rpc.layout.short-long.short", "short_value",
+                                                           "type.int2", 16),
+                                               make_field("field.rpc.layout.short-long.long", "long_value",
+                                                          "type.int4", 16)}}}});
+    static_cast<void>(create_type(short_long_overlap, "types/rpc-layout-short-long-overlap.h"));
+    const auto nested_overlap = object(
+        {{"id", "type.rpc.layout.nested-overlap"},
+         {"name", "RpcLayoutNestedOverlap"},
+         {"kind", "struct"},
+         {"size", std::int64_t{20}},
+         {"alignment", std::int64_t{4}},
+         {"fileId", "type-file.rpc.layout.nested-overlap"},
+         {"fields", JsonValue{JsonValue::Array{make_field("field.rpc.layout.nested.inner", "inner",
+                                                           "type.rpc.layout.short-long-overlap", 0),
+                                               make_field("field.rpc.layout.nested.outer", "outer", "type.int4", 0)}}}});
+    static_cast<void>(create_type(nested_overlap, "types/rpc-layout-nested-overlap.h"));
     const auto flags = object(
         {{"id", "type.rpc.layout.flags"},
          {"name", "RpcLayoutFlags"},
@@ -709,7 +742,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
         source << R"cpp(#include <cstddef>
 #include <cstdint>
 #include "types/rpc-layout-outer.h"
-#include "types/rpc-layout-union.h"
+#include "types/rpc-layout-overlap.h"
+#include "types/rpc-layout-partial-overlap.h"
+#include "types/rpc-layout-short-long-overlap.h"
+#include "types/rpc-layout-nested-overlap.h"
 #include "types/rpc-layout-flags.h"
 #include "types/rpc-layout-mode.h"
 #include "types/rpc-layout-grown-tail.h"
@@ -721,10 +757,21 @@ static_assert(alignof(RpcLayoutOuter) == 4);
 static_assert(offsetof(RpcLayoutOuter, inner) == 0);
 static_assert(offsetof(RpcLayoutOuter, words) == 8);
 static_assert(offsetof(RpcLayoutOuter, tail) == 20);
-static_assert(sizeof(RpcLayoutUnion) == 8);
-static_assert(alignof(RpcLayoutUnion) == 4);
-static_assert(offsetof(RpcLayoutUnion, wide) == 0);
-static_assert(offsetof(RpcLayoutUnion, narrow) == 0);
+static_assert(sizeof(RpcLayoutOverlap) == 8);
+static_assert(alignof(RpcLayoutOverlap) == 4);
+static_assert(offsetof(RpcLayoutOverlap, wide) == 0);
+static_assert(offsetof(RpcLayoutOverlap, narrow) == 0);
+static_assert(sizeof(RpcLayoutPartialOverlap) == 20);
+static_assert(alignof(RpcLayoutPartialOverlap) == 4);
+static_assert(offsetof(RpcLayoutPartialOverlap, low) == 16);
+static_assert(offsetof(RpcLayoutPartialOverlap, high) == 18);
+static_assert(offsetof(RpcLayoutPartialOverlap, whole) == 16);
+static_assert(sizeof(RpcLayoutShortLongOverlap) == 20);
+static_assert(offsetof(RpcLayoutShortLongOverlap, short_value) == 16);
+static_assert(offsetof(RpcLayoutShortLongOverlap, long_value) == 16);
+static_assert(sizeof(RpcLayoutNestedOverlap) == 20);
+static_assert(offsetof(RpcLayoutNestedOverlap, inner) == 0);
+static_assert(offsetof(RpcLayoutNestedOverlap, outer) == 0);
 static_assert(sizeof(RpcLayoutFlags) == 4);
 static_assert(alignof(RpcLayoutFlags) == 4);
 static_assert(sizeof(RpcLayoutMode) == 4);

@@ -192,12 +192,11 @@ struct SnapshotPdbType {
             // evidence so that pointer capture never silently falls back to an unknown-sized aggregate.
             const auto aggregate = std::ranges::find_if(pdb.types, [&](const pdb_universal::PdbType& candidate) {
                 return candidate.name == base && candidate.size > 0U && candidate.size <= 64U * 1024U &&
-                       (candidate.kind == "struct" || candidate.kind == "union" || candidate.kind == "enum");
+                       (candidate.kind == "struct" || candidate.kind == "enum");
             });
             if (aggregate == pdb.types.end())
                 return std::nullopt;
             const auto kind = aggregate->kind == "struct" ? core::DataTypeKind::structure
-                              : aggregate->kind == "union" ? core::DataTypeKind::union_type
                               : aggregate->kind == "enum"  ? core::DataTypeKind::enumeration
                                                              : core::DataTypeKind::unknown;
             if (kind == core::DataTypeKind::unknown)

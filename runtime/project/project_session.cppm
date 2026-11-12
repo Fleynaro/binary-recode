@@ -412,7 +412,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         {"signed_integer", core::DataTypeKind::signed_integer}, {"unsigned_integer", core::DataTypeKind::unsigned_integer},
         {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
         {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
-        {"union", core::DataTypeKind::union_type}, {"typedef", core::DataTypeKind::typedef_type},
+        {"typedef", core::DataTypeKind::typedef_type},
         {"enumeration", core::DataTypeKind::enumeration}, {"function_definition", core::DataTypeKind::function_definition},
         {"unknown", core::DataTypeKind::unknown}};
     const auto kind = kinds.find(model["kind"].get_ref<const std::string&>());

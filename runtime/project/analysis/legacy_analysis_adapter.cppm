@@ -1840,7 +1840,6 @@ public:
                                                    : item.second.namespace_name + "::" + item.second.name;
                         return qualified == base_spelling &&
                                (item.second.kind == core::DataTypeKind::structure ||
-                                item.second.kind == core::DataTypeKind::union_type ||
                                 item.second.kind == core::DataTypeKind::enumeration ||
                                 item.second.kind == core::DataTypeKind::typedef_type);
                     });
@@ -2314,7 +2313,7 @@ public:
             if (record.kind == "struct")
                 kind = core::DataTypeKind::structure;
             else if (record.kind == "union")
-                kind = core::DataTypeKind::union_type;
+                kind = core::DataTypeKind::structure;
             else if (record.kind == "enum")
                 kind = core::DataTypeKind::enumeration;
             else if (record.kind == "typedef")
@@ -2348,7 +2347,7 @@ public:
             type.path = "PDB";
             if (synthetic_nested_name)
                 type.comment = "PDB nested declaration: " + qualified_name(record);
-            if ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type ||
+            if ((kind == core::DataTypeKind::structure ||
                  kind == core::DataTypeKind::enumeration || kind == core::DataTypeKind::typedef_type) &&
                 (source_declarable(record) || synthetic_nested_name))
                 type.file_id = file_binding_for(type).id;
@@ -2433,7 +2432,7 @@ public:
                                                     static_cast<std::uint32_t>(ordinal), {}, {}});
                 }
                 descriptor.function_signature = std::move(signature);
-            } else if (kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type) {
+            } else if (kind == core::DataTypeKind::structure) {
                 std::map<std::string, core::DataTypeField> fields_by_name;
                 std::set<std::uint32_t> active_bases;
                 std::function<void(const legacy::PdbTypeRecord&, std::uint32_t)> collect_fields;
@@ -2472,8 +2471,7 @@ public:
                                 return known->second.size;
                             return 0U;
                         }();
-                        if (field_size == 0U ||
-                            (kind == core::DataTypeKind::union_type && field.bit_size != 0U))
+                        if (field_size == 0U)
                             continue;
                         const auto field_id = type_id + ".field." + field.name;
                         fields_by_name.insert_or_assign(

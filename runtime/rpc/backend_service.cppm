@@ -4266,8 +4266,6 @@ private:
         const auto numeric = raw_integer();
         if (type && type->kind == core::DataTypeKind::structure)
             return {};
-        if (type && type->kind == core::DataTypeKind::union_type)
-            return {};
         if (type && type->kind == core::DataTypeKind::boolean && numeric)
             return *numeric == 0U ? "false" : "true";
         if (type && type->kind == core::DataTypeKind::floating_point && numeric && bytes.size() == 4U)
@@ -4311,7 +4309,6 @@ private:
             case core::DataTypeKind::array:
                 return "array";
             case core::DataTypeKind::structure:
-            case core::DataTypeKind::union_type:
                 return "struct";
             case core::DataTypeKind::enumeration:
                 return "enum";
@@ -4380,7 +4377,7 @@ private:
         const auto type = type_query->data_type(type_id);
         if (!type)
             return fields;
-        if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+        if (type->kind == core::DataTypeKind::structure) {
             fields.reserve(std::min(type->fields.size(), remaining_nodes));
             for (const auto& field : type->fields) {
                 if (remaining_nodes == 0U)
@@ -4447,8 +4444,7 @@ private:
         const auto type = type_query->data_type(type_id);
         if (!type)
             return false;
-        const auto expected_count = type->kind == core::DataTypeKind::structure ||
-                                            type->kind == core::DataTypeKind::union_type
+        const auto expected_count = type->kind == core::DataTypeKind::structure
                                         ? type->fields.size()
                                         : type->kind == core::DataTypeKind::array
                                               ? static_cast<std::size_t>(type->element_count)

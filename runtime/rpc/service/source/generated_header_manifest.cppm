@@ -15,7 +15,7 @@ using recode::runtime::rpc::object;
 
 class GeneratedHeaderManifest final {
 public:    /// Bumped whenever source type layout rendering changes in a way that requires existing headers to be rewritten.
-    static constexpr std::int64_t current_type_header_renderer_version{12};
+    static constexpr std::int64_t current_type_header_renderer_version{13};
 
     /// Hashes the type model and lightweight metadata for every generated header without reading file contents.
     /// @param generated_root Root directory containing the generated type headers.

@@ -7176,7 +7176,6 @@ private:
 
         const auto search_category = [](std::string_view kind) -> std::string_view {
             if (kind == "structure") return "struct";
-            if (kind == "union") return "union";
             if (kind == "enumeration") return "enum";
             if (kind == "typedef") return "typedef";
             if (kind == "pointer") return "pointer";
@@ -8392,8 +8391,6 @@ private:
             const auto search_category = [](std::string_view kind) -> std::string_view {
                 if (kind == "structure")
                     return "struct";
-                if (kind == "union")
-                    return "union";
                 if (kind == "enumeration")
                     return "enum";
                 if (kind == "typedef")
@@ -10076,7 +10073,7 @@ private:
         const auto field_count = number(fields, "field_count");
         const auto enum_count = number(fields, "enum_count");
         const auto parameter_count = number(fields, "signature.parameter_count");
-        if (field_count && (kind == "structure" || kind == "union"))
+        if (field_count && kind == "structure")
             description += " and " + count_phrase(*field_count, "member", "members");
         else if (enum_count && kind == "enumeration")
             description += " and " + count_phrase(*enum_count, "named value", "named values");
@@ -10088,7 +10085,7 @@ private:
 
         if (previous_fields.empty() || previous_was_removed) {
             // A first-known snapshot cannot prove an earlier value, so summarize only facts encoded in this payload.
-            if (field_count && *field_count > 0U && (kind == "structure" || kind == "union")) {
+            if (field_count && *field_count > 0U && kind == "structure") {
                 const auto shown = std::min<std::uint64_t>(*field_count, 3U);
                 for (std::uint64_t index = 0; index < shown; ++index) {
                     const auto prefix = "field." + std::to_string(index) + ".";

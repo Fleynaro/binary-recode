@@ -199,7 +199,7 @@ public:
             forward_declarations_by_emitted_name;
         forward_declarations_by_emitted_name.reserve(types.size());
         for (const auto& type : types) {
-            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type &&
+            if (type.kind != core::DataTypeKind::structure &&
                 type.kind != core::DataTypeKind::enumeration)
                 continue;
             const auto emitted_namespace = context.source_namespace_name
@@ -230,9 +230,6 @@ public:
             if (code.starts_with("struct ")) {
                 kind = core::DataTypeKind::structure;
                 prefix = "struct ";
-            } else if (code.starts_with("union ")) {
-                kind = core::DataTypeKind::union_type;
-                prefix = "union ";
             } else if (code.starts_with("enum class ")) {
                 kind = core::DataTypeKind::enumeration;
                 prefix = "enum class ";
