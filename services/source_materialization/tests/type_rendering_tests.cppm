@@ -2382,8 +2382,114 @@ TEST(SourceMaterializationTypeRendering, GroupsPartialOverlapsAndSynthesizesAlte
     for (auto position = header.find("union {"); position != std::string::npos;
          position = header.find("union {", position + 1U))
         ++union_count;
-    EXPECT_GE(union_count, 4U) << header;
+    EXPECT_EQ(union_count, 2U) << header;
     EXPECT_NE(header.find("ShortLongOverlap inner;"), std::string::npos) << header;
+}
+
+/// Root structures whose complete storage is one overlay are emitted as C++ unions, with matching forward declarations.
+TEST(SourceMaterializationTypeRendering, EmitsRootUnionOnlyWhenItCoversAllRootStorage) {
+    core::DataTypeDescriptor int2;
+    int2.id = "type.union-int2";
+    int2.name = "int2";
+    int2.kind = core::DataTypeKind::signed_integer;
+    int2.size = 2U;
+    int2.alignment = 2U;
+    int2.signed_value = true;
+    core::DataTypeDescriptor uint2 = int2;
+    uint2.id = "type.union-uint2";
+    uint2.name = "uint2";
+    uint2.kind = core::DataTypeKind::unsigned_integer;
+    uint2.signed_value = false;
+    core::DataTypeDescriptor int4 = int2;
+    int4.id = "type.union-int4";
+    int4.name = "int4";
+    int4.size = 4U;
+    int4.alignment = 4U;
+
+    core::DataTypeDescriptor byte;
+    byte.id = "type.union-byte";
+    byte.name = "uint1";
+    byte.kind = core::DataTypeKind::unsigned_integer;
+    byte.size = 1U;
+    byte.alignment = 1U;
+
+    core::DataTypeDescriptor root_overlay;
+    root_overlay.id = "type.root-overlay";
+    root_overlay.name = "RootOverlay";
+    root_overlay.kind = core::DataTypeKind::structure;
+    root_overlay.size = 4U;
+    root_overlay.alignment = 1U;
+    root_overlay.fields = {{"field.low", "low", int2.id, 0U, 2U, 0U, 0U, 0U, {}},
+                           {"field.high", "high", uint2.id, 2U, 2U, 0U, 0U, 1U, {}},
+                           {"field.whole", "whole", int4.id, 0U, 4U, 0U, 0U, 2U, {}}};
+
+    core::DataTypeDescriptor sibling;
+    sibling.id = "type.root-overlay-sibling";
+    sibling.name = "RootOverlayWithSibling";
+    sibling.kind = core::DataTypeKind::structure;
+    sibling.size = 8U;
+    sibling.alignment = 1U;
+    sibling.fields = {{"field.narrow", "narrow", int2.id, 0U, 2U, 0U, 0U, 0U, {}},
+                      {"field.wide", "wide", int4.id, 0U, 4U, 0U, 0U, 1U, {}},
+                      {"field.tail", "tail", int4.id, 4U, 4U, 0U, 0U, 2U, {}}};
+
+    core::DataTypeDescriptor bitfield_overlay;
+    bitfield_overlay.id = "type.root-bitfield-overlay";
+    bitfield_overlay.name = "RootBitfieldOverlay";
+    bitfield_overlay.kind = core::DataTypeKind::structure;
+    bitfield_overlay.size = 1U;
+    bitfield_overlay.alignment = 1U;
+    bitfield_overlay.fields = {{"field.flag", "flag", byte.id, 0U, 1U, 0U, 1U, 0U, {}},
+                               {"field.value", "value", byte.id, 0U, 1U, 0U, 0U, 1U, {}}};
+
+    core::DataTypeDescriptor leading_padding;
+    leading_padding.id = "type.root-overlay-padding";
+    leading_padding.name = "RootOverlayWithPadding";
+    leading_padding.kind = core::DataTypeKind::structure;
+    leading_padding.size = 5U;
+    leading_padding.alignment = 1U;
+    leading_padding.fields = {{"field.narrow", "narrow", int2.id, 1U, 2U, 0U, 0U, 0U, {}},
+                              {"field.wide", "wide", int4.id, 1U, 4U, 0U, 0U, 1U, {}}};
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    for (const auto& type : {int2, uint2, int4, byte, root_overlay, sibling, bitfield_overlay, leading_padding})
+        types.emplace(type.id, type);
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    const std::array declarations{int2, uint2, int4, byte, root_overlay, sibling, bitfield_overlay, leading_padding};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/RootOverlay.h", context);
+
+    EXPECT_NE(header.find("union RootOverlay;"), std::string::npos) << header;
+    EXPECT_NE(header.find("union alignas(1) RootOverlay {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int2 low; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint2 high; // offset 2"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 whole; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("union RootBitfieldOverlay;"), std::string::npos) << header;
+    EXPECT_NE(header.find("union alignas(1) RootBitfieldOverlay {"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct RootOverlayWithSibling;"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct alignas(1) RootOverlayWithSibling {"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct RootOverlayWithPadding;"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct alignas(1) RootOverlayWithPadding {"), std::string::npos) << header;
+    for (const auto root_name : {"RootOverlay", "RootBitfieldOverlay"}) {
+        const auto root_start = header.find(std::string{"union alignas(1) "} + root_name + " {");
+        ASSERT_NE(root_start, std::string::npos) << header;
+        const auto root_end = header.find("#pragma pack(pop)", root_start);
+        ASSERT_NE(root_end, std::string::npos) << header;
+        const auto nested_union = header.find("union {", root_start);
+        EXPECT_TRUE(nested_union == std::string::npos || nested_union >= root_end) << header;
+    }
 }
 
 /// Verifies imported bitfield ranges render as named fields without overlapping ordinary-byte union alternatives.

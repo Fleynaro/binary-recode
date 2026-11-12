@@ -33,7 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _UNWIND_CODE;
+union _UNWIND_CODE;
 struct _UNWIND_INFO;
 
 #include "types/builtins.h"

@@ -505,6 +505,113 @@ public:
         // These declarations let independently generated headers refer to one another through pointers without
         // requiring a complete object layout at include time.
         std::map<std::string, const core::DataTypeDescriptor*, std::less<>> forward_declarations;
+        /// A root union is only needed when one overlapping storage component occupies the complete object.
+        /// This mirrors the component grouping below so forward declarations and definitions share one C++ kind.
+        const auto root_is_union = [&](const core::DataTypeDescriptor& type) {
+            if (type.kind != core::DataTypeKind::structure || type.fields.size() < 2U || type.size == 0U)
+                return false;
+            std::vector<const core::DataTypeField*> fields;
+            fields.reserve(type.fields.size());
+            for (const auto& field : type.fields)
+                fields.push_back(std::addressof(field));
+            std::ranges::stable_sort(fields, [](const auto* left, const auto* right) {
+                return left->offset < right->offset ||
+                       (left->offset == right->offset && left->ordinal < right->ordinal);
+            });
+            const auto reliable_source_size = [&](const auto& self, std::string_view id,
+                                                  std::set<std::string>& active) -> bool {
+                const auto* field_type = context.find_type(id);
+                if (!field_type || !active.emplace(field_type->id).second)
+                    return false;
+                bool reliable = false;
+                if (field_type->name == "wchar_t" || field_type->source_name == "wchar_t")
+                    reliable = context.target_wchar_size != 0U;
+                else {
+                    switch (field_type->kind) {
+                        case core::DataTypeKind::boolean:
+                        case core::DataTypeKind::signed_integer:
+                        case core::DataTypeKind::unsigned_integer:
+                            reliable = field_type->size == 1U || field_type->size == 2U || field_type->size == 4U ||
+                                       field_type->size == 8U;
+                            break;
+                        case core::DataTypeKind::floating_point:
+                            reliable = field_type->size == 4U || field_type->size == 8U;
+                            break;
+                        case core::DataTypeKind::enumeration:
+                            reliable = field_type->size == 1U || field_type->size == 2U || field_type->size == 4U ||
+                                       field_type->size == 8U;
+                            break;
+                        case core::DataTypeKind::pointer:
+                            reliable = context.target_pointer_size != 0U;
+                            break;
+                        case core::DataTypeKind::array:
+                        case core::DataTypeKind::typedef_type:
+                            reliable = self(self, field_type->element_type, active);
+                            break;
+                        case core::DataTypeKind::function_definition:
+                            reliable = field_type->source_archive && *field_type->source_archive == "ghidra.gzf" &&
+                                       context.target_pointer_size != 0U;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                active.erase(field_type->id);
+                return reliable;
+            };
+            const auto extent = [&](const core::DataTypeField* field) {
+                auto size = std::max<std::uint64_t>(1U, field->length);
+                if (field->bit_size == 0U && field->length != 0U) {
+                    std::set<std::string> active;
+                    if (const auto natural = TypeRendering::source_object_size(
+                            field->type_id, context.find_type, context.target_pointer_size, context.target_wchar_size);
+                        natural && reliable_source_size(reliable_source_size, field->type_id, active))
+                        size = std::max<std::uint64_t>(size, *natural);
+                }
+                return size;
+            };
+            const auto start = static_cast<std::uint64_t>(fields.front()->offset);
+            if (start != 0U)
+                return false;
+            auto end = start + extent(fields.front());
+            std::size_t limit = 1U;
+            while (limit < fields.size() && fields[limit]->offset < end) {
+                end = std::max(end, static_cast<std::uint64_t>(fields[limit]->offset) + extent(fields[limit]));
+                ++limit;
+            }
+            if (limit != fields.size() || end != type.size)
+                return false;
+
+            std::vector<const core::DataTypeField*> bit_fields;
+            bool has_ordinary_field = false;
+            for (const auto* field : fields) {
+                if (field->bit_size == 0U)
+                    has_ordinary_field = true;
+                else
+                    bit_fields.push_back(field);
+            }
+            if (has_ordinary_field)
+                return true;
+            if (bit_fields.empty())
+                return true;
+            std::ranges::stable_sort(bit_fields, [](const auto* left, const auto* right) {
+                return left->bit_offset < right->bit_offset ||
+                       (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
+            });
+            std::uint64_t bit_end{};
+            bool disjoint = true;
+            for (const auto* field : bit_fields) {
+                disjoint = disjoint && field->bit_offset >= bit_end;
+                bit_end = std::max<std::uint64_t>(bit_end,
+                                                  static_cast<std::uint64_t>(field->bit_offset) + field->bit_size);
+            }
+            const auto* first = bit_fields.front();
+            const bool one_storage = disjoint && std::ranges::all_of(bit_fields, [first](const auto* field) {
+                return field->offset == first->offset && field->length == first->length &&
+                       field->type_id == first->type_id;
+            });
+            return !one_storage;
+        };
         const auto add_forward_declaration = [&](const core::DataTypeDescriptor& type) {
             if (type.kind != core::DataTypeKind::structure &&
                 type.kind != core::DataTypeKind::enumeration)
@@ -529,7 +636,7 @@ public:
             result += transition_namespace(forward_namespace, namespace_components(type_namespace));
             const auto type_name = source_type_name(context, *type);
             if (type->kind == core::DataTypeKind::structure)
-                result += "struct " + type_name + ";\n";
+                result += std::string{root_is_union(*type) ? "union " : "struct "} + type_name + ";\n";
             else {
                 const auto underlying = type->signed_value ? "int" : "uint";
                 result +=
@@ -590,8 +697,9 @@ public:
             // Namespace blocks keep the declaration identifier itself valid C++ while preserving its PDB scope.
             switch (type.kind) {
                 case core::DataTypeKind::structure: {
+                    const bool root_union = root_is_union(type);
                     result += "#pragma pack(push, 1)\n";
-                    result += "struct ";
+                    result += root_union ? "union " : "struct ";
                     if (type.alignment != 0)
                         result += "alignas(" + std::to_string(type.alignment) + ") ";
                     result += type_name + " {\n";
@@ -938,10 +1046,14 @@ public:
                                        field->type_id == first->type_id;
                             });
                         const bool needs_storage_union = overlapping && !one_bitfield_storage;
-                        if (needs_storage_union)
+                        const bool flatten_root_union = root_union && needs_storage_union && component_start == 0U &&
+                                                       component_end == type.size && index == 0U &&
+                                                       component_limit == ordered_fields.size();
+                        if (needs_storage_union && !flatten_root_union)
                             result += "    union {\n";
                         const auto branch_indent =
-                            needs_storage_union ? std::string_view{"        "} : std::string_view{"    "};
+                            needs_storage_union && !flatten_root_union ? std::string_view{"        "}
+                                                                       : std::string_view{"    "};
                         if (needs_storage_union) {
                             using BitStorageKey = std::tuple<std::uint32_t, std::uint32_t, std::string>;
                             std::map<BitStorageKey, std::vector<const core::DataTypeField*>> bit_groups;
@@ -1037,7 +1149,8 @@ public:
                                               "]; // alternative extent (synthetic)\n";
                                 result += std::string{branch_indent} + "};\n";
                             }
-                            result += "    };\n";
+                            if (!flatten_root_union)
+                                result += "    };\n";
                         } else if (!bit_fields.empty()) {
                             emit_bitfield_storage(bit_fields, branch_indent);
                         }

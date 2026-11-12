@@ -30,7 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _UNWIND_CODE;
+union _UNWIND_CODE;
 
 #include "types/builtins.h"
 
@@ -38,19 +38,17 @@ struct _UNWIND_CODE;
 #ifndef RECODE_TYPE_DECL_c610ffe8eb8d7158
 #define RECODE_TYPE_DECL_c610ffe8eb8d7158
 #pragma pack(push, 1)
-struct alignas(2) _UNWIND_CODE {
-    union {
-        struct {
-            ::std::uint8_t recode_padding_0[1];
-            ::std::uint8_t UnwindOp : 4; // offset 1 | bit offset 0 | No comment
-            ::std::uint8_t OpInfo : 4; // offset 1 | bit offset 4 | No comment
-        };
-        struct {
-            uint1 CodeOffset; // offset 0 | No comment
-            ::std::uint8_t recode_padding_1[1]; // alternative extent (synthetic)
-        };
-        uint2 FrameOffset; // offset 0 | No comment
+union alignas(2) _UNWIND_CODE {
+    struct {
+        ::std::uint8_t recode_padding_0[1];
+        ::std::uint8_t UnwindOp : 4; // offset 1 | bit offset 0 | No comment
+        ::std::uint8_t OpInfo : 4; // offset 1 | bit offset 4 | No comment
     };
+    struct {
+        uint1 CodeOffset; // offset 0 | No comment
+        ::std::uint8_t recode_padding_1[1]; // alternative extent (synthetic)
+    };
+    uint2 FrameOffset; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

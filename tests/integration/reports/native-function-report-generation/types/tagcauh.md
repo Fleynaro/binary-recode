@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _ULARGE_INTEGER;
+union _ULARGE_INTEGER;
 struct tagCAUH;
 
 #include "types/builtins.h"

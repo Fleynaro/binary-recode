@@ -981,6 +981,24 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_NE(kind, "array") << filename;
 
             const auto& markdown = report.at("markdown").string();
+            if (report.at("name").string() == "HandlerTypeHeader_") {
+                EXPECT_NE(markdown.find("union HandlerTypeHeader_;"), std::string::npos) << markdown;
+                EXPECT_NE(markdown.find("union alignas(1) HandlerTypeHeader_ {"), std::string::npos) << markdown;
+                EXPECT_EQ(markdown.find("struct HandlerTypeHeader_;"), std::string::npos) << markdown;
+                EXPECT_EQ(markdown.find("struct alignas(1) HandlerTypeHeader_ {"), std::string::npos) << markdown;
+                const auto definition = markdown.find("union alignas(1) HandlerTypeHeader_ {");
+                const auto definition_end = markdown.find("#pragma pack(pop)", definition);
+                ASSERT_NE(definition_end, std::string::npos) << markdown;
+                EXPECT_EQ(markdown.find("union {", definition), std::string::npos) << markdown;
+            }
+            if (report.at("name").string() == "__m256i") {
+                EXPECT_NE(markdown.find("union alignas(8) __m256i {"), std::string::npos) << markdown;
+                const auto definition = markdown.find("union alignas(8) __m256i {");
+                const auto definition_end = markdown.find("#pragma pack(pop)", definition);
+                ASSERT_NE(definition_end, std::string::npos) << markdown;
+                const auto nested_union = markdown.find("union {", definition);
+                EXPECT_TRUE(nested_union == std::string::npos || nested_union >= definition_end) << markdown;
+            }
             if (report.at("typeId").string() == "type.int4") {
                 saw_int4_report = true;
                 EXPECT_NE(markdown.find("using int4 = ::std::int32_t;"), std::string::npos);

@@ -230,6 +230,11 @@ public:
             if (code.starts_with("struct ")) {
                 kind = core::DataTypeKind::structure;
                 prefix = "struct ";
+            } else if (code.starts_with("union ")) {
+                // C++ materialization may spell a canonical ReCode structure as a union when its complete
+                // recovered storage is one overlay component.
+                kind = core::DataTypeKind::structure;
+                prefix = "union ";
             } else if (code.starts_with("enum class ")) {
                 kind = core::DataTypeKind::enumeration;
                 prefix = "enum class ";

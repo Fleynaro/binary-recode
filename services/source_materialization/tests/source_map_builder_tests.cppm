@@ -171,6 +171,37 @@ TEST(SourceMaterializationSourceMap, MapsNamespacedTypeForwardDeclarationsToThei
     })) << "Same-spelled declarations in other namespaces must not map to this type";
 }
 
+/// Root structure overlays are spelled as `union` in C++, and the incomplete declaration must still map canonically.
+TEST(SourceMaterializationSourceMap, MapsUnionForwardDeclarationToCanonicalStructureType) {
+    auto type = make_player_type();
+    const std::vector<core::DataTypeDescriptor> types{type};
+    constexpr std::string_view source_text =
+        "namespace emitted_game {\n"
+        "union Player;\n"
+        "} // namespace emitted_game\n"
+        "namespace emitted_game {\n"
+        "// <recode-type id=\"type.player\">\n"
+        "union Player {};\n"
+        "// </recode-type>\n"
+        "} // namespace emitted_game\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 43U,
+        .source_namespace_name = [](std::string_view) { return std::string{"emitted_game"}; },
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_declarations(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto forward_declaration = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "type.player" && entry.edit_target == "name" && entry.start_line == 1U;
+    });
+    ASSERT_NE(forward_declaration, mapped->end());
+    EXPECT_EQ(forward_declaration->start_column, 6U);
+    EXPECT_EQ(forward_declaration->end_column, 12U);
+}
+
 /// Verifies a generated namespace token has its own editable mapping and keeps the canonical path separate from the
 /// emitted C++ identifier used by F2.
 TEST(SourceMaterializationSourceMap, MapsNamespaceTokenToItsCurrentCanonicalPath) {

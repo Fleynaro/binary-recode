@@ -32,7 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct TPI_t;
+union TPI_t;
 
 #include "types/builtins.h"
 
@@ -40,17 +40,15 @@ struct TPI_t;
 #ifndef RECODE_TYPE_DECL_0dc13a6608df1b83
 #define RECODE_TYPE_DECL_0dc13a6608df1b83
 #pragma pack(push, 1)
-struct alignas(4) TPI_t {
-    union {
-        struct {
-            ::std::uint32_t number_ : 12; // offset 0 | bit offset 0 | No comment
-            ::std::uint32_t nesting_ : 8; // offset 0 | bit offset 12 | No comment
-            ::std::uint32_t cumulative_parent_number_ : 10; // offset 0 | bit offset 20 | No comment
-            ::std::uint32_t is_generic_ : 1; // offset 0 | bit offset 30 | No comment
-            ::std::uint32_t is_mvar_ : 1; // offset 0 | bit offset 31 | No comment
-        };
-        uint4 index_; // offset 0 | No comment
+union alignas(4) TPI_t {
+    struct {
+        ::std::uint32_t number_ : 12; // offset 0 | bit offset 0 | No comment
+        ::std::uint32_t nesting_ : 8; // offset 0 | bit offset 12 | No comment
+        ::std::uint32_t cumulative_parent_number_ : 10; // offset 0 | bit offset 20 | No comment
+        ::std::uint32_t is_generic_ : 1; // offset 0 | bit offset 30 | No comment
+        ::std::uint32_t is_mvar_ : 1; // offset 0 | bit offset 31 | No comment
     };
+    uint4 index_; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

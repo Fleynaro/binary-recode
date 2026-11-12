@@ -143,15 +143,15 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _LARGE_INTEGER;
+union _LARGE_INTEGER;
 struct _LIST_ENTRY;
 struct _PEB;
 struct _PEB_LDR_DATA;
 struct _RTL_BITMAP;
 struct _RTL_CRITICAL_SECTION;
 struct _RTL_USER_PROCESS_PARAMETERS;
-struct _SLIST_HEADER;
-struct _ULARGE_INTEGER;
+union _SLIST_HEADER;
+union _ULARGE_INTEGER;
 struct _UNICODE_STRING;
 
 #include "types/builtins.h"

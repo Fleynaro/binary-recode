@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 struct HandlerType4;
-struct HandlerTypeHeader_;
+union HandlerTypeHeader_;
 } // namespace FH4
 
 #include "types/builtins.h"

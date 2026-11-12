@@ -36,7 +36,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct FuncInfoHeader;
+union FuncInfoHeader;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -46,20 +46,18 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_683ab47f0b99106b
 #define RECODE_TYPE_DECL_683ab47f0b99106b
 #pragma pack(push, 1)
-struct alignas(1) FuncInfoHeader {
-    union {
-        struct {
-            ::std::uint8_t isCatch : 1; // offset 0 | bit offset 0 | No comment
-            ::std::uint8_t isSeparated : 1; // offset 0 | bit offset 1 | No comment
-            ::std::uint8_t BBT : 1; // offset 0 | bit offset 2 | No comment
-            ::std::uint8_t UnwindMap : 1; // offset 0 | bit offset 3 | No comment
-            ::std::uint8_t TryBlockMap : 1; // offset 0 | bit offset 4 | No comment
-            ::std::uint8_t EHs : 1; // offset 0 | bit offset 5 | No comment
-            ::std::uint8_t NoExcept : 1; // offset 0 | bit offset 6 | No comment
-            ::std::uint8_t reserved : 1; // offset 0 | bit offset 7 | No comment
-        };
-        uint1 value; // offset 0 | No comment
+union alignas(1) FuncInfoHeader {
+    struct {
+        ::std::uint8_t isCatch : 1; // offset 0 | bit offset 0 | No comment
+        ::std::uint8_t isSeparated : 1; // offset 0 | bit offset 1 | No comment
+        ::std::uint8_t BBT : 1; // offset 0 | bit offset 2 | No comment
+        ::std::uint8_t UnwindMap : 1; // offset 0 | bit offset 3 | No comment
+        ::std::uint8_t TryBlockMap : 1; // offset 0 | bit offset 4 | No comment
+        ::std::uint8_t EHs : 1; // offset 0 | bit offset 5 | No comment
+        ::std::uint8_t NoExcept : 1; // offset 0 | bit offset 6 | No comment
+        ::std::uint8_t reserved : 1; // offset 0 | bit offset 7 | No comment
     };
+    uint1 value; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

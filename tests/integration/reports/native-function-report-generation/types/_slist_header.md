@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_7025;
-struct _SLIST_HEADER;
+union _SLIST_HEADER;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbNestedType_7025_dfa9a6ccea28.h"
@@ -39,14 +39,12 @@ struct _SLIST_HEADER;
 #ifndef RECODE_TYPE_DECL_b3bcbce553f04151
 #define RECODE_TYPE_DECL_b3bcbce553f04151
 #pragma pack(push, 1)
-struct alignas(8) _SLIST_HEADER {
-    union {
-        struct {
-            uint8 Alignment; // offset 0 | No comment
-            uint8 Region; // offset 8 | No comment
-        };
-        PdbNestedType_7025 HeaderX64; // offset 0 | No comment
+union alignas(8) _SLIST_HEADER {
+    struct {
+        uint8 Alignment; // offset 0 | No comment
+        uint8 Region; // offset 8 | No comment
     };
+    PdbNestedType_7025 HeaderX64; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

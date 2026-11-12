@@ -27,7 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _SLIST_HEADER;
+union _SLIST_HEADER;
 struct __type_info_node;
 
 #include "types/pdb/_SLIST_HEADER_b98ffd445a67.h"

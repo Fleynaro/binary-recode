@@ -34,7 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
 struct FuncInfo4;
-struct FuncInfoHeader;
+union FuncInfoHeader;
 } // namespace FH4
 
 #include "types/builtins.h"

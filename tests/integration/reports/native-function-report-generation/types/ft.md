@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct FT;
+union FT;
 struct _FILETIME;
 
 #include "types/builtins.h"
@@ -38,11 +38,9 @@ struct _FILETIME;
 #ifndef RECODE_TYPE_DECL_ca111df5e5b68614
 #define RECODE_TYPE_DECL_ca111df5e5b68614
 #pragma pack(push, 1)
-struct alignas(8) FT {
-    union {
-        uint8 ft_scalar; // offset 0 | No comment
-        _FILETIME ft_struct; // offset 0 | No comment
-    };
+union alignas(8) FT {
+    uint8 ft_scalar; // offset 0 | No comment
+    _FILETIME ft_struct; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _dbl;
+union _dbl;
 
 #include "types/builtins.h"
 
@@ -36,11 +36,9 @@ struct _dbl;
 #ifndef RECODE_TYPE_DECL_829e5058ae670948
 #define RECODE_TYPE_DECL_829e5058ae670948
 #pragma pack(push, 1)
-struct alignas(8) _dbl {
-    union {
-        double dbl; // offset 0 | No comment
-        int4 lng[2]; // offset 0 | No comment
-    };
+union alignas(8) _dbl {
+    double dbl; // offset 0 | No comment
+    int4 lng[2]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

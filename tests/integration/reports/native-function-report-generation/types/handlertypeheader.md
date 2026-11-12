@@ -34,7 +34,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct HandlerTypeHeader_;
+union HandlerTypeHeader_;
 } // namespace FH4
 
 #include "types/builtins.h"
@@ -44,18 +44,16 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_0c37428051071403
 #define RECODE_TYPE_DECL_0c37428051071403
 #pragma pack(push, 1)
-struct alignas(1) HandlerTypeHeader_ {
-    union {
-        struct {
-            ::std::uint8_t adjectives : 1; // offset 0 | bit offset 0 | No comment
-            ::std::uint8_t dispType : 1; // offset 0 | bit offset 1 | No comment
-            ::std::uint8_t dispCatchObj : 1; // offset 0 | bit offset 2 | No comment
-            ::std::uint8_t contIsRVA : 1; // offset 0 | bit offset 3 | No comment
-            ::std::uint8_t contAddr : 2; // offset 0 | bit offset 4 | No comment
-            ::std::uint8_t unused : 2; // offset 0 | bit offset 6 | No comment
-        };
-        uint1 value; // offset 0 | No comment
+union alignas(1) HandlerTypeHeader_ {
+    struct {
+        ::std::uint8_t adjectives : 1; // offset 0 | bit offset 0 | No comment
+        ::std::uint8_t dispType : 1; // offset 0 | bit offset 1 | No comment
+        ::std::uint8_t dispCatchObj : 1; // offset 0 | bit offset 2 | No comment
+        ::std::uint8_t contIsRVA : 1; // offset 0 | bit offset 3 | No comment
+        ::std::uint8_t contAddr : 2; // offset 0 | bit offset 4 | No comment
+        ::std::uint8_t unused : 2; // offset 0 | bit offset 6 | No comment
     };
+    uint1 value; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

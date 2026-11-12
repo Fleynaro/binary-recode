@@ -31,7 +31,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_7004;
-struct _LARGE_INTEGER;
+union _LARGE_INTEGER;
 
 #include "types/builtins.h"
 #include "types/pdb/PdbNestedType_7004_955a04ea52db.h"
@@ -40,15 +40,13 @@ struct _LARGE_INTEGER;
 #ifndef RECODE_TYPE_DECL_35978f01577e3fb3
 #define RECODE_TYPE_DECL_35978f01577e3fb3
 #pragma pack(push, 1)
-struct alignas(8) _LARGE_INTEGER {
-    union {
-        struct {
-            uint4 LowPart; // offset 0 | No comment
-            int4 HighPart; // offset 4 | No comment
-        };
-        int8 QuadPart; // offset 0 | No comment
-        PdbNestedType_7004 u; // offset 0 | No comment
+union alignas(8) _LARGE_INTEGER {
+    struct {
+        uint4 LowPart; // offset 0 | No comment
+        int4 HighPart; // offset 4 | No comment
     };
+    int8 QuadPart; // offset 0 | No comment
+    PdbNestedType_7004 u; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

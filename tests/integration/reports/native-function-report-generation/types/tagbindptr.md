@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct ITypeComp;
-struct tagBINDPTR;
+union tagBINDPTR;
 struct tagFUNCDESC;
 struct tagVARDESC;
 
@@ -39,12 +39,10 @@ struct tagVARDESC;
 #ifndef RECODE_TYPE_DECL_63271c6aa47f9400
 #define RECODE_TYPE_DECL_63271c6aa47f9400
 #pragma pack(push, 1)
-struct alignas(8) tagBINDPTR {
-    union {
-        tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
-        ITypeComp *lptcomp; // offset 0 | No comment
-        tagVARDESC *lpvardesc; // offset 0 | No comment
-    };
+union alignas(8) tagBINDPTR {
+    tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
+    ITypeComp *lptcomp; // offset 0 | No comment
+    tagVARDESC *lpvardesc; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

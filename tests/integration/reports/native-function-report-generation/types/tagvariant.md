@@ -81,7 +81,7 @@
 struct IDispatch;
 struct IRecordInfo;
 struct IUnknown;
-struct tagCY;
+union tagCY;
 struct tagDEC;
 struct tagSAFEARRAY;
 struct tagVARIANT;
