@@ -545,6 +545,55 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_EQ(lifecycle_search.at("results").array().front().at("id").string(), created_bookmark.at("id").string());
 }
 
+/// Keeps the migrated vtable-store MOV mapped to its assignment in the generated function body.
+TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssignment) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-vtable-source-map-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service{DebuggerSessionHosting::managed_workers,
+                                     runtime_rpc_test_sqlite_configuration()};
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF vtable source-map integration"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+
+    constexpr std::string_view function_id{"FUN_140001FD0"};
+    static_cast<void>(migration_service.handle(
+        "source/refreshEntity", object({{"entityId", std::string{function_id}}})));
+    const auto tree = wait_for_function_source_files(migration_service, function_id);
+    const auto& files = tree.at("files").array();
+    const auto source_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "implementation" &&
+               source_file_has_member(file, "function", function_id, "definition");
+    });
+    ASSERT_NE(source_file, files.end()) << tree.stringify();
+    std::ifstream input(source_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(input) << source_file->at("absolutePath").string();
+    const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    const auto assignment = source.find("*(undefined8 *)this_ = 0x14000c378;");
+    ASSERT_NE(assignment, std::string::npos) << source;
+    const auto expected_line = static_cast<std::int64_t>(std::ranges::count(
+        std::string_view{source}.substr(0U, assignment), '\n'));
+
+    const auto source_map = source_map_when_ready(
+        migration_service, object({{"documentPath", source_file->at("absolutePath")}}), function_id);
+    const auto& mappings = source_map.at("instructionMappings").array();
+    const auto mov_mapping = std::ranges::find_if(mappings, [](const auto& mapping) {
+        return std::ranges::any_of(mapping.at("addresses").array(), [](const auto& address) {
+            return address.string() == "0x140001FD7";
+        });
+    });
+    ASSERT_NE(mov_mapping, mappings.end()) << source_map.stringify();
+    EXPECT_EQ(mov_mapping->at("range").at("startLine").integer(), expected_line)
+        << "MOV must map to its body assignment, not the function declaration.\nsource=" << source
+        << "\nmap=" << mov_mapping->stringify();
+    EXPECT_NE(source_text_for_range(source, mov_mapping->at("range")).find("0x14000c378"), std::string::npos)
+        << source_text_for_range(source, mov_mapping->at("range"));
+}
+
 /// Verifies namespace F2 rename accepts a migrated type header that has no generic generated-source file layout row.
 TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeadersWithoutGenericFileLayout) {
     const auto project_root = std::filesystem::temp_directory_path() /

@@ -1695,6 +1695,9 @@ public:
                 marker_line_end == std::string::npos ? artifact.source.size() : marker_line_end + 1U;
         }
         const auto function_body_open = artifact.source.find('{', function_source_start);
+        const auto function_body_search_start = function_body_open == std::string::npos
+                                                    ? function_declaration_search_start
+                                                    : function_body_open + 1U;
         bool has_mismatched_call_arity{};
         if (function_body_open != std::string::npos) {
             for (const auto& callee : callees) {
@@ -1821,8 +1824,8 @@ public:
             auto mapped_markup = context.materialization_service->map_function_markup(
                 core::SourceMaterializationFunctionMarkupRequest{
                 .source = artifact.source,
-                .search_start = function_declaration_search_start,
-                .statement_search_start = function_declaration_search_start,
+                .search_start = function_body_search_start,
+                .statement_search_start = function_body_search_start,
                 .declaration_search_start = function_declaration_search_start,
                 .function = &function,
                 .function_instructions = context.function_instructions,
