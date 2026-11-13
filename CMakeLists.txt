@@ -146,6 +146,15 @@ endif()
 
 add_subdirectory(core)
 if(BUILD_TESTING)
+    set(RECODE_TEST_SNAPSHOT_MODE "VERIFY" CACHE STRING
+        "Markdown golden snapshot mode: VERIFY compares reports, REWRITE deliberately replaces baselines")
+    set_property(CACHE RECODE_TEST_SNAPSHOT_MODE PROPERTY STRINGS VERIFY REWRITE)
+    string(TOUPPER "${RECODE_TEST_SNAPSHOT_MODE}" RECODE_TEST_SNAPSHOT_MODE_NORMALIZED)
+    if(NOT RECODE_TEST_SNAPSHOT_MODE_NORMALIZED STREQUAL "VERIFY" AND
+       NOT RECODE_TEST_SNAPSHOT_MODE_NORMALIZED STREQUAL "REWRITE")
+        message(FATAL_ERROR "RECODE_TEST_SNAPSHOT_MODE must be VERIFY or REWRITE; got '${RECODE_TEST_SNAPSHOT_MODE}'.")
+    endif()
+
     # A single test-only module owns report writing and golden comparison semantics across test targets.
     add_library(recode_test_report_snapshots STATIC)
     add_library(ReCode::TestReportSnapshots ALIAS recode_test_report_snapshots)

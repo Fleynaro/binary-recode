@@ -296,6 +296,26 @@ private:
         return regions;
     }
 
+    /// Returns the exact byte width for architecture-independent PE base-relocation forms.
+    /// @param type Raw IMAGE_REL_BASED type nibble from one relocation entry.
+    /// @return Known field width, or zero when this machine-specific extent is not modeled by the generic loader
+    ///         contract. ABSOLUTE padding is omitted before this helper is called.
+    [[nodiscard]] static std::uint32_t base_relocation_width(std::uint16_t type) noexcept {
+        switch (type) {
+            case 1U: // IMAGE_REL_BASED_HIGH
+            case 2U: // IMAGE_REL_BASED_LOW
+                return 2U;
+            case 4U: // IMAGE_REL_BASED_HIGHADJ (its signed pair is stored in Relocation.addend)
+                return 2U;
+            case 3U: // IMAGE_REL_BASED_HIGHLOW
+                return 4U;
+            case 10U: // IMAGE_REL_BASED_DIR64
+                return 8U;
+            default:
+                return 0U;
+        }
+    }
+
     /// Builds the contract DTO while retaining parser details and binding artifact metadata to the parsed bytes.
     /// @param artifact Caller-supplied artifact metadata; an existing digest or byte count must match the source.
     /// @param image Parsed PE image that owns the exact bytes used to derive loader facts.
@@ -407,20 +427,35 @@ private:
         {
             telemetry::Span relocation_span{"pe_loader.materialize_relocations", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "pe_loader"};
-            const auto relocation_width = image.optional_header().pe32_plus ? 8U : 4U;
+            std::size_t parser_entry_count{};
+            std::size_t absolute_padding_count{};
+            std::size_t unknown_width_count{};
             for (const auto& block : image.relocations()) {
                 for (const auto& entry : block.entries) {
+                    ++parser_entry_count;
+                    if (entry.type == 0U) {
+                        // ABSOLUTE entries align relocation blocks and do not describe a target fixup.
+                        ++absolute_padding_count;
+                        continue;
+                    }
+                    const auto relocation_width = base_relocation_width(entry.type);
+                    unknown_width_count += relocation_width == 0U ? 1U : 0U;
                     result.relocations.push_back(
                         core::Relocation{core::Address{core::AddressSpaceId{"ram"}, entry.target_va}, relocation_width,
-                                         "IMAGE_REL_BASED_" + std::to_string(entry.type), 0, "pe_loader"});
+                                         "IMAGE_REL_BASED_" + std::to_string(entry.type),
+                                         entry.highadj_addend.value_or(0), "pe_loader"});
                 }
             }
             relocation_span.attribute("recode.pe.relocation_block_count",
                                       static_cast<std::int64_t>(image.relocations().size()));
             relocation_span.attribute("recode.pe.relocation_entry_count",
                                       static_cast<std::int64_t>(result.relocations.size()));
-            relocation_span.attribute("recode.pe.relocation_pointer_width_bytes",
-                                      static_cast<std::int64_t>(relocation_width));
+            relocation_span.attribute("recode.pe.relocation_parser_entry_count",
+                                      static_cast<std::int64_t>(parser_entry_count));
+            relocation_span.attribute("recode.pe.relocation_absolute_padding_count",
+                                      static_cast<std::int64_t>(absolute_padding_count));
+            relocation_span.attribute("recode.pe.relocation_unknown_width_count",
+                                      static_cast<std::int64_t>(unknown_width_count));
             relocation_span.result(result.relocations.empty() ? "no_relocations" : "materialized");
         }
         // The display label is intentionally human-readable (`AMD64 / x86-64`), so select the SLA language from

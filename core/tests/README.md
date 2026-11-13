@@ -6,5 +6,6 @@
 - [`event_codec_tests.cppm`](event_codec_tests.cppm) checks typed event construction, canonical event payloads, and durable record ownership.
 - [`data_type_tests.cppm`](data_type_tests.cppm) covers canonical data-type descriptors.
 - [`pcode_semantics_tests.cppm`](pcode_semantics_tests.cppm) covers the portable P-Code operation vocabulary and conservative effect classifications; its reviewed output is in [`reports/pcode-semantics.md`](reports/pcode-semantics.md).
+- [`abi_calling_convention_tests.cppm`](abi_calling_convention_tests.cppm) validates explicit ABI register, return, and stack-slot profiles used by Global DFG call-boundary analysis.
 
 Native CFG and High P-Code behavior is exercised at decompiler and RPC boundaries.

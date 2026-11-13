@@ -72,6 +72,10 @@ $expected = [ordered]@{
     RECODE_DISABLE_PDB = Get-RecodeDisablePdbValue
 }
 
+if ($env:RUN_TESTS -eq '1') {
+    $expected['RECODE_TEST_SNAPSHOT_MODE'] = $env:SNAPSHOT_MODE
+}
+
 # Profile mode and filters affect the generated profile target only when profiling is enabled.
 if ($env:PROFILE_CMAKE_OPTION -eq 'ON') {
     $expected['RECODE_VTUNE_PROFILE_MODE'] = $env:MODE

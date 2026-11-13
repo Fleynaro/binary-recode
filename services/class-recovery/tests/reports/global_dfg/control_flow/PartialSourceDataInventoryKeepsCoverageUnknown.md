@@ -1,0 +1,216 @@
+# Global DFG Integration Report: PartialSourceDataInventoryKeepsCoverageUnknown
+
+Keep known image fragments and unmapped fallback bytes visible without inventing a whole-module identity.
+
+## Call graph
+
+Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+
+```mermaid
+flowchart TD
+CALL_F0(["counter_update<br/>ram:0xab004"])
+classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
+classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
+classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class CALL_F0 reportFunction;
+```
+
+## Analysis-owned target view
+
+Interprocedural queries use an immutable analysis-owned view (epoch 1) pinned to Global DFG target revision 2. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+
+## Analysis boundary
+
+Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+
+## Machine and ABI assumptions
+
+Register aliases below are fixture labels for exact byte ranges; calling-convention assumptions come from the fixture's explicit machine profile and assertions, not from source sketches. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
+
+| Function | Effect profile | Convention established | Partial-register rules |
+|---|---|---|---|
+| counter_update | none | no | none |
+
+## Function inventory
+
+| Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
+|---|---|---:|---:|---:|---:|---:|---|
+| counter_update | ram:0xab004 | 1 | 3 | 5 | 0 | 0 | yes |
+
+## Query observations
+
+No interprocedural query was required for this report.
+
+
+## Function counter_update
+
+Entry: ram:0xab004; local graph revision: 1; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+void inspect_partial_image(void) { /* incomplete mapping fixture */ }
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xab004 | 0 | COPY | u_ab104:4 | register:0x10:4 |
+| ram:0xab004 | 1 | INT_ADD | u_ab108:4 | u_ab104:4, 0x1:4 |
+| ram:0xab004 | 2 | COPY | register:0x0:4 | u_ab108:4 |
+
+### Installed machine-image inputs
+
+These exact bytes and relocation formulas were installed in the shared Global DFG image snapshot. They are machine evidence consumed by bounded LOAD evaluation; the source sketch does not supply their values.
+
+| Start | Size | Bytes | Permissions | Byte order |
+|---|---:|---|---|---|
+| `ram:0xab008` | 4 | `01020304` | read-only, non-executable | little-endian |
+| `ram:0xac000` | 4 | `05060708` | read-only, non-executable | little-endian |
+
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F0_ENTRY([function entry])
+F0_B1["B1\nram:0xab004 … ram:0xab004\nops=3"]
+F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F0_V3["V3 SSA output\nregister:0x0:4"]
+F0_V4["V4 local entry\nregister:0x10:4"]
+class F0_V4 entryPoint;
+F0_V5["V5 constant\n0x1:4\n0x1"]
+class F0_V5 constantValue;
+F0_O1["O1 COPY\nB1"]
+F0_O2["O2 INT_ADD\nB1"]
+F0_O3["O3 COPY\nB1"]
+F0_V4 -->|input 0| F0_O1
+F0_O1 -->|writes u_ab104:4 / input 0| F0_O2
+F0_V5 -->|input 1| F0_O2
+F0_O2 -->|writes u_ab108:4 / input 0| F0_O3
+F0_O3 -->|writes register:0x0:4| F0_V3
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xab004 + 0 | COPY | V4 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0xab004 + 1 | INT_ADD | V1, V5 | V2 | true | exact under CFG |
+| O3 | B1 | ram:0xab004 + 2 | COPY | V2 | V3 | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | u_ab104:4 | O1 | — |  | yes |
+| V2 | SSA output | u_ab108:4 | O2 | — |  | yes |
+| V3 | SSA output | register:0x0:4 | O3 | — |  | yes |
+| V4 | local entry | register:0x10:4 | — | — |  | yes |
+| V5 | constant | 0x1:4 | — | 0x1 |  | yes |
+</details>
+
+### Actual local input reads
+
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
+
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | O1 COPY input[0] | V4 | RDX slice at byte +0 (register offset 0x10, 4 bytes) |
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | O2 INT_ADD input[0] | V1 | u_ab104:4 |
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | O3 COPY input[0] | V2 | u_ab108:4 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RAX slice at byte +0 (register offset 0x0, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | must read | Exact range and 4 byte facts agree |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: counter_update / V1 SSA output / u_ab104:4
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(("counter_update / V1 SSA output<br/>u_ab104:4<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
+F0_V4(["counter_update / V4 local entry<br/>register:0x10:4"])
+class F0_V4 entryPoint;
+F0_O1["counter_update / O1 COPY<br/>ram:0xab004<br/>writes u_ab104:4<br/>inputs register:0x10:4"]
+F0_O1 -->|value / def-use / must| F0_V4
+F0_V1 -->|value / def-use / must| F0_O1
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(("counter_update / V1 SSA output<br/>u_ab104:4<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
+F0_V2(["counter_update / V2 SSA output<br/>u_ab108:4<br/>def O2"])
+F0_V3(["counter_update / V3 SSA output<br/>register:0x0:4<br/>def O3"])
+F0_O2["counter_update / O2 INT_ADD<br/>ram:0xab004<br/>writes u_ab108:4<br/>inputs u_ab104:4, 0x1:4"]
+F0_O3["counter_update / O3 COPY<br/>ram:0xab004<br/>writes register:0x0:4<br/>inputs u_ab108:4"]
+F0_V1 -->|value / def-use / must| F0_O2
+F0_V2 -->|value / def-use / must| F0_O3
+F0_O2 -->|value / def-use / must| F0_V2
+F0_O3 -->|value / def-use / must| F0_V3
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+

@@ -1,0 +1,54 @@
+# P2 Coherent Sessions, Typed Guards, and Overlay Completeness
+
+## Task Statement
+
+Continue implementing the Program Semantic Model from `todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`, starting with P2 after the P1 progress savepoint. Implement the remaining coherent Global DFG session and program-access contracts (G02/G03/G05/G08), typed guard output (G04) without breaking the existing text-report compatibility, and clear separation between shared default query behavior, analysis overlay epoch, and residual completeness. Add focused tests and applicable report/documentation coverage, preserve target-registry immutability, add required telemetry and English code documentation, update the roadmap and service documentation, validate the affected Class Recovery and Global DFG targets, and create progress commits while continuing the larger goal.
+
+## Execution Timeline
+
+- 2026-10-18 15:48:01 UTC: Started P2 after saving P1 progress as commit `46dbb6cb`. Reviewed the current inventory, overlay, guard, machine-data, and cursor APIs against the P2 checklist.
+- 2026-10-18 15:49-15:52 UTC (approx.): Found that paged function-inventory cursors pinned graph and image revisions but not their originating service, unlike slice and value-flow cursors. Added a service-instance discriminator, typed foreign-cursor conflict, bounded telemetry attribute/log, regression test, and README/API documentation.
+- 2026-10-18 15:52-15:56 UTC (approx.): The first focused build compiled but its new telemetry assertion expected a custom span outcome; `Span::fail` correctly normalizes failures to `error`. Corrected the expectation. Focused inventory tests and the full Global DFG suite passed. Dependent Class Recovery rebuilt and passed its full suite plus Mermaid validation.
+- 2026-10-18 15:57-15:58 UTC (approx.): Added malformed-cursor coverage for a nonzero service token on an uninitialized cursor. The focused `GlobalDfgInventory.*` suite passed again against the final test source.
+- 2026-10-18 15:59 UTC: Committed the foreign-cursor fix as a dedicated P2 progress savepoint. The target-environment and bounded whole-build lease work continue.
+- 2026-10-18 16:00-16:15 UTC (approx.): Added a configurable, move-only `lease_local_graph` API with RAII permit release, graph-revision validation, bounded telemetry, and focused tests for move, scope-exit release, exhaustion, stale revisions, and a disabled limit. Documentation explicitly states that this cap does not evict repository-owned graph bodies and that compatibility `get_local_graph` handles bypass it.
+- 2026-10-18 16:15 UTC: Focused Global DFG inventory tests and the full Global DFG suite passed against the final lease implementation. The dependent Class Recovery executable and Mermaid validation had passed earlier in the same lease implementation; subsequent changes were limited to count clamping in lease telemetry, documentation, and test expectations.
+- 2026-10-18 16:18 UTC: Rebuilt and reran Class Recovery VERIFY/Mermaid validation after the final Global DFG service implementation; both CTest entries passed.
+
+## Implementation Details
+
+- Added a process-local `service_instance` field to `GlobalDfgFunctionInventoryCursor`. An initialized cursor with a different service nonce returns a typed `conflict` before target/image revision comparison. This prevents coincident service-local revision counters and identical continuation keys from making a cursor appear transferable.
+- The service emits a bounded boolean attribute and structured diagnostic for a rejected foreign cursor; the opaque nonce itself is never logged. The existing inventory cursor remains stateless and continues to validate target and machine-data revisions.
+- Added `GlobalDfgInventory.RejectsForeignCursorWhenSourceRevisionsMatch`, which builds the same two functions in two services, confirms their revision counters match, and proves the foreign continuation is rejected. Existing typed guard, overlay isolation, revision-pinned machine-data, and cursor tests were rechecked by the dependent full suites.
+- Added `GlobalDfgLocalGraphLease` and `IGlobalDataFlowService::lease_local_graph`. A service-local permit counter bounds concurrent explicit leases, and an opaque shared RAII token safely releases the count even if a lease outlives the service object. The query checks the optional graph revision before taking a permit and records bounded lease counts in telemetry.
+- Added `GlobalDfgInventory.BoundedGraphLeasesReleaseOnMoveAndDestruction`, covering stale-version rejection, limit exhaustion, move ownership, scope release, zero-capacity disablement, and the bounded telemetry attribute.
+- Clarified the lease API's boundary in the contract, Global DFG README/guide, tests README, and P2 roadmap. It is a holder-count limit only: the repository still retains every installed graph, `get_local_graph` is not charged, and the Class Recovery build loop has not yet switched to a streaming lease lifecycle.
+
+## Problems and Resolutions
+
+- The first focused test run compiled successfully but failed one new telemetry assertion because it expected `foreign_inventory_cursor` as the span outcome. The shared `Span::fail` contract sets the outcome to `error` and records the stable diagnostic stage separately. Updated the assertion; the follow-up focused test passed.
+- Changing a Core contract caused Ninja to rebuild Global DFG and Class Recovery C++ module dependencies. This added about three minutes to validation but was required to verify direct consumers. No infrastructure or compilation failures occurred.
+- The first graph-lease test build failed because the test used `expected<Lease>::operator->` as if it forwarded through the lease object; changed it to dereference the expected value and then the lease. The first lease behavior run then exposed that Global DFG's shared stale-revision diagnostic is `invalid_argument`, not `conflict`; aligned the lease documentation and assertion with the existing `get_local_graph` contract. A broad textual patch initially changed an unrelated slice-cursor assertion; the next diff review caught it, restored that assertion, and changed only the new lease test. Final focused and full service tests pass.
+
+## Validation
+
+- `build.bat global_dfg --test --gtest_filter=GlobalDfgInventory.*` - first run compiled/linked successfully; one test passed and the new telemetry expectation failed. Total elapsed about 91 seconds, mostly dependency rebuild.
+- `build.bat global_dfg --test --gtest_filter=GlobalDfgInventory.*` - passed both inventory tests after correcting the shared span outcome expectation; 21.7 seconds.
+- `build.bat global_dfg --test` - full Global DFG CTest suite passed (1/1 CTest, 6.94 seconds of tests; 8.7 seconds total).
+- `build.bat class_recovery --test --snapshot-mode=verify` - dependent full Class Recovery test executable and Mermaid validation passed (2/2 CTest, 22.84 seconds of tests; about 98 seconds including module rebuild).
+- `build.bat global_dfg --test --gtest_filter=GlobalDfgInventory.*` - final focused rerun passed both inventory tests, including malformed uninitialized cursor rejection (0.09 seconds of tests; about 61 seconds including a small module rebuild).
+- `build.bat global_dfg --test --gtest_filter=GlobalDfgInventory.*` - first lease API compile failed on incorrect test access syntax (about 75 seconds); after correction the focused inventory suite passed (0.06 seconds of tests; 22.9 seconds total).
+- `build.bat global_dfg --test` - full Global DFG suite passed after the initial lease implementation (1/1 CTest, 7.90 seconds of tests; 9.82 seconds total).
+- `build.bat class_recovery --test --snapshot-mode=verify` - dependent Class Recovery suite and Mermaid validation passed (2/2 CTest, 23.43 seconds of tests; about 132.6 seconds total including module rebuild).
+- `build.bat global_dfg --test --gtest_filter=GlobalDfgInventory.*` - one run failed in the new stale-lease assertion because it expected `conflict`; the service's established graph revision contract returns `invalid_argument` (0.09 seconds of tests; about 66.4 seconds including rebuild). After fixing the assertion and restoring an unrelated cursor check, the focused suite passed (0.06 seconds of tests; 22.99 seconds total).
+- `build.bat global_dfg --test` - final full Global DFG suite passed (1/1 CTest, 7.95 seconds of tests; 10.2 seconds total). `git diff --check` passed; Git only reported its standard LF-to-CRLF working-copy notice for two edited text files.
+- `build.bat class_recovery --test --snapshot-mode=verify` - final dependent Class Recovery VERIFY and Mermaid validation passed (2/2 CTest, 22.82 seconds of tests; about 127.2 seconds total including rebuild).
+- P2 remains open for the target-environment contract, Class Recovery streaming lease use/whole-build graph residency, and broad cancellation/short-lock integration. The explicit permit API must not be described as graph eviction or a total-memory limit.
+
+## Performance and Process Reflection
+
+The P2 cursor-and-lease work took about 30 minutes wall-clock from the 15:48 UTC start through 16:18 UTC. Investigation and design review took roughly 7 minutes, editing/docs/review about 7 minutes, builds/tests about 14 minutes, and runner/tool overhead about 2 minutes; these are estimates from command durations and the timeline. Cursor validation used one failed plus two passing focused runs, one full Global DFG run, and one dependent Class Recovery run. Lease validation used two failed focused runs (test access syntax and stale-code expectation), three passing focused runs, three full Global DFG runs, and two Class Recovery VERIFY/Mermaid runs. The broad Global DFG rebuilds took about 75 seconds and 66 seconds; the final focused rebuild after telemetry clamping took about 60 seconds; dependent Class Recovery builds took about 133 and 127 seconds. Two test-authoring corrections were needed: dereferencing a lease correctly and matching the shared stale-revision error code. No tests were intentionally skipped for the lease API; whole-build lease integration remains open rather than falsely validated. No agent or worktree conflicts occurred. The next useful step is to integrate short-lived acquisition into PSM's staged scan without retaining every graph handle, while preserving cross-function facts needed by later phases.
+
+## Final Outcome
+
+The foreign-inventory-cursor protection is committed as an earlier P2 savepoint. The explicit graph lease API, its focused tests, documentation, and roadmap updates are validated and saved as a separate progress commit. P2 remains in progress: an explicit query target-environment contract, actual Class Recovery streaming lease use/whole-build body-residency control, and broader short-lock/cancellation coverage remain. The larger implementation continues; this API does not satisfy the eviction or whole-build memory gate by itself.

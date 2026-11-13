@@ -16,6 +16,7 @@ export import recode.core.listing_bookmark;
 export import recode.core.binary;
 export import recode.core.relocation;
 export import recode.core.storage_location;
+export import recode.core.abi_calling_convention;
 export import recode.core.register_descriptor;
 export import recode.core.scalar;
 export import recode.core.pcode_opcode;

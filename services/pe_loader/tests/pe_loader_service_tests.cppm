@@ -124,3 +124,64 @@ TEST(PeLoaderServiceMemoryIdentity, FingerprintsSourceBytesAndMappingDeterminist
     ASSERT_TRUE(second_identity) << (second_identity ? "" : second_identity.error().message);
     EXPECT_NE(*second_identity, *first_identity);
 }
+
+/// Confirms PE base-relocation metadata omits ABSOLUTE padding and reports each modeled fixup's real width.
+TEST(PeLoaderServiceRelocations, OmitsPaddingAndPreservesKnownFieldWidths) {
+    recode::services::pe_loader::PeLoaderService service;
+    const auto image = service.open(PE_LOADER_TEST_FIXTURE);
+    ASSERT_TRUE(image) << (image ? "" : image.error().message);
+
+    recode::core::BinaryArtifact artifact;
+    artifact.id = recode::core::ArtifactId{"pe-loader-relocation-fixture"};
+    artifact.display_name = "PE loader relocation fixture";
+    artifact.format = "pe";
+    artifact.locator = PE_LOADER_TEST_FIXTURE;
+    artifact.primary = true;
+    const auto result = service.load(artifact, {});
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+
+    std::size_t parser_entries{};
+    std::size_t absolute_padding{};
+    std::size_t modeled_fixups{};
+    for (const auto& block : (*image)->parsed_image().relocations()) {
+        for (const auto& entry : block.entries) {
+            ++parser_entries;
+            if (entry.type == 0U) {
+                ++absolute_padding;
+                continue;
+            }
+            ++modeled_fixups;
+            const auto loaded = std::ranges::find_if(result->relocations, [&](const auto& relocation) {
+                return relocation.target.offset == entry.target_va;
+            });
+            ASSERT_NE(loaded, result->relocations.end()) << "Missing effective PE relocation at RVA "
+                                                        << entry.target_rva;
+            EXPECT_EQ(loaded->type, "IMAGE_REL_BASED_" + std::to_string(entry.type));
+            switch (entry.type) {
+                case 1U:
+                case 2U:
+                case 4U:
+                    EXPECT_EQ(loaded->width, 2U);
+                    break;
+                case 3U:
+                    EXPECT_EQ(loaded->width, 4U);
+                    break;
+                case 10U:
+                    EXPECT_EQ(loaded->width, 8U);
+                    break;
+                default:
+                    EXPECT_EQ(loaded->width, 0U)
+                        << "Machine-specific relocation width must remain explicitly unknown";
+                    break;
+            }
+        }
+    }
+
+    EXPECT_GT(parser_entries, 0U);
+    EXPECT_GT(absolute_padding, 0U);
+    EXPECT_GT(modeled_fixups, 0U);
+    EXPECT_EQ(result->relocations.size(), modeled_fixups);
+    EXPECT_TRUE(std::ranges::none_of(result->relocations, [](const auto& relocation) {
+        return relocation.type == "IMAGE_REL_BASED_0";
+    }));
+}

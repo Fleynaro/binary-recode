@@ -1,0 +1,54 @@
+﻿# P2 Target Environment and Whole-Build Streaming
+
+## Task Statement
+
+Continue the active Program Semantic Model implementation and work on the open P2 design-plan item in `todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`: define an explicit target-environment contract, ensure whole-program PSM builds acquire Global DFG graphs in a bounded short-lived way, and add cancellation/short-lock coverage. Preserve the plan's stated limitation that a lease cap alone does not bound repository-owned graph-body residency or evict installed graphs. Implement only behavior that can be made concrete and tested in this slice; report any remaining P2 limitation accurately. The broader Program Semantic Model goal remains active.
+
+## Execution Timeline
+
+- 2026-10-19 07:48:59 UTC — Confirmed the previous checkpoint commit `ed7891be` is present and the worktree is clean. Created this report before P2 investigation.
+- 2026-10-19 07:49–07:53 UTC — Traced Class Recovery's inventory paging, `FunctionWork` ownership, query-policy construction, Global DFG overlays, lease semantics, and existing cancellation test. Confirmed the build retains every selected graph body in `FunctionWork`, so swapping `get_local_graph` for a lease would not reduce residency and would exceed the default 128-lease budget on large programs.
+- 2026-10-19 07:53–08:02 UTC — Added the explicit query target-environment contract, process-local service identity to inventory snapshots/pages, Global DFG validation/telemetry, and PSM binding across ordinary queries and CALLIND feedback epochs. Added foreign/stale/incoherent environment coverage and cancellation callback re-entry coverage.
+- 2026-10-19 08:02–08:10 UTC — Updated module/test documentation and split P2 progress into completed environment/re-entry work and still-open bounded graph residency. Ran focused Global DFG and Class Recovery tests; fixed two implementation/test issues found during validation.
+- 2026-10-19 08:12 UTC — Added a separate stale machine-data revision assertion, reran the focused Global DFG pair successfully, reviewed the final patch, and passed `git diff --check`. Overall task duration at this point is approximately 23 minutes 25 seconds.
+- 2026-10-19 08:13–08:19 UTC — Final review caught that PSM must retain caller-provided query overlays when it binds the new environment. The base epoch now inherits both input overlays, while later feedback epochs replace only the discovered target view. Rebuilt Class Recovery and reran its four focused cases plus Mermaid validation, then reran the Global DFG environment/inventory pair successfully. The final diff check passed.
+
+## Implementation Details
+
+- Added `GlobalDfgQueryTargetEnvironment` to [global_dfg.cppm](../core/contracts/global_dfg.cppm). It pins a process-local service identity, target/call revision, machine-data revision, and immutable target/memory overlays. `GlobalDfgQueryPolicy::bind_target_environment` mirrors those values into compatibility fields; the service rejects foreign/stale environments and any policy whose mirrored fields were edited after binding.
+- Inventory snapshots and pages now return the service identity already used by inventory cursors. [global_dfg_service.cppm](../services/global_dfg/src/global_dfg_service.cppm) validates environment/source coherence and emits bounded environment telemetry without logging the process-local identity itself.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) captures the inventory identity and creates one immutable query environment for each CALLIND feedback epoch. Whole-build query policies, recursive static-dispatch evaluation, value-flow, slice, call-input, and discriminator queries bind to the environment so they cannot silently mix target or image generations.
+- The base PSM environment preserves caller-provided `GlobalDfgQueryPolicy` target and memory overlays; feedback rounds replace the target overlay with their new immutable epoch while carrying the memory overlay forward.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) now re-enters a one-row Global DFG inventory query from the caller-owned cancellation callback, verifying the callback is invoked at a point where source inventory access remains available.
+- Added coverage in [global_dfg_tests.cppm](../services/global_dfg/tests/global_dfg_tests.cppm) for accepted isolated environments, foreign service identities, stale image revisions, compatibility-field divergence, telemetry, and equal-revision inventory pages from different services.
+- Updated [Global DFG README](../services/global_dfg/README.md), [Global DFG test README](../services/global_dfg/tests/README.md), [Class Recovery README](../services/class-recovery/README.md), [Class Recovery test README](../services/class-recovery/tests/README.md), and the P2 checklist in [the design plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+- Bounded whole-build graph residency is not implemented in this slice. The existing `FunctionWork::graph` references remain live across analysis stages; a correct follow-up needs a compact stage handoff or another representation that does not retain every graph body. Explicit leases alone would still retain those bodies and hit the configured active-lease cap.
+
+## Problems and Resolutions
+
+- The first Global DFG test build failed to compile because the telemetry assertion used `spans` without a `SpanCaptureScope`. Added the capture scope; the corrected build proceeded.
+- The first target-environment behavior test returned `invalid_argument` for a stale environment where the established overlay contract expects `conflict`. The environment stale-revision branch now returns `conflict`; malformed or internally divergent environments still return `invalid_argument`.
+- The default 128-lease cap exposed why a superficial PSM lease substitution is not safe: all graph references are retained across many later stages. Kept the residency task explicitly open and documented the required compact staging representation instead of claiming that the cap bounds whole-build memory.
+- MSVC warned that edited working-tree files use LF and Git may normalize them to CRLF. `git diff --check` passed; no formatter or tidy command was run because neither was requested.
+
+## Validation
+
+- `.\build.bat global_dfg --test "--gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned:GlobalDfgInventory.RejectsForeignCursorWhenSourceRevisionsMatch" --snapshot-mode=verify` — final run passed; CTest 1/1, two selected GoogleTest cases, 0.06 seconds test execution. The Global DFG build command ran six times total: one compile failure, one functional failure before the stale-revision fix, and four successful runs.
+- `.\build.bat class_recovery --test "--gtest_filter=ClassRecoveryMutationTest.MidBuildCancellationPreservesPreviousGeneration" --snapshot-mode=verify` — passed; the cancellation case and Mermaid report validation both passed (CTest 2/2; report validation 18.73 seconds).
+- `.\build.bat class_recovery --test "--gtest_filter=ClassRecoveryTargetOverlayIntegration.TargetMutationEpochsRetractStaleSupportOnFixedGraphs:ClassRecoveryStaticDispatchIntegration.DiscoversAndRetractsRelocationBackedVirtualTargets:ClassRecoveryMutationTest.LateIndirectTargetBodyCanBeInstalledAndRemoved:ClassRecoveryMutationTest.MidBuildCancellationPreservesPreviousGeneration" --snapshot-mode=verify` — passed twice; both runs selected four Class Recovery GoogleTest cases plus Mermaid validation (CTest 2/2; report validation 19.53 and 18.30 seconds).
+- `git diff --check` — passed after implementation review. `git status --short` confirmed only the listed contract, service, test, documentation, plan, and task-report files are changed.
+- No full Global DFG or Class Recovery suite was run: validation stayed focused on the changed environment contract, PSM overlay flow, cancellation boundary, and report parser. Formatting/tidy checks were intentionally skipped because project instructions prohibit them unless explicitly requested.
+
+## Performance and Process Reflection
+
+- Total elapsed time: approximately 30 minutes 55 seconds from 07:48:59 UTC to the 08:19:54 UTC final status check. Investigation took about 4 minutes; source/test/documentation edits and review took about 17 minutes 30 seconds; build/test process time was about 9 minutes 25 seconds. Time categories are estimates from measured command durations and UTC milestone timestamps.
+- The Global DFG build command ran six times, taking approximately 90.2 seconds (compile failure), 29.7 seconds (stale-revision assertion failure), 75.9 seconds (pass after the behavior fix), 28.0 seconds (pass after the foreign-inventory assertion), 28.2 seconds (pass after the stale-image assertion), and 43.6 seconds (final pass after service-validation changes). The first two runs resolved compiler/test feedback; the final four verified successive focused states.
+- The Class Recovery build command ran three times, taking approximately 126.6 seconds for the initial module rebuild/cancellation test, 22.2 seconds for the first incremental four-case run, and 120.2 seconds for the final rebuild after preserving supplied overlays. The final selected Class Recovery test execution took 0.21 seconds and Mermaid validation 18.30 seconds.
+- Combined CTest execution/validation time was about 57.1 seconds across the three Class Recovery runs and 0.7 seconds across the Global DFG runs. Four builds exceeded the runner's 30-second synchronous cap and required thirteen continuation waits; these waits are included in measured build durations, not additional idle time.
+- `git diff --check` was run five times and passed; the sixth check of the final staged patch is recorded before commit. No full-suite, formatter, or static-analysis command was repeated or skipped beyond the focused scope explained above.
+- No parallel agents, worktree conflicts, rebases, or duplicated edits occurred. The most useful efficiency improvement would be a smaller C++ module target for Global DFG contracts so a contract-only change does not rebuild a large set of test module interfaces.
+
+## Final Outcome
+
+- This checkpoint implements and tests the explicit query target-environment contract, PSM query binding across immutable target epochs while preserving supplied overlays, and deterministic cancellation-callback re-entry coverage. The P2 plan now marks those substeps complete.
+- P2 remains open: the analyzer still retains all selected graph bodies in `FunctionWork`, and the service repository still owns installed bodies. A compact cross-stage PSM representation, bounded short-lived acquisition, and broader cancellation/short-lock coverage remain follow-up work. The overall Program Semantic Model goal remains active and is not complete.

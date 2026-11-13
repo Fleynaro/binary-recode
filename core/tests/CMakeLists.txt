@@ -8,6 +8,8 @@ if(BUILD_TESTING)
             contract_value_tests.cppm
             data_type_tests.cppm
             pcode_semantics_tests.cppm
+            semantic_page_access_tests.cppm
+            abi_calling_convention_tests.cppm
     )
     target_link_libraries(core_domain_tests PRIVATE ReCode::Core GTest::gtest_main)
     target_compile_features(core_domain_tests PRIVATE cxx_std_23)

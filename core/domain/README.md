@@ -12,6 +12,7 @@ This directory owns portable immutable values shared by backend services, event 
 - [`source_materialization_input.cppm`](source_materialization_input.cppm) defines bounded, revision-pinned renderer inputs, including the runtime-resolved namespace carried with prepared function artifacts when project-wide C++ name collisions cannot be inferred from one file's local type closure.
 - [`analysis_fact.cppm`](analysis_fact.cppm), [`binary.cppm`](binary.cppm), [`memory_region.cppm`](memory_region.cppm), and [`relocation.cppm`](relocation.cppm) represent loader and analysis facts.
 - [`trace_analysis.cppm`](trace_analysis.cppm) defines image-relative address/count rows shared by function and basic-block statistics, along with analysis requests and scan summaries.
+- [`digest.cppm`](digest.cppm) provides one-shot and incremental SHA-256 helpers so large snapshots and machine-data streams can be fingerprinted without a second whole-input buffer.
 
 Debugger, trace, snapshot, storage, byte, scalar, and ABI values are defined in their correspondingly named modules. [`domain.cppm`](domain.cppm) exports the public aggregate module; [`../CMakeLists.txt`](../CMakeLists.txt) registers sources and dependencies.
 

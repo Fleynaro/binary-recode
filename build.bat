@@ -112,6 +112,31 @@ if /I "%MODE%"=="services" (
     set "TEST_FILTER=^recode_service_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="global_dfg" (
+    set "BUILD_TARGET=recode_global_dfg global_dfg_tests"
+    set "TEST_FILTER=^global_dfg_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="class_recovery" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_tests class_recovery_loader_identity_tests"
+    set "TEST_FILTER=^(class_recovery_tests|class_recovery_loader_identity_tests|class_recovery_mermaid_validation)$"
+    goto mode_selected
+)
+if /I "%MODE%"=="class_recovery_spill" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_query_index_spill_tests"
+    set "TEST_FILTER=^class_recovery_query_index_spill_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="class_recovery_source_node" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_source_node_tests"
+    set "TEST_FILTER=^class_recovery_source_node_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="class_recovery_loader_identity" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_loader_identity_tests"
+    set "TEST_FILTER=^class_recovery_loader_identity_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="migration" (
     set "BUILD_TARGET=ghidra_gzf_migrator_tests"
     set "TEST_FILTER=^ghidra_gzf_migrator_tests$"
@@ -439,6 +464,10 @@ if defined GTEST_FILTER_SPECIFIED (
     if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
     if /I "%MODE%"=="rpc" set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_debugger_test|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
     if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
+    if /I "%MODE%"=="class_recovery" set "TEST_FILTER=^(class_recovery_tests|class_recovery_loader_identity_tests)$"
+    if /I "%MODE%"=="class_recovery_spill" set "TEST_FILTER=^class_recovery_query_index_spill_tests$"
+    if /I "%MODE%"=="class_recovery_source_node" set "TEST_FILTER=^class_recovery_source_node_tests$"
+    if /I "%MODE%"=="class_recovery_loader_identity" set "TEST_FILTER=^class_recovery_loader_identity_tests$"
 )
 
 if "%PROFILE_TESTS%"=="1" if "%RUN_TESTS%"=="0" (
@@ -485,6 +514,11 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="function_id" set "BUILD_TARGET=function_id function_id_cli"
     if /I "%MODE%"=="source_materialization" set "BUILD_TARGET=recode_source_materialization"
     if /I "%MODE%"=="decompiler" set "BUILD_TARGET=recode_decompiler_frontend decompiler_cli"
+    if /I "%MODE%"=="global_dfg" set "BUILD_TARGET=recode_global_dfg"
+    if /I "%MODE%"=="class_recovery" set "BUILD_TARGET=recode_class_recovery"
+    if /I "%MODE%"=="class_recovery_spill" set "BUILD_TARGET=recode_class_recovery"
+    if /I "%MODE%"=="class_recovery_source_node" set "BUILD_TARGET=recode_class_recovery"
+    if /I "%MODE%"=="class_recovery_loader_identity" set "BUILD_TARGET=recode_class_recovery"
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
     if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"

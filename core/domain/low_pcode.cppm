@@ -140,11 +140,14 @@ public:
     /// @param destination Output varnode receiving the loaded value.
     /// @param address Input varnode containing the effective address.
     /// @param memory_space Address space read by the operation, such as `ram`.
+    /// @param volatile_access True when the read can observe external state outside the ordinary local chain.
+    /// @param atomic_access True when access ordering is atomic but no concurrency model is available.
     /// @return A LOAD operation with one address input and explicit memory-space identity.
     [[nodiscard]] PcodeOp operator()(StorageLocation destination, StorageLocation address,
-                                     std::string_view memory_space) const {
-        return PcodeOp{
-            PcodeOpcode::load, std::move(destination), {std::move(address)}, AddressSpaceId{std::string(memory_space)}};
+                                     std::string_view memory_space, bool volatile_access = false,
+                                     bool atomic_access = false) const {
+        return PcodeOp{PcodeOpcode::load, std::move(destination), {std::move(address)},
+                       AddressSpaceId{std::string(memory_space)}, 0U, std::nullopt, volatile_access, atomic_access};
     }
 };
 
@@ -155,13 +158,17 @@ public:
     /// @param address Input varnode containing the effective address.
     /// @param value Input varnode whose bytes are written.
     /// @param memory_space Address space written by the operation, such as `ram`.
+    /// @param volatile_access True when the write is externally observable or can be externally changed.
+    /// @param atomic_access True when access ordering is atomic but no concurrency model is available.
     /// @return A STORE operation with address/value inputs and explicit memory-space identity.
     [[nodiscard]] PcodeOp operator()(StorageLocation address, StorageLocation value,
-                                     std::string_view memory_space) const {
+                                     std::string_view memory_space, bool volatile_access = false,
+                                     bool atomic_access = false) const {
         return PcodeOp{PcodeOpcode::store,
                        std::nullopt,
                        {std::move(address), std::move(value)},
-                       AddressSpaceId{std::string(memory_space)}};
+                       AddressSpaceId{std::string(memory_space)}, 0U, std::nullopt,
+                       volatile_access, atomic_access};
     }
 };
 

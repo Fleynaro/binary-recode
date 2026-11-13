@@ -1,10 +1,10 @@
 set(RECODE_CORE_MODULES
     core.cppm
+    domain/digest.cppm
     domain/domain.cppm
     domain/identifiers.cppm
     domain/namespace_identity.cppm
     domain/fact_state.cppm
-    domain/digest.cppm
     domain/diagnostics.cppm
     domain/bytes.cppm
     domain/address_space.cppm
@@ -15,6 +15,7 @@ set(RECODE_CORE_MODULES
     domain/binary.cppm
     domain/relocation.cppm
     domain/storage_location.cppm
+    domain/abi_calling_convention.cppm
     domain/register.cppm
     domain/scalar.cppm
     domain/pcode_opcode.cppm
@@ -66,6 +67,17 @@ set(RECODE_CORE_MODULES
     contracts/pcode_decoder.cppm
     contracts/pe_loader.cppm
     contracts/decompiler.cppm
+    contracts/global_dfg.cppm
+    contracts/semantic_table.cppm
+    contracts/semantic_row_page_store.cppm
+    contracts/semantic_paged_row_view.cppm
+    contracts/semantic_virtual_table_metadata.cppm
+    contracts/semantic_shared_profile.cppm
+    contracts/semantic_function_manifest.cppm
+    contracts/semantic_function_manifest_table.cppm
+    contracts/semantic_program_data_record_table.cppm
+    contracts/semantic_program_data_manifest.cppm
+    contracts/class_recovery.cppm
     contracts/function_id.cppm
     contracts/function_id_database.cppm
     contracts/analyzer.cppm

@@ -1,0 +1,550 @@
+# WritableVirtualDispatchTableRemainsUnknown
+
+The same relocation formulas are present in a writable image region. The analyzer must preserve the LOAD provenance but decline to treat initial table contents as current CALLIND targets.
+
+## Analysis manifest
+
+| Item | Value |
+|---|---|
+| Program identity | `relocation-virtual-dispatch-fixture-v1` |
+| Global DFG target epoch | 7 |
+| Global DFG machine-data epoch | 3 |
+| Completeness | partial |
+| Functions / operations / values | 4 / 18 / 28 |
+| Symbolic implicit-entry ports | 0 |
+| Memory accesses / transparent queries | 6 / 4 |
+| Current memory-state facts | 0 |
+| Call input / return queries | 0 / 0 |
+| Relations / fields / type uses / frontiers | 39 / 6 / 30 / 8 |
+| Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `relocation_virtual_method_B` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relocation_virtual_method_A` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relocation_virtual_dispatch_caller` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `relative_relocation_virtual_dispatch_caller` | 0 / 7 | 0 B | partial | `unavailable` | 0 |
+
+## Derived source-data identity
+
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps and its relocation equations have stable mapped coordinates. A whole image-set digest also requires a known target architecture and stable identities for every module. No source bytes are copied into this PSM manifest.
+
+| Inventory fact | Value |
+|---|---|
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-619c6eb5ce2e3fb8...` |
+| Exact known source-data identity | `psm-source-data-exact-sha256-v1-8ae4f4fec8de3bd9...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-35678f9145ea3567...` |
+| Derived complete image-set identity | `unavailable` |
+| Known mapped bytes / regions / relocations | 784 B / 1 / 4 |
+| All provider-mapped modules fully covered | no / unknown coverage |
+
+### Mapped source-data ranges
+
+| Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
+|---|---:|---|---|---|---|---|
+| `ram:0xa00000 (absolute fallback)` | 784 B | `gdf-machine-data-region-sha256-v1-0c37ddc45244523c...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-8a8c9f5731c794d4...` | writable, non-executable | little-endian | absolute fallback |
+
+### Loader relocation facts
+
+| Place | Width | Formula | Target | Addend |
+|---|---:|---|---|---:|
+| `ram:0xa00000 (absolute fallback)` | 8 B | absolute | `ram:0xa00100 (absolute fallback)` | 0 |
+| `ram:0xa00108 (absolute fallback)` | 8 B | absolute | `ram:0xa30000 (absolute fallback)` | 0 |
+| `ram:0xa00200 (absolute fallback)` | 8 B | absolute | `ram:0xa00300 (absolute fallback)` | 0 |
+| `ram:0xa00308 (absolute fallback)` | 4 B | relative-to-place | `ram:0xa30000 (absolute fallback)` | 0 |
+
+## Captured per-function machine profiles
+
+These are the exact ABI, call-effect, and byte-order facts retained from each source graph. They are machine inputs, not inferred source-language prototypes. Storage labels use `space:offset:size` in bytes.
+
+| Function | Memory byte order | ABI calling convention | Machine call effects |
+|---|---|---|---|
+| `relocation_virtual_method_B` at `ram:0xa30000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `relocation_virtual_method_A` at `ram:0xa20000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `relocation_virtual_dispatch_caller` at `ram:0xa10000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `relative_relocation_virtual_dispatch_caller` at `ram:0xa11000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+
+The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
+
+## Indirect-call target discovery and value route
+
+This section records bounded local reaching-store and image evidence used to evaluate indirect call targets. Read-only permissions and relocation formulas are evidence about the captured image, not proof that the runtime memory can never change. Every candidate keeps a residual unknown alternative unless the analyzer can prove a closed target set.
+
+| CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | Expression complete |
+|---|---|---|---:|---|---|
+| F2/O4 | - | - | 3 | yes | no |
+| F3/O6 | - | - | 6 | yes | no |
+
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | `sha256:31da0f19d2b3...` | unresolved |
+| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | `sha256:11dcca8a25ba...` | unresolved |
+
+```mermaid
+flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
+  STATIC_CALL_0(["CALLIND F2/O4"])
+  STATIC_FLOW_0_18["relocation_virtual_dispatch_caller/O1 / LOAD"]
+  STATIC_FLOW_0_19["relocation_virtual_dispatch_caller/O2 / INT_ADD"]
+  STATIC_FLOW_0_18 -->|SSA dependency / must| STATIC_FLOW_0_19
+  STATIC_FLOW_0_19["relocation_virtual_dispatch_caller/O2 / INT_ADD"]
+  STATIC_FLOW_0_20["relocation_virtual_dispatch_caller/O3 / LOAD"]
+  STATIC_FLOW_0_19 -->|SSA dependency / must| STATIC_FLOW_0_20
+  STATIC_FLOW_0_20["relocation_virtual_dispatch_caller/O3 / LOAD"]
+  STATIC_FLOW_0_21["relocation_virtual_dispatch_caller/O4 / CALLIND"]
+  STATIC_FLOW_0_20 -.->|indirect target / may| STATIC_FLOW_0_21
+  STATIC_READ_0_0["ram:0xa00000 / 8 byte(s) / unresolved"]
+  STATIC_READ_0_0 -->|image bytes consumed by LOAD| STATIC_FLOW_0_18
+  STATIC_UNKNOWN_0(["residual unknown target"])
+  STATIC_CALL_0 -.-> STATIC_UNKNOWN_0
+  STATIC_CALL_1(["CALLIND F3/O6"])
+  STATIC_FLOW_1_30["relative_relocation_virtual_dispatch_caller/O1 / LOAD"]
+  STATIC_FLOW_1_31["relative_relocation_virtual_dispatch_caller/O2 / INT_ADD"]
+  STATIC_FLOW_1_30 -->|SSA dependency / must| STATIC_FLOW_1_31
+  STATIC_FLOW_1_31["relative_relocation_virtual_dispatch_caller/O2 / INT_ADD"]
+  STATIC_FLOW_1_32["relative_relocation_virtual_dispatch_caller/O3 / LOAD"]
+  STATIC_FLOW_1_31 -->|SSA dependency / must| STATIC_FLOW_1_32
+  STATIC_FLOW_1_32["relative_relocation_virtual_dispatch_caller/O3 / LOAD"]
+  STATIC_FLOW_1_33["relative_relocation_virtual_dispatch_caller/O4 / INT_SEXT"]
+  STATIC_FLOW_1_32 -->|SSA dependency / must| STATIC_FLOW_1_33
+  STATIC_FLOW_1_31["relative_relocation_virtual_dispatch_caller/O2 / INT_ADD"]
+  STATIC_FLOW_1_34["relative_relocation_virtual_dispatch_caller/O5 / INT_ADD"]
+  STATIC_FLOW_1_31 -->|SSA dependency / must| STATIC_FLOW_1_34
+  STATIC_FLOW_1_33["relative_relocation_virtual_dispatch_caller/O4 / INT_SEXT"]
+  STATIC_FLOW_1_34["relative_relocation_virtual_dispatch_caller/O5 / INT_ADD"]
+  STATIC_FLOW_1_33 -->|SSA dependency / must| STATIC_FLOW_1_34
+  STATIC_FLOW_1_34["relative_relocation_virtual_dispatch_caller/O5 / INT_ADD"]
+  STATIC_FLOW_1_35["relative_relocation_virtual_dispatch_caller/O6 / CALLIND"]
+  STATIC_FLOW_1_34 -.->|indirect target / may| STATIC_FLOW_1_35
+  STATIC_READ_1_0["ram:0xa00200 / 8 byte(s) / unresolved"]
+  STATIC_READ_1_0 -->|image bytes consumed by LOAD| STATIC_FLOW_1_30
+  STATIC_UNKNOWN_1(["residual unknown target"])
+  STATIC_CALL_1 -.-> STATIC_UNKNOWN_1
+```
+
+## Function relocation_virtual_dispatch_caller
+
+Entry: `ram:0xa10000`; graph revision: 1; operations: 5; values: 7.
+
+### Independent source-model oracle
+
+```c
+struct VirtualOwner { unsigned long long (*vptr)[2]; unsigned long long payload; };
+unsigned long long invoke(VirtualOwner *object) {
+    return ((unsigned long long (*)(VirtualOwner *))object->vptr[1])(object);
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa10000 | 0 | LOAD | unique:0xa10100:8 | const:0x1:8, const:0xa00000:8 |
+| ram:0xa10001 | 0 | INT_ADD | unique:0xa10108:8 | unique:0xa10100:8, const:0x8:8 |
+| ram:0xa10002 | 0 | LOAD | unique:0xa10110:8 | const:0x1:8, unique:0xa10108:8 |
+| ram:0xa10003 | 0 | CALLIND | - | unique:0xa10110:8 |
+| ram:0xa10004 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F0([function entry])
+  B_F0_1["block 1"]
+  B_F0_2["block 2"]
+  ENTRY_F0 -->|entry e1| B_F0_1
+  B_F0_1 -->|e2 / unconditional| B_F0_2
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 2 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 1 | 8 bytes | read | 0 | no |
+| 2 | 3 | 8 bytes | read | 8 | no |
+
+## Function relative_relocation_virtual_dispatch_caller
+
+Entry: `ram:0xa11000`; graph revision: 2; operations: 7; values: 9.
+
+### Independent source-model oracle
+
+```c
+unsigned long long invoke_relative(VirtualOwner *object) {
+    auto displacement = *(int *)(object->vptr + 1);
+    auto method = (void *)((char *)(object->vptr + 1) + displacement);
+    return ((unsigned long long (*)(VirtualOwner *))method)(object);
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa11000 | 0 | LOAD | unique:0xa11100:8 | const:0x1:8, const:0xa00200:8 |
+| ram:0xa11001 | 0 | INT_ADD | unique:0xa11108:8 | unique:0xa11100:8, const:0x8:8 |
+| ram:0xa11002 | 0 | LOAD | unique:0xa11110:4 | const:0x1:8, unique:0xa11108:8 |
+| ram:0xa11003 | 0 | INT_SEXT | unique:0xa11118:8 | unique:0xa11110:4 |
+| ram:0xa11004 | 0 | INT_ADD | unique:0xa11120:8 | unique:0xa11108:8, unique:0xa11118:8 |
+| ram:0xa11005 | 0 | CALLIND | - | unique:0xa11120:8 |
+| ram:0xa11006 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F1([function entry])
+  B_F1_1["block 1"]
+  B_F1_2["block 2"]
+  ENTRY_F1 -->|entry e1| B_F1_1
+  B_F1_1 -->|e2 / unconditional| B_F1_2
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 2 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 1 | 8 bytes | read | 0 | no |
+| 2 | 3 | 4 bytes | read | 8 | no |
+
+## Function relocation_virtual_method_A
+
+Entry: `ram:0xa20000`; graph revision: 3; operations: 3; values: 6.
+
+### Independent source-model oracle
+
+```c
+unsigned long long virtual_method_A(VirtualOwner *object) { return object->payload; }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa20000 | 0 | INT_ADD | unique:0xa20100:8 | register:0x8:8, const:0x20:8 |
+| ram:0xa20001 | 0 | LOAD | unique:0xa20108:4 | const:0x1:8, unique:0xa20100:8 |
+| ram:0xa20002 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F2([function entry])
+  B_F2_1["block 1"]
+  ENTRY_F2 -->|entry e1| B_F2_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | read | 32 | no |
+
+## Function relocation_virtual_method_B
+
+Entry: `ram:0xa30000`; graph revision: 4; operations: 3; values: 6.
+
+### Independent source-model oracle
+
+```c
+unsigned long long virtual_method_B(VirtualOwner *object) { return object->payload; }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa30000 | 0 | INT_ADD | unique:0xa30100:8 | register:0x8:8, const:0x20:8 |
+| ram:0xa30001 | 0 | LOAD | unique:0xa30108:4 | const:0x1:8, unique:0xa30100:8 |
+| ram:0xa30002 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F3([function entry])
+  B_F3_1["block 1"]
+  ENTRY_F3 -->|entry e1| B_F3_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | read | 32 | no |
+
+## Exact value groups
+
+Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
+
+| Group | Members |
+|---:|---|
+
+## Semantic quantity domains
+
+| Domain | Members | Rules |
+|---:|---|---|
+
+## Recovered field observations
+
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+|---:|---:|---:|---|---|---|---|---|---|---|
+| G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
+| G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
+| G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: true)<br/>data pointer (unspecified width, must, C3: true) | `true` | must | machine observation |
+| G5 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+
+## Observed layout-shape candidates
+
+Shapes deduplicate identical machine-observed slot signatures for downstream analysis. Their member object groups remain distinct: matching offsets, widths, packed ranges, strides, and use categories do not prove nominal type identity, allocation identity, or a complete source declaration.
+
+| Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
+|---:|---|---:|---|---|---|
+| S0 | G0, G1 | 1 | yes | +0x20/4B / R | F0, F1 |
+| S1 | G2, G4 | 1 | yes | +0x0/8B / R / data pointer | F2, F4 |
+| S2 | G3 | 1 | yes | +0x8/8B / R / code pointer | F3 |
+| S3 | G5 | 1 | yes | +0x8/4B / R | F5 |
+
+## Object origin evidence
+
+Origins identify the machine-supported storage region for each candidate view. An absolute address does not prove the extent or source name of an aggregate; an explicit TLS space describes a per-thread template; a stack-frame origin is scoped to one function activation and is not a heap object. Unknown origins remain explicit.
+
+| Object view | Origin | Address | Function activation scope | Strength |
+|---:|---|---|---|---|
+| G0 | unknown origin | - | - | unknown |
+| G1 | unknown origin | - | - | unknown |
+| G2 | absolute addressed storage | ram:0xa00000 | - | must |
+| G3 | unknown origin | - | - | unknown |
+| G4 | absolute addressed storage | ram:0xa00200 | - | must |
+| G5 | unknown origin | - | - | unknown |
+| G6 | unknown origin | - | - | unknown |
+| G7 | unknown origin | - | - | unknown |
+| G8 | unknown origin | - | - | unknown |
+| G9 | unknown origin | - | - | unknown |
+
+## Current memory state at access points
+
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
+
+| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
+|---:|---|---|---|---|---|---|
+| - | No exact current-state fact was established | - | - | - | - | - |
+
+## Type-use evidence
+
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
+
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O25 (relocation_virtual_dispatch_caller / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O21 (relocation_virtual_dispatch_caller / op4)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O41 (relative_relocation_virtual_dispatch_caller / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
+
+## Typed guard atoms
+
+Path rows are disjunctive alternatives and atoms inside one path are conjunctive. Atoms retain value occurrences and exact local CFG edges; an incomplete path is not a proof of exhaustive whole-program type alternatives.
+
+| Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
+|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
+| - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Conjunctive context compositions
+
+Each row is one required AND edge. Child contexts retain their own function-local SSA and CFG namespace; `alternative_contexts` remains a separate OR relation. Follow every child context to its typed guard rows above.
+
+| Projected context | Required child | Child function scope | Child predicate |
+|---:|---:|---|---|
+| - | - | - | No conjunctive context references |
+
+## Context-qualified relation graph
+
+Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
+
+```mermaid
+flowchart LR
+  O3["F0 / V1"]
+  O4["F0 / V2"]
+  O5["F0 / V3"]
+  O6["F0 / V4"]
+  O7["F0 / V5"]
+  O12["F1 / V1"]
+  O13["F1 / V2"]
+  O14["F1 / V3"]
+  O15["F1 / V4"]
+  O16["F1 / V5"]
+  O23["F2 / V1"]
+  O24["F2 / V2"]
+  O25["F2 / V3"]
+  O26["F2 / V4"]
+  O27["F2 / V5"]
+  O28["F2 / V6"]
+  O37["F3 / V1"]
+  O38["F3 / V2"]
+  O39["F3 / V3"]
+  O40["F3 / V4"]
+  O41["F3 / V5"]
+  O42["F3 / V6"]
+  O43["F3 / V7"]
+  O44["F3 / V8"]
+  O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
+  O14 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O12
+  O23 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O20| O24
+  O37 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O32| O38
+  O5 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
+  O6 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
+  O7 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O1| O4
+  O3 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O1| O4
+  O14 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O9| O12
+  O15 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O9| O12
+  O16 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O10| O13
+  O12 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O10| O13
+  O26 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O18| O23
+  O27 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O18| O23
+  O23 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O19| O24
+  O28 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O19| O24
+  O26 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O20| O25
+  O24 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O20| O25
+  O42 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O30| O37
+  O43 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O30| O37
+  O37 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O31| O38
+  O44 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O31| O38
+  O42 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O32| O39
+  O38 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O32| O39
+  O39 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O33| O40
+  O38 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O41
+  O40 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O41
+  O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
+  O14 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O12
+  O23 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O20| O24
+  O37 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O32| O38
+  O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
+  O14 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O12
+  O23 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O19| O24
+  O37 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O31| O38
+  O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
+  O14 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O12
+  O23 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O19| O24
+  O37 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O31| O38
+```
+
+| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
+|---|---|---:|---|---:|---|---:|---|---|---:|
+| address expression / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
+| address expression / delta +32 bytes | address calculation | O14 | unspecified | O12 | unspecified | 1 | `true` | must | 10 |
+| address expression / delta +8 bytes | address calculation | O23 | unspecified | O24 | unspecified | 2 | `true` | must | 20 |
+| address expression / delta +8 bytes | address calculation | O37 | unspecified | O38 | unspecified | 3 | `true` | must | 32 |
+| computed dependency | address calculation | O5 | unspecified | O3 | unspecified | - | `true` | may | 0 |
+| computed dependency | address calculation | O6 | unspecified | O3 | unspecified | - | `true` | may | 0 |
+| computed dependency | memory load | O7 | unspecified | O4 | unspecified | - | `true` | may | 1 |
+| computed dependency | memory load | O3 | unspecified | O4 | unspecified | - | `true` | may | 1 |
+| computed dependency | address calculation | O14 | unspecified | O12 | unspecified | - | `true` | may | 9 |
+| computed dependency | address calculation | O15 | unspecified | O12 | unspecified | - | `true` | may | 9 |
+| computed dependency | memory load | O16 | unspecified | O13 | unspecified | - | `true` | may | 10 |
+| computed dependency | memory load | O12 | unspecified | O13 | unspecified | - | `true` | may | 10 |
+| computed dependency | address calculation | O26 | unspecified | O23 | unspecified | - | `true` | may | 18 |
+| computed dependency | address calculation | O27 | unspecified | O23 | unspecified | - | `true` | may | 18 |
+| computed dependency | address calculation | O23 | unspecified | O24 | unspecified | - | `true` | may | 19 |
+| computed dependency | address calculation | O28 | unspecified | O24 | unspecified | - | `true` | may | 19 |
+| computed dependency | address calculation | O26 | unspecified | O25 | unspecified | - | `true` | may | 20 |
+| computed dependency | address calculation | O24 | unspecified | O25 | unspecified | - | `true` | may | 20 |
+| computed dependency | address calculation | O42 | unspecified | O37 | unspecified | - | `true` | may | 30 |
+| computed dependency | address calculation | O43 | unspecified | O37 | unspecified | - | `true` | may | 30 |
+| computed dependency | address calculation | O37 | unspecified | O38 | unspecified | - | `true` | may | 31 |
+| computed dependency | address calculation | O44 | unspecified | O38 | unspecified | - | `true` | may | 31 |
+| computed dependency | address calculation | O42 | unspecified | O39 | unspecified | - | `true` | may | 32 |
+| computed dependency | address calculation | O38 | unspecified | O39 | unspecified | - | `true` | may | 32 |
+| computed dependency | address calculation | O39 | unspecified | O40 | unspecified | - | `true` | may | 33 |
+| computed dependency | address calculation | O38 | unspecified | O41 | unspecified | - | `true` | may | 34 |
+| computed dependency | address calculation | O40 | unspecified | O41 | unspecified | - | `true` | may | 34 |
+| subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
+| subobject / delta +32 bytes | address calculation | O14 | unspecified | O12 | unspecified | 1 | `true` | must | 10 |
+| subobject / delta +8 bytes | address calculation | O23 | unspecified | O24 | unspecified | 2 | `true` | must | 20 |
+| subobject / delta +8 bytes | address calculation | O37 | unspecified | O38 | unspecified | 3 | `true` | must | 32 |
+| address expression / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
+| address expression / delta +32 bytes | address calculation | O14 | unspecified | O12 | unspecified | 1 | `true` | must | 9 |
+| address expression / delta +8 bytes | address calculation | O23 | unspecified | O24 | unspecified | 2 | `true` | must | 19 |
+| address expression / delta +8 bytes | address calculation | O37 | unspecified | O38 | unspecified | 3 | `true` | must | 31 |
+| subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
+| subobject / delta +32 bytes | address calculation | O14 | unspecified | O12 | unspecified | 1 | `true` | must | 9 |
+| subobject / delta +8 bytes | address calculation | O23 | unspecified | O24 | unspecified | 2 | `true` | must | 19 |
+| subobject / delta +8 bytes | address calculation | O37 | unspecified | O38 | unspecified | 3 | `true` | must | 31 |
+
+## Independent machine oracle
+
+### MUST
+
+- The two calls retain their exact image-read ranges and unresolved permission facts.
+
+### MAY
+
+- The model remains partial because writable image state may change at runtime.
+
+### MUST NOT
+
+- Neither static candidate is included in the writable-table model query view.
+- Default Global DFG target state remains untouched by all three model generations.
+
+## Unresolved frontiers
+
+- **static_dispatch_relocation_unresolved** at `relocation_virtual_dispatch_caller/O4`: Static image traversal retained its known candidates but could not resolve every target-expression path.
+- **static_dispatch_relocation_unresolved** at `relative_relocation_virtual_dispatch_caller/O6`: Static image traversal retained its known candidates but could not resolve every target-expression path.
+- **call_target_unresolved** at `relocation_virtual_dispatch_caller/O4`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **call_target_unresolved** at `relative_relocation_virtual_dispatch_caller/O6`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O1` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O3` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O1` / G4 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O3` / G5 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

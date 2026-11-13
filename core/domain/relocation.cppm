@@ -12,7 +12,7 @@ export namespace recode::core {
 struct Relocation {
     /// Target address or value affected by this operation.
     Address target;
-    /// Width of the relocation field, in bytes.
+    /// Width of the relocation field, in bytes; zero means the loader preserved a relocation whose extent is unknown.
     std::uint32_t width{};
     /// Type descriptor associated with the value.
     std::string type;

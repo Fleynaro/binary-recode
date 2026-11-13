@@ -5,6 +5,8 @@ add_subdirectory(sleigh)
 add_subdirectory(function_id)
 add_subdirectory(source_materialization)
 add_subdirectory(decompiler)
+add_subdirectory(global_dfg)
+add_subdirectory(class-recovery)
 add_subdirectory(bsim)
 add_subdirectory(analyzers)
 add_subdirectory(debugger)
@@ -26,6 +28,8 @@ add_dependencies(recode_services
     recode_source_materialization
     recode_decompiler
     recode_decompiler_frontend
+    recode_global_dfg
+    recode_class_recovery
     recode_bsim
     recode_bsim_decompiler_adapter
     analyzer

@@ -748,6 +748,8 @@ struct ExportedSymbol {
 struct RelocationEntry {
     /// Original 16-bit type/offset word, preserved so architecture-specific encodings remain inspectable.
     std::uint16_t raw_value{};
+    /// Signed adjustment word consumed by IMAGE_REL_BASED_HIGHADJ; the word is not a second relocation entry.
+    std::optional<std::int16_t> highadj_addend;
     /// High four bits of the word, identifying the relocation operation for the target machine.
     std::uint16_t type{};
     /// Low twelve bits of the word, added to the block page RVA to locate the relocation target.
@@ -3927,6 +3929,26 @@ private:
                 entry.raw_value = *raw_value;
                 entry.type = static_cast<std::uint16_t>(*raw_value >> 12U);
                 entry.offset = static_cast<std::uint16_t>(*raw_value & 0x0fffU);
+                if (entry.type == 4U) {
+                    // HIGHADJ consumes the following WORD as a signed low-part adjustment, not as another
+                    // type/offset record. Preserve it on this relocation so consumers cannot invent a target RVA.
+                    if (index + 1U >= entry_count) {
+                        return parse_failure<void>(ParseErrorCode::invalid_relocation, entry_rva,
+                                                   "HIGHADJ relocation is missing its paired adjustment word");
+                    }
+                    if (entry_rva > std::numeric_limits<Rva>::max() - 2U) {
+                        return parse_failure<void>(ParseErrorCode::invalid_relocation, entry_rva,
+                                                   "HIGHADJ adjustment address overflows the RVA space");
+                    }
+                    const auto paired_rva = entry_rva + 2U;
+                    auto paired_value = mapped_u16(paired_rva);
+                    if (!paired_value) {
+                        return parse_failure<void>(ParseErrorCode::invalid_relocation, paired_rva,
+                                                   "HIGHADJ adjustment word is unmapped");
+                    }
+                    entry.highadj_addend = std::bit_cast<std::int16_t>(*paired_value);
+                    ++index;
+                }
                 if (*page > std::numeric_limits<Rva>::max() - entry.offset) {
                     return parse_failure<void>(ParseErrorCode::invalid_relocation, block_rva,
                                                "Relocation target overflows the RVA space");

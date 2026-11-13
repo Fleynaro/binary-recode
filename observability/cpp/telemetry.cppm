@@ -128,6 +128,10 @@ public:
     /// @param name_filters Exact span names to capture; an empty set captures all spans up to the fixed limit.
     explicit SpanCaptureScope(std::initializer_list<std::string_view> name_filters);
 
+    /// Installs a capture from a caller-owned bounded span of exact-name filters.
+    /// @param included_span_names Exact names retained by this capture scope.
+    explicit SpanCaptureScope(std::span<const std::string_view> included_span_names);
+
     /// Restores the previous capture without changing records already observed.
     ~SpanCaptureScope();
 
@@ -140,6 +144,10 @@ public:
     /// Returns completed spans retained before the global capture limit was reached.
     /// @return Ordered bounded span records captured before the owning operation completes.
     [[nodiscard]] const std::vector<CapturedSpanRecord>& spans() const noexcept;
+
+    /// Copies completed spans under the capture lock for assertions after asynchronous work has completed.
+    /// @return An ordered snapshot of the bounded span records currently retained.
+    [[nodiscard]] std::vector<CapturedSpanRecord> snapshot_spans() const;
 
     /// Returns the number of span records omitted after reaching the global cap.
     /// @return Omitted record count, saturated at the size type limit.
@@ -205,6 +213,12 @@ public:
     /// Returns typed events observed before the caller joins operations using this capture.
     /// @return Ordered span events with their event names and typed attributes.
     [[nodiscard]] const std::vector<CapturedDiagnosticEvent>& span_events() const noexcept;
+
+    /// Returns the number of mandatory logs omitted after the bounded test capture filled.
+    [[nodiscard]] std::size_t truncated_log_count() const noexcept;
+
+    /// Returns the number of typed events omitted after the bounded test capture filled.
+    [[nodiscard]] std::size_t truncated_span_event_count() const noexcept;
 
     /// Retains one mandatory diagnostic log for the active contract-test scope.
     /// @param severity Severity assigned by the required diagnostic path.
@@ -821,12 +835,18 @@ State& state() {
 
 /// Owns typed required diagnostics captured for one test operation across propagated worker contexts.
 struct DiagnosticCaptureBuffer final {
+    /// Caps test-only diagnostic retention so high-volume analysis cannot retain one record per fact.
+    static constexpr std::size_t maximum_captured_records{4096U};
     /// Protects records when one logical operation emits from multiple worker threads.
     mutable std::mutex mutex;
     /// Required logs observed by the operation before its capture owner is read.
     std::vector<CapturedDiagnosticLog> logs;
     /// Typed diagnostic and flow events observed by the operation before its capture owner is read.
     std::vector<CapturedDiagnosticEvent> span_events;
+    /// Required logs omitted after the capture bound was reached.
+    std::size_t truncated_log_count{};
+    /// Typed events omitted after the capture bound was reached.
+    std::size_t truncated_span_event_count{};
 
     /// Retains one required structured log for deterministic cross-thread test assertions.
     /// @param severity Severity assigned by the mandatory logging call.
@@ -837,6 +857,11 @@ struct DiagnosticCaptureBuffer final {
                      std::span<const Field> fields) {
         constexpr std::size_t message_limit = 65536U;
         const std::scoped_lock lock(mutex);
+        if (logs.size() >= maximum_captured_records) {
+            if (truncated_log_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_log_count;
+            return;
+        }
         logs.push_back(CapturedDiagnosticLog{severity, std::string{component},
                                              std::string{message.substr(0, message_limit)},
                                              std::vector<Field>{fields.begin(), fields.end()}});
@@ -847,6 +872,11 @@ struct DiagnosticCaptureBuffer final {
     /// @param fields Typed event attributes.
     void capture_span_event(std::string_view name, std::span<const Field> fields) {
         const std::scoped_lock lock(mutex);
+        if (span_events.size() >= maximum_captured_records) {
+            if (truncated_span_event_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_span_event_count;
+            return;
+        }
         span_events.push_back(CapturedDiagnosticEvent{std::string{name.substr(0, 128U)},
                                                       std::vector<Field>{fields.begin(), fields.end()}});
     }
@@ -882,6 +912,18 @@ struct SpanCaptureBuffer final {
     /// @param filters Exact span names to retain; an empty set accepts every span.
     explicit SpanCaptureBuffer(std::initializer_list<std::string_view> filters)
         : name_filters([&filters] {
+              std::vector<std::string> selected;
+              selected.reserve(filters.size());
+              for (const auto filter : filters)
+                  if (!filter.empty() && std::ranges::find(selected, filter) == selected.end())
+                      selected.emplace_back(filter);
+              return selected;
+          }()) {}
+
+    /// Copies an exact-name filter span before sharing this buffer with propagated operations.
+    /// @param filters Span of names selected by the owner.
+    explicit SpanCaptureBuffer(std::span<const std::string_view> filters)
+        : name_filters([filters] {
               std::vector<std::string> selected;
               selected.reserve(filters.size());
               for (const auto filter : filters)
@@ -1400,6 +1442,7 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
           field.key.starts_with("recode.listing.") || field.key.starts_with("recode.projection.") ||
           field.key.starts_with("recode.migration.") || field.key.starts_with("recode.project.migration.") ||
           field.key.starts_with("recode.decompiler.") ||
+          field.key.starts_with("recode.global_dfg.") || field.key.starts_with("class_recovery.") ||
           field.key.starts_with("recode.function.") ||
           field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
         return;
@@ -1414,7 +1457,9 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
         }
         // Preserve the completion category even when setup contributes more diagnostics than the in-memory test
         // capture can retain; production span attributes use the SDK's independent limits.
-        constexpr std::size_t maximum_captured_span_attributes = 64U;
+        // Preserve complete bounded PSM summary spans; this remains a test-only capture ceiling and does not
+        // change the SDK's production export limits.
+        constexpr std::size_t maximum_captured_span_attributes = 256U;
         constexpr std::size_t reserved_result_attribute_count = 1U;
         const bool is_result_attribute = field.key.starts_with("recode.result");
         const auto maximum_non_result_attributes =
@@ -1647,6 +1692,20 @@ const std::vector<CapturedDiagnosticEvent>& DiagnosticCaptureScope::span_events(
     return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->span_events;
 }
 
+/// Returns the number of required logs omitted after the bounded test capture filled.
+std::size_t DiagnosticCaptureScope::truncated_log_count() const noexcept {
+    const auto& buffer = *static_cast<const DiagnosticCaptureBuffer*>(state_.get());
+    const std::scoped_lock lock(buffer.mutex);
+    return buffer.truncated_log_count;
+}
+
+/// Returns the number of typed span events omitted after the bounded test capture filled.
+std::size_t DiagnosticCaptureScope::truncated_span_event_count() const noexcept {
+    const auto& buffer = *static_cast<const DiagnosticCaptureBuffer*>(state_.get());
+    const std::scoped_lock lock(buffer.mutex);
+    return buffer.truncated_span_event_count;
+}
+
 /// Retains one mandatory diagnostic log for the active contract-test scope.
 /// @param severity Severity assigned by the required diagnostic path.
 /// @param component Owning component name.
@@ -1678,6 +1737,13 @@ SpanCaptureScope::SpanCaptureScope(std::initializer_list<std::string_view> name_
     active_span_capture_state = state_;
 }
 
+/// Installs a bounded exact-name filter copied from a caller-owned span.
+SpanCaptureScope::SpanCaptureScope(std::span<const std::string_view> included_span_names) {
+    previous_state_ = active_span_capture_state;
+    state_ = std::make_shared<SpanCaptureBuffer>(included_span_names);
+    active_span_capture_state = state_;
+}
+
 SqliteQuerySpanCaptureScope::SqliteQuerySpanCaptureScope() noexcept {
     if (scoped_sqlite_query_span_depth != (std::numeric_limits<std::size_t>::max)()) {
         ++scoped_sqlite_query_span_depth;
@@ -1700,6 +1766,13 @@ SpanCaptureScope::~SpanCaptureScope() {
 /// @return Ordered bounded span records captured on the current thread.
 const std::vector<CapturedSpanRecord>& SpanCaptureScope::spans() const noexcept {
     return static_cast<const SpanCaptureBuffer*>(state_.get())->spans;
+}
+
+/// Copies captured span records while preventing races with propagated worker completion.
+std::vector<CapturedSpanRecord> SpanCaptureScope::snapshot_spans() const {
+    const auto& buffer = *static_cast<const SpanCaptureBuffer*>(state_.get());
+    const std::scoped_lock lock(buffer.mutex);
+    return buffer.spans;
 }
 
 /// Returns the number of span records omitted after reaching the global cap.
