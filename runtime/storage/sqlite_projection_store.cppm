@@ -364,6 +364,7 @@ public:
             std::string_view{"data_object_string_search_fts"}, std::string_view{"symbol_search_fts"},
             std::string_view{"data_types"},
             std::string_view{"data_type_search_documents"}, std::string_view{"data_type_search_fts"},
+            std::string_view{"current_type_references"},
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
             std::string_view{"project_namespaces"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
@@ -806,6 +807,10 @@ public:
             "PRIMARY KEY(project_id,entity_id));"
             "CREATE INDEX IF NOT EXISTS function_current_prototypes_identity ON function_current_prototypes(project_id,"
             "signature_id,entity_id);"
+            "CREATE TABLE IF NOT EXISTS current_type_references(project_id TEXT NOT NULL,owner_kind TEXT NOT NULL,"
+            "owner_id TEXT NOT NULL,type_id TEXT NOT NULL,PRIMARY KEY(project_id,owner_kind,owner_id,type_id));"
+            "CREATE INDEX IF NOT EXISTS current_type_references_by_target ON "
+            "current_type_references(project_id,type_id,owner_kind,owner_id);"
             "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
             "name TEXT NOT NULL,namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,event_id TEXT NOT NULL,"
             "sequence_key TEXT NOT NULL,"
@@ -2557,18 +2562,32 @@ public:
     /// Resolves one newest bookmark for each address in a bounded Listing page with one indexed SQL statement.
     [[nodiscard]] core::Result<std::vector<core::ListingBookmark>>
     listing_bookmarks_at_addresses(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_projection.listing_bookmarks_at_addresses",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.bookmarks.requested_address_count",
+                       static_cast<std::int64_t>(addresses.size()));
         constexpr std::size_t maximum_address_count = 512U;
-        if (addresses.size() > maximum_address_count)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Listing bookmark address batch must not exceed 512"));
-        if (addresses.empty())
+        if (addresses.size() > maximum_address_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Listing bookmark address batch must not exceed 512");
+            span.fail(error, "address_batch_exceeded_limit");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
             return std::vector<core::ListingBookmark>{};
+        }
 
         std::set<core::Address> unique_addresses(addresses.begin(), addresses.end());
+        span.attribute("recode.storage.bookmarks.unique_address_count",
+                       static_cast<std::int64_t>(unique_addresses.size()));
         std::scoped_lock writer_lock{writer_mutex_};
-        if (!connection_ || !project_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite projection store is not open"));
+        if (!connection_ || !project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite projection store is not open");
+            span.fail(error, "projection_not_open");
+            return std::unexpected(error);
+        }
 
         std::string query =
             "WITH requested(address_space,address) AS (VALUES ";
@@ -2583,25 +2602,35 @@ public:
             values.push_back(address.space.name());
             values.push_back(std::to_string(address.offset));
         }
+        // `requested` is at most one Listing page. Make it the outer loop and seek the composite address index for
+        // each item; the reverse join order scans every bookmark in the project before filtering the page and can
+        // turn a 512-address read into a project-wide scan.
         query += "), ranked AS (SELECT b.bookmark_id,b.entry_id,b.address_space,b.address,b.color,b.comment,b.name,"
                  "b.category,CAST(b.last_modified AS TEXT) AS last_modified,b.source,"
                  "ROW_NUMBER() OVER(PARTITION BY b.address_space,b.address ORDER BY b.last_modified DESC,"
-                 "b.bookmark_id COLLATE BINARY ASC) AS marker_rank FROM listing_bookmarks b "
-                 "JOIN requested r ON r.address_space=b.address_space AND r.address=b.address WHERE b.project_id=?) "
+                 "b.bookmark_id COLLATE BINARY ASC) AS marker_rank FROM requested r CROSS JOIN "
+                 "listing_bookmarks b INDEXED BY listing_bookmarks_by_address "
+                 "WHERE b.project_id=? AND b.address_space=r.address_space AND b.address=r.address) "
                  "SELECT bookmark_id,entry_id,address_space,address,color,comment,name,category,last_modified,source "
                  "FROM ranked WHERE marker_rank=1;";
         values.push_back(project_->value());
         const auto rows = connection_->query_text_rows(query, values);
-        if (!rows)
+        if (!rows) {
+            span.fail(rows.error(), "sqlite_query_failed");
             return std::unexpected(rows.error());
+        }
         std::vector<core::ListingBookmark> bookmarks;
         bookmarks.reserve(std::min(rows->size(), unique_addresses.size()));
         for (const auto& row : *rows) {
             auto bookmark = sqlite_bookmark_detail::decode_row(row);
-            if (!bookmark)
+            if (!bookmark) {
+                span.fail(bookmark.error(), "bookmark_decode_failed");
                 return std::unexpected(bookmark.error());
+            }
             bookmarks.push_back(std::move(*bookmark));
         }
+        span.attribute("recode.storage.bookmarks.returned_count", static_cast<std::int64_t>(bookmarks.size()));
+        span.result("indexed_address_batch");
         return bookmarks;
     }
 
@@ -6261,6 +6290,7 @@ private:
             std::string sequence_key;
             std::string created_key;
             std::string signature_id;
+            std::vector<std::string> type_references;
             std::vector<BodyRangeRow> ranges;
         };
         if (events.empty())
@@ -6315,6 +6345,23 @@ private:
                                        : has_signature != "0" || !row.signature_id.empty()))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Function projection batch contains invalid identity or fields"));
+            if (has_signature == "1") {
+                std::set<std::string, std::less<>> referenced_type_ids;
+                const auto return_type = field("signature.return_type");
+                if (!return_type.empty())
+                    referenced_type_ids.emplace(return_type);
+                const auto parameter_count = parse_number(field("signature.parameter_count"));
+                if (!parameter_count || *parameter_count > 4096U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function signature contains an invalid parameter count for type-reference indexing"));
+                for (std::uint64_t ordinal{}; ordinal < *parameter_count; ++ordinal) {
+                    const auto parameter_type = field("signature.parameter." + std::to_string(ordinal) + ".type");
+                    if (!parameter_type.empty())
+                        referenced_type_ids.emplace(parameter_type);
+                }
+                row.type_references.assign(referenced_type_ids.begin(), referenced_type_ids.end());
+            }
             row.entry = *entry;
             row.end = *end;
             row.ranges.reserve(static_cast<std::size_t>(*range_count));
@@ -6398,12 +6445,32 @@ private:
                                  "function_current_by_range", "function_current_prototypes"})
             if (const auto removed = delete_index_rows(table); !removed)
                 return removed;
+        const auto ids_per_reference_delete = std::max<std::size_t>(1U, variable_limit - 1U);
+        for (std::size_t first{}; first < rows.size(); first += ids_per_reference_delete) {
+            const auto count = std::min(ids_per_reference_delete, rows.size() - first);
+            std::string sql{
+                "DELETE FROM current_type_references WHERE project_id=? AND owner_kind='function' AND owner_id IN ("};
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+            }
+            sql += ");";
+            std::vector<SqliteParameter> values;
+            values.reserve(count + 1U);
+            values.emplace_back(SqliteTextView{project_->value()});
+            for (std::size_t index{}; index < count; ++index)
+                values.emplace_back(SqliteTextView{rows[first + index].entity_id});
+            if (const auto removed = connection_->execute_cached(sql, values); !removed)
+                return std::unexpected(removed.error());
+        }
 
         std::vector<SqliteParameter> functions;
         std::vector<SqliteParameter> current_events;
         std::vector<SqliteParameter> names;
         std::vector<SqliteParameter> entries;
         std::vector<SqliteParameter> prototypes;
+        std::vector<SqliteParameter> type_reference_rows;
         std::vector<SqliteParameter> ranges;
         functions.reserve(rows.size() * 7U);
         current_events.reserve(rows.size() * 6U);
@@ -6430,6 +6497,10 @@ private:
             detail::append_sqlite_parameters(prototypes, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
                                      SqliteTextView{row.signature_id}, SqliteTextView{row.event_id},
                                      SqliteTextView{row.sequence_key});
+            for (const auto& referenced_type_id : row.type_references)
+                detail::append_sqlite_parameters(type_reference_rows, SqliteTextView{project_->value()},
+                                                 SqliteTextView{"function"}, SqliteTextView{row.entity_id},
+                                                 SqliteTextView{referenced_type_id});
             for (const auto& range : row.ranges)
                 detail::append_sqlite_parameters(ranges, SqliteTextView{project_->value()}, SqliteTextView{range.space},
                                          SqliteTextView{range.start}, SqliteTextView{range.end},
@@ -6466,6 +6537,11 @@ private:
                 "INSERT INTO function_current_prototypes(project_id,entity_id,signature_id,event_id,sequence_key) VALUES ",
                 " ON CONFLICT(project_id,entity_id) DO UPDATE SET signature_id=excluded.signature_id,"
                 "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 5U, prototypes);
+            !written)
+            return written;
+        if (const auto written = execute_rows(
+                "INSERT OR IGNORE INTO current_type_references(project_id,owner_kind,owner_id,type_id) VALUES ",
+                ";", 4U, type_reference_rows);
             !written)
             return written;
         return execute_rows(
@@ -7063,6 +7139,12 @@ private:
             delete_documents += ");";
             if (const auto removed = connection_->execute_cached(delete_documents, values); !removed)
                 return std::unexpected(removed.error());
+            std::string delete_references{
+                "DELETE FROM current_type_references WHERE project_id=? AND owner_kind='type' AND owner_id IN ("};
+            delete_references += placeholders(count);
+            delete_references += ");";
+            if (const auto removed = connection_->execute_cached(delete_references, values); !removed)
+                return std::unexpected(removed.error());
         }
 
         const auto execute_rows = [&](std::string_view prefix, std::string_view suffix, std::size_t column_count,
@@ -7100,6 +7182,7 @@ private:
 
         std::vector<SqliteParameter> type_rows;
         std::vector<SqliteParameter> current_event_rows;
+        std::vector<SqliteParameter> type_reference_rows;
         type_rows.reserve(types.size() * 6U);
         current_event_rows.reserve(types.size() * 6U);
         for (const auto& type : types) {
@@ -7118,6 +7201,33 @@ private:
             detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()}, SqliteTextView{"type"},
                                      SqliteTextView{type.id}, SqliteTextView{event.event_id.value()},
                                      padded_decimal(event.global_sequence), padded_decimal(event.created_at));
+            std::set<std::string, std::less<>> referenced_type_ids;
+            const auto element_type = fields.find("element_type");
+            if (element_type != fields.end() && !element_type->second.empty())
+                referenced_type_ids.emplace(element_type->second);
+            const auto field_count = static_cast<std::uint64_t>(std::stoull(fields.at("field_count")));
+            for (std::uint64_t ordinal{}; ordinal < field_count; ++ordinal) {
+                const auto field_type = fields.find("field." + std::to_string(ordinal) + ".type_id");
+                if (field_type != fields.end() && !field_type->second.empty())
+                    referenced_type_ids.emplace(field_type->second);
+            }
+            if (fields.at("has_signature") == "1") {
+                const auto return_type = fields.find("signature.return_type");
+                if (return_type != fields.end() && !return_type->second.empty())
+                    referenced_type_ids.emplace(return_type->second);
+                const auto parameter_count = static_cast<std::uint64_t>(
+                    std::stoull(fields.at("signature.parameter_count")));
+                for (std::uint64_t ordinal{}; ordinal < parameter_count; ++ordinal) {
+                    const auto parameter_type = fields.find(
+                        "signature.parameter." + std::to_string(ordinal) + ".type_id");
+                    if (parameter_type != fields.end() && !parameter_type->second.empty())
+                        referenced_type_ids.emplace(parameter_type->second);
+                }
+            }
+            for (const auto& referenced_type_id : referenced_type_ids)
+                detail::append_sqlite_parameters(type_reference_rows, SqliteTextView{project_->value()},
+                                                 SqliteTextView{"type"}, SqliteTextView{type.id},
+                                                 SqliteTextView{referenced_type_id});
         }
         if (const auto written = execute_rows(
                 "INSERT INTO data_types(entity_id,name,kind,size,payload,revision) VALUES ",
@@ -7129,6 +7239,11 @@ private:
                 "INSERT INTO current_entity_events(project_id,aggregate_kind,entity_id,event_id,sequence_key,created_key) VALUES ",
                 " ON CONFLICT(project_id,aggregate_kind,entity_id) DO UPDATE SET event_id=excluded.event_id,"
                 "sequence_key=excluded.sequence_key,created_key=excluded.created_key;", 6U, current_event_rows);
+            !written)
+            return written;
+        if (const auto written = execute_rows(
+                "INSERT OR IGNORE INTO current_type_references(project_id,owner_kind,owner_id,type_id) VALUES ",
+                ";", 4U, type_reference_rows);
             !written)
             return written;
 
@@ -7825,6 +7940,10 @@ private:
         } else if (event.event_type == "TypeRemoved") {
             const std::vector<std::string> values{field("id")};
             entity_result = execute_entity("DELETE FROM data_types WHERE entity_id=?;", values);
+            if (entity_result)
+                entity_result = execute_entity(
+                    "DELETE FROM current_type_references WHERE project_id=? AND owner_kind='type' AND owner_id=?;",
+                    std::array<SqliteParameter, 2>{project_->value(), field("id")});
         } else if (event.event_type == "GeneratedSourceFileRemoved") {
             const auto fields = core::events::decode_fields(event.payload);
             if (event.schema_version != core::events::event_schema_versions::generated_source_file_removed ||
@@ -9268,7 +9387,7 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 50> derived_tables{
+        static constexpr std::array<std::string_view, 51> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_scope_row_counts", "listing_rank_dirty_scopes",
@@ -9286,6 +9405,7 @@ public:
             "reference_set_parts", "references_projection",
             "current_entity_events", "function_current_by_entry", "function_current_by_range",
             "function_current_by_name", "function_current_prototypes",
+            "current_type_references",
             "instruction_current_by_address", "listing_bookmarks",
             "listing_bookmark_search_fts"};
         for (const auto table : derived_tables) {

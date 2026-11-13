@@ -3354,6 +3354,69 @@ public:
         return result;
     }
 
+    /// Selects a bounded page of current type/function owners from the reverse type-reference index.
+    /// Element, structure-field, and signature references share one indexed owner/type edge table.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelTypeReferenceOwner>>
+    type_reference_owners(std::string_view type_id, std::string_view owner_kind,
+                          std::string_view after_owner_id, std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.type_reference_owners", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.type_reference.owner_kind", owner_kind);
+        span.attribute("recode.storage.sqlite.type_reference.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || type_id.empty() || type_id.size() > 4096U || after_owner_id.size() > 4096U ||
+            (owner_kind != "type" && owner_kind != "function") || limit == 0U || limit > 1001U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Type-reference owner lookup is outside its supported bounds");
+            span.fail(error, "validate_type_reference_lookup");
+            return std::unexpected(error);
+        }
+
+        std::string sql;
+        std::vector<std::string> parameters;
+        if (owner_kind == "function") {
+            sql = "SELECT edge.owner_id FROM current_type_references edge "
+                  "INDEXED BY current_type_references_by_target "
+                  "JOIN current_entity_events current ON current.project_id=edge.project_id "
+                  "AND current.aggregate_kind='function' AND current.entity_id=edge.owner_id "
+                  "WHERE edge.project_id=? AND edge.type_id=? AND edge.owner_kind='function' "
+                  "AND edge.owner_id>? ORDER BY edge.owner_id LIMIT ?;";
+            parameters = {project_.value(), std::string{type_id}, std::string{after_owner_id},
+                          std::to_string(limit)};
+        } else {
+            sql = "SELECT edge.owner_id FROM current_type_references edge "
+                  "INDEXED BY current_type_references_by_target "
+                  "JOIN current_entity_events current ON current.project_id=? "
+                  "AND current.aggregate_kind='type' AND current.entity_id=edge.owner_id "
+                  "WHERE edge.project_id=? AND edge.type_id=? AND edge.owner_kind='type' AND edge.owner_id<>? "
+                  "AND edge.owner_id>? ORDER BY edge.owner_id LIMIT ?;";
+            parameters = {project_.value(), project_.value(), std::string{type_id}, std::string{type_id},
+                          std::string{after_owner_id}, std::to_string(limit)};
+        }
+
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_type_reference_owners");
+            return std::unexpected(rows.error());
+        }
+        std::vector<contracts::ProjectModelTypeReferenceOwner> owners;
+        owners.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U || row.front().empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Type-reference owner index returned a malformed row");
+                span.fail(error, "validate_type_reference_owner");
+                return std::unexpected(error);
+            }
+            owners.push_back({std::string{owner_kind}, row.front()});
+        }
+        span.attribute("recode.storage.sqlite.type_reference.result_count",
+                       static_cast<std::int64_t>(owners.size()));
+        span.result("indexed_type_reference_owners_loaded");
+        return owners;
+    }
+
     /// Resolves selected exact type-name owners from the current indexed type-name documents.
     /// @param names Source name and namespace pairs selected by one generated header's bounded descriptor closure.
     /// @return Existing current owners in first-input order, without reading their authoritative event payloads.

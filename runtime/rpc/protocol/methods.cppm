@@ -14,6 +14,8 @@ struct MethodMetadata final {
     bool writes_state{};
     /// Whether invoking this method may change generated source files.
     bool changes_generated_source{};
+    /// Whether this read-only handler uses immutable snapshots and may run alongside other reads.
+    bool parallel_read{};
 };
 
 /// Returns the stable metadata inventory for directly dispatched backend methods.
@@ -68,18 +70,18 @@ struct MethodMetadata final {
         MethodMetadata{"runtimePatch/editFunction", true},
         MethodMetadata{"search/delete", true},
         MethodMetadata{"search/global"},
-        MethodMetadata{"source/map"},
+        MethodMetadata{"source/map", false, false, true},
         MethodMetadata{"source/refreshEntity", true, true},
         MethodMetadata{"source/renameSymbol", true, true},
         MethodMetadata{"source/renameNamespace", true, true},
-        MethodMetadata{"source/resolveAddress"},
-        MethodMetadata{"source/resolveSymbol"},
-        MethodMetadata{"source/file/get"},
+        MethodMetadata{"source/resolveAddress", false, false, true},
+        MethodMetadata{"source/resolveSymbol", false, false, true},
+        MethodMetadata{"source/file/get", false, false, true},
         MethodMetadata{"source/file/layout/set", true, true},
-        MethodMetadata{"source/file/search"},
+        MethodMetadata{"source/file/search", false, false, true},
         MethodMetadata{"source/entity/location/set", true, true},
         MethodMetadata{"source/collectStructureMethods", true, true},
-        MethodMetadata{"global/get"},
+        MethodMetadata{"global/get", false, false, true},
         MethodMetadata{"source/setBitFieldSize", true, true},
         MethodMetadata{"source/setComment", true, true},
         MethodMetadata{"source/setEnumValue", true, true},
@@ -107,10 +109,10 @@ struct MethodMetadata final {
         MethodMetadata{"taskQueue/status"},
         MethodMetadata{"type/create", true, true},
         MethodMetadata{"type/delete", true, true},
-        MethodMetadata{"type/get"},
-        MethodMetadata{"type/impact"},
+        MethodMetadata{"type/get", false, false, true},
+        MethodMetadata{"type/impact", false, false, true},
         MethodMetadata{"type/update", true, true},
-        MethodMetadata{"types/get"},
+        MethodMetadata{"types/get", false, false, true},
         MethodMetadata{"types/reports/generate"},
         MethodMetadata{"workspace/initialize", true},
         MethodMetadata{"workspace/load"},

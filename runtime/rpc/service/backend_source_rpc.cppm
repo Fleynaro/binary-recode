@@ -108,7 +108,7 @@ struct BackendSourceRpcContext final {
     /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.
     std::jthread& generation_worker;
     /// State mutex shared with the worker and request router while generated artifacts are published.
-    std::mutex& state_mutex;
+    std::shared_mutex& state_mutex;
     /// Indicates that a lock-held RPC is waiting for decompiler work whose source publisher needs the state lock.
     std::atomic_uint32_t& queued_task_waiters;
     /// Excludes source-tree mutations while allowing independent queued function files to publish concurrently.
@@ -434,6 +434,7 @@ public:
     /// Reads one global's editable presentation and indexed generated-file assignment.
     /// Expected work is one stable symbol identity lookup, one member-owner lookup, and bounded type metadata.
     [[nodiscard]] JsonValue global_get(const JsonValue& params) const;
+    [[nodiscard]] JsonValue queue_global_source_file(std::string_view symbol_id) const;
     [[nodiscard]] JsonValue publish_global_source_file(std::string_view symbol_id) const;
     [[nodiscard]] ArtifactChangeSet publish_generated_source_header_file_layout(
         const core::GeneratedSourceFile& file,
@@ -681,7 +682,8 @@ public:
         std::shared_ptr<const core::contracts::IProjectQuery> query, std::string relative_path,
         const core::FunctionSignature* comment_signature = nullptr, bool include_prototype = true,
         bool include_comments = true,
-        const source::GeneratedSourceTextContext* source_text_context = nullptr) const;
+        const source::GeneratedSourceTextContext* source_text_context = nullptr,
+        const core::GeneratedSourceFile* indexed_file_layout = nullptr) const;
 
     /// Replaces identifier tokens without changing strings or longer names.
     /// @param source Source text to inspect or transform.
@@ -825,7 +827,9 @@ public:
     /// @param include_namespace_entries Whether to map namespace wrappers for an explicitly selected grouped member.
     [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
                                                           bool include_high_pcode_source_nodes = false,
-                                                          bool include_namespace_entries = false) const;
+                                                          bool include_namespace_entries = false,
+                                                          const core::GeneratedSourceFile* indexed_file_layout =
+                                                              nullptr) const;
 
     /// Adds bounded namespace-wrapper mappings for the selected member of one grouped generated header.
     /// @param response One selected function's existing source-map response.
@@ -842,7 +846,9 @@ public:
     /// @param include_high_pcode_source_nodes Whether the response includes source-node mappings for high P-Code.
     [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
                                                           GeneratedArtifactHandle artifact,
-                                                          bool include_high_pcode_source_nodes = false) const;
+                                                          bool include_high_pcode_source_nodes = false,
+                                                          const core::GeneratedSourceFile* indexed_file_layout =
+                                                              nullptr) const;
 
     /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
     /// @param params JSON-RPC parameter object supplied by the caller.

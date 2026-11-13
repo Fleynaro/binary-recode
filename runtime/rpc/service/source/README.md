@@ -212,8 +212,10 @@ preserve cached artifacts for unrelated functions and invalidate the edited
 function so its generated files can be refreshed without rebuilding unrelated
 functions. Local type assignment persists the selected storage/type facts and
 queues the edited function through the normal durable task lane. Broader
-project/type mutations retain their dependency-indexed invalidation scope, and a canonical type edit republishes
-only the generated header bound to that type instead of invoking the full source-tree publisher. `BackendService` retains
+project/type mutations retain their dependency-indexed invalidation scope, and a canonical type edit queues
+only the generated header bound to that type instead of invoking the full source-tree publisher or waiting for
+materialization in the RPC. Type child edits use the owner identity returned by `source/resolveSymbol` to load one
+descriptor rather than enumerating unrelated project types. `BackendService` retains
 canonical query adaptation, decompiler scheduling, resource ownership, and the
 lock-scoped callbacks consumed by these services.
 

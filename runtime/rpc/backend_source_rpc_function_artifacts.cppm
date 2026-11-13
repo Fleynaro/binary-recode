@@ -29,7 +29,13 @@ namespace recode::runtime::rpc::service {
     return result;
 }
 
-void BackendSourceRpcService::append_function_declaration_source_map_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function, const std::optional<core::FunctionSignature>& signature, std::string_view source_text, std::size_t search_start, std::shared_ptr<const core::contracts::IProjectQuery> query, std::string relative_path, const core::FunctionSignature* comment_signature, bool include_prototype, bool include_comments, const source::GeneratedSourceTextContext* source_text_context) const {
+void BackendSourceRpcService::append_function_declaration_source_map_entries(
+    JsonValue::Array& entries, const core::FunctionSnapshot& function,
+    const std::optional<core::FunctionSignature>& signature, std::string_view source_text, std::size_t search_start,
+    std::shared_ptr<const core::contracts::IProjectQuery> query, std::string relative_path,
+    const core::FunctionSignature* comment_signature, bool include_prototype, bool include_comments,
+    const source::GeneratedSourceTextContext* source_text_context,
+    const core::GeneratedSourceFile* indexed_file_layout) const {
     std::vector<core::DataTypeDescriptor> types;
     constexpr std::size_t maximum_signature_type_closure{4096U};
     constexpr std::size_t query_batch_size{400U};
@@ -65,23 +71,17 @@ void BackendSourceRpcService::append_function_declaration_source_map_entries(Jso
         }
     }
 
-    std::ranges::replace(relative_path, '\\', '/');
-    if (relative_path.starts_with("recode/"))
-        relative_path.erase(0U, std::string_view{"recode/"}.size());
-    const std::filesystem::path source_path{relative_path};
-    if (source_path.is_absolute()) {
-        std::error_code relative_error;
-        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        relative_path = std::filesystem::relative(source_path, generated_root, relative_error).generic_string();
-        if (relative_error)
-            relative_path.clear();
-    }
-    if (relative_path.empty() || relative_path.front() == '/' || relative_path.find(':') != std::string::npos ||
-        relative_path.find("../") != std::string::npos || relative_path == "..")
+    const auto normalized_relative_path = GeneratedSourceRepository::generated_source_relative_path(
+        std::move(relative_path), context_.project_state.descriptor.rootPath);
+    if (normalized_relative_path)
+        relative_path = *normalized_relative_path;
+    else
         relative_path = "functions/recovered_source.cpp";
 
     auto file_id = function.key.entity.value() + ".source-map";
-    if (query) {
+    if (indexed_file_layout != nullptr && indexed_file_layout->relative_path == relative_path) {
+        file_id = indexed_file_layout->id;
+    } else if (query) {
         const auto selected_file = query->generated_source_file_by_path(relative_path);
         if (!selected_file)
             throw RpcError{-32001, "Unable to resolve generated source-map file identity: " +
@@ -685,11 +685,14 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         const bool reused_decompiler_snapshot = result != nullptr && !result->raw_instructions.empty();
         const bool reused_report_snapshot = !reused_decompiler_snapshot &&
                                             !supplied_function_instructions.empty();
+        const bool reused_instruction_provenance =
+            !reused_decompiler_snapshot && !reused_report_snapshot && result != nullptr &&
+            !result->instruction_provenance.empty();
         if (reused_decompiler_snapshot) {
             source_map_instructions = result->raw_instructions;
         } else if (reused_report_snapshot) {
             source_map_instructions = supplied_function_instructions;
-        } else {
+        } else if (!reused_instruction_provenance) {
             source_map_owned_instructions = query->instructions_in(function.body);
             source_map_instructions = source_map_owned_instructions;
         }
@@ -699,7 +702,15 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                   reused_decompiler_snapshot);
         source_map_span.attribute("recode.source.function.instructions_reused_from_report",
                                   reused_report_snapshot);
-        source_map_span.result("function_instruction_snapshot_ready");
+        source_map_span.attribute("recode.source.function.instructions_reused_from_provenance",
+                                  reused_instruction_provenance);
+        source_map_span.attribute("recode.source.function.instruction_provenance_count",
+                                  static_cast<std::int64_t>(result != nullptr
+                                                                ? result->instruction_provenance.size()
+                                                                : 0U));
+        source_map_span.result(reused_instruction_provenance
+                                   ? "listing_snapshot_skipped_provenance_available"
+                                   : "function_instruction_snapshot_ready");
         source_map_span.end();
         }
     }
@@ -908,9 +919,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                                                search_start, query, relative_path.generic_string(),
                                                                nullptr, true, true, &function_source_text_context);
             },
-        .timings = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
-                       ? std::addressof(function_artifact_timings)
-                       : nullptr};
+        .timings = std::addressof(function_artifact_timings)};
     auto build_function = function;
     if (!build_function.namespace_id.empty()) {
         // The backend's startup function inventory may retain an older display path after a namespace rename.

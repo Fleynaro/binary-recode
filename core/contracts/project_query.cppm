@@ -157,6 +157,17 @@ struct ProjectModelDataTypeNameOwnerCandidate final {
                            const ProjectModelDataTypeNameOwnerCandidate&) = default;
 };
 
+/// Identifies one current type or function signature that refers to a canonical data type.
+struct ProjectModelTypeReferenceOwner final {
+    /// Stable owner kind, currently `type` or `function`.
+    std::string owner_kind;
+    /// Stable current data-type or function identity.
+    std::string owner_id;
+
+    /// Supports deterministic provider and projection comparisons.
+    friend bool operator==(const ProjectModelTypeReferenceOwner&, const ProjectModelTypeReferenceOwner&) = default;
+};
+
 /// Carries the stable identity and current indexed display name for one generated-file global member.
 struct ProjectModelSymbolName final {
     /// Stable project symbol identity selected by the query.
@@ -1290,6 +1301,18 @@ struct ListingViewPage final {
     std::vector<ListingViewRow> rows;
 };
 
+/// Compact identity for one address-resolved Listing row, without copying its full presentation payload.
+struct ListingViewResolvedPosition final {
+    /// Absolute logical row position in the active Listing layout.
+    std::size_t position{};
+    /// Semantic row kind used by the RPC presenter to form its stable entry identity.
+    ListingViewRowKind kind{ListingViewRowKind::instruction};
+    /// Stable entity identity for headers and symbol rows; empty for instructions and unknown bytes.
+    std::string entity_id;
+    /// Presented row address, including the selected byte when unknown bytes are expanded.
+    Address address;
+};
+
 /// Compact PE section metadata whose positions refer to the selected complete Listing layout.
 struct ListingViewSegment final {
     /// Stable project identity of the memory region.
@@ -2135,6 +2158,48 @@ public:
                                            "This project query provider cannot batch-resolve Listing positions"));
     }
 
+    /// Resolves one address to its compact row identity in the same bounded scope read as its position.
+    /// The fallback preserves compatibility for alternate providers; indexed projection providers should override it
+    /// to derive the identity from the scope rows already read by their position query.
+    [[nodiscard]] virtual Result<std::optional<ListingViewResolvedPosition>>
+    listing_view_resolve_position(Address address, bool expand_unknown_bytes) const {
+        const std::array addresses{address};
+        const auto positions = listing_view_positions(addresses, expand_unknown_bytes);
+        if (!positions)
+            return std::unexpected(positions.error());
+        if (positions->size() != 1U)
+            return std::unexpected(Error::make(DiagnosticCode::projection_failure,
+                                                "Listing position provider returned an invalid result count"));
+        if (!positions->front())
+            return std::optional<ListingViewResolvedPosition>{};
+        const auto page = listing_view_page(*positions->front(), 1U, expand_unknown_bytes);
+        if (!page)
+            return std::unexpected(page.error());
+        if (page->rows.size() != 1U)
+            return std::unexpected(Error::make(DiagnosticCode::projection_failure,
+                                                "Listing position provider returned no presentation row"));
+        const auto& row = page->rows.front();
+        ListingViewResolvedPosition resolved{*positions->front(), row.kind, {}, row.address};
+        switch (row.kind) {
+            case ListingViewRowKind::function_header:
+                if (const auto* function = std::get_if<FunctionSnapshot>(&row.payload))
+                    resolved.entity_id = function->key.entity.value();
+                break;
+            case ListingViewRowKind::data_symbol:
+                if (const auto* symbol = std::get_if<Symbol>(&row.payload))
+                    resolved.entity_id = symbol->id.value();
+                break;
+            case ListingViewRowKind::segment_header:
+                if (const auto* region = std::get_if<MemoryRegion>(&row.payload))
+                    resolved.entity_id = region->id.value();
+                break;
+            case ListingViewRowKind::instruction:
+            case ListingViewRowKind::unknown_bytes:
+                break;
+        }
+        return std::optional<ListingViewResolvedPosition>{std::move(resolved)};
+    }
+
     /// Returns PE segment bounds with absolute header/end positions for one selected Listing layout.
     /// @param expand_unknown_bytes Select the same absolute position layout used by the active Listing view.
     [[nodiscard]] virtual Result<std::vector<ListingViewSegment>>
@@ -2728,6 +2793,23 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve a bounded batch of data-type names"));
+    }
+
+    /// Reads one bounded keyset page of current type/function signature references to a canonical type.
+    /// @param type_id Referenced canonical type identity.
+    /// @param owner_kind Owner family, `type` or `function`.
+    /// @param after_owner_id Exclusive stable identity cursor.
+    /// @param limit Maximum selected page plus optional look-ahead row, capped at 1,001.
+    /// @return Current owners ordered by identity, or an argument/storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelTypeReferenceOwner>>
+    type_reference_owners_checked(std::string_view type_id, std::string_view owner_kind,
+                                  std::string_view after_owner_id, std::size_t limit) const {
+        static_cast<void>(type_id);
+        static_cast<void>(owner_kind);
+        static_cast<void>(after_owner_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot read indexed type references"));
     }
 
     /// Resolves a bounded set of exact type names without hydrating one event per name.

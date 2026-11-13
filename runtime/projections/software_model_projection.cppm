@@ -2197,17 +2197,45 @@ public:
     }
 
     /// Resolves a bounded address batch against one pinned rank snapshot without one SQLite query per address.
-    [[nodiscard]] core::Result<std::vector<std::optional<std::size_t>>>
-    listing_view_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const override {
+    [[nodiscard]] core::Result<std::vector<std::optional<core::contracts::ListingViewResolvedPosition>>>
+    listing_view_resolved_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const {
         if (addresses.size() > core::contracts::maximum_listing_query_page_size)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument, "Listing address batch exceeds 512 addresses"));
         if (!pinned_listing_query_ && reference_store_) {
             const auto snapshot = pinned_snapshot();
-            if (snapshot && snapshot.get() != this)
-                return snapshot->listing_view_positions(addresses, expand_unknown_bytes);
+            if (snapshot && snapshot.get() != this) {
+                if (addresses.size() == 1U) {
+                    const auto resolved = snapshot->listing_view_resolve_position(addresses.front(),
+                                                                                   expand_unknown_bytes);
+                    if (!resolved)
+                        return std::unexpected(resolved.error());
+                    std::vector<std::optional<core::contracts::ListingViewResolvedPosition>> result;
+                    result.push_back(*resolved);
+                    return result;
+                }
+                const auto positions = snapshot->listing_view_positions(addresses, expand_unknown_bytes);
+                if (!positions)
+                    return std::unexpected(positions.error());
+                if (positions->size() != addresses.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Pinned Listing position query returned an invalid result count"));
+                std::vector<std::optional<core::contracts::ListingViewResolvedPosition>> result;
+                result.reserve(addresses.size());
+                for (std::size_t index{}; index < addresses.size(); ++index) {
+                    if ((*positions)[index])
+                        result.emplace_back(core::contracts::ListingViewResolvedPosition{
+                            *(*positions)[index], core::contracts::ListingViewRowKind::instruction, {},
+                            addresses[index]});
+                    else
+                        result.emplace_back(std::nullopt);
+                }
+                return result;
+            }
         }
-        std::vector<std::optional<std::size_t>> positions(addresses.size());
+        using Resolved = core::contracts::ListingViewResolvedPosition;
+        std::vector<std::optional<Resolved>> positions(addresses.size());
         if (addresses.empty())
             return positions;
         const auto query = listing_query_handle();
@@ -2281,11 +2309,73 @@ public:
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::resource_unavailable,
                             "Listing absolute position exceeds the addressable page range"));
-                    positions[input_index] = static_cast<std::size_t>(absolute);
+                    const auto& row = scope_rows[*local];
+                    auto resolved_address = row.address;
+                    if (expand_unknown_bytes && row.kind == core::contracts::ListingViewRowKind::unknown_bytes &&
+                        row.address.space == address.space && address.offset >= row.address.offset &&
+                        address.offset - row.address.offset < row.byte_length)
+                        resolved_address.offset += address.offset - row.address.offset;
+                    Resolved resolved{static_cast<std::size_t>(absolute), row.kind, {}, std::move(resolved_address)};
+                    switch (row.kind) {
+                        case core::contracts::ListingViewRowKind::function_header:
+                            if (const auto* function = std::get_if<core::FunctionSnapshot>(&row.payload))
+                                resolved.entity_id = function->key.entity.value();
+                            else
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::event_corrupt,
+                                    "Function-header Listing row has no function identity"));
+                            break;
+                        case core::contracts::ListingViewRowKind::data_symbol:
+                            if (const auto* symbol = std::get_if<core::Symbol>(&row.payload))
+                                resolved.entity_id = symbol->id.value();
+                            else
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::event_corrupt,
+                                    "Data-symbol Listing row has no symbol identity"));
+                            break;
+                        case core::contracts::ListingViewRowKind::segment_header:
+                            if (const auto* region = std::get_if<core::MemoryRegion>(&row.payload))
+                                resolved.entity_id = region->id.value();
+                            else
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::event_corrupt,
+                                    "Segment-header Listing row has no memory-region identity"));
+                            break;
+                        case core::contracts::ListingViewRowKind::instruction:
+                        case core::contracts::ListingViewRowKind::unknown_bytes:
+                            break;
+                    }
+                    positions[input_index] = std::move(resolved);
                 }
             }
         }
         return positions;
+    }
+
+    /// Resolves a bounded address batch to positions without hydrating full page rows a second time.
+    [[nodiscard]] core::Result<std::vector<std::optional<std::size_t>>>
+    listing_view_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const override {
+        const auto resolved = listing_view_resolved_positions(addresses, expand_unknown_bytes);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        std::vector<std::optional<std::size_t>> positions;
+        positions.reserve(resolved->size());
+        for (const auto& row : *resolved)
+            positions.push_back(row ? std::optional<std::size_t>{row->position} : std::nullopt);
+        return positions;
+    }
+
+    /// Resolves one address and returns its compact row identity from the same bounded scope read.
+    [[nodiscard]] core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>
+    listing_view_resolve_position(core::Address address, bool expand_unknown_bytes) const override {
+        const std::array addresses{std::move(address)};
+        auto resolved = listing_view_resolved_positions(addresses, expand_unknown_bytes);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        if (resolved->size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing position query returned an invalid result count"));
+        return std::move(resolved->front());
     }
 
     /// Resolves section headers and inclusive end positions using the same exact mixed-row rank layout.
@@ -4031,6 +4121,21 @@ public:
                 result.push_back({type_id, type->name, core::events::data_type_kind_name(type->kind)});
         }
         return result;
+    }
+
+    /// Reads one bounded page of indexed reverse references to a canonical type.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelTypeReferenceOwner>>
+    type_reference_owners_checked(std::string_view type_id, std::string_view owner_kind,
+                                  std::string_view after_owner_id, std::size_t limit) const override {
+        const auto entity_query = entity_query_handle();
+        if (entity_query) {
+            auto owners = (*entity_query)->type_reference_owners(type_id, owner_kind, after_owner_id, limit);
+            if (owners)
+                return std::move(*owners);
+            log_entity_query_failure("type_reference_owners", owners.error());
+            return std::unexpected(owners.error());
+        }
+        return std::unexpected(entity_query.error());
     }
 
     /// Resolves exact selected type names through one bounded SQLite name-index request.

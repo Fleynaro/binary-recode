@@ -635,7 +635,7 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
             .refresh_function_snapshot =
                 [this](std::string_view function_id) { invoke_refresh_function_snapshot(function_id); },
             .publish_global_header =
-                [this](std::string_view symbol_id) { return publish_global_source_file(symbol_id); },
+                [this](std::string_view symbol_id) { return queue_global_source_file(symbol_id); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) {
                     context_.invalidate_function_source_artifacts(function_id);
@@ -846,6 +846,26 @@ BackendSourceRpcService::type_name_for_id(std::string_view id, std::shared_ptr<c
             file.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
                                     core::GeneratedSourceEntityRole::declaration});
             return generated_source_header_content(file.relative_path, std::move(query), std::addressof(file));
+        },
+        [this, descriptors, rendered_names](std::span<const std::string> type_ids) {
+            if (type_ids.empty())
+                return;
+            // `type_detail` is request-scoped: replace any descriptors gathered while parsing a mutation with the
+            // current post-commit closure before resolving all field spellings in bounded batches.
+            descriptors->clear();
+            rendered_names->clear();
+            const auto live_query = type_lookup_query();
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!query)
+                throw RpcError{-32001, "Unable to pin a project query for type detail names"};
+            std::vector<std::string> pending_type_ids(type_ids.begin(), type_ids.end());
+            const std::unordered_set<std::string> no_owner_types;
+            const auto closure = TypeDependencyClosure::resolve(
+                no_owner_types, std::move(pending_type_ids), *descriptors,
+                [query](std::span<const std::string> ids) { return query->data_types_by_identity_checked(ids); },
+                [query](std::string_view id) { return query->data_type(id); });
+            if (!closure)
+                throw RpcError{-32001, "Unable to prefetch type detail names: " + closure.error().message};
         }}};
 }
 
@@ -878,7 +898,10 @@ BackendSourceRpcService::type_name_for_id(std::string_view id, std::shared_ptr<c
 }
 
 [[nodiscard]] JsonValue BackendSourceRpcService::type_mutation_result(std::string entity_id, std::uint64_t revision, std::string affected_type_id) {
-    return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
+    // Type edits already admitted their exact owner file into the durable source-refresh queue during commit.
+    // Keep the interactive source RPC response bounded and let the worker publish the selected header afterward.
+    return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id), true,
+                                                   false, false);
 }
 
 void BackendSourceRpcService::validate_image(const JsonValue& params) const {

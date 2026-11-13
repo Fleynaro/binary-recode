@@ -301,7 +301,30 @@ public:
             if (method->string() == "notifications/next" && notification_poller_) {
                 result = notification_poller_(actual_params);
             } else {
-                const std::scoped_lock dispatch_lock{dispatch_mutex_};
+                std::shared_lock dispatch_read_lock{dispatch_mutex_, std::defer_lock};
+                std::unique_lock dispatch_write_lock{dispatch_mutex_, std::defer_lock};
+                {
+                    telemetry::Span dispatch_wait_span{"rpc.server.dispatch_lock_wait",
+                                                       telemetry::current_operation_id(),
+                                                       telemetry::SpanKind::internal, "rpc"};
+                    dispatch_wait_span.attribute("rpc.method", telemetry_method_name);
+                    const auto wait_started_at = std::chrono::steady_clock::now();
+                    try {
+                        if (method_metadata != nullptr && method_metadata->parallel_read)
+                            dispatch_read_lock.lock();
+                        else
+                            dispatch_write_lock.lock();
+                    } catch (...) {
+                        dispatch_wait_span.fail("RPC dispatch lock could not be acquired");
+                        throw;
+                    }
+                    dispatch_wait_span.attribute(
+                        "recode.rpc.dispatch.lock_wait_us",
+                        static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::steady_clock::now() - wait_started_at)
+                                                      .count()));
+                    dispatch_wait_span.result("acquired");
+                }
                 result = handler_(method->string(), actual_params);
             }
             const auto handler_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -593,8 +616,8 @@ private:
     Transport& transport_;
     /// Method dispatcher that handles each decoded JSON-RPC request.
     Handler handler_;
-    /// Preserves the pre-existing one-request-at-a-time backend service contract under HTTP concurrency.
-    std::mutex dispatch_mutex_;
+    /// Allows audited immutable reads to overlap; writes and unclassified methods remain exclusive.
+    std::shared_mutex dispatch_mutex_;
     /// Protects stdio response framing when background threads publish notifications concurrently.
     std::mutex transport_write_mutex_;
     /// Handles the HTTP-only notifications/next method when an HTTP listener is active.

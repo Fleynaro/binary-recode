@@ -107,6 +107,9 @@ struct ListingRpcContext final {
     std::function<bool(std::string_view)> remove_bookmark;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
+    /// Callback that resolves one address and compact row identity with the same bounded scope read.
+    std::function<core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>(core::Address, bool)>
+        mixed_listing_resolved_position;
 
     /// Binds query/state references and callbacks for one request protected by the backend request lock.
     /// @param active_functions Projected functions used to build the listing response.
@@ -175,7 +178,9 @@ struct ListingRpcContext final {
             bookmark_address_loader = {},
         std::function<std::optional<JsonValue>(std::string_view)> bookmark_finder = {},
         std::function<JsonValue(const JsonValue&)> bookmark_persister = {},
-        std::function<bool(std::string_view)> bookmark_remover = {})
+        std::function<bool(std::string_view)> bookmark_remover = {},
+        std::function<core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>(core::Address, bool)>
+            mixed_resolved_position = {})
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
           listing_rows(active_rows), unknown_spans(active_unknown_spans),
@@ -198,7 +203,8 @@ struct ListingRpcContext final {
           load_bookmark_page(std::move(bookmark_page_loader)),
           load_bookmarks_at_addresses(std::move(bookmark_address_loader)), find_bookmark(std::move(bookmark_finder)),
           persist_bookmark(std::move(bookmark_persister)), remove_bookmark(std::move(bookmark_remover)),
-          synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
+          synchronize_listing_address(std::move(breakpoint_synchronizer)),
+          mixed_listing_resolved_position(std::move(mixed_resolved_position)) {}
 };
 
 /// Implements listing queries, row projection, process-local markers, settings, and breakpoint presentation.
@@ -559,6 +565,31 @@ public:
                 return "byte." + context_.address_string(row.address);
         }
         throw RpcError{-32001, "Unified Listing row payload does not match its semantic kind"};
+    }
+
+    /// Returns the stable frontend identity for compact row metadata from an address-resolved Listing query.
+    [[nodiscard]] std::string mixed_listing_entry_id(
+        const core::contracts::ListingViewResolvedPosition& row) const {
+        using Kind = core::contracts::ListingViewRowKind;
+        switch (row.kind) {
+            case Kind::segment_header:
+                if (!row.entity_id.empty())
+                    return "segment." + row.entity_id;
+                break;
+            case Kind::function_header:
+                if (!row.entity_id.empty())
+                    return "header." + row.entity_id;
+                break;
+            case Kind::data_symbol:
+                if (!row.entity_id.empty())
+                    return "data." + row.entity_id;
+                break;
+            case Kind::instruction:
+                return "entry." + context_.address_string(row.address);
+            case Kind::unknown_bytes:
+                return "byte." + context_.address_string(row.address);
+        }
+        throw RpcError{-32001, "Unified Listing row has no stable entity identity"};
     }
 
     /// Maps rich reference semantics into the stable coarse XREF display category.
@@ -1569,9 +1600,18 @@ public:
         const auto offset = static_cast<std::size_t>(offset_value->integer());
         const auto limit = std::min<std::size_t>(static_cast<std::size_t>(limit_value->integer()), maximum_page_size);
         const auto target = context_.parse_address(required_string(params, "address"));
-        const auto target_position = listing_position(target);
-        const auto target_id = target_position ? listing_entry_id_at(*target_position)
-                                               : "entry." + context_.address_string(target);
+        std::string target_id;
+        if (context_.mixed_listing_resolved_position) {
+            const auto resolved = context_.mixed_listing_resolved_position(target, show_unknown_bytes());
+            if (!resolved)
+                throw RpcError{-32001, "Unable to resolve Listing XREF target: " + resolved.error().message};
+            target_id = *resolved ? mixed_listing_entry_id(**resolved)
+                                  : "entry." + context_.address_string(target);
+        } else {
+            const auto target_position = listing_position(target);
+            target_id = target_position ? listing_entry_id_at(*target_position)
+                                        : "entry." + context_.address_string(target);
+        }
         const auto page_result = context_.reference_page_to(target, offset, limit);
         if (!page_result)
             throw RpcError{-32001, "Unable to read Listing XREF page: " + page_result.error().message};
@@ -1606,6 +1646,21 @@ public:
         span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(logical_entry_count()));
         context_.validate_image(params);
         const auto address = context_.parse_address(required_string(params, "address"));
+        if (context_.mixed_listing_resolved_position) {
+            const auto resolved = context_.mixed_listing_resolved_position(address, show_unknown_bytes());
+            if (!resolved)
+                throw RpcError{-32001, "Unable to resolve Listing position: " + resolved.error().message};
+            if (!*resolved) {
+                span.result("address_not_found");
+                throw RpcError{-32602, "Address does not identify a listing entry"};
+            }
+            const auto& row = **resolved;
+            span.result("position_resolved");
+            return object({{"imageId", context_.image_id},
+                           {"position", static_cast<std::int64_t>(row.position)},
+                           {"entryId", mixed_listing_entry_id(row)},
+                           {"address", context_.address_string(row.address)}});
+        }
         if (context_.mixed_listing_positions) {
             const std::array addresses{address};
             const auto positions = context_.mixed_listing_positions(addresses, show_unknown_bytes());

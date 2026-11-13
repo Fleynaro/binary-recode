@@ -1494,6 +1494,46 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     changes.revision = changes.source_version;
     return changes;
 }
+[[nodiscard]] JsonValue BackendSourceRpcService::queue_global_source_file(std::string_view symbol_id) const {
+    telemetry::Span span{"source.global_source_file.queue", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    if (!context_.project_state.facade)
+        throw RpcError{-32001, "A project must be open before publishing a generated source file."};
+    const auto live_query = context_.project_state.facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin project metadata for the global source-file update."};
+
+    const auto canonical_id = canonical_global_symbol_id(query, symbol_id);
+    std::string owner_member_id;
+    const auto owner = generated_global_file_owner(query, symbol_id, canonical_id, owner_member_id);
+    if (!owner)
+        throw RpcError{-32001, "The selected global has no registered generated source file."};
+
+    const std::vector<decompilation_index::DependencyKey> no_dependencies;
+    const std::vector<std::string> no_function_seeds;
+    const std::vector<core::SourceFileIdentity> no_include_seeds;
+    const std::vector<core::SourceFileIdentity> source_file_seeds{core::SourceFileIdentity{owner->id}};
+    const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
+        no_dependencies, no_function_seeds, false, 0, {}, true, context_.source_state.source_revision,
+        no_include_seeds, source_file_seeds);
+    if (!queued)
+        throw RpcError{-32001, "The global's generated header could not be queued: " + queued.error().message};
+    JsonValue::Array changed_files;
+    JsonValue::Array removed_files;
+    JsonValue::Array invalidated_files{owner->relative_path};
+    auto result = object({{"changedFiles", std::move(changed_files)},
+                          {"removedFiles", std::move(removed_files)},
+                          {"invalidatedFiles", std::move(invalidated_files)},
+                          {"sourceVersion", static_cast<std::int64_t>(source_version())},
+                          {"publicationPending", true}})
+                      .object();
+    result.emplace("entityId", std::string{symbol_id});
+    span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(owner->members.size()));
+    span.attribute("recode.source.file.relative_path", owner->relative_path);
+    span.result("queued");
+    return JsonValue{std::move(result)};
+}
 [[nodiscard]] JsonValue BackendSourceRpcService::publish_global_source_file(std::string_view symbol_id) const {
     telemetry::Span span{"source.global_source_file.publish", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
@@ -1510,10 +1550,11 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     if (!owner)
         throw RpcError{-32001, "The selected global has no registered generated source file."};
 
-    auto changes = publish_generated_source_header_file_layout(*owner);
+    const auto changes = publish_generated_source_header_file_layout(*owner);
     auto result = changes.to_json().object();
     result.emplace("entityId", std::string{symbol_id});
     span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(owner->members.size()));
+    span.attribute("recode.source.file.relative_path", owner->relative_path);
     span.result("published");
     return JsonValue{std::move(result)};
 }

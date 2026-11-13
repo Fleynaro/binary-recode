@@ -438,9 +438,11 @@ private:
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
 /// analytical rows always originate from the native query view. Separate
 /// lifecycle, canonical-query, listing-presentation, and source-presentation
-/// state bundles make those ownership boundaries explicit. The request gate
-/// serializes RPC calls, while the state mutex also coordinates background
-/// source generation and can be released during a gated lifecycle drain.
+/// state bundles make those ownership boundaries explicit. The request and
+/// state gates allow only audited immutable source/type reads to overlap; all
+/// mutations and methods with process-local mutable caches remain exclusive.
+/// The state mutex also coordinates background source generation and can be
+/// released during a gated lifecycle drain.
 class BackendService final {
 public:
     /// Starts one process-wide runtime core and selects debugger and SQLite policies.
@@ -520,7 +522,11 @@ public:
     /// @param method RPC method name or HTTP verb selected for dispatch.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
-        std::unique_lock request_lock{request_mutex_, std::defer_lock};
+        const auto* method_metadata = recode::runtime::rpc::protocol::find_method(method);
+        const bool parallel_read = method_metadata != nullptr && method_metadata->parallel_read;
+        std::shared_lock request_read_lock{request_mutex_, std::defer_lock};
+        std::unique_lock request_write_lock{request_mutex_, std::defer_lock};
+        std::shared_lock state_read_lock{mutex_, std::defer_lock};
         std::unique_lock lock{mutex_, std::defer_lock};
         {
             telemetry::Span lock_wait_span{"rpc.backend.lock_wait", telemetry::current_operation_id(),
@@ -528,8 +534,13 @@ public:
             lock_wait_span.attribute("rpc.method", method.substr(0, 128U));
             const auto wait_started = std::chrono::steady_clock::now();
             try {
-                request_lock.lock();
-                lock.lock();
+                if (parallel_read) {
+                    request_read_lock.lock();
+                    state_read_lock.lock();
+                } else {
+                    request_write_lock.lock();
+                    lock.lock();
+                }
             } catch (...) {
                 lock_wait_span.fail("Backend RPC dispatch lock could not be acquired");
                 throw;
@@ -542,7 +553,6 @@ public:
         }
         telemetry::Span handler_span{"rpc.backend.handler", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "rpc"};
-        const auto* method_metadata = recode::runtime::rpc::protocol::find_method(method);
         const bool debugger_prefix = method.starts_with("debug/");
         handler_span.attribute("recode.rpc.handler.method_class",
                                method_metadata != nullptr ? "catalogued" : debugger_prefix ? "debugger_prefix"
@@ -750,7 +760,7 @@ public:
         if (method == "type/create")
             return source_rpc_.type_rpc_service().type_create(params);
         if (method == "type/update")
-            return source_rpc_.type_rpc_service().type_update(params, true, true);
+            return source_rpc_.type_rpc_service().type_update(params, true, false);
         if (method == "type/delete")
             return source_rpc_.type_rpc_service().type_delete(params);
         if (method == "type/impact")
@@ -2250,7 +2260,7 @@ private:
     /// Stops project source generation before releasing project-scoped state; durable generated outputs remain on disk.
     /// @param state_lock Owned backend-state lock temporarily released while the worker drains; the request gate keeps
     /// concurrent RPC dispatch from observing the lifecycle transition.
-    void close_project(std::unique_lock<std::mutex>& state_lock) noexcept {
+    void close_project(std::unique_lock<std::shared_mutex>& state_lock) noexcept {
         telemetry::Span span{"rpc.backend.project_close", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.source.generated_files_preserved", true);
@@ -2358,7 +2368,7 @@ private:
     /// @param defer_model_refresh True only while a new migration project is awaiting its first committed import event.
     /// @throws RpcError when a required field, optional fixture profile, native open, load, or seed write fails.
     /// @post Ordinary descriptors and loaded PE images agree; migrated projects use only their archived entities.
-    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock,
+    void open_descriptor(JsonValue descriptor, std::unique_lock<std::shared_mutex>& state_lock,
                          bool defer_model_refresh = false) {
         service::BackendProjectDescriptor next;
         next.id = required_string(descriptor, "id");
@@ -2693,7 +2703,7 @@ private:
     /// Builds the narrow lifecycle adapter used by project and workspace endpoints.
     /// The caller holds the request gate and state lock for every callback invocation.
     /// @param state_lock Backend-state lock passed to callbacks that drain workers during a transition.
-    [[nodiscard]] ProjectRpcContext project_rpc_context(std::unique_lock<std::mutex>& state_lock) {
+    [[nodiscard]] ProjectRpcContext project_rpc_context(std::unique_lock<std::shared_mutex>& state_lock) {
         auto* state_lock_ptr = &state_lock;
         return ProjectRpcContext{
             .project_open = static_cast<bool>(project_state_.facade),
@@ -2893,7 +2903,8 @@ private:
     /// @param state_lock Backend-state lock protecting the current project transition and cleanup.
     /// @return Project identity, exact entity counts, and event/projection/object-store sizes.
     /// @throws RpcError when the source, destination, exporter, event commit, or project descriptor is invalid.
-    [[nodiscard]] JsonValue migrate_project(const JsonValue& params, std::unique_lock<std::mutex>& state_lock) {
+    [[nodiscard]] JsonValue migrate_project(const JsonValue& params,
+                                           std::unique_lock<std::shared_mutex>& state_lock) {
         telemetry::Span span{"rpc.project.migrate", telemetry::current_operation_id(),
                              telemetry::SpanKind::server, "migration"};
         /// Logs an operation-level failure even when request or destination validation exits before extraction.
@@ -4091,7 +4102,14 @@ private:
             },
             [this](std::string_view id) { return find_listing_bookmark(id); },
             [this](const JsonValue& bookmark) { return persist_listing_bookmark(bookmark); },
-            [this](std::string_view id) { return remove_listing_bookmark(id); }}};
+            [this](std::string_view id) { return remove_listing_bookmark(id); },
+            [project_query](core::Address address, bool expand_unknown_bytes) {
+                if (!project_query)
+                    return core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>{
+                        std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                          "Project mixed Listing query is unavailable"))};
+                return project_query->listing_view_resolve_position(std::move(address), expand_unknown_bytes);
+            }}};
     }
 
     /// Identifies the loaded module that belongs to the analyzed PE for one explicitly selected debugger session.
@@ -5869,8 +5887,8 @@ private:
     service::BackendSourceState source_state_;
     /// Mutex that protects the associated mutable state from concurrent access.
     /// Serializes RPC lifecycles while a project transition releases the state mutex to drain background work.
-    mutable std::mutex request_mutex_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex request_mutex_;
+    mutable std::shared_mutex mutex_;
     /// Counts lock-held RPCs awaiting decompiler workers so output publishers can break state-lock cycles safely.
     std::atomic_uint32_t queued_task_waiters_{};
     /// Excludes source-tree mutations while allowing independent queued function files to publish concurrently.

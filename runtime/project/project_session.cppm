@@ -6429,9 +6429,20 @@ public:
         type.name = core::events::source_data_type_identifier(type.source_name, type.kind);
         type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
         auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
+        std::vector<core::SourceFileIdentity> source_file_regeneration_seeds;
+        const std::array<core::GeneratedSourceFileMember, 1U> declaration_member{{
+            {core::GeneratedSourceEntityKind::data_type, type.id,
+             core::GeneratedSourceEntityRole::declaration}}};
+        const auto owners = projection_->generated_source_member_owners(declaration_member);
+        if (!owners)
+            return std::unexpected(owners.error());
+        source_file_regeneration_seeds.reserve(owners->size());
+        for (const auto& owner : *owners)
+            source_file_regeneration_seeds.emplace_back(owner.file_id);
         const auto correlation = core::CorrelationId{core::make_identifier("type", next_operation_++)};
         const auto event = core::events::type_state_changed(config_.id, type, correlation);
-        const auto committed = commit(std::span{&event, 1}, expected, std::move(refresh_keys));
+        const auto committed = commit(std::span{&event, 1}, expected, std::move(refresh_keys), {}, {},
+                                      std::move(source_file_regeneration_seeds));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;

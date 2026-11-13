@@ -436,13 +436,25 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
             core::Error::make(core::DiagnosticCode::invalid_argument,
                               "Generated function layout preparation exceeds its 64-function working-set bound"));
 
-    std::unique_lock state_lock{context_.state_mutex};
+    std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
+    auto lock_wait_started_at = std::chrono::steady_clock::now();
+    state_lock.lock();
+    span.attribute("recode.source.layout.state_mutex_wait_us",
+                   static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - lock_wait_started_at)
+                                                 .count()));
     const auto facade = context_.project_state.facade;
     if (!facade)
         return std::unexpected(
             core::Error::make(core::DiagnosticCode::resource_unavailable,
                               "A project must be open before preparing function source layouts"));
-    std::unique_lock publication_lock{context_.source_publication_mutex};
+    std::unique_lock publication_lock{context_.source_publication_mutex, std::defer_lock};
+    lock_wait_started_at = std::chrono::steady_clock::now();
+    publication_lock.lock();
+    span.attribute("recode.source.layout.publication_mutex_wait_us",
+                   static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - lock_wait_started_at)
+                                                 .count()));
     const auto live_query = facade->query();
     if (!live_query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,

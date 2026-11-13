@@ -48,6 +48,8 @@ struct TypeRpcContext final {
     std::function<std::string(const core::DataTypeDescriptor&,
                               std::shared_ptr<const core::contracts::IProjectQuery>)>
         render_type_source;
+    /// Callback that batch-loads names referenced by one type detail DTO into the request-local name cache.
+    std::function<void(std::span<const std::string>)> prefetch_type_names;
 
     /// Captures borrowed presentation state and callbacks for one lock-protected RPC request.
     /// @param active_facade Project facade that owns the current project operations.
@@ -60,6 +62,7 @@ struct TypeRpcContext final {
     /// @param function_mutation_result_builder Builds one function-scoped mutation response without a tree scan.
     /// @param type_header_publisher Renders and writes only the header bound to the changed type or file.
     /// @param type_source_renderer Renders one selected descriptor with the generated-source type renderer.
+    /// @param type_name_prefetcher Batch-loads the selected descriptor's referenced type-name closure.
     TypeRpcContext(std::shared_ptr<api::ProjectFacade> active_facade, std::string active_project_root,
                    std::uint64_t& active_marker_sequence,
                    std::function<std::string(std::string_view)> type_name_resolver,
@@ -70,13 +73,15 @@ struct TypeRpcContext final {
                    std::function<ArtifactChangeSet(std::string_view)> source_file_publisher = {},
                    std::function<std::string(
                        const core::DataTypeDescriptor&, std::shared_ptr<const core::contracts::IProjectQuery>)>
-                       type_source_renderer = {})
+                       type_source_renderer = {},
+                   std::function<void(std::span<const std::string>)> type_name_prefetcher = {})
         : facade(std::move(active_facade)), project_root(std::move(active_project_root)),
           marker_sequence(active_marker_sequence), type_name(std::move(type_name_resolver)),
           last_modified(std::move(last_modified_resolver)), source_version(std::move(source_version_provider)),
           invalidate_type_dependents(std::move(type_dependent_invalidator)),
           function_source_mutation_result(std::move(function_mutation_result_builder)),
-          publish_generated_source_file(std::move(source_file_publisher)), render_type_source(std::move(type_source_renderer)) {}
+          publish_generated_source_file(std::move(source_file_publisher)), render_type_source(std::move(type_source_renderer)),
+          prefetch_type_names(std::move(type_name_prefetcher)) {}
 };
 
 /// Owns type and generated-file RPC validation, DTO mapping, impact queries, and canonical mutations.
@@ -139,6 +144,30 @@ public:
     /// Converts one canonical descriptor into the editor detail DTO.
     /// @param type Data type descriptor to validate, persist, or render.
     [[nodiscard]] JsonValue type_detail(const core::DataTypeDescriptor& type) const {
+        if (context_.prefetch_type_names) {
+            std::vector<std::string> referenced_type_ids;
+            referenced_type_ids.reserve(type.fields.size() +
+                                         (type.function_signature ?
+                                              type.function_signature->parameters.size() + 1U : 0U));
+            for (const auto& field : type.fields)
+                if (!field.type_id.empty())
+                    referenced_type_ids.push_back(field.type_id);
+            if (type.function_signature) {
+                if (!type.function_signature->return_type.empty())
+                    referenced_type_ids.push_back(type.function_signature->return_type);
+                for (const auto& parameter : type.function_signature->parameters)
+                    if (!parameter.type_id.empty())
+                        referenced_type_ids.push_back(parameter.type_id);
+            }
+            if (!referenced_type_ids.empty()) {
+                telemetry::Span prefetch_span{"rpc.types.detail.type_name_prefetch",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
+                prefetch_span.attribute("recode.type.detail.referenced_type_count",
+                                        static_cast<std::int64_t>(referenced_type_ids.size()));
+                context_.prefetch_type_names(referenced_type_ids);
+                prefetch_span.result("type_names_prefetched");
+            }
+        }
         auto result = type_summary(type).object();
         std::uint64_t computed_size = 0;
         for (const auto& field : type.fields)
@@ -876,7 +905,7 @@ public:
 
     /// Updates a type and, when requested, moves its declaration through the shared generated-file model.
     [[nodiscard]] JsonValue type_update(const JsonValue& params, bool invalidate_type_dependents = true,
-                                        bool publish_header = true, bool include_type_details = true) {
+                                        bool publish_header = false, bool include_type_details = true) {
         telemetry::Span span{"rpc.types.update", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
         if (!context_.facade)
@@ -919,15 +948,12 @@ public:
             throw RpcError{-32602, "Unknown data type: " + id};
         if (const auto expected = expected_revision(params); expected && expected->value != existing_type->revision)
             throw RpcError{-32602, "Stale data type revision for " + id};
-        for (const auto& type : query->data_types())
-            if (type.id != id &&
-                (type.element_type == id ||
-                 std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
-                 (type.function_signature &&
-                  (type.function_signature->return_type == id ||
-                   std::ranges::any_of(type.function_signature->parameters,
-                                       [&](const auto& parameter) { return parameter.type_id == id; })))))
-                throw RpcError{-32602, "Data type has dependents: " + type.id};
+        const auto dependent_types = query->type_reference_owners_checked(id, "type", {}, 2U);
+        if (!dependent_types)
+            throw RpcError{-32001, "Unable to check type dependents: " + dependent_types.error().message};
+        for (const auto& dependent : *dependent_types)
+            if (dependent.owner_id != id)
+                throw RpcError{-32602, "Data type has dependents: " + dependent.owner_id};
         const auto owner = query->generated_source_file_for_member(
             core::GeneratedSourceEntityKind::data_type, id, core::GeneratedSourceEntityRole::declaration);
         if (!owner)
@@ -958,44 +984,79 @@ public:
         }
         return result;
     }
-    /// Computes projected type/function/file impact before an edit is committed.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Computes a bounded page of indexed type/function/file impact before an edit is committed.
+    /// @param params JSON-RPC parameter object with typeId and optional limit/typeCursor/functionCursor.
     [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
         telemetry::Span span{"rpc.types.impact", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        if (!context_.facade->query()->data_type(id))
+        const auto live_query = context_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to capture the current type impact snapshot"};
+        if (!query->data_type(id))
             throw RpcError{-32602, "Unknown data type: " + id};
+
+        const auto read_limit = [&params] {
+            const auto* value = params.find("limit");
+            if (value == nullptr)
+                return std::size_t{200U};
+            if (!value->is_number() || value->integer() < 1 || value->integer() > 1000)
+                throw RpcError{-32602, "limit must be between 1 and 1000"};
+            return static_cast<std::size_t>(value->integer());
+        };
+        const auto read_cursor = [&params](std::string_view name) {
+            const auto* value = params.find(name);
+            if (value == nullptr)
+                return std::string{};
+            if (!value->is_string() || value->string().size() > 4096U)
+                throw RpcError{-32602, std::string{name} + " must be a valid entity identity cursor"};
+            return value->string();
+        };
+        const auto limit = read_limit();
+        const auto type_cursor = read_cursor("typeCursor");
+        const auto function_cursor = read_cursor("functionCursor");
+        const bool include_current_type = type_cursor.empty();
+        const auto type_owner_limit = limit + 1U;
+        const auto type_owners = query->type_reference_owners_checked(id, "type", type_cursor, type_owner_limit);
+        if (!type_owners)
+            throw RpcError{-32001, "Unable to read affected types: " + type_owners.error().message};
+        const auto function_owners = query->type_reference_owners_checked(id, "function", function_cursor, limit + 1U);
+        if (!function_owners)
+            throw RpcError{-32001, "Unable to read affected functions: " + function_owners.error().message};
+
         JsonValue::Array types;
         JsonValue::Array functions;
         JsonValue::Array files;
         JsonValue::Array affected_paths;
         JsonValue::Array references;
-        const auto query = context_.facade->query();
-        const auto all_types = query->data_types();
-        const auto all_functions = query->functions();
-        for (const auto& type : all_types) {
-            if (type.id == id || type.element_type == id ||
-                std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
-                (type.function_signature &&
-                 (type.function_signature->return_type == id ||
-                  std::ranges::any_of(type.function_signature->parameters,
-                                      [&](const auto& parameter) { return parameter.type_id == id; }))))
-                types.emplace_back(type.id);
+        std::vector<std::string> selected_type_ids;
+        selected_type_ids.reserve(limit);
+        if (include_current_type) {
+            types.emplace_back(id);
+            selected_type_ids.emplace_back(id);
         }
+        const auto type_page_count = std::min(type_owners->size(), limit);
+        for (std::size_t index{}; index < type_page_count; ++index) {
+            types.emplace_back((*type_owners)[index].owner_id);
+            selected_type_ids.push_back((*type_owners)[index].owner_id);
+        }
+        const bool has_more_types = type_owners->size() > type_page_count;
+        const auto function_page_count = std::min(function_owners->size(), limit);
+        const bool has_more_functions = function_owners->size() > function_page_count;
+        for (std::size_t index{}; index < function_page_count; ++index)
+            functions.emplace_back((*function_owners)[index].owner_id);
+
         std::vector<core::GeneratedSourceFileMember> selected_members;
-        selected_members.reserve(types.size());
-        for (const auto& affected : types)
-            selected_members.push_back({core::GeneratedSourceEntityKind::data_type, affected.string(),
+        selected_members.reserve(selected_type_ids.size());
+        for (const auto& affected : selected_type_ids)
+            selected_members.push_back({core::GeneratedSourceEntityKind::data_type, affected,
                                         core::GeneratedSourceEntityRole::declaration});
         std::map<std::string, std::string, std::less<>> affected_files;
-        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
-        for (std::size_t offset{}; offset < selected_members.size(); offset += owner_batch_size) {
-            const auto count = std::min(owner_batch_size, selected_members.size() - offset);
-            const auto owners = query->generated_source_member_owners(
-                std::span<const core::GeneratedSourceFileMember>{selected_members}.subspan(offset, count));
+        if (!selected_members.empty()) {
+            const auto owners = query->generated_source_member_owners(selected_members);
             if (!owners)
                 throw RpcError{-32001, "Unable to resolve affected generated source files: " + owners.error().message};
             for (const auto& owner : *owners)
@@ -1005,26 +1066,33 @@ public:
             files.emplace_back(file_id);
             affected_paths.emplace_back(path);
         }
-        for (const auto& function : all_functions) {
-            if (function.signature && (function.signature->return_type.value() == id ||
-                                       std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
-                                           return parameter.type.value() == id;
-                                       })))
-                functions.emplace_back(function.key.entity.value());
-        }
+
         span.attribute("recode.types.impact.read_revision", static_cast<std::int64_t>(query->current_revision().value));
-        span.attribute("recode.types.impact.scanned_type_count", static_cast<std::int64_t>(all_types.size()));
+        span.attribute("recode.types.impact.page_limit", static_cast<std::int64_t>(limit));
+        span.attribute("recode.types.impact.selected_type_count", static_cast<std::int64_t>(types.size()));
+        span.attribute("recode.types.impact.selected_function_count", static_cast<std::int64_t>(functions.size()));
         span.attribute("recode.types.impact.affected_file_count", static_cast<std::int64_t>(affected_files.size()));
-        span.attribute("recode.types.impact.scanned_function_count", static_cast<std::int64_t>(all_functions.size()));
-        span.attribute("recode.types.impact.affected_type_count", static_cast<std::int64_t>(types.size()));
-        span.attribute("recode.types.impact.affected_function_count", static_cast<std::int64_t>(functions.size()));
+        span.attribute("recode.types.impact.has_more_types", has_more_types);
+        span.attribute("recode.types.impact.has_more_functions", has_more_functions);
         span.result("impact_computed");
-        return object({{"typeId", id},
-                       {"affectedTypeIds", std::move(types)},
-                       {"affectedFunctionIds", std::move(functions)},
-                       {"affectedFileIds", std::move(files)},
-                       {"affectedFiles", std::move(affected_paths)},
-                       {"references", std::move(references)}});
+        auto response = object({{"typeId", id},
+                                {"affectedTypeIds", std::move(types)},
+                                {"affectedFunctionIds", std::move(functions)},
+                                {"affectedFileIds", std::move(files)},
+                                {"affectedFiles", std::move(affected_paths)},
+                                {"references", std::move(references)},
+                                {"limit", static_cast<std::int64_t>(limit)},
+                                {"hasMoreAffectedTypes", has_more_types},
+                                {"hasMoreAffectedFunctions", has_more_functions}});
+        if (has_more_types && type_page_count != 0U)
+            response.object().emplace("nextTypeCursor", (*type_owners)[type_page_count - 1U].owner_id);
+        else
+            response.object().emplace("nextTypeCursor", JsonValue{});
+        if (has_more_functions && function_page_count != 0U)
+            response.object().emplace("nextFunctionCursor", (*function_owners)[function_page_count - 1U].owner_id);
+        else
+            response.object().emplace("nextFunctionCursor", JsonValue{});
+        return response;
     }
 
     /// Returns recent-first entity matches, including category defaults for an empty query.

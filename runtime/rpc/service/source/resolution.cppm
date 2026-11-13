@@ -14,7 +14,8 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 
 /// Supplies canonical query snapshots and generated-source callbacks for cursor and instruction resolution.
-/// Borrowed collections and callbacks remain valid under BackendService's serialized request lock.
+/// Borrowed collections remain stable under BackendService's shared request/state read lock; cache writes use their
+/// repository-local synchronization.
 struct SourceResolutionContext final {
     /// Read-only project query used to inspect the current model.
     std::shared_ptr<const core::contracts::IProjectQuery> query;
@@ -41,7 +42,7 @@ struct SourceResolutionContext final {
 /// Resolves source cursors and instruction addresses using canonical snapshots and generated-source maps.
 class SourceResolutionService final {
 public:
-    /// Creates a resolver whose borrowed state is protected by the caller's request lock.
+    /// Creates a resolver whose borrowed state is protected by the caller's request/state read lock.
     /// @param context Operation context carrying cancellation and logical identity into this work.
     explicit SourceResolutionService(SourceResolutionContext context) : context_(std::move(context)) {}
 

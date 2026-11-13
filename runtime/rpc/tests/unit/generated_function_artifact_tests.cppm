@@ -81,7 +81,7 @@ TEST(RuntimeRpcRecoveredSignatureSource, ParsesAllParametersFromNativeDecompiler
     rpc_service::BackendListingState listing_state;
     rpc_service::BackendSourceState source_state;
     std::jthread generation_worker;
-    std::mutex state_mutex;
+    std::shared_mutex state_mutex;
     std::atomic_uint32_t queued_task_waiters{};
     std::shared_mutex source_publication_mutex;
     const auto materialization_service =
@@ -148,7 +148,7 @@ TEST(RuntimeRpcRecoveredSignatureSource, ResolvesUniqueUnqualifiedClassReceiverT
     rpc_service::BackendListingState listing_state;
     rpc_service::BackendSourceState source_state;
     std::jthread generation_worker;
-    std::mutex state_mutex;
+    std::shared_mutex state_mutex;
     std::atomic_uint32_t queued_task_waiters{};
     std::shared_mutex source_publication_mutex;
     const auto materialization_service =

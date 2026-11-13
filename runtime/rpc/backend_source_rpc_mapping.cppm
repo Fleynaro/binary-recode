@@ -95,9 +95,11 @@ void BackendSourceRpcService::remap_source_map_ranges(JsonValue::Array& values, 
     }
 }
 
-[[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path, bool include_high_pcode_source_nodes, bool include_namespace_entries) const {
+[[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(
+    const core::FunctionSnapshot& function, std::string_view path, bool include_high_pcode_source_nodes,
+    bool include_namespace_entries, const core::GeneratedSourceFile* indexed_file_layout) const {
     auto response = generated_function_source_map(function, path, generated_function_artifact(function),
-                                                  include_high_pcode_source_nodes);
+                                                  include_high_pcode_source_nodes, indexed_file_layout);
     if (include_namespace_entries && std::filesystem::path{path}.extension() == ".h")
         append_grouped_function_namespace_source_map_entries(response, function, path);
     return response;
@@ -137,25 +139,16 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
     if (emitted_path.empty())
         return;
 
-    auto relative_path = std::filesystem::path{path}.generic_string();
-    const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-    const std::filesystem::path candidate{relative_path};
-    if (candidate.is_absolute()) {
-        std::error_code relative_error;
-        relative_path = std::filesystem::relative(candidate, generated_root, relative_error).generic_string();
-        if (relative_error)
-            return;
-    } else if (relative_path.starts_with("recode/")) {
-        relative_path.erase(0U, std::string_view{"recode/"}.size());
-    }
-    if (relative_path.empty() || relative_path.starts_with("../") || relative_path == "..")
+    auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
+        std::string{path}, context_.project_state.descriptor.rootPath);
+    if (!relative_path)
         return;
 
     auto file_id = function.key.entity.value() + ".source-map";
     if (live_query) {
         const auto pinned_query = live_query->pinned_snapshot();
         if (pinned_query) {
-            const auto selected_file = pinned_query->generated_source_file_by_path(relative_path);
+            const auto selected_file = pinned_query->generated_source_file_by_path(*relative_path);
             if (!selected_file)
                 throw RpcError{-32001, "Unable to resolve grouped namespace-map file identity: " +
                                            selected_file.error().message};
@@ -169,7 +162,7 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
         .emitted_namespace_path = emitted_path,
         .context = core::SourceMaterializationSourceMapContext{
             .file_id = std::move(file_id),
-            .relative_path = relative_path,
+            .relative_path = *relative_path,
             .file_generation = source_version(),
             .namespace_id_by_current_path = [live_query](std::string_view path)
                 -> std::optional<core::NamespaceId> {
@@ -197,7 +190,9 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
         }));
 }
 
-[[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path, GeneratedArtifactHandle artifact, bool include_high_pcode_source_nodes) const {
+[[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(
+    const core::FunctionSnapshot& function, std::string_view path, GeneratedArtifactHandle artifact,
+    bool include_high_pcode_source_nodes, const core::GeneratedSourceFile* indexed_file_layout) const {
     JsonValue::Array entries;
     JsonValue::Array mappings;
     JsonValue::Array coverage_mappings;
@@ -227,7 +222,7 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
         append_function_declaration_source_map_entries(
             entries, function, signature, header, declaration_search_start, query, header_path,
             artifact->signature ? std::addressof(*artifact->signature) : nullptr, true, true,
-            &source_text_context);
+            &source_text_context, indexed_file_layout);
     } else {
         source_for_line_map = artifact->source;
         entries = artifact->entries;
@@ -240,17 +235,32 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
                    entity_id->string() == function.key.entity.value() && edit_target != nullptr &&
                    edit_target->is_string() && edit_target->string() == "prototype";
         });
+        telemetry::Span signature_span{"source.map.function_signature_recovery", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "source"};
         auto signature = function_signature_for_source(function, artifact->source, {}, nullptr, true);
+        signature_span.attribute("recode.function.id", function.key.entity.value());
+        signature_span.attribute("recode.source.map.artifact_source_bytes",
+                                 static_cast<std::int64_t>(artifact->source.size()));
+        signature_span.result("signature_checked");
+        signature_span.end();
         if (!signature)
             signature = artifact->signature ? artifact->signature : function.signature;
         if (!signature)
             signature = recovered_parameter_signature(entries, function.key.entity.value());
         if (!has_declaration_map || signature) {
+            telemetry::Span declaration_span{"source.map.function_declaration_entries",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "source"};
             append_function_declaration_source_map_entries(
                 entries, function, signature, artifact->source, 0U, query,
                 std::filesystem::path{path}.generic_string(),
                 artifact->signature ? std::addressof(*artifact->signature) : nullptr, !has_declaration_map,
-                !has_declaration_map, &source_text_context);
+                !has_declaration_map, &source_text_context, indexed_file_layout);
+            declaration_span.attribute("recode.function.id", function.key.entity.value());
+            declaration_span.attribute("recode.source.map.entry_count",
+                                       static_cast<std::int64_t>(entries.size()));
+            declaration_span.result("declaration_entries_mapped");
+            declaration_span.end();
         }
         // Global type selections are session overlays, so patch their source-map DTOs without rebuilding a
         // potentially expensive function artifact just to move a type range to the selected canonical type.
@@ -283,33 +293,40 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
     }
     bool grouped_member{};
     bool strip_member_namespace{};
+    telemetry::Span layout_span{"source.map.function_layout_lookup", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "source"};
     if (query) {
-        auto relative_path = std::string{path};
-        std::ranges::replace(relative_path, '\\', '/');
-        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        const std::filesystem::path candidate{relative_path};
-        if (candidate.is_absolute()) {
-            std::error_code relative_error;
-            relative_path = std::filesystem::relative(candidate, generated_root, relative_error).generic_string();
-            if (relative_error)
-                relative_path.clear();
-        } else if (relative_path.starts_with("recode/")) {
-            relative_path.erase(0U, std::string_view{"recode/"}.size());
-        }
-        if (!relative_path.empty()) {
-            const auto layout = query->generated_source_file_by_path(relative_path);
-            if (layout && layout->has_value()) {
-                const auto& file = layout->value();
+        const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
+            std::string{path}, context_.project_state.descriptor.rootPath);
+        if (relative_path) {
+            const core::GeneratedSourceFile* file =
+                indexed_file_layout != nullptr && indexed_file_layout->relative_path == *relative_path
+                    ? indexed_file_layout
+                    : nullptr;
+            std::optional<core::GeneratedSourceFile> loaded_layout;
+            if (file == nullptr) {
+                auto layout = query->generated_source_file_by_path(*relative_path);
+                if (!layout)
+                    throw RpcError{-32001, "Unable to resolve generated source-file layout: " +
+                                               layout.error().message};
+                loaded_layout = std::move(*layout);
+                if (loaded_layout)
+                    file = std::addressof(*loaded_layout);
+            }
+            if (file != nullptr) {
                 grouped_member =
-                    file.kind == core::GeneratedSourceFileKind::implementation
-                        ? file.group_by_namespace
-                        : file.group_by_namespace || std::ranges::any_of(file.members, [](const auto& member) {
+                    file->kind == core::GeneratedSourceFileKind::implementation
+                        ? file->group_by_namespace
+                        : file->group_by_namespace || std::ranges::any_of(file->members, [](const auto& member) {
                               return member.entity_kind != core::GeneratedSourceEntityKind::function;
                           });
-                strip_member_namespace = file.group_by_namespace;
+                strip_member_namespace = file->group_by_namespace;
             }
         }
     }
+    layout_span.attribute("recode.function.id", function.key.entity.value());
+    layout_span.result("layout_checked");
+    layout_span.end();
     const auto source_map_signature = artifact->signature ? artifact->signature : function.signature;
     const auto emitted_function_name = TypeRendering::source_function_declaration_name(
         function.name, function.namespace_name, source_map_signature && source_map_signature->this_call);
@@ -353,6 +370,8 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
             remap_source_map_ranges(coverage_mappings, *line_map, line_offset);
         }
     } else {
+        telemetry::Span alignment_span{"source.map.function_line_alignment", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "source"};
         constexpr std::uintmax_t maximum_document_bytes = 16U * 1024U * 1024U;
         constexpr std::size_t maximum_document_lines = 250000U;
         const auto published_source = read_bounded_generated_source(path, maximum_document_bytes);
@@ -376,6 +395,13 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
             shift_source_map_ranges(mappings, line_offset);
             shift_source_map_ranges(coverage_mappings, line_offset);
         }
+        alignment_span.attribute("recode.function.id", function.key.entity.value());
+        alignment_span.attribute("recode.source.map.published_bytes",
+                                 static_cast<std::int64_t>(published_source ? published_source->size() : 0U));
+        alignment_span.attribute("recode.source.map.artifact_bytes",
+                                 static_cast<std::int64_t>(source_for_line_map.size()));
+        alignment_span.result(line_map ? "document_aligned" : "line_offset_fallback");
+        alignment_span.end();
     }
     JsonValue::Object response{{"documentPath", std::string{path}},
                                {"sourceVersion", static_cast<std::int64_t>(source_version())},
@@ -472,7 +498,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                              : selected_generated_file_path.has_value() ? "derived_generated_file"
                                                                         : "external_document";
     span.attribute("recode.rpc.source.map.lookup_mode", lookup_mode);
-    std::vector<core::GeneratedSourceFile> generated_source_files;
+    std::optional<core::GeneratedSourceFile> selected_generated_layout;
     if (query && selected_generated_file_path) {
         // Resolve only the selected physical file and its complete member list through the path index.
         auto selected_file = query->generated_source_file_by_path(*selected_generated_file_path);
@@ -482,9 +508,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
         if (*selected_file) {
             if ((**selected_file).relative_path != *selected_generated_file_path)
                 throw RpcError{-32602, "The selected generated path does not match its indexed file."};
-            generated_source_files.push_back(std::move(**selected_file));
-            const auto& selected_layout = generated_source_files.empty() ? std::optional<core::GeneratedSourceFile>{}
-                                                                          : std::optional<core::GeneratedSourceFile>{generated_source_files.back()};
+            selected_generated_layout = std::move(**selected_file);
             const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                 *selected_generated_file_path;
             std::error_code file_error;
@@ -496,9 +520,9 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
             if (file_error)
                 throw RpcError{-32001,
                                "Unable to inspect the selected generated source file: " + file_error.message()};
-            if (!materialized && selected_layout) {
+            if (!materialized && selected_generated_layout) {
                 // A deferred source/tree inventory may omit a valid indexed file. Publish only the selected file.
-                static_cast<void>(publish_generated_source_file(selected_layout->id));
+                static_cast<void>(publish_generated_source_file(selected_generated_layout->id));
                 span.attribute("recode.source.map.file_materialized_on_demand", true);
             }
         }
@@ -750,23 +774,11 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
         const auto extension = std::filesystem::path(path).extension().string();
         if (extension != ".h" && extension != ".cpp")
             throw RpcError{-32602, "functionIds are only valid for generated .h or .cpp files."};
-        auto normalized_path = path;
-        std::ranges::replace(normalized_path, '\\', '/');
-        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        std::filesystem::path path_candidate{normalized_path};
-        std::string relative_path;
-        if (path_candidate.is_absolute()) {
-            std::error_code relative_error;
-            relative_path =
-                std::filesystem::relative(path_candidate, generated_root, relative_error).generic_string();
-            if (relative_error)
-                throw RpcError{-32602, "The requested function source path is outside the generated source root."};
-        } else {
-            relative_path = path_candidate.generic_string();
-            if (relative_path.starts_with("recode/"))
-                relative_path.erase(0U, std::string_view{"recode/"}.size());
-        }
-        const auto file = query->generated_source_file_by_path(relative_path);
+        const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
+            path, context_.project_state.descriptor.rootPath);
+        if (!relative_path)
+            throw RpcError{-32602, "The requested function source path is outside the generated source root."};
+        const auto file = query->generated_source_file_by_path(*relative_path);
         if (!file)
             throw RpcError{-32001,
                            "Unable to resolve the selected generated function file: " + file.error().message};
@@ -794,25 +806,11 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     }
     auto type_lookup_cache =
         std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
-    std::optional<core::GeneratedSourceFile> selected_generated_layout;
-    if (query && std::filesystem::path{path}.extension() == ".h") {
-        auto normalized_path = path;
-        std::ranges::replace(normalized_path, '\\', '/');
-        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        const std::filesystem::path candidate{normalized_path};
-        std::string relative_path;
-        if (candidate.is_absolute()) {
-            std::error_code relative_error;
-            relative_path = std::filesystem::relative(candidate, generated_root, relative_error).generic_string();
-            if (relative_error || relative_path.starts_with("../") || relative_path == "..")
-                relative_path.clear();
-        } else {
-            relative_path = candidate.generic_string();
-            if (relative_path.starts_with("recode/"))
-                relative_path.erase(0U, std::string_view{"recode/"}.size());
-        }
-        if (!relative_path.empty()) {
-            const auto layout = query->generated_source_file_by_path(relative_path);
+    if (query && std::filesystem::path{path}.extension() == ".h" && !selected_generated_layout) {
+        const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
+            path, context_.project_state.descriptor.rootPath);
+        if (relative_path) {
+            const auto layout = query->generated_source_file_by_path(*relative_path);
             if (!layout)
                 throw RpcError{-32001,
                                "Unable to resolve generated source-file membership: " + layout.error().message};
@@ -823,7 +821,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
     std::size_t type_descriptor_requested_count{};
     std::size_t type_descriptor_result_count{};
     std::size_t type_descriptor_fallback_lookup_count{};
-    std::vector<core::GeneratedSourceFile> selected_source_files;
+    std::span<const core::GeneratedSourceFile> selected_source_files;
     if (selected_generated_layout && query) {
         const auto has_type_declarations = std::ranges::any_of(
             selected_generated_layout->members, [](const auto& member) {
@@ -831,7 +829,8 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                        member.role == core::GeneratedSourceEntityRole::declaration;
             });
         if (has_type_declarations)
-            selected_source_files.push_back(*selected_generated_layout);
+            selected_source_files = std::span<const core::GeneratedSourceFile>{
+                std::addressof(*selected_generated_layout), 1U};
     }
     if (query && !selected_source_files.empty()) {
         telemetry::Span prefetch_span{"source.map.type_descriptor_prefetch", telemetry::current_operation_id(),
@@ -969,16 +968,21 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 return type_lookup_cache->emplace(key, std::move(type)).first->second;
             },
         .render_type_declarations =
-            [this, query, selected_generated_layout](const auto&, std::string_view relative_path) {
-                std::optional<core::GeneratedSourceFile> generic_layout;
-                if (selected_generated_layout && selected_generated_layout->relative_path == relative_path) {
-                    generic_layout = selected_generated_layout;
+            [this, query,
+             selected_layout = selected_generated_layout ? std::addressof(*selected_generated_layout) : nullptr](
+                const auto&, std::string_view relative_path) {
+                const core::GeneratedSourceFile* generic_layout{};
+                std::optional<core::GeneratedSourceFile> loaded_layout;
+                if (selected_layout != nullptr && selected_layout->relative_path == relative_path) {
+                    generic_layout = selected_layout;
                 } else {
                     const auto layout_result = query->generated_source_file_by_path(relative_path);
                     if (!layout_result)
                         throw RpcError{-32001, "Unable to resolve source-map file layout: " +
                                                    layout_result.error().message};
-                    generic_layout = std::move(*layout_result);
+                    loaded_layout = std::move(*layout_result);
+                    if (loaded_layout)
+                        generic_layout = std::addressof(*loaded_layout);
                 }
                 const std::filesystem::path selected_relative_path{relative_path};
                 if (selected_relative_path.is_absolute() || selected_relative_path.has_root_name() ||
@@ -1012,15 +1016,15 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                     }
                     return current_source;
                 }
-                return generated_source_header_content(
-                    relative_path, query, generic_layout ? std::addressof(*generic_layout) : nullptr);
+                return generated_source_header_content(relative_path, query, generic_layout);
             },
         .global_entries =
-            [this, query, include_global_entries, selected_generated_layout](std::string_view path) {
-                if (!include_global_entries || !selected_generated_layout ||
-                    selected_generated_layout->relative_path.empty())
+            [this, query, include_global_entries,
+             selected_layout = selected_generated_layout ? std::addressof(*selected_generated_layout) : nullptr](
+                std::string_view path) {
+                if (!include_global_entries || selected_layout == nullptr || selected_layout->relative_path.empty())
                     return JsonValue::Array{};
-                const auto& layout = *selected_generated_layout;
+                const auto& layout = *selected_layout;
                 auto normalized_path = std::string{path};
                 std::ranges::replace(normalized_path, '\\', '/');
                 const auto expected_path = layout.relative_path;
@@ -1087,10 +1091,55 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                                                        source_override);
             },
         .function_entries =
-            [this, include_namespace_entries = selected_function_id != nullptr](
+            [this, query, cursor_position,
+             indexed_file_layout = selected_generated_layout ? std::addressof(*selected_generated_layout) : nullptr,
+             include_namespace_entries = selected_function_id != nullptr](
                 const auto& function, std::string_view document_path, bool include_pcode) {
-                return generated_function_source_map(function, document_path, include_pcode,
-                                                     include_namespace_entries);
+                telemetry::Span function_map_span{"source.map.function_entry_build",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "source"};
+                function_map_span.attribute("recode.function.id", function.key.entity.value());
+                if (cursor_position && !include_pcode) {
+                    // Cursor resolution consumes symbol ranges only. Use the persisted source-text presentation and
+                    // declaration mapper first so opening/F2 on a prototype does not rebuild a complete native
+                    // artifact and its instruction-navigation graph on the RPC thread.
+                    const auto artifact = generated_function_artifact(
+                        function, nullptr, nullptr, query, nullptr, true, false,
+                        source::GeneratedFunctionArtifactBuildMode::source_text);
+                    if (artifact) {
+                        auto mapped = generated_function_source_map(function, document_path, artifact, false,
+                                                                    indexed_file_layout);
+                        if (include_namespace_entries && std::filesystem::path{document_path}.extension() == ".h")
+                            append_grouped_function_namespace_source_map_entries(mapped, function, document_path);
+                        const auto* entries = mapped.find("entries");
+                        const auto [line, character] = *cursor_position;
+                        const bool cursor_has_symbol = entries != nullptr && entries->is_array() &&
+                            std::ranges::any_of(entries->array(), [&](const auto& entry) {
+                                const auto* range = entry.find("range");
+                                if (range == nullptr || !range->is_object())
+                                    return false;
+                                const auto start_line = range->at("startLine").integer();
+                                const auto end_line = range->at("endLine").integer();
+                                const auto start_character = range->at("startCharacter").integer();
+                                const auto end_character = range->at("endCharacter").integer();
+                                return static_cast<std::int64_t>(line) >= start_line &&
+                                       static_cast<std::int64_t>(line) <= end_line &&
+                                       (static_cast<std::int64_t>(line) != start_line ||
+                                        static_cast<std::int64_t>(character) >= start_character) &&
+                                       (static_cast<std::int64_t>(line) != end_line ||
+                                        static_cast<std::int64_t>(character) < end_character);
+                            });
+                        if (cursor_has_symbol) {
+                            function_map_span.result("cursor_symbol_mapped_from_source_text");
+                            return mapped;
+                        }
+                        function_map_span.attribute("recode.source.map.cursor_source_text_fallback", true);
+                    }
+                }
+                auto mapped = generated_function_source_map(function, document_path, include_pcode,
+                                                             include_namespace_entries, indexed_file_layout);
+                function_map_span.result("function_entries_mapped");
+                return mapped;
             }};
     auto response = source::SourceMappingService::map(
         path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
