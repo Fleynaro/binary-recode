@@ -238,6 +238,54 @@ TEST(ProjectRuntimeTest, RenamedNamespaceKeepsTypeIdentityWhileItsOldPathIsReuse
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
+/// Verifies namespace creation flattens template punctuation in direct paths and imported entity namespaces.
+TEST(ProjectRuntimeTest, NamespaceCreationSanitizesTemplatePunctuation) {
+    ProjectConfig config;
+    config.id = core::ProjectId{"namespace-sanitization-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-namespace-sanitization-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 32U});
+    auto opened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto direct_namespace = session->create_namespace("ClassDataTypes::GASPrototype<GASBitmapData,GASEnvironment>");
+    ASSERT_TRUE(direct_namespace) << (direct_namespace ? "" : direct_namespace.error().message);
+    EXPECT_EQ(direct_namespace->name, "GASPrototype_GASBitmapData_GASEnvironment");
+    const auto direct_path = session->query()->namespace_id_by_current_path_checked(
+        "ClassDataTypes::GASPrototype_GASBitmapData_GASEnvironment");
+    ASSERT_TRUE(direct_path);
+    ASSERT_TRUE(direct_path->has_value());
+    EXPECT_EQ(direct_path->value(), direct_namespace->id);
+
+    core::DataTypeDescriptor imported_type;
+    imported_type.id = "type.namespace-sanitization-import";
+    imported_type.name = "SanitizedType";
+    imported_type.kind = core::DataTypeKind::structure;
+    imported_type.size = 4U;
+    imported_type.alignment = 4U;
+    imported_type.namespace_name = "Imported<GASBitmapData,GASEnvironment>";
+    const auto type_saved = session->upsert_data_type(imported_type);
+    ASSERT_TRUE(type_saved) << (type_saved ? "" : type_saved.error().message);
+    const auto stored_type = session->query()->data_type(imported_type.id);
+    ASSERT_TRUE(stored_type);
+    EXPECT_EQ(stored_type->namespace_name, "Imported_GASBitmapData_GASEnvironment");
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies reopening a project cannot reuse a committed type-batch correlation key for different event contents.
 TEST(ProjectRuntimeTest, TypeBatchCorrelationDoesNotRepeatAfterProjectReopen) {
     ProjectConfig config;

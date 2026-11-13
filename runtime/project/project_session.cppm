@@ -6117,6 +6117,8 @@ public:
         if (path.empty() || path.size() > 4096U || core::namespace_path_prefixes(path).empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Namespace path is malformed or exceeds 4096 bytes"));
+        const auto sanitized_path = core::source_namespace_path(path);
+        path = sanitized_path;
         const auto prefixes = core::namespace_path_prefixes(path);
         core::NamespaceId target_id;
         for (std::size_t index{}; index < prefixes.size(); ++index) {
@@ -6213,11 +6215,12 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "An entity snapshot contains an out-of-bounds namespace path or identity"));
-            if (unique_paths.insert(path->second).second)
-                paths.push_back(path->second);
+            const auto sanitized_path = core::source_namespace_path(path->second);
+            if (unique_paths.insert(sanitized_path).second)
+                paths.push_back(sanitized_path);
             if (!id_value.empty() && unique_ids.insert(id_value).second)
                 identities.emplace_back(id_value);
-            fields.push_back({index, path->second, id_value, std::move(decoded)});
+            fields.push_back({index, sanitized_path, id_value, std::move(decoded)});
         }
         if (fields.empty())
             return std::optional<std::vector<core::events::EventDraft>>{};
@@ -6326,6 +6329,7 @@ public:
         if (path.empty() || path.size() > 4096U || core::namespace_path_prefixes(path).empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Namespace path is malformed or exceeds 4096 bytes"));
+        path = core::source_namespace_path(path);
         const auto current_owner = projection_->namespace_id_by_current_path_checked(path);
         if (!current_owner)
             return std::unexpected(current_owner.error());
@@ -6365,6 +6369,10 @@ public:
             current_path.size() > 4096U || new_path.size() > 4096U || current_path == new_path ||
             core::namespace_path_prefixes(current_path).empty() || core::namespace_path_prefixes(new_path).empty() ||
             core::namespace_path_is_within(new_path, current_path))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace identity or paths are malformed"));
+        new_path = core::source_namespace_path(new_path);
+        if (new_path.empty() || new_path == current_path || core::namespace_path_is_within(new_path, current_path))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Namespace identity or paths are malformed"));
         const auto indexed_path = projection_->namespace_path_by_id_checked(namespace_id);

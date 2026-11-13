@@ -138,6 +138,27 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
     }
 }
 
+/// Sanitizes namespace components with the canonical source-symbol identifier policy while preserving `::` scope
+/// separators. Namespaces have no template semantics in generated source, so template punctuation becomes `_`.
+[[nodiscard]] inline std::string source_namespace_path(std::string_view path) {
+    if (path.empty() || path.starts_with("::") || path.ends_with("::"))
+        return {};
+    std::string result;
+    std::size_t component_start{};
+    for (;;) {
+        const auto separator = path.find("::", component_start);
+        const auto component_end = separator == std::string_view::npos ? path.size() : separator;
+        if (component_start == component_end)
+            return {};
+        if (!result.empty())
+            result += "::";
+        result += source_symbol_identifier(path.substr(component_start, component_end - component_start));
+        if (separator == std::string_view::npos)
+            return result;
+        component_start = separator + 2U;
+    }
+}
+
 /// Reports names reserved in the global C++ scope by the host SDK and runtime headers.
 /// These names cannot also be used for a generated namespace component at global scope.
 [[nodiscard]] inline bool is_host_global_source_type_name(std::string_view name) {
