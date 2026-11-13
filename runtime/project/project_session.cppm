@@ -485,6 +485,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         }
         type.function_signature = std::move(signature);
     }
+    core::resolve_data_type_field_names(type);
     return type;
 }
 
@@ -6412,6 +6413,9 @@ public:
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        // Field names are part of the durable model contract; resolve collisions before the event and projection
+        // snapshots are constructed so every creation and edit path observes the same canonical spelling.
+        core::resolve_data_type_field_names(type);
         // Type revisions are optimistic-concurrency revisions of the canonical
         // DTO, not the global event-log sequence. Native seeded types may have
         // a DTO revision ahead of the project command sequence.

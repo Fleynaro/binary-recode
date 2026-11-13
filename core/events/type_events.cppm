@@ -275,6 +275,8 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
 /// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft type_state_changed(const ProjectId& project, const DataTypeDescriptor& type,
                                                    const CorrelationId& correlation) {
+    auto resolved_type = type;
+    resolve_data_type_field_names(resolved_type);
     return EventDraft{project,
                       "type",
                       type.id,
@@ -284,7 +286,7 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
                       std::nullopt,
                       "type",
                       "type-" + type.id + "-" + correlation.value(),
-                      encode_data_type(project, type)};
+                      encode_data_type(project, resolved_type)};
 }
 
 /// Creates a durable type removal event while retaining the stable aggregate identity.

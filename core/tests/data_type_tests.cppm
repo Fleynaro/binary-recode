@@ -153,6 +153,47 @@ TEST(CoreDataTypeTest, CompositeLayoutAllowsOverlapsAndRejectsOutOfBoundsFields)
     EXPECT_FALSE(validate_data_type_layout(type).has_value());
 }
 
+/// Verifies canonical structure field names are unique and suffixes skip names already used by other fields.
+TEST(CoreDataTypeTest, ResolvesRepeatedStructureFieldNamesBeforePersistence) {
+    DataTypeDescriptor type;
+    type.id = "type.duplicate-fields";
+    type.name = "DuplicateFields";
+    type.kind = DataTypeKind::structure;
+    type.fields = {
+        {"field.first", "value", "type.int32", 0U, 4U, 0U, 0U, 0U, {}},
+        {"field.second", "value", "type.int32", 4U, 4U, 0U, 0U, 1U, {}},
+        {"field.natural-suffix", "value_", "type.int32", 8U, 4U, 0U, 0U, 2U, {}},
+        {"field.third", "value", "type.int32", 12U, 4U, 0U, 0U, 3U, {}},
+    };
+
+    EXPECT_TRUE(validate_data_type_layout(type).has_value());
+    resolve_data_type_field_names(type);
+    ASSERT_EQ(type.fields.size(), 4U);
+    EXPECT_EQ(type.fields[0].name, "value");
+    EXPECT_EQ(type.fields[1].name, "value_");
+    EXPECT_EQ(type.fields[2].name, "value__");
+    EXPECT_EQ(type.fields[3].name, "value_2");
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
+}
+
+/// Verifies the canonical type-event factory resolves names even for callers that bypass project upsert commands.
+TEST(CoreDataTypeTest, TypeEventsPersistResolvedStructureFieldNames) {
+    DataTypeDescriptor type;
+    type.id = "type.direct-event";
+    type.name = "DirectEvent";
+    type.kind = DataTypeKind::structure;
+    type.fields = {
+        {"field.first", "member", "type.int32", 0U, 4U, 0U, 0U, 0U, {}},
+        {"field.second", "member", "type.int32", 4U, 4U, 0U, 0U, 1U, {}},
+    };
+
+    const auto event = events::type_state_changed(ProjectId{"project"}, type, CorrelationId{"field-uniqueness"});
+    const auto fields = events::decode_fields(event.payload);
+    EXPECT_EQ(fields.at("field.0.name"), "member");
+    EXPECT_EQ(fields.at("field.1.name"), "member_");
+    EXPECT_EQ(type.fields[1].name, "member") << "Event normalization must not mutate the caller's snapshot";
+}
+
 /// Verifies enum values are checked against their declared signed underlying width and duplicate identifiers fail.
 TEST(CoreDataTypeTest, EnumValidationRejectsDuplicateNamesAndUnderlyingRangeErrors) {
     DataTypeDescriptor type;

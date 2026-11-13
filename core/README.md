@@ -12,4 +12,6 @@ Core uses vcpkg-managed OpenSSL Crypto for stable SHA-256 identities and nlohman
 
 Canonical data-type descriptors are defined by [`domain/data_type.cppm`](domain/data_type.cppm). Native decompilation output stays in [`domain/decompilation.cppm`](domain/decompilation.cppm), separate from persisted function, reference, and type state.
 
+Structure fields are canonicalized before persistence by [`resolve_data_type_field_names`](domain/data_type.cppm): the first ordinal occurrence keeps its name and later duplicates receive `_`, `_2`, `_3`, and later suffixes, skipping spellings already in use. [`events/type_events.cppm`](events/type_events.cppm) applies this rule at the `TypeStateChanged` event boundary so direct type-event producers persist the same invariant as project upserts and GZF migration. Source materialization consumes those persisted names.
+
 Focused tests are registered by [`tests/CMakeLists.txt`](tests/CMakeLists.txt) and described in [`tests/README.md`](tests/README.md). The C++ modules use the project build workflow in [`../build.bat`](../build.bat).

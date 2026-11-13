@@ -1853,8 +1853,8 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     EXPECT_EQ(header.find("extern "), std::string::npos) << header;
 }
 
-/// Verifies duplicate imported member names are disambiguated consistently in declarations and layout checks.
-TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberIdentifiers) {
+/// Verifies duplicate member names are resolved in the stored descriptor and rendered without materializer suffixes.
+TEST(SourceMaterializationTypeRendering, RendersPersistedResolvedMemberNames) {
     core::DataTypeDescriptor integer;
     integer.id = "type.int4";
     integer.name = "int4";
@@ -1878,6 +1878,7 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
                             .length = 4U,
                             .ordinal = 1U},
     };
+    core::resolve_data_type_field_names(structure);
     const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer},
                                                                              {structure.id, structure}};
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
@@ -1903,9 +1904,11 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         source::GeneratedSourceTextBuilder::render_type_declarations(declarations, "types/ghidra/DuplicateFields.h", context);
 
     EXPECT_NE(header.find("int4 _padding_;"), std::string::npos) << header;
-    EXPECT_NE(header.find("int4 _padding__recode_field_1_1;"), std::string::npos) << header;
+    EXPECT_EQ(structure.fields[1].name, "_padding__");
+    EXPECT_NE(header.find("int4 _padding__;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_field_"), std::string::npos) << header;
     EXPECT_NE(
-        header.find("offsetof(" + source::TypeRendering::source_name(structure) + ", _padding__recode_field_1_1) == 4"),
+        header.find("offsetof(" + source::TypeRendering::source_name(structure) + ", _padding__) == 4"),
         std::string::npos)
         << header;
 }

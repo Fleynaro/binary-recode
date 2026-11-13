@@ -42,6 +42,7 @@ namespace {
         core::DataTypeField{.id = "field.flags", .name = "value", .type_id = "type.i32",
                             .offset = 4U, .length = 4U, .bit_size = 3U, .ordinal = 1U},
     };
+    core::resolve_data_type_field_names(type);
     type.enum_values = {};
     return type;
 }
@@ -85,7 +86,7 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
         "// <recode-type id=\"type.player\">\n"
         "struct Player {\n"
         "    int32 value; // offset 0\n"
-        "    std::uint32_t value_recode_field_1_1 : 3; // offset 4\n"
+        "    std::uint32_t value_ : 3; // offset 4\n"
         "};\n"
         "// </recode-type>\n"
         "} // namespace game\n";
@@ -119,7 +120,7 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
     const auto second_field = find("field.flags", core::SourceMaterializationRangeRole::field_name);
     ASSERT_NE(second_field, mapped->end());
     EXPECT_EQ(second_field->start_line, 5U);
-    EXPECT_EQ(second_field->name, "value");
+    EXPECT_EQ(second_field->name, "value_");
     const auto bit_width = std::ranges::find_if(*mapped, [](const auto& entry) {
         return entry.entity_id == "field.flags" && entry.edit_target == "bit-size";
     });

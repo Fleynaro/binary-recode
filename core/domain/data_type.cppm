@@ -142,6 +142,33 @@ struct DataTypeDescriptor {
     NamespaceId namespace_id;
 };
 
+/// Resolves repeated field spellings within a structure before the descriptor is persisted.
+/// The first occurrence keeps its name; later occurrences use `_`, `_2`, `_3`, and so on.
+/// Fields are visited in ordinal order, with input order retained for equal ordinals.
+/// @param type Mutable datatype snapshot to normalize.
+inline void resolve_data_type_field_names(DataTypeDescriptor& type) {
+    if (type.kind != DataTypeKind::structure)
+        return;
+    std::vector<std::size_t> ordered_indices(type.fields.size());
+    for (std::size_t index{}; index < ordered_indices.size(); ++index)
+        ordered_indices[index] = index;
+    std::ranges::stable_sort(ordered_indices, [&type](std::size_t left, std::size_t right) {
+        return type.fields[left].ordinal < type.fields[right].ordinal;
+    });
+    std::set<std::string, std::less<>> occupied;
+    for (const auto index : ordered_indices) {
+        auto& name = type.fields[index].name;
+        const auto base_name = name;
+        if (occupied.emplace(name).second)
+            continue;
+        std::string candidate = base_name + "_";
+        std::uint64_t suffix = 2U;
+        while (!occupied.emplace(candidate).second)
+            candidate = base_name + "_" + std::to_string(suffix++);
+        name = std::move(candidate);
+    }
+}
+
 /// Validates type alignment, enum width/range, composite storage, bit ranges, and layout bounds.
 /// Returns an English diagnostic when the proposed descriptor is internally inconsistent.
 /// @param type Data type descriptor to validate, persist, or render.

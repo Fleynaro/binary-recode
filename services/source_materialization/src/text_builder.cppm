@@ -718,12 +718,8 @@ public:
                     std::map<const core::DataTypeField*, std::string> emitted_field_names;
                     for (const auto* field : ordered_fields) {
                         const auto base_name = TypeRendering::source_identifier(field->name);
-                        auto emitted_name = base_name;
-                        std::size_t suffix{};
-                        while (!occupied_names.insert(emitted_name).second)
-                            emitted_name = base_name + "_recode_field_" + std::to_string(field->ordinal) + "_" +
-                                           std::to_string(++suffix);
-                        emitted_field_names.emplace(field, std::move(emitted_name));
+                        occupied_names.insert(base_name);
+                        emitted_field_names.emplace(field, base_name);
                     }
                     const auto emitted_field_name = [&](const core::DataTypeField* field) -> const std::string& {
                         return emitted_field_names.at(field);

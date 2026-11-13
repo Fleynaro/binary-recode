@@ -1679,18 +1679,10 @@ private:
         std::ranges::stable_sort(ordered, [](const auto* left, const auto* right) {
             return left->offset < right->offset || (left->offset == right->offset && left->ordinal < right->ordinal);
         });
-        std::unordered_set<std::string> occupied;
-        occupied.reserve(ordered.size());
         std::unordered_map<std::string, std::string> names;
         names.reserve(ordered.size());
         for (const auto* field : ordered) {
-            const auto base_name = TypeRendering::source_identifier(field->name);
-            auto emitted_name = base_name;
-            std::size_t suffix{};
-            while (!occupied.insert(emitted_name).second)
-                emitted_name =
-                    base_name + "_recode_field_" + std::to_string(field->ordinal) + "_" + std::to_string(++suffix);
-            names.emplace(field->id, std::move(emitted_name));
+            names.emplace(field->id, TypeRendering::source_identifier(field->name));
         }
         return names;
     }
