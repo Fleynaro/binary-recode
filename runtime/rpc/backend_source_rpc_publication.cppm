@@ -1324,6 +1324,42 @@ BackendSourceRpcService::namespace_path_mapping_index(std::shared_ptr<const core
 void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterializationInput& input, const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
     if (!query)
         return;
+    std::vector<std::string> unresolved_namespace_paths;
+    unresolved_namespace_paths.reserve(input.types.size() + input.functions.size() + input.globals.size());
+    const auto collect_namespace_paths = [&unresolved_namespace_paths](const auto& rows) {
+        for (const auto& row : rows)
+            if (row.namespace_id.empty() && !row.namespace_name.empty())
+                unresolved_namespace_paths.push_back(row.namespace_name);
+    };
+    collect_namespace_paths(input.types);
+    collect_namespace_paths(input.functions);
+    collect_namespace_paths(input.globals);
+    std::ranges::sort(unresolved_namespace_paths);
+    unresolved_namespace_paths.erase(std::unique(unresolved_namespace_paths.begin(), unresolved_namespace_paths.end()),
+                                     unresolved_namespace_paths.end());
+    std::unordered_map<std::string, core::NamespaceId> namespace_ids_by_path;
+    namespace_ids_by_path.reserve(unresolved_namespace_paths.size());
+    constexpr std::size_t batch_size{400U};
+    for (std::size_t offset{}; offset < unresolved_namespace_paths.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, unresolved_namespace_paths.size() - offset);
+        const auto mappings = query->namespace_ids_by_current_paths_checked(
+            std::span<const std::string>{unresolved_namespace_paths}.subspan(offset, count));
+        if (!mappings)
+            throw RpcError{-32001, "Unable to resolve generated source namespace paths: " + mappings.error().message};
+        for (const auto& mapping : *mappings)
+            namespace_ids_by_path.insert_or_assign(mapping.current_path, mapping.namespace_id);
+    }
+    const auto resolve_namespace_ids = [&namespace_ids_by_path](auto& rows) {
+        for (auto& row : rows)
+            if (row.namespace_id.empty())
+                if (const auto found = namespace_ids_by_path.find(row.namespace_name);
+                    found != namespace_ids_by_path.end())
+                    row.namespace_id = found->second;
+    };
+    resolve_namespace_ids(input.types);
+    resolve_namespace_ids(input.functions);
+    resolve_namespace_ids(input.globals);
+
     std::vector<core::NamespaceId> namespace_ids;
     namespace_ids.reserve(input.types.size() + input.functions.size() + input.globals.size());
     std::unordered_set<core::NamespaceId> seen;
@@ -1338,7 +1374,6 @@ void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterial
     collect(input.globals);
     std::unordered_map<core::NamespaceId, std::string> current_paths;
     current_paths.reserve(namespace_ids.size());
-    constexpr std::size_t batch_size{400U};
     for (std::size_t offset{}; offset < namespace_ids.size(); offset += batch_size) {
         const auto count = std::min(batch_size, namespace_ids.size() - offset);
         const auto mappings = query->namespace_paths_by_identity_checked(

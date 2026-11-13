@@ -930,7 +930,7 @@ Python call: `client.rpc.source.resolve_symbol(...)`.
 
 **Parameters.** `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`; optional `globalId` and one-line `globalDeclarationText` let the open editor identify a global without a full-header scan. Optional `functionId` selects one function inside a shared generated C++ file; it uses one function-identity lookup and one reverse generated-file owner lookup, avoiding a project-wide function-path scan.
 
-**Result and behavior.** 
+**Result and behavior.**
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -938,9 +938,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.rename_symbol(...)`.
 
-**Parameters.** `RenameSymbolRequest`: `symbolId`, `newName`.
+**Parameters.** `RenameSymbolRequest`: `symbolId`, `newName`; type-member edits also supply `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. The selected owner file is queued immediately when it can be regenerated without a direct function artifact refresh; indexed dependent-file discovery continues in the durable coordinator.
+**Result and behavior.** `MutationResponse`: entity ID, changed/removed/invalidated files, new source version, and optional `publicationPending`. Function/type/global identities use direct indexed lookup. A field, enum value, or signature parameter is resolved only inside its supplied owner descriptor; the request does not enumerate the project type catalog. Type-member renames enqueue the exact owner header for durable regeneration and return before rendering it; global renames enqueue their exact generated header as well. The source-change notification follows publication. Cost is O(log N + selected owner members) plus one bounded mutation and one queued file seed.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -958,9 +958,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_symbol_type(...)`.
 
-**Parameters.** `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `local`, `return-type`, `typedef`, `global`).
+**Parameters.** `SetSymbolTypeRequest`: `symbolId`, `typeId`; `ownerTypeId` is required for type fields, signature members, parameters, typedefs, and returns; `targetKind` may be `field`, `parameter`, `local`, `return-type`, `typedef`, or `global`.
 
-**Result and behavior.** `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID.
+**Result and behavior.** `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` to get the exact editable entity ID and owner.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -968,9 +968,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_enum_value(...)`.
 
-**Parameters.** `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string.
+**Parameters.** `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string, and `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`.
+**Result and behavior.** `MutationResponse`. Loads and validates only the selected enum descriptor, commits its mutation, and queues its exact owner header. Work is O(log N + selected enum members); publication does not block the RPC.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -978,9 +978,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_bit_field_size(...)`.
 
-**Parameters.** `SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`.
+**Parameters.** `SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`, and `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`. Updates an existing structure bit-field, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts.
+**Result and behavior.** `MutationResponse`. Loads only the selected structure, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts; commits the descriptor and queues its exact owner header. Work is O(log N + selected structure fields); publication does not block the RPC.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1050,7 +1050,7 @@ Python call: `client.rpc.type.update(...)`.
 
 **Parameters.** `TypeUpdateRequest`: required `typeId`; optional `expectedRevision` and editable type fields from `TypeCreateRequest`, including field bit ranges.
 
-**Result and behavior.** `TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`, so changing a type descriptor never creates a special file binding.
+**Result and behavior.** `TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`. Updating an assigned type queues its exact declaration header and returns before materialization; the worker sends the source-change notification after publication. The write cost is the selected descriptor plus bounded dependency invalidation and one file seed, independent of unrelated project types or files.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1060,7 +1060,7 @@ Python call: `client.rpc.type.delete(...)`.
 
 **Parameters.** `TypeDeleteRequest`: `typeId`; optional `expectedRevision`, `dependencyPolicy` (`reject` or `replace-with-undefined`).
 
-**Result and behavior.** `TypeMutationResponse`; dependent types/functions and generic source-file changes are reported. The type's current declaration membership is removed from its owning file, and affected function work is queued.
+**Result and behavior.** `TypeMutationResponse`; type dependents are checked with one reverse-index page instead of enumerating the full type catalog. The type's current declaration membership is removed from its owning file, and affected function work is queued.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1068,9 +1068,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.type.impact(...)`.
 
-**Parameters.** `TypeImpactRequest`: `typeId`; optional `expectedRevision` and proposed `change: TypeUpdateRequest`.
+**Parameters.** `TypeImpactRequest`: `typeId`; optional `expectedRevision`, proposed `change: TypeUpdateRequest`, `limit` (default 200, maximum 1,000), `typeCursor`, and `functionCursor`.
 
-**Result and behavior.** `TypeImpact`: affected type/function/file IDs, generated paths, and typed references without applying the proposed change.
+**Result and behavior.**
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1171,6 +1171,16 @@ Python call: `client.rpc.task_queue.enqueue_functions(...)`.
 **Parameters.** `{ functionIds: string[], forceNativeDecompilation?: boolean, republishGeneratedSource?: boolean }`; `functionIds` must be a non-empty array of at most 500 stable function identities, each a non-empty string up to 4,096 bytes. Duplicate IDs are collapsed. `forceNativeDecompilation` defaults to `false`; set it to `true` to recompute native artifacts even when current artifacts already exist. `republishGeneratedSource` defaults to `false`; set it to `true` to retry failed work and regenerate the selected functions' current physical files. The two flags cannot both be `true`.
 
 **Result and behavior.** `{ queue, acceptedCount, skippedExternalCount, unknownFunctionCount }`; resolves the requested IDs in one bounded identity batch, skips external/imported functions, and admits one `source_refresh(scope=impact)` coordinator at interactive priority. The coordinator completes required artifact tasks before regenerating deduplicated owner files. Admission is proportional to the requested IDs, uses the indexed function-identity query and one bounded queue request, and does not enumerate unrelated project functions. This write publishes `rpc/writeCompleted`; source-change notification follows the resulting worker publications.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `taskQueue/enqueueSourceFilePage`
+
+Python call: `client.rpc.task_queue.enqueue_source_file_page(...)`.
+
+**Parameters.** Optional `{ afterPath?, limit? }`; `afterPath` is an exclusive project-relative path cursor, `limit` defaults to 100 and is bounded to 100.
+
+**Result and behavior.** `{ queue, acceptedCount, projectRevision, hasMore, nextAfterPath }`; reads at most 101 rows through the generated-source path index and enqueues the selected physical files as explicit source seeds in one durable `source_refresh(scope=impact)` coordinator. It covers all registered generated `.h` and `.cpp` files without native decompilation, retaining only one bounded page. Each file is regenerated from its current indexed layout and durable artifacts, replacing its dependency snapshot. Continue with `nextAfterPath` while `hasMore` is true. Admission cost is O(log F + page size) in the registered file count F; it does not scan unrelated functions or source-file contents. Repeated pages restart completed matching work so the operation can repair stale snapshots. This write publishes `rpc/writeCompleted`; source-change notification follows publication.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 

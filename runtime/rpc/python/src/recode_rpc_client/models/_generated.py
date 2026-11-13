@@ -760,6 +760,7 @@ class FunctionPrototypeSetResult(WireModel):
     changed_files: list[str] = Field(alias='changedFiles', description='Wire value `changedFiles`.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
 
@@ -1445,6 +1446,7 @@ class NotificationsNextResultEventsItemVariant1Params(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_1_params` wire shape."""
     changed_files: list[str] = Field(alias='changedFiles', description='Wire value `changedFiles`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
 
@@ -1456,7 +1458,7 @@ class NotificationsNextResultEventsItemVariant2(WireModel):
 
 class NotificationsNextResultEventsItemVariant2Params(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_2_params` wire shape."""
-    method: Literal['notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
+    method: Literal['notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/enqueueSourceFilePage', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
     operation_id: str = Field(alias='operationId', description='Wire value `operationId`.')
     trace_id: str | None = Field(default=None, alias='traceId', description='Wire value `traceId`.')
 
@@ -1933,6 +1935,7 @@ class SourceRenameNamespaceParams(WireModel):
 class SourceRenameSymbolParams(WireModel):
     """Typed DTO for the `source_rename_symbol_params` wire shape."""
     new_name: str = Field(alias='newName', description='Complete `namespace::name` for functions, globals, and types; member/local names remain leaf identifiers.')
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning data type for one field, enum value, or signature parameter.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
 
 class SourceResolveAddressParams(WireModel):
@@ -1979,6 +1982,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
 class SourceSetBitFieldSizeParams(WireModel):
     """Typed DTO for the `source_set_bit_field_size_params` wire shape."""
     bit_size: int = Field(alias='bitSize', description='Wire value `bitSize`.')
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning structure identity used to load one descriptor instead of searching the project type catalog.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
 
 class SourceSetCommentParams(WireModel):
@@ -1989,6 +1993,7 @@ class SourceSetCommentParams(WireModel):
 
 class SourceSetEnumValueParams(WireModel):
     """Typed DTO for the `source_set_enum_value_params` wire shape."""
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning enum identity used to load one descriptor instead of searching the project type catalog.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
     value: str = Field(alias='value', description='Wire value `value`.')
 
@@ -2044,6 +2049,19 @@ class TaskQueueEnqueueFunctionsResult(WireModel):
     queue: str = Field(alias='queue', description='Wire value `queue`.')
     skipped_external_count: int = Field(alias='skippedExternalCount', description='Wire value `skippedExternalCount`.')
     unknown_function_count: int = Field(alias='unknownFunctionCount', description='Wire value `unknownFunctionCount`.')
+
+class TaskQueueEnqueueSourceFilePageParams(WireModel):
+    """Typed DTO for the `task_queue_enqueue_source_file_page_params` wire shape."""
+    after_path: str | None = Field(default=None, alias='afterPath', description='Exclusive project-relative path cursor from the preceding response.')
+    limit: int | None = Field(default=None, alias='limit', description='Number of files to enqueue, from 1 through 100; defaults to 100.')
+
+class TaskQueueEnqueueSourceFilePageResult(WireModel):
+    """Typed DTO for the `task_queue_enqueue_source_file_page_result` wire shape."""
+    accepted_count: int = Field(alias='acceptedCount', description='Wire value `acceptedCount`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_after_path: None | str = Field(alias='nextAfterPath', description='Wire value `nextAfterPath`.')
+    project_revision: int = Field(alias='projectRevision', description='Wire value `projectRevision`.')
+    queue: str = Field(alias='queue', description='Wire value `queue`.')
 
 class TaskQueueListParams(WireModel):
     """Typed DTO for the `task_queue_list_params` wire shape."""
@@ -2397,6 +2415,7 @@ class TypeCreateResult(WireModel):
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     impact: TypeCreateResultImpact | None = Field(default=None, alias='impact', description='Wire value `impact`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     revision: int = Field(alias='revision', description='Wire value `revision`.')
     source_file: TypesGetResultItemSourceFile | None = Field(default=None, alias='sourceFile', description='Wire value `sourceFile`.')
@@ -2409,6 +2428,11 @@ class TypeCreateResultImpact(WireModel):
     affected_files: list[str] = Field(alias='affectedFiles', description='Wire value `affectedFiles`.')
     affected_function_ids: list[str] = Field(alias='affectedFunctionIds', description='Wire value `affectedFunctionIds`.')
     affected_type_ids: list[str] = Field(alias='affectedTypeIds', description='Wire value `affectedTypeIds`.')
+    has_more_affected_functions: Literal[False, True] = Field(alias='hasMoreAffectedFunctions', description='Wire value `hasMoreAffectedFunctions`.')
+    has_more_affected_types: Literal[False, True] = Field(alias='hasMoreAffectedTypes', description='Wire value `hasMoreAffectedTypes`.')
+    limit: int = Field(alias='limit', description='Maximum dependent owners requested per type/function page; the current type is included separately.')
+    next_function_cursor: None | str = Field(alias='nextFunctionCursor', description='Wire value `nextFunctionCursor`.')
+    next_type_cursor: None | str = Field(alias='nextTypeCursor', description='Wire value `nextTypeCursor`.')
     references: list[TypeGetResultDependentsItem] = Field(alias='references', description='Wire value `references`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
@@ -2501,6 +2525,9 @@ class TypeImpactParams(WireModel):
     """Typed DTO for the `type_impact_params` wire shape."""
     change: TypeUpdateParams | None = Field(default=None, alias='change', description='Wire value `change`.')
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
+    function_cursor: str | None = Field(default=None, alias='functionCursor', description='Exclusive cursor from `nextFunctionCursor`.')
+    limit: int | None = Field(default=None, alias='limit', description='Maximum dependent identities returned per owner kind; defaults to 200, maximum 1,000.')
+    type_cursor: str | None = Field(default=None, alias='typeCursor', description='Exclusive cursor from `nextTypeCursor`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
 class TypeUpdateParams(WireModel):
@@ -2951,6 +2978,8 @@ __all__ = [
     'TaskQueueControlResult',
     'TaskQueueEnqueueFunctionsParams',
     'TaskQueueEnqueueFunctionsResult',
+    'TaskQueueEnqueueSourceFilePageParams',
+    'TaskQueueEnqueueSourceFilePageResult',
     'TaskQueueListParams',
     'TaskQueueListResult',
     'TaskQueueListResultTasksItem',

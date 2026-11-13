@@ -273,6 +273,51 @@ public:
                        {"unknownFunctionCount", static_cast<std::int64_t>(unknown_count)}});
     }
 
+    /// Admits one bounded path-index page of generated source files for background republication.
+    /// @param params Optional exclusive `afterPath` cursor and `limit` from 1 through 100.
+    /// @return Number of source files queued, stable path cursor, and whether another page remains.
+    /// @throws RpcError for malformed cursors, unavailable project state, or durable queue failures.
+    [[nodiscard]] JsonValue enqueue_source_file_page(const JsonValue& params) const {
+        const auto facade = require_facade();
+        core::contracts::GeneratedSourceFilePageRequest request;
+        request.limit = 100U;
+        if (const auto* after_path = params.find("afterPath"); after_path != nullptr) {
+            if (!after_path->is_string() || after_path->string().size() > 4096U)
+                throw RpcError{-32602, "afterPath must be a string no longer than 4096 bytes"};
+            request.after_path = after_path->string();
+        }
+        if (const auto* limit = params.find("limit"); limit != nullptr) {
+            if (!limit->is_integer() || limit->integer() < 1 || limit->integer() > 100)
+                throw RpcError{-32602, "limit must be an integer from 1 through 100"};
+            request.limit = static_cast<std::size_t>(limit->integer());
+        }
+
+        const auto live_query = facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32000, "Unable to query generated source files for regeneration"};
+        const auto page = query->generated_source_file_page(request);
+        if (!page)
+            throw RpcError{-32000, "Unable to page generated source files: " + page.error().message};
+
+        std::vector<core::SourceFileIdentity> source_files;
+        source_files.reserve(page->files.size());
+        for (const auto& file : page->files)
+            source_files.emplace_back(file.id);
+        if (!source_files.empty()) {
+            const auto queued = facade->enqueue_decompilation_refresh(
+                {}, {}, false, 20, {}, true, 0U, {}, source_files);
+            if (!queued)
+                throw RpcError{-32000, "Unable to queue generated source files: " + queued.error().message};
+        }
+
+        return object({{"queue", "decompilation"},
+                       {"acceptedCount", static_cast<std::int64_t>(source_files.size())},
+                       {"projectRevision", bounded_count(query->current_revision().value)},
+                       {"hasMore", page->has_more},
+                       {"nextAfterPath", page->next_after_path ? JsonValue{*page->next_after_path} : JsonValue{}}});
+    }
+
     /// Returns a bounded keyset page of queue metadata for the queue view.
     /// @param params JSON-RPC object with optional afterTaskId, limit, status, taskKind, functionIdPrefix, and query fields.
     /// @return Task state rows and a next cursor when a full page was returned.

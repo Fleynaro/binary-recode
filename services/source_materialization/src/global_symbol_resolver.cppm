@@ -128,7 +128,7 @@ public:
             result.symbols.emplace(requested_id,
                                    core::GeneratedGlobalSymbol{requested_id, symbol.name, std::move(type_id),
                                                                symbol.address->space.name(), symbol.address->offset,
-                                                               size, symbol.namespace_name});
+                                                               size, symbol.namespace_name, symbol.namespace_id});
         }
         return result;
     }

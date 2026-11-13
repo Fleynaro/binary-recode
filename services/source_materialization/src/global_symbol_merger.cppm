@@ -38,7 +38,8 @@ public:
                                                           symbol.address->space.name(),
                                                           symbol.address->offset,
                                                           size,
-                                                          symbol.namespace_name};
+                                                          symbol.namespace_name,
+                                                          symbol.namespace_id};
             // A current project row is authoritative for an identity; cached artifact discoveries fill absent IDs.
             request.artifact_symbols.insert_or_assign(canonical.id, std::move(canonical));
         }

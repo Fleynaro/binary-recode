@@ -103,6 +103,7 @@ struct MethodMetadata final {
         MethodMetadata{"traceTestSnapshot/create", true},
         MethodMetadata{"traceTestSnapshot/createAll", true},
         MethodMetadata{"taskQueue/enqueueFunctions", true},
+        MethodMetadata{"taskQueue/enqueueSourceFilePage", true},
         MethodMetadata{"taskQueue/control", true},
         MethodMetadata{"taskQueue/list", false, false, true},
         MethodMetadata{"taskQueue/runs", false, false, true},

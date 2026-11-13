@@ -1089,7 +1089,7 @@ BackendSourceRpcService::project_global_symbol(const std::shared_ptr<const core:
     }
     return GeneratedGlobalSymbol{
         symbol->id.value(),      symbol->name, std::move(type_id),    symbol->address->space.name(),
-        symbol->address->offset, size,         symbol->namespace_name};
+        symbol->address->offset, size,         symbol->namespace_name, symbol->namespace_id};
 }
 
 [[nodiscard]] std::string BackendSourceRpcService::canonical_global_symbol_id(std::string_view symbol_id) const {

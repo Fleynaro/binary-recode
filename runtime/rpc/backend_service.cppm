@@ -785,6 +785,8 @@ public:
             return TaskQueueRpcService{project_state_.facade}.runs(params);
         if (method == "taskQueue/enqueueFunctions")
             return TaskQueueRpcService{project_state_.facade}.enqueue_functions(params);
+        if (method == "taskQueue/enqueueSourceFilePage")
+            return TaskQueueRpcService{project_state_.facade}.enqueue_source_file_page(params);
         if (method == "taskQueue/list")
             return TaskQueueRpcService{project_state_.facade}.list(params);
         if (method == "symbol/references")

@@ -303,7 +303,7 @@ def generate_api_reference(contract: dict[str, Any]) -> str:
             "See [`API.md` method details](../../API.md) for the authoritative runtime contract.",
             "",
         ]
-    return "\n".join(lines)
+    return "\n".join(line.rstrip() for line in lines)
 
 
 def main() -> int:

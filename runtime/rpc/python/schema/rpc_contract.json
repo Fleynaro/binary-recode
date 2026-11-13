@@ -3159,6 +3159,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -6501,6 +6508,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -6661,6 +6675,7 @@
             "taskQueue/control",
             "taskQueue/runs",
             "taskQueue/enqueueFunctions",
+            "taskQueue/enqueueSourceFilePage",
             "taskQueue/list",
             "symbol/references",
             "traceRecorder/providers",
@@ -8942,6 +8957,10 @@
           "description": "Complete `namespace::name` for functions, globals, and types; member/local names remain leaf identifiers.",
           "type": "string"
         },
+        "ownerTypeId": {
+          "description": "Exact owning data type for one field, enum value, or signature parameter.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         }
@@ -9130,6 +9149,10 @@
         "bitSize": {
           "type": "integer"
         },
+        "ownerTypeId": {
+          "description": "Exact owning structure identity used to load one descriptor instead of searching the project type catalog.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         }
@@ -9162,6 +9185,10 @@
     "source_set_enum_value_params": {
       "additionalProperties": false,
       "properties": {
+        "ownerTypeId": {
+          "description": "Exact owning enum identity used to load one descriptor instead of searching the project type catalog.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         },
@@ -9418,6 +9445,64 @@
         "acceptedCount",
         "skippedExternalCount",
         "unknownFunctionCount"
+      ],
+      "type": "object"
+    },
+    "task_queue_enqueue_source_file_page_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterPath": {
+          "description": "Exclusive project-relative path cursor from the preceding response.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Number of files to enqueue, from 1 through 100; defaults to 100.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "task_queue_enqueue_source_file_page_request": {
+      "$ref": "#/$defs/task_queue_enqueue_source_file_page_params"
+    },
+    "task_queue_enqueue_source_file_page_response": {
+      "$ref": "#/$defs/task_queue_enqueue_source_file_page_result"
+    },
+    "task_queue_enqueue_source_file_page_result": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptedCount": {
+          "type": "integer"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextAfterPath": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "projectRevision": {
+          "type": "integer"
+        },
+        "queue": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "queue",
+        "acceptedCount",
+        "projectRevision",
+        "hasMore",
+        "nextAfterPath"
       ],
       "type": "object"
     },
@@ -10913,6 +10998,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -10969,6 +11061,42 @@
           },
           "type": "array"
         },
+        "hasMoreAffectedFunctions": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "hasMoreAffectedTypes": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "limit": {
+          "description": "Maximum dependent owners requested per type/function page; the current type is included separately.",
+          "type": "integer"
+        },
+        "nextFunctionCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "nextTypeCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
         "references": {
           "items": {
             "$ref": "#/$defs/type_reference"
@@ -10985,7 +11113,12 @@
         "affectedFunctionIds",
         "affectedFileIds",
         "affectedFiles",
-        "references"
+        "references",
+        "limit",
+        "hasMoreAffectedTypes",
+        "hasMoreAffectedFunctions",
+        "nextTypeCursor",
+        "nextFunctionCursor"
       ],
       "type": "object"
     },
@@ -11380,6 +11513,18 @@
         },
         "expectedRevision": {
           "type": "integer"
+        },
+        "functionCursor": {
+          "description": "Exclusive cursor from `nextFunctionCursor`.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum dependent identities returned per owner kind; defaults to 200, maximum 1,000.",
+          "type": "integer"
+        },
+        "typeCursor": {
+          "description": "Exclusive cursor from `nextTypeCursor`.",
+          "type": "string"
         },
         "typeId": {
           "type": "string"
@@ -13929,6 +14074,13 @@
             },
             "type": "array"
           },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
+          },
           "removedFiles": {
             "items": {
               "type": "string"
@@ -13989,6 +14141,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
           },
           "removedFiles": {
             "items": {
@@ -14053,6 +14212,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
           },
           "removedFiles": {
             "items": {
@@ -14165,8 +14331,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`: entity ID, changed/removed/invalidated files, new source version. The selected owner file is queued immediately when it can be regenerated without a direct function artifact refresh; indexed dependent-file discovery continues in the durable coordinator.",
-        "parameters": "`RenameSymbolRequest`: `symbolId`, `newName`."
+        "behavior": "`MutationResponse`: entity ID, changed/removed/invalidated files, new source version, and optional `publicationPending`. Function/type/global identities use direct indexed lookup. A field, enum value, or signature parameter is resolved only inside its supplied owner descriptor; the request does not enumerate the project type catalog. Type-member renames enqueue the exact owner header for durable regeneration and return before rendering it; global renames enqueue their exact generated header as well. The source-change notification follows publication. Cost is O(log N + selected owner members) plus one bounded mutation and one queued file seed.",
+        "parameters": "`RenameSymbolRequest`: `symbolId`, `newName`; type-member edits also supply `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/renameSymbol",
       "params": {
@@ -14199,8 +14365,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID.",
-        "parameters": "`SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `local`, `return-type`, `typedef`, `global`)."
+        "behavior": "`MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` to get the exact editable entity ID and owner.",
+        "parameters": "`SetSymbolTypeRequest`: `symbolId`, `typeId`; `ownerTypeId` is required for type fields, signature members, parameters, typedefs, and returns; `targetKind` may be `field`, `parameter`, `local`, `return-type`, `typedef`, or `global`."
       },
       "method": "source/setSymbolType",
       "params": {
@@ -14216,8 +14382,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`.",
-        "parameters": "`SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string."
+        "behavior": "`MutationResponse`. Loads and validates only the selected enum descriptor, commits its mutation, and queues its exact owner header. Work is O(log N + selected enum members); publication does not block the RPC.",
+        "parameters": "`SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string, and `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/setEnumValue",
       "params": {
@@ -14233,8 +14399,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`. Updates an existing structure bit-field, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts.",
-        "parameters": "`SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`."
+        "behavior": "`MutationResponse`. Loads only the selected structure, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts; commits the descriptor and queues its exact owner header. Work is O(log N + selected structure fields); publication does not block the RPC.",
+        "parameters": "`SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`, and `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/setBitFieldSize",
       "params": {
@@ -14356,7 +14522,7 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`, so changing a type descriptor never creates a special file binding.",
+        "behavior": "`TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`. Updating an assigned type queues its exact declaration header and returns before materialization; the worker sends the source-change notification after publication. The write cost is the selected descriptor plus bounded dependency invalidation and one file seed, independent of unrelated project types or files.",
         "parameters": "`TypeUpdateRequest`: required `typeId`; optional `expectedRevision` and editable type fields from `TypeCreateRequest`, including field bit ranges."
       },
       "method": "type/update",
@@ -14373,7 +14539,7 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeMutationResponse`; dependent types/functions and generic source-file changes are reported. The type's current declaration membership is removed from its owning file, and affected function work is queued.",
+        "behavior": "`TypeMutationResponse`; type dependents are checked with one reverse-index page instead of enumerating the full type catalog. The type's current declaration membership is removed from its owning file, and affected function work is queued.",
         "parameters": "`TypeDeleteRequest`: `typeId`; optional `expectedRevision`, `dependencyPolicy` (`reject` or `replace-with-undefined`)."
       },
       "method": "type/delete",
@@ -14390,8 +14556,8 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeImpact`: affected type/function/file IDs, generated paths, and typed references without applying the proposed change.",
-        "parameters": "`TypeImpactRequest`: `typeId`; optional `expectedRevision` and proposed `change: TypeUpdateRequest`."
+        "behavior": "",
+        "parameters": "`TypeImpactRequest`: `typeId`; optional `expectedRevision`, proposed `change: TypeUpdateRequest`, `limit` (default 200, maximum 1,000), `typeCursor`, and `functionCursor`."
       },
       "method": "type/impact",
       "params": {
@@ -14576,6 +14742,23 @@
       ],
       "result": {
         "$ref": "#/$defs/task_queue_enqueue_functions_response"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "`{ queue, acceptedCount, projectRevision, hasMore, nextAfterPath }`; reads at most 101 rows through the generated-source path index and enqueues the selected physical files as explicit source seeds in one durable `source_refresh(scope=impact)` coordinator. It covers all registered generated `.h` and `.cpp` files without native decompilation, retaining only one bounded page. Each file is regenerated from its current indexed layout and durable artifacts, replacing its dependency snapshot. Continue with `nextAfterPath` while `hasMore` is true. Admission cost is O(log F + page size) in the registered file count F; it does not scan unrelated functions or source-file contents. Repeated pages restart completed matching work so the operation can repair stale snapshots. This write publishes `rpc/writeCompleted`; source-change notification follows publication.",
+        "parameters": "Optional `{ afterPath?, limit? }`; `afterPath` is an exclusive project-relative path cursor, `limit` defaults to 100 and is bounded to 100."
+      },
+      "method": "taskQueue/enqueueSourceFilePage",
+      "params": {
+        "$ref": "#/$defs/task_queue_enqueue_source_file_page_request"
+      },
+      "path": [
+        "task_queue",
+        "enqueue_source_file_page"
+      ],
+      "result": {
+        "$ref": "#/$defs/task_queue_enqueue_source_file_page_response"
       }
     },
     {
