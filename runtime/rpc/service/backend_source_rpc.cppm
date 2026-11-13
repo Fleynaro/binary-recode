@@ -1004,6 +1004,15 @@ public:
     /// Builds the type service with the current project and narrow rendering/source-tree callbacks.
     [[nodiscard]] TypeRpcService type_rpc_service();
 
+    /// Applies a type update, then queues only its indexed source-file owner and reverse-indexed function users.
+    /// @param params Type update request accepted by TypeRpcService.
+    /// @return The bounded mutation response with the exact invalidation paths and pending publication state.
+    [[nodiscard]] JsonValue type_update(const JsonValue& params);
+
+    /// Queues publication and dependent-function refresh for one changed type identity.
+    /// @param type_id Stable identity of the changed type.
+    void queue_type_source_dependents(std::string_view type_id) const;
+
     /// Builds a function-scoped invalidation response without waiting for queued source publication.
     /// @param entity_id Stable identity of the edited function, parameter, or local.
     /// @param revision Canonical project revision produced by the mutation.

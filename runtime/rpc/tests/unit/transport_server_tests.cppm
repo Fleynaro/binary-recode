@@ -115,6 +115,95 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("search/global"));
 }
 
+/// Verifies safe-read metadata stays disjoint from writes and unknown methods fail closed.
+TEST(RuntimeRpcServer, ClassifiesParallelReadMethodsFailClosed) {
+    constexpr std::array parallel_reads{
+        std::string_view{"analysis/catalog"},
+        std::string_view{"events/facets"},
+        std::string_view{"events/get"},
+        std::string_view{"events/list"},
+        std::string_view{"function/dependents"},
+        std::string_view{"function/resolveAddress"},
+        std::string_view{"source/dependents"},
+        std::string_view{"listing/bookmark/get"},
+        std::string_view{"listing/bookmarks"},
+        std::string_view{"listing/breakpoints"},
+        std::string_view{"listing/edges"},
+        std::string_view{"listing/info"},
+        std::string_view{"listing/range"},
+        std::string_view{"listing/resolvePosition"},
+        std::string_view{"listing/resolvePositions"},
+        std::string_view{"listing/settings/get"},
+        std::string_view{"listing/xrefs"},
+        std::string_view{"project/migrationFormats"},
+        std::string_view{"project/status"},
+        std::string_view{"taskQueue/list"},
+        std::string_view{"taskQueue/runs"},
+        std::string_view{"taskQueue/status"},
+        std::string_view{"source/map"},
+        std::string_view{"source/resolveAddress"},
+        std::string_view{"source/resolveSymbol"},
+        std::string_view{"source/file/get"},
+        std::string_view{"source/file/search"},
+        std::string_view{"global/get"},
+        std::string_view{"type/get"},
+        std::string_view{"type/impact"},
+        std::string_view{"types/get"},
+    };
+    for (const auto method : parallel_reads) {
+        const auto* metadata = protocol::find_method(method);
+        ASSERT_NE(metadata, nullptr) << method;
+        EXPECT_FALSE(metadata->writes_state) << method;
+        EXPECT_TRUE(metadata->parallel_read) << method;
+        EXPECT_TRUE(Server::is_parallel_read_method(method)) << method;
+    }
+    for (const auto& metadata : protocol::method_metadata())
+        EXPECT_FALSE(metadata.parallel_read && (metadata.writes_state || metadata.changes_generated_source))
+            << metadata.name;
+    EXPECT_FALSE(Server::is_parallel_read_method("traceRecorder/start"));
+    EXPECT_FALSE(Server::is_parallel_read_method("debug/session/readMemory"));
+    EXPECT_FALSE(Server::is_parallel_read_method("unknown/read"));
+    EXPECT_FALSE(Server::is_parallel_read_method("listing/bookmark/create"));
+}
+
+/// Verifies the shared server dispatch gate admits concurrent calls to an audited read method.
+TEST(RuntimeRpcServer, DispatchesIndependentReadHandlersConcurrently) {
+    std::istringstream input;
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    std::mutex handler_mutex;
+    std::condition_variable handler_changed;
+    std::size_t handler_entries{};
+    std::size_t peak_active_handlers{};
+    std::size_t active_handlers{};
+    bool first_wait_timed_out{};
+    Server server{transport, [&](std::string_view, const JsonValue&) {
+                      std::unique_lock lock{handler_mutex};
+                      ++handler_entries;
+                      ++active_handlers;
+                      peak_active_handlers = std::max(peak_active_handlers, active_handlers);
+                      handler_changed.notify_all();
+                      if (!handler_changed.wait_for(lock, std::chrono::seconds{1},
+                                                    [&] { return handler_entries == 2U; }))
+                          first_wait_timed_out = true;
+                      --active_handlers;
+                      return object({{"entered", static_cast<std::int64_t>(handler_entries)}});
+                  }};
+    const auto request = [](std::int64_t id) {
+        return object({{"jsonrpc", "2.0"}, {"id", id}, {"method", "events/list"}, {"params", object({})}});
+    };
+
+    auto first = std::async(std::launch::async, [&] { return server.process(request(1), "http"); });
+    auto second = std::async(std::launch::async, [&] { return server.process(request(2), "http"); });
+    const auto first_result = first.get();
+    const auto second_result = second.get();
+    ASSERT_TRUE(first_result.has_value());
+    ASSERT_TRUE(second_result.has_value());
+    EXPECT_FALSE(first_wait_timed_out);
+    EXPECT_EQ(peak_active_handlers, 2U);
+}
+
 /// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.
 TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
     constexpr std::array source_changes{

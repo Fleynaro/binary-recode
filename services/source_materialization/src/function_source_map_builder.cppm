@@ -54,6 +54,37 @@ public:
 
         // Build this reverse-navigation aid once per function. The previous runtime callback recomputed the complete
         // function instruction index for every provenance record, making branch map generation quadratic in body size.
+        std::set<std::uint64_t> coverage_instruction_addresses;
+        const auto is_control_flow_operation = [](const core::DecompilationPcodeOperationProvenance& operation) {
+            const auto opcode = static_cast<core::PcodeOpcode>(operation.opcode_value);
+            return operation.opcode == "BRANCH" || operation.opcode == "CBRANCH" || operation.opcode == "BRANCHIND" ||
+                   operation.opcode == "RETURN" || opcode == core::PcodeOpcode::branch ||
+                   opcode == core::PcodeOpcode::cbranch || opcode == core::PcodeOpcode::branch_ind ||
+                   opcode == core::PcodeOpcode::return_op;
+        };
+        // One bounded per-address flag map serves both conditional-select classification and exact-operation tie-breaks.
+        constexpr std::uint8_t has_control_flow_operation = 1U;
+        constexpr std::uint8_t has_data_operation = 2U;
+        constexpr std::uint8_t has_cbranch_operation = 4U;
+        constexpr std::uint8_t has_copy_operation = 8U;
+        constexpr std::uint8_t has_conditional_move_operation = 16U;
+        std::map<std::uint64_t, std::uint8_t> operation_flags_by_address;
+        for (const auto& mapping : request.debug_instruction_mappings)
+            if (mapping.kind == core::DecompilationDebugMappingKind::coverage)
+                coverage_instruction_addresses.emplace(mapping.address);
+        for (const auto& operation : request.pcode_provenance) {
+            auto& flags = operation_flags_by_address[operation.address];
+            flags |= is_control_flow_operation(operation) ? has_control_flow_operation : has_data_operation;
+            if (operation.opcode_value == static_cast<std::uint32_t>(core::PcodeOpcode::cbranch))
+                flags |= has_cbranch_operation;
+            if (operation.opcode_value == static_cast<std::uint32_t>(core::PcodeOpcode::copy))
+                flags |= has_copy_operation;
+        }
+        for (auto& [address, flags] : operation_flags_by_address) {
+            if ((flags & (has_cbranch_operation | has_copy_operation)) ==
+                (has_cbranch_operation | has_copy_operation))
+                flags |= has_conditional_move_operation;
+        }
         if (request.function) {
             std::optional<std::uint64_t> preceding_comparison;
             for (const auto& body_range : request.function->body.ranges()) {
@@ -71,6 +102,14 @@ public:
                             return output_limit();
                         result.branch_condition_addresses.try_emplace(address, *preceding_comparison);
                     }
+                    if (instruction->mnemonic.starts_with("CMOV")) {
+                        operation_flags_by_address[address] |= has_conditional_move_operation;
+                        if (preceding_comparison) {
+                            if (output_entry_count() >= request.maximum_output_entries)
+                                return output_limit();
+                            result.branch_condition_addresses.try_emplace(address, *preceding_comparison);
+                        }
+                    }
                     if (instruction->mnemonic == "CMP" || instruction->mnemonic == "TEST" ||
                         instruction->mnemonic == "TST")
                         preceding_comparison = address;
@@ -78,6 +117,11 @@ public:
                 }
             }
         }
+        const auto is_conditional_move_address = [&](std::uint64_t address) {
+            const auto flags = operation_flags_by_address.find(address);
+            return flags != operation_flags_by_address.end() &&
+                   (flags->second & has_conditional_move_operation) != 0U;
+        };
         if (request.function && !request.pcode_provenance.empty()) {
             std::map<std::uint32_t, const core::DecompilationPcodeOperationProvenance*> definitions;
             for (const auto& operation : request.pcode_provenance)
@@ -100,6 +144,31 @@ public:
                         return false;
                 }
             };
+            const auto comparison_for_condition = [&](std::uint32_t condition_varnode, std::string_view address_space,
+                                                      std::uint64_t before_address, std::uint64_t before_sequence)
+                -> std::optional<std::uint64_t> {
+                std::set<std::uint32_t> visited_varnodes;
+                auto current = condition_varnode;
+                for (std::size_t depth{}; depth < 16U && visited_varnodes.emplace(current).second; ++depth) {
+                    const auto definition = definitions.find(current);
+                    if (definition == definitions.end())
+                        return std::nullopt;
+                    const auto* operation = definition->second;
+                    if (operation->address_space != address_space || operation->address > before_address ||
+                        (operation->address == before_address && operation->sequence >= before_sequence))
+                        return std::nullopt;
+                    if (is_comparison(operation->opcode_value))
+                        return operation->address;
+                    const auto opcode = static_cast<core::PcodeOpcode>(operation->opcode_value);
+                    if ((opcode != core::PcodeOpcode::copy && opcode != core::PcodeOpcode::bool_negate &&
+                         opcode != core::PcodeOpcode::int_zext && opcode != core::PcodeOpcode::int_sext &&
+                         opcode != core::PcodeOpcode::cast) ||
+                        operation->input_varnodes.empty())
+                        return std::nullopt;
+                    current = operation->input_varnodes.back();
+                }
+                return std::nullopt;
+            };
             for (const auto& operation : request.pcode_provenance) {
                 if (operation.opcode_value != static_cast<std::uint32_t>(core::PcodeOpcode::cbranch) ||
                     operation.input_varnodes.size() < 2U)
@@ -111,21 +180,40 @@ public:
                 };
                 const auto instruction = std::ranges::lower_bound(request.instruction_provenance, instruction_key,
                                                                   std::ranges::less{}, instruction_key_for);
-                // A normalized High-Pcode CBRANCH can share one machine address with later COPYs (for example,
-                // x86 CMOV lowering). Only treat a branch-only machine instruction as a native conditional jump.
-                if (instruction == request.instruction_provenance.end() ||
-                    instruction_key_for(*instruction) != instruction_key ||
-                    instruction->pcode_operations.size() != 1U ||
-                    instruction->pcode_operations.front() != operation.sequence)
-                    continue;
-                const auto definition = definitions.find(operation.input_varnodes.back());
-                if (definition == definitions.end() || !is_comparison(definition->second->opcode_value) ||
-                    definition->second->address_space != operation.address_space ||
-                    definition->second->address >= operation.address)
+                const auto decoded = std::ranges::lower_bound(
+                    request.function_instructions, operation.address, std::ranges::less{},
+                    [](const core::Instruction& value) { return value.key.address.offset; });
+                const bool decoded_exact = decoded != request.function_instructions.end() &&
+                                           decoded->key.address.offset == operation.address;
+                const bool decoded_conditional_move = decoded_exact && decoded->mnemonic.starts_with("CMOV");
+                const bool has_coverage = coverage_instruction_addresses.contains(operation.address);
+                const bool conditional_move =
+                    decoded_conditional_move || is_conditional_move_address(operation.address);
+                if (conditional_move) {
+                    operation_flags_by_address[operation.address] |= has_conditional_move_operation;
+                } else if (instruction != request.instruction_provenance.end() &&
+                           instruction_key_for(*instruction) == instruction_key) {
+                    // A normalized High-Pcode CBRANCH can share one machine address with later COPYs (for example,
+                    // x86 CMOV lowering). The decoded CMOV path above preserves its data operations separately.
+                    if (instruction->pcode_operations.size() != 1U ||
+                        instruction->pcode_operations.front() != operation.sequence) {
+                        if (!has_coverage)
+                            continue;
+                    }
+                } else {
+                    const bool decoded_native_branch =
+                        decoded_exact && (decoded->mnemonic.starts_with("J") || decoded->mnemonic.starts_with("B"));
+                    if (!decoded_native_branch && !has_coverage)
+                        continue;
+                }
+                const auto comparison_address =
+                    comparison_for_condition(operation.input_varnodes.back(), operation.address_space,
+                                              operation.address, operation.sequence);
+                if (!comparison_address)
                     continue;
                 // Some migrated functions retain exact P-code and instruction provenance but no decoded
                 // instruction rows. The CBRANCH condition's SSA definition still identifies the comparison address.
-                result.branch_condition_addresses.try_emplace(operation.address, definition->second->address);
+                result.branch_condition_addresses.try_emplace(operation.address, *comparison_address);
             }
         }
 
@@ -463,13 +551,6 @@ public:
                    operation.opcode_value == std::to_underlying(core::PcodeOpcode::call) ||
                    operation.opcode_value == std::to_underlying(core::PcodeOpcode::call_ind);
         };
-        const auto is_control_flow_operation = [](const core::DecompilationPcodeOperationProvenance& operation) {
-            const auto opcode = static_cast<core::PcodeOpcode>(operation.opcode_value);
-            return operation.opcode == "BRANCH" || operation.opcode == "CBRANCH" || operation.opcode == "BRANCHIND" ||
-                   operation.opcode == "RETURN" || opcode == core::PcodeOpcode::branch ||
-                   opcode == core::PcodeOpcode::cbranch || opcode == core::PcodeOpcode::branch_ind ||
-                   opcode == core::PcodeOpcode::return_op;
-        };
         std::map<std::uint64_t, ExactOperationRange> exact_operation_ranges;
         const auto offer_exact_operation_range = [&](const core::DecompilationPcodeOperationProvenance& operation,
                                                      core::SourceMaterializationTextRange range,
@@ -485,8 +566,14 @@ public:
                 candidate->second.opcode == "CALL" || candidate->second.opcode == "CALLIND" ||
                 candidate->second.opcode_value == std::to_underlying(core::PcodeOpcode::call) ||
                 candidate->second.opcode_value == std::to_underlying(core::PcodeOpcode::call_ind);
-            const bool mixed_control_flow =
-                candidate->second.mixed_control_flow || candidate_is_control_flow != candidate->second.control_flow;
+            const auto kinds = operation_flags_by_address.find(operation.address);
+            const bool address_has_mixed_control_flow =
+                kinds != operation_flags_by_address.end() &&
+                (kinds->second & (has_control_flow_operation | has_data_operation)) ==
+                    (has_control_flow_operation | has_data_operation);
+            const bool mixed_control_flow = candidate->second.mixed_control_flow ||
+                                            candidate_is_control_flow != candidate->second.control_flow ||
+                                            address_has_mixed_control_flow;
             const auto priority = [](bool is_call, bool is_control_flow) {
                 return is_call ? 2U : is_control_flow ? 0U : 1U;
             };
@@ -724,17 +811,19 @@ public:
                 const auto branch = std::ranges::lower_bound(
                     request.function_instructions, branch_address, std::ranges::less{},
                     [](const core::Instruction& instruction) { return instruction.key.address.offset; });
-                if (branch == request.function_instructions.end() || branch->key.address.offset != branch_address ||
-                    std::next(branch) == request.function_instructions.end())
-                    continue;
-                const auto& fallthrough = *std::next(branch);
-                if (fallthrough.key.address.space != branch->key.address.space ||
-                    fallthrough.key.address.offset <= branch_address)
-                    continue;
-                fallthrough_address = fallthrough.key.address.offset;
-            } else {
+                if (branch != request.function_instructions.end() &&
+                    branch->key.address.offset == branch_address &&
+                    std::next(branch) != request.function_instructions.end()) {
+                    const auto& fallthrough = *std::next(branch);
+                    if (fallthrough.key.address.space == branch->key.address.space &&
+                        fallthrough.key.address.offset > branch_address)
+                        fallthrough_address = fallthrough.key.address.offset;
+                }
+            }
+            if (!fallthrough_address) {
                 // Decompilation provenance is captured in address order and remains ordered in durable artifacts.
-                // Use it as the bounded neighbor index when a migrated function has no decoded Listing rows.
+                // Use it as the bounded neighbor index when decoded Listing rows omit this branch or its next
+                // instruction, as can happen for partially projected function bodies.
                 const auto branch_space = request.function->key.entry.space.name();
                 const auto branch_key = std::pair<std::string_view, std::uint64_t>{branch_space, branch_address};
                 const auto provenance_key = [](const core::DecompilationInstructionProvenance& instruction) {
@@ -798,6 +887,11 @@ public:
                 candidate = before_fallthrough.rfind("if", candidate - 1U);
             }
         }
+        std::map<std::uint64_t, std::vector<std::uint64_t>> branches_by_comparison;
+        for (const auto& [branch_address, comparison_address] : result.branch_condition_addresses)
+            if (!is_conditional_move_address(branch_address))
+                branches_by_comparison[comparison_address].emplace_back(branch_address);
+
         std::set<std::uint64_t> mapped_addresses;
         std::set<std::uint64_t> mapped_source_addresses;
         for (const auto& provenance : request.instruction_provenance) {
@@ -817,10 +911,20 @@ public:
             mapping.addresses.emplace_back(address);
             mapped_source_addresses.emplace(address);
             const auto preceding = result.branch_condition_addresses.find(address);
-            if (preceding != result.branch_condition_addresses.end()) {
+            if (preceding != result.branch_condition_addresses.end() && !is_conditional_move_address(address)) {
                 if (std::ranges::find(mapping.addresses, preceding->second) == mapping.addresses.end())
                     mapping.addresses.emplace_back(preceding->second);
                 mapped_source_addresses.emplace(preceding->second);
+            }
+            if (!is_conditional_move_address(address)) {
+                if (const auto following_branches = branches_by_comparison.find(address);
+                    following_branches != branches_by_comparison.end()) {
+                    for (const auto branch_address : following_branches->second) {
+                        if (std::ranges::find(mapping.addresses, branch_address) == mapping.addresses.end())
+                            mapping.addresses.emplace_back(branch_address);
+                        mapped_source_addresses.emplace(branch_address);
+                    }
+                }
             }
             // Keep exact expression mappings for data operations. Branches and their comparison instructions are
             // statement-level control-flow evidence; prefer their shared debug statement anchor when available so
@@ -830,7 +934,8 @@ public:
                 (exact_operation == exact_operation_ranges.end() || exact_operation->second.control_flow ||
                  branch_condition_addresses.contains(address));
             if (const auto fallthrough_condition = fallthrough_condition_ranges.find(address);
-                fallthrough_condition != fallthrough_condition_ranges.end()) {
+                fallthrough_condition != fallthrough_condition_ranges.end() &&
+                !is_conditional_move_address(address)) {
                 mapping.range = fallthrough_condition->second;
             } else if (exact_operation != exact_operation_ranges.end() && !prefer_debug_statement) {
                 mapping.range = exact_operation->second.range;
@@ -873,8 +978,11 @@ public:
                     continue;
                 if (!admit_navigation_entry())
                     return output_limit();
+                const auto condition_range = fallthrough_condition_ranges.find(mapping.address);
                 result.instruction_coverage_mappings.push_back(
-                    core::SourceMaterializationFunctionCoverageMapping{.range = *range, .address = mapping.address});
+                    core::SourceMaterializationFunctionCoverageMapping{
+                        .range = condition_range == fallthrough_condition_ranges.end() ? *range : condition_range->second,
+                        .address = mapping.address});
                 continue;
             }
             if (!mapped_source_addresses.emplace(mapping.address).second)

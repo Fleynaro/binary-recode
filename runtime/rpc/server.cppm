@@ -39,6 +39,12 @@ public:
         return protocol::is_source_change_method(method);
     }
 
+    /// Returns whether a method is explicitly approved to share dispatch with other reads.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    [[nodiscard]] static bool is_parallel_read_method(std::string_view method) {
+        return protocol::is_parallel_read_method(method);
+    }
+
     /// Reads and dispatches until clean input EOF under the provided service identity.
     /// @param service_name OpenTelemetry service name reported by the backend.
     [[nodiscard]] int run(std::string_view service_name = "recode-backend") {
@@ -310,7 +316,7 @@ public:
                     dispatch_wait_span.attribute("rpc.method", telemetry_method_name);
                     const auto wait_started_at = std::chrono::steady_clock::now();
                     try {
-                        if (method_metadata != nullptr && method_metadata->parallel_read)
+                        if (is_parallel_read_method(method->string()))
                             dispatch_read_lock.lock();
                         else
                             dispatch_write_lock.lock();
@@ -616,7 +622,7 @@ private:
     Transport& transport_;
     /// Method dispatcher that handles each decoded JSON-RPC request.
     Handler handler_;
-    /// Allows audited immutable reads to overlap; writes and unclassified methods remain exclusive.
+    /// Allows explicitly audited read-only methods to overlap; writes and unclassified methods remain exclusive.
     std::shared_mutex dispatch_mutex_;
     /// Protects stdio response framing when background threads publish notifications concurrently.
     std::mutex transport_write_mutex_;
