@@ -1,6 +1,6 @@
 # Global DFG Integration Report: PackedFieldSourceFragmentAcrossBigEndianDirectCall
 
-A big-endian callee writes a qword at object+0x10. The caller reads the upper dword at object+0x14 and extracts value bits [3,8), which occupy address-ordered container bits [27,32). The report must preserve all four reversed byte mappings from the wide source STORE.
+A big-endian callee writes a qword at object+0x10. The caller reads the dword at object+0x14, which is the low-significance half of that qword, and extracts value bits [3,8), occupying address-ordered container bits [27,32). The report must preserve all four reversed physical mappings and show their composition into an exact source [0,32) to LOAD [0,32) value transfer.
 
 ## Call graph
 
@@ -73,8 +73,8 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 ```c
 unsigned int read_flag(Record *p) {
     write_wide_word(p);
-    unsigned int upper = *(unsigned int *)((unsigned char *)p + 0x14);
-    return (upper >> 3) & 0x1f;
+    unsigned int low_significance = *(unsigned int *)((unsigned char *)p + 0x14);
+    return (low_significance >> 3) & 0x1f;
 }
 ```
 

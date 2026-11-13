@@ -15,7 +15,7 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 65 / 8 / 29 / 5 |
+| Relations / fields / type uses / frontiers | 65 / 8 / 53 / 5 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -111,14 +111,14 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 3 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | whole access |  | read | integer (16 bits, must)<br/>integer (subject bits [0,3), 16 bits, must)<br/>integer (subject bits [10,16), 16 bits, may)<br/>integer (subject bits [10,16), 16 bits, must)<br/>integer (subject bits [3,10), 16 bits, must)<br/>integer (subject bits [3,16), 16 bits, must) | `true` | must | machine observation |
 | G0 | 3 | 2 bytes | memory[0,3) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | read | integer (7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | read | integer (6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | whole access |  | write | integer (16 bits, may) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | memory[0,3) |  | write | integer (3 logical bits, 16-bit carrier, may)<br/>integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | write | integer (7 logical bits, 16-bit carrier, may)<br/>integer (7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | write | integer (6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | read | integer (7 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,7), 7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | read | integer (6 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,6), 6 logical bits, 16-bit carrier, may)<br/>integer (subject bits [0,6), 6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | whole access |  | write | integer (16 bits, may)<br/>integer (subject bits [0,3), 16 bits, must)<br/>integer (subject bits [10,16), 16 bits, must)<br/>integer (subject bits [3,10), 16 bits, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | memory[0,3) |  | write | integer (3 logical bits, 16-bit carrier, may)<br/>integer (3 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | write | integer (7 logical bits, 16-bit carrier, may)<br/>integer (7 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,7), 7 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | write | integer (6 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,6), 6 logical bits, 16-bit carrier, may)<br/>integer (subject bits [0,6), 6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -149,37 +149,61 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | lower alternative | none | must | - | `O2 (unaligned_bit_fields / op3)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O2 (unaligned_bit_fields / op3)` |
-| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | lower alternative | none | must | - | `O3 (unaligned_bit_fields / op4)` |
-| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | upper requirement | none | must | - | `O3 (unaligned_bit_fields / op4)` |
-| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | lower alternative | none | must | - | `O4 (unaligned_bit_fields / op5)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
-| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | lower alternative | none | must | - | `O5 (unaligned_bit_fields / op6)` |
-| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | upper requirement | none | must | - | `O5 (unaligned_bit_fields / op6)` |
-| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | lower alternative | none | must | - | `O6 (unaligned_bit_fields / op7)` |
-| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | upper requirement | none | must | - | `O6 (unaligned_bit_fields / op7)` |
-| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | lower alternative | none | must | - | `O7 (unaligned_bit_fields / op8)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O7 (unaligned_bit_fields / op8)` |
-| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | lower alternative | none | must | - | `O8 (unaligned_bit_fields / op9)` |
-| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | upper requirement | none | must | - | `O8 (unaligned_bit_fields / op9)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
-| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
-| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O2 (unaligned_bit_fields / op3)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O2 (unaligned_bit_fields / op3)` |
+| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O3 (unaligned_bit_fields / op4)` |
+| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O3 (unaligned_bit_fields / op4)` |
+| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O6 (unaligned_bit_fields / op7)` |
+| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O6 (unaligned_bit_fields / op7)` |
+| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O7 (unaligned_bit_fields / op8)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O7 (unaligned_bit_fields / op8)` |
+| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O8 (unaligned_bit_fields / op9)` |
+| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O8 (unaligned_bit_fields / op9)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [0,3); logical view `O16 (unaligned_bit_fields / V3)` [0,3) | upper requirement | none | must | - | `O2 (unaligned_bit_fields / op3)` |
+| `O23 (unaligned_bit_fields / V10)` | integer | 16 bits | [0,3); logical view `O17 (unaligned_bit_fields / V4)` [0,3) | lower alternative | none | must | - | `O9 (unaligned_bit_fields / op10)` |
+| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | [0,7); logical view `O18 (unaligned_bit_fields / V5)` [0,7) | lower alternative | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [3,16); logical view `O18 (unaligned_bit_fields / V5)` [0,13) | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [3,10); logical view `O18 (unaligned_bit_fields / V5)` [0,7) | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | [0,7); logical view `O19 (unaligned_bit_fields / V6)` [0,7) | upper requirement | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O24 (unaligned_bit_fields / V11)` | integer | 16 bits | [3,10); logical view `O20 (unaligned_bit_fields / V7)` [0,7) | lower alternative | none | must | - | `O10 (unaligned_bit_fields / op11)` |
+| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | [0,6); logical view `O21 (unaligned_bit_fields / V8)` [0,6) | lower alternative | none | must | - | `O8 (unaligned_bit_fields / op9)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [10,16); logical view `O21 (unaligned_bit_fields / V8)` [0,6) | upper requirement | none | must | - | `O7 (unaligned_bit_fields / op8)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | [10,16); logical view `O22 (unaligned_bit_fields / V9)` [0,6) | lower alternative | none | must | - | `O11 (unaligned_bit_fields / op12)` |
+| `O24 (unaligned_bit_fields / V11)` | integer | 16 bits | [0,3); logical view `O17 (unaligned_bit_fields / V4)` [0,3) | lower alternative | none | must | - | `O10 (unaligned_bit_fields / op11)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [3,10); logical view `O19 (unaligned_bit_fields / V6)` [0,7) | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | [3,10); logical view `O20 (unaligned_bit_fields / V7)` [0,7) | lower alternative | none | must | - | `O11 (unaligned_bit_fields / op12)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | [10,16); logical view `O21 (unaligned_bit_fields / V8)` [0,6) | lower alternative | none | must | - | `O11 (unaligned_bit_fields / op12)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | [0,3); logical view `O17 (unaligned_bit_fields / V4)` [0,3) | lower alternative | none | must | - | `O11 (unaligned_bit_fields / op12)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | whole value | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | whole value | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | whole value | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | [0,6); logical view `O25 (unaligned_bit_fields / V12)` [10,16) | upper requirement | none | may | - | `O11 (unaligned_bit_fields / op12)` |
+| `O24 (unaligned_bit_fields / V11)` | integer | 16 bits | [0,3); logical view `O25 (unaligned_bit_fields / V12)` [0,3) | upper requirement | none | may | - | `O11 (unaligned_bit_fields / op12)` |
+| `O24 (unaligned_bit_fields / V11)` | integer | 16 bits | [3,10); logical view `O25 (unaligned_bit_fields / V12)` [3,10) | upper requirement | none | may | - | `O11 (unaligned_bit_fields / op12)` |
+| `O24 (unaligned_bit_fields / V11)` | integer | 16 bits | [0,10); logical view `O25 (unaligned_bit_fields / V12)` [0,10) | upper requirement | none | may | - | `O11 (unaligned_bit_fields / op12)` |
+| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | [0,6); logical view `O25 (unaligned_bit_fields / V12)` [10,16) | upper requirement | none | may | - | `O8 (unaligned_bit_fields / op9)` |
+| `O23 (unaligned_bit_fields / V10)` | integer | 16 bits | [0,3); logical view `O25 (unaligned_bit_fields / V12)` [0,3) | upper requirement | none | may | - | `O10 (unaligned_bit_fields / op11)` |
+| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | [0,7); logical view `O25 (unaligned_bit_fields / V12)` [3,10) | upper requirement | none | may | - | `O10 (unaligned_bit_fields / op11)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | [10,16); logical view `O25 (unaligned_bit_fields / V12)` [10,16) | upper requirement | none | may | - | `O7 (unaligned_bit_fields / op8)` |
+| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | [0,3); logical view `O25 (unaligned_bit_fields / V12)` [0,3) | upper requirement | none | may | - | `O9 (unaligned_bit_fields / op10)` |
 
 ## Typed guard atoms
 

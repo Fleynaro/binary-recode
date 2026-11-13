@@ -15,7 +15,7 @@ import recode.core.contracts.global_dfg;
 import recode.core.diagnostics;
 import recode.core.flow;
 import recode.core.function;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.pcode;
@@ -35,7 +35,7 @@ using recode::core::FlowInfo;
 using recode::core::FlowKind;
 using recode::core::FunctionKey;
 using recode::core::FunctionSnapshot;
-using recode::core::hypothesis_digest_hex;
+using recode::core::sha256_digest_hex;
 using recode::core::Instruction;
 using recode::core::InstructionKey;
 using recode::core::PcodeOp;
@@ -619,7 +619,7 @@ export namespace recode::services::global_dfg {
 
         const auto function_record = encode_function_input(input);
         const auto canonical_function_record = function_record.dump();
-        const auto digest = "global_dfg_function_input_sha256_v1_" + hypothesis_digest_hex(canonical_function_record);
+        const auto digest = "global_dfg_function_input_sha256_v1_" + sha256_digest_hex(canonical_function_record);
         auto encoded = Json{{"schemaVersion", 7U}, {"function", function_record}, {"functionDigest", digest}}.dump();
         if (encoded.size() > maximum_function_input_bytes)
             return std::unexpected(invalid_snapshot_error());
@@ -663,7 +663,7 @@ decode_global_dfg_function_input(std::string_view encoded_input) {
                 return std::unexpected(invalid_snapshot_error());
             const auto canonical_function_record = root.at("function").dump();
             const auto expected_digest =
-                "global_dfg_function_input_sha256_v1_" + hypothesis_digest_hex(canonical_function_record);
+                "global_dfg_function_input_sha256_v1_" + sha256_digest_hex(canonical_function_record);
             if (root.at("functionDigest").get<std::string>() != expected_digest)
                 return std::unexpected(invalid_snapshot_error());
         }

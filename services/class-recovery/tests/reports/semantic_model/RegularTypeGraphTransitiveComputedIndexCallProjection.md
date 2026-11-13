@@ -233,38 +233,38 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O5 (transitive_affine_index_relay / V1)` | integer | 32 bits | lower alternative | none | must | - | `O0 (transitive_affine_index_relay / op1)` |
-| `O8 (transitive_affine_index_relay / V4)` | integer | 16 bits | upper requirement | none | must | - | `O0 (transitive_affine_index_relay / op1)` |
-| `O6 (transitive_affine_index_relay / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (transitive_affine_index_relay / op2)` |
-| `O5 (transitive_affine_index_relay / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (transitive_affine_index_relay / op2)` |
-| `O10 (transitive_affine_index_relay / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O3 (transitive_affine_index_relay / op4)` |
-| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O38 (transitive_affine_index_caller / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O28 (transitive_affine_index_caller / op5)` |
-| `O40 (transitive_affine_index_relay / V9223372036854775848)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
-| `O16 (affine_scalar_index_field_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O40 (transitive_affine_index_relay / V9223372036854775848)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
-| `O16 (affine_scalar_index_field_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
-| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
-| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
-| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
-| `O7 (transitive_affine_index_relay / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (transitive_affine_index_relay / op3)` |
-| `O33 (transitive_affine_index_caller / V4)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
-| `O20 (affine_scalar_index_field_reader / V5)` | integer | 32 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
-| `O32 (transitive_affine_index_caller / V3)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O27 (transitive_affine_index_caller / op4)` |
-| `O37 (transitive_affine_index_caller / V8)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O26 (transitive_affine_index_caller / op3)` |
-| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |
-| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O5 (transitive_affine_index_relay / V1)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O0 (transitive_affine_index_relay / op1)` |
+| `O8 (transitive_affine_index_relay / V4)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O0 (transitive_affine_index_relay / op1)` |
+| `O6 (transitive_affine_index_relay / V2)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O1 (transitive_affine_index_relay / op2)` |
+| `O5 (transitive_affine_index_relay / V1)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O1 (transitive_affine_index_relay / op2)` |
+| `O10 (transitive_affine_index_relay / V6)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O3 (transitive_affine_index_relay / op4)` |
+| `O17 (affine_scalar_index_field_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O38 (transitive_affine_index_caller / V9)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O28 (transitive_affine_index_caller / op5)` |
+| `O40 (transitive_affine_index_relay / V9223372036854775848)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
+| `O16 (affine_scalar_index_field_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O40 (transitive_affine_index_relay / V9223372036854775848)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
+| `O16 (affine_scalar_index_field_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O14 (affine_scalar_index_field_reader / op3)` |
+| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
+| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
+| `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
+| `O7 (transitive_affine_index_relay / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O2 (transitive_affine_index_relay / op3)` |
+| `O33 (transitive_affine_index_caller / V4)` | integer | 16 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
+| `O20 (affine_scalar_index_field_reader / V5)` | integer | 32 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
+| `O32 (transitive_affine_index_caller / V3)` | integer | 16 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O27 (transitive_affine_index_caller / op4)` |
+| `O37 (transitive_affine_index_caller / V8)` | integer | 16 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O26 (transitive_affine_index_caller / op3)` |
+| `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |
+| `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |
 
 ## Invocation-context field views
 

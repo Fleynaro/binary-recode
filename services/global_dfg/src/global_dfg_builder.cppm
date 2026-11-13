@@ -11,7 +11,7 @@ import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.flow;
 import recode.core.function;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.instruction;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
@@ -26,7 +26,7 @@ using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::FlowKind;
 using recode::core::FunctionKey;
-using recode::core::hypothesis_digest_hex;
+using recode::core::sha256_digest_hex;
 using recode::core::Instruction;
 using recode::core::PcodeOpcode;
 using recode::core::PcodeOp;
@@ -94,7 +94,7 @@ void append_source_instruction_material(std::string& destination, const Address&
 /// @param canonical Length-framed metadata and source bytes whose digest is being retained.
 /// @return Full SHA-256 identifier suitable for persistent provenance and content comparisons.
 [[nodiscard]] std::string source_body_digest(std::string_view domain, std::string_view canonical) {
-    return std::string{domain} + hypothesis_digest_hex(canonical);
+    return std::string{domain} + sha256_digest_hex(canonical);
 }
 
 /// Produces a stable text key for an address-space-qualified storage slice.

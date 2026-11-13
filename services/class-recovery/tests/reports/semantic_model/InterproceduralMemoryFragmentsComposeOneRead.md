@@ -1,6 +1,6 @@
 # InterproceduralMemoryFragmentsComposeOneRead
 
-The relay writes a dword, and the nested leaf overwrites its middle two bytes. The post-call dword LOAD is one path whose relay and leaf STORE fragments jointly supply all bytes.
+The relay writes a dword, and the nested leaf overwrites its middle two bytes. The post-call dword LOAD is one path whose relay and leaf STORE fragments jointly supply all bytes; an integer add consumes the loaded value so type-use traversal must preserve the three fragment-to-dword bit views.
 
 ## Analysis manifest
 
@@ -10,12 +10,12 @@ The relay writes a dword, and the nested leaf overwrites its middle two bytes. T
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
-| Functions / operations / values | 3 / 16 / 28 |
+| Functions / operations / values | 3 / 17 / 30 |
 | Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 45 / 6 / 41 / 1 |
+| Relations / fields / type uses / frontiers | 51 / 6 / 47 / 1 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -43,7 +43,7 @@ The source sketches below are independent fixture explanations. Only the raw Low
 
 ## Function fragmented_memory_reader
 
-Entry: `ram:0x827000`; graph revision: 3; operations: 7; values: 12.
+Entry: `ram:0x827000`; graph revision: 3; operations: 8; values: 14.
 
 ### Independent source-model oracle
 
@@ -52,7 +52,8 @@ unsigned int read_after_partial_update(void) {
     Record local;
     Record *p = &local;
     relay_update(p);
-    return *(unsigned int *)((unsigned char *)p + 4);
+    unsigned int value = *(unsigned int *)((unsigned char *)p + 4);
+    return value + 1;
 }
 ```
 
@@ -65,8 +66,9 @@ unsigned int read_after_partial_update(void) {
 | ram:0x827001 | 0 | CALL | - | const:0x827800:8, register:0x8:8 |
 | ram:0x827002 | 0 | INT_ADD | unique:0x827108:8 | register:0x20:8, const:0x104:8 |
 | ram:0x827002 | 1 | LOAD | unique:0x827110:4 | const:0x1:8, unique:0x827108:8 |
-| ram:0x827002 | 2 | COPY | register:0x0:4 | unique:0x827110:4 |
-| ram:0x827002 | 3 | RETURN | - | const:0x0:8 |
+| ram:0x827002 | 2 | INT_ADD | unique:0x827118:4 | unique:0x827110:4, const:0x1:4 |
+| ram:0x827002 | 3 | COPY | register:0x0:4 | unique:0x827118:4 |
+| ram:0x827002 | 4 | RETURN | - | const:0x0:8 |
 
 ### Local CFG
 
@@ -182,16 +184,16 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 | Group | Members |
 |---:|---|
 | 0 | O16 (F1/V2), O17 (F1/V3) |
-| 1 | O33 (F2/V2), O34 (F2/V3) |
-| 2 | O36 (F2/V5), O37 (F2/V6) |
+| 1 | O34 (F2/V2), O35 (F2/V3) |
+| 2 | O38 (F2/V6), O39 (F2/V7) |
 
 ## Semantic quantity domains
 
 | Domain | Members | Rules |
 |---:|---|---|
 | 0 | O16, O17 | `copy.same-width.bits.v1` |
-| 1 | O33, O34 | `copy.same-width.bits.v1` |
-| 2 | O36, O37 | `copy.same-width.bits.v1` |
+| 1 | O34, O35 | `copy.same-width.bits.v1` |
+| 2 | O37, O38, O39 | `copy.same-width.bits.v1`, `integer.constant.quantity_update.v1` |
 
 ## Recovered field observations
 
@@ -199,12 +201,12 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | -11 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 5 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O3 / delta 16 |
-| G2 | 260 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G10 | 260 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 256 |
-| G10 | 261 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #3 / original machine field #0 / source guard context C0 `true` via call O3 / actual O3 / delta 256 |
+| G0 | -11 | 2 bytes | whole access |  | write | integer (subject bits [0,16), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)) | `true` | must | machine observation |
+| G1 | 4 | 4 bytes | whole access |  | write | integer (subject bits [0,8), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true))<br/>integer (subject bits [24,32), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)) | `true` | must | machine observation |
+| G1 | 5 | 2 bytes | whole access |  | write | integer (subject bits [0,16), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O3 / delta 16 |
+| G2 | 260 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G10 | 260 | 4 bytes | whole access |  | write | integer (subject bits [0,8), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true))<br/>integer (subject bits [24,32), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 256 |
+| G10 | 261 | 2 bytes | whole access |  | write | integer (subject bits [0,16), 32 bits, may, C4: callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)) | `true` | may | prior row #3 / original machine field #0 / source guard context C0 `true` via call O3 / actual O3 / delta 256 |
 
 ## Observed layout-shape candidates
 
@@ -214,7 +216,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | -0xb/2B / W | F0 |
 | S1 | G1 | 2 | yes | +0x4/4B / W<br>+0x5/2B / W | F1, F3 |
-| S2 | G2 | 1 | no | +0x104/4B / R | F2 |
+| S2 | G2 | 1 | no | +0x104/4B / R / integer | F2 |
 | S3 | G10 | 2 | yes | +0x104/4B / W<br>+0x105/2B / W | F4, F5 |
 
 ## Object origin evidence
@@ -249,56 +251,62 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O27 (fragmented_memory_reader / op3)` | `true` | C12 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | - | memory base `register:0x20:8` +0x104 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R21: `O34 (fragmented_memory_reader / V3)` &rarr; `O18 (fragmented_memory_relay / V4)` / may | yes | yes |
-| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O13 (fragmented_memory_relay / op5)` | `true` | C13 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | - | memory base `register:0x8:8` +0x4 &rarr; `register:0x10:8` -0xc (same exact address)<br>R18: `O17 (fragmented_memory_relay / V3)` &rarr; `O4 (fragmented_memory_writer / V2)` / may | yes | yes |
+| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O27 (fragmented_memory_reader / op3)` | `true` | C12 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | - | memory base `register:0x20:8` +0x104 &rarr; `register:0x8:8` +0x4 (same exact address)<br>R24: `O35 (fragmented_memory_reader / V3)` &rarr; `O18 (fragmented_memory_relay / V4)` / may | yes | yes |
+| `O29 (fragmented_memory_reader / op5)` | `O10 (fragmented_memory_relay / op2)<br>O1 (fragmented_memory_writer / op2)` | `O13 (fragmented_memory_relay / op5)` | `true` | C13 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | - | memory base `register:0x8:8` +0x4 &rarr; `register:0x10:8` -0xc (same exact address)<br>R21: `O17 (fragmented_memory_relay / V3)` &rarr; `O4 (fragmented_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O32 (fragmented_memory_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O32 (fragmented_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O35 (fragmented_memory_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O35 (fragmented_memory_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O23 (fragmented_memory_relay / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O13 (fragmented_memory_relay / op5)` |
-| `O35 (fragmented_memory_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O40 (fragmented_memory_reader / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (fragmented_memory_reader / op3)` |
-| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O34 (fragmented_memory_reader / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
-| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
-| `O32 (fragmented_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
-| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
-| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
-| `O33 (fragmented_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O26 (fragmented_memory_reader / op2)` |
-| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O34 (fragmented_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O38 (fragmented_memory_reader / V7)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
-| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
-| `O33 (fragmented_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O26 (fragmented_memory_reader / op2)` |
-| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
-| `O38 (fragmented_memory_reader / V7)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
-| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O9 (fragmented_memory_relay / op1)` |
-| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
-| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
-| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (fragmented_memory_relay / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O33 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O33 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O36 (fragmented_memory_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O36 (fragmented_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O38 (fragmented_memory_reader / V6)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O30 (fragmented_memory_reader / op6)` |
+| `O37 (fragmented_memory_reader / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O30 (fragmented_memory_reader / op6)` |
+| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O23 (fragmented_memory_relay / V9)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O13 (fragmented_memory_relay / op5)` |
+| `O36 (fragmented_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O42 (fragmented_memory_reader / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O27 (fragmented_memory_reader / op3)` |
+| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O35 (fragmented_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
+| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O10 (fragmented_memory_relay / op2)` |
+| `O33 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O29 (fragmented_memory_reader / op5)` |
+| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
+| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
+| `O34 (fragmented_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O26 (fragmented_memory_reader / op2)` |
+| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O35 (fragmented_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O4 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O40 (fragmented_memory_reader / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
+| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O12 (fragmented_memory_relay / op4)` |
+| `O34 (fragmented_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O26 (fragmented_memory_reader / op2)` |
+| `O3 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C0 / `true` | `O1 (fragmented_memory_writer / op2)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O13 (fragmented_memory_relay / op5)` |
+| `O40 (fragmented_memory_reader / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O27 (fragmented_memory_reader / op3)` |
+| `O39 (fragmented_memory_reader / V7)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O31 (fragmented_memory_reader / op7)` |
+| `O15 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | `O9 (fragmented_memory_relay / op1)` |
+| `O16 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
+| `O18 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O11 (fragmented_memory_relay / op3)` |
+| `O17 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (fragmented_memory_relay / op4)` |
+| `O21 (fragmented_memory_relay / V7)` | integer | 32 bits | [0,8); logical view `O37 (fragmented_memory_reader / V5)` [0,8) | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O29 (fragmented_memory_reader / op5)` |
+| `O21 (fragmented_memory_relay / V7)` | integer | 32 bits | [24,32); logical view `O37 (fragmented_memory_reader / V5)` [24,32) | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O29 (fragmented_memory_reader / op5)` |
+| `O7 (fragmented_memory_writer / V5)` | integer | 32 bits | [0,16); logical view `O37 (fragmented_memory_reader / V5)` [8,24) | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | `O29 (fragmented_memory_reader / op5)` |
 
 ## Invocation-context field views
 
@@ -343,25 +351,29 @@ flowchart LR
   O3["F0 / V1"]
   O4["F0 / V2"]
   O5["F0 / V3"]
+  O7["F0 / V5"]
   O15["F1 / V1"]
   O16["F1 / V2"]
   O17["F1 / V3"]
   O18["F1 / V4"]
   O19["F1 / V5"]
+  O21["F1 / V7"]
   O22["F1 / V8"]
-  O32["F2 / V1"]
-  O33["F2 / V2"]
-  O34["F2 / V3"]
-  O35["F2 / V4"]
-  O36["F2 / V5"]
-  O37["F2 / V6"]
-  O38["F2 / V7"]
-  O39["F2 / V8"]
-  O41["F2 / V10"]
-  O42["F2 / V11"]
+  O33["F2 / V1"]
+  O34["F2 / V2"]
+  O35["F2 / V3"]
+  O36["F2 / V4"]
+  O37["F2 / V5"]
+  O38["F2 / V6"]
+  O39["F2 / V7"]
+  O40["F2 / V8"]
+  O41["F2 / V9"]
+  O43["F2 / V11"]
+  O44["F2 / V12"]
+  O45["F2 / V13"]
   O4 -->|address expression / delta -11 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O18 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O15
-  O32 -->|address expression / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O29| O35
+  O33 -->|address expression / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O29| O36
   O4 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
   O5 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
   O18 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O9| O15
@@ -369,48 +381,54 @@ flowchart LR
   O18 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O11| O16
   O22 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O11| O16
   O16 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O12| O17
-  O38 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O25| O33
-  O39 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O25| O33
-  O33 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O26| O34
-  O32 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O28| O35
-  O41 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O28| O35
-  O42 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O29| O36
-  O35 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O29| O36
-  O36 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O30| O37
+  O40 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O25| O34
+  O41 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O25| O34
+  O34 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O26| O35
+  O33 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O28| O36
+  O43 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O28| O36
+  O44 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O29| O37
+  O36 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O29| O37
+  O37 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O30| O38
+  O37 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O30| O38
+  O45 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O30| O38
+  O38 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O31| O39
   O17 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O13| O4
   O17 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O13| O4
   O18 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O13| O16
-  O34 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
-  O34 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
-  O38 -.->|address expression / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O33
+  O35 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
+  O35 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
+  O40 -.->|address expression / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O34
   O16 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O12| O17
-  O33 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O26| O34
+  O34 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O26| O35
   O17 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O13| O4
-  O34 -.->|same object / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
+  O35 -.->|same object / call argument transfer / 0..64 to 0..64 / c4 / boundary O27| O18
   O3 -->|subobject / delta +11 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
   O18 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O15
-  O32 -->|subobject / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O29| O35
+  O33 -->|subobject / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O29| O36
   O18 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O13| O16
-  O38 -.->|subobject / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O33
+  O40 -.->|subobject / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O34
   O18 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O15
   O18 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c3 / boundary O9| O15
   O18 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O16
   O18 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O11| O16
-  O38 -.->|address expression / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O33
-  O32 -->|address expression / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O35
+  O40 -.->|address expression / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O34
+  O33 -->|address expression / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O36
   O18 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O15
   O18 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c3 / boundary O9| O15
   O18 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O16
   O18 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O11| O16
-  O38 -.->|subobject / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O33
-  O32 -->|subobject / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O35
+  O40 -.->|subobject / delta +256 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O34
+  O33 -->|subobject / delta +260 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O36
+  O21 -.->|exact bits / memory load / 0..8 to 0..8 / c4 / boundary O29| O37
+  O21 -.->|exact bits / memory load / 24..32 to 24..32 / c4 / boundary O29| O37
+  O7 -.->|exact bits / memory load / 0..16 to 8..24 / c4 / boundary O29| O37
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta -11 bytes | address calculation | O4 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
 | address expression / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 10 |
-| address expression / delta +260 bytes | address calculation | O32 | unspecified | O35 | unspecified | 2 | `true` | must | 29 |
+| address expression / delta +260 bytes | address calculation | O33 | unspecified | O36 | unspecified | 2 | `true` | must | 29 |
 | computed dependency | address calculation | O4 | unspecified | O3 | unspecified | - | `true` | may | 0 |
 | computed dependency | address calculation | O5 | unspecified | O3 | unspecified | - | `true` | may | 0 |
 | computed dependency | address calculation | O18 | unspecified | O15 | unspecified | - | `true` | may | 9 |
@@ -418,41 +436,47 @@ flowchart LR
 | computed dependency | address calculation | O18 | unspecified | O16 | unspecified | - | `true` | may | 11 |
 | computed dependency | address calculation | O22 | unspecified | O16 | unspecified | - | `true` | may | 11 |
 | exact bits | exact identity | O16 | [0,64) | O17 | [0,64) | - | `true` | must | 12 |
-| computed dependency | address calculation | O38 | unspecified | O33 | unspecified | - | `true` | may | 25 |
-| computed dependency | address calculation | O39 | unspecified | O33 | unspecified | - | `true` | may | 25 |
-| exact bits | exact identity | O33 | [0,64) | O34 | [0,64) | - | `true` | must | 26 |
-| computed dependency | address calculation | O32 | unspecified | O35 | unspecified | - | `true` | may | 28 |
-| computed dependency | address calculation | O41 | unspecified | O35 | unspecified | - | `true` | may | 28 |
-| computed dependency | memory load | O42 | unspecified | O36 | unspecified | - | `true` | may | 29 |
-| computed dependency | memory load | O35 | unspecified | O36 | unspecified | - | `true` | may | 29 |
-| exact bits | exact identity | O36 | [0,32) | O37 | [0,32) | - | `true` | must | 30 |
+| computed dependency | address calculation | O40 | unspecified | O34 | unspecified | - | `true` | may | 25 |
+| computed dependency | address calculation | O41 | unspecified | O34 | unspecified | - | `true` | may | 25 |
+| exact bits | exact identity | O34 | [0,64) | O35 | [0,64) | - | `true` | must | 26 |
+| computed dependency | address calculation | O33 | unspecified | O36 | unspecified | - | `true` | may | 28 |
+| computed dependency | address calculation | O43 | unspecified | O36 | unspecified | - | `true` | may | 28 |
+| computed dependency | memory load | O44 | unspecified | O37 | unspecified | - | `true` | may | 29 |
+| computed dependency | memory load | O36 | unspecified | O37 | unspecified | - | `true` | may | 29 |
+| computed dependency | computed | O37 | unspecified | O38 | unspecified | - | `true` | may | 30 |
+| semantic quantity | computed | O37 | unspecified | O38 | unspecified | - | `true` | hypothesis | 30 |
+| computed dependency | computed | O45 | unspecified | O38 | unspecified | - | `true` | may | 30 |
+| exact bits | exact identity | O38 | [0,32) | O39 | [0,32) | - | `true` | must | 31 |
 | call argument | call argument transfer | O17 | [0,64) | O4 | [0,64) | 3 | `true` | may | 13 |
 | exact bits | call argument transfer | O17 | [0,64) | O4 | [0,64) | 3 | `true` | may | 13 |
 | address expression / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 3 | `true` | may | 13 |
-| call argument | call argument transfer | O34 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
-| exact bits | call argument transfer | O34 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
-| address expression / delta +256 bytes | address calculation | O38 | unspecified | O33 | unspecified | 4 | `true` | may | 27 |
+| call argument | call argument transfer | O35 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
+| exact bits | call argument transfer | O35 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
+| address expression / delta +256 bytes | address calculation | O40 | unspecified | O34 | unspecified | 4 | `true` | may | 27 |
 | same object | exact identity | O16 | [0,64) | O17 | [0,64) | - | `true` | must | 12 |
-| same object | exact identity | O33 | [0,64) | O34 | [0,64) | - | `true` | must | 26 |
+| same object | exact identity | O34 | [0,64) | O35 | [0,64) | - | `true` | must | 26 |
 | same object | call argument transfer | O17 | [0,64) | O4 | [0,64) | 3 | `true` | may | 13 |
-| same object | call argument transfer | O34 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
+| same object | call argument transfer | O35 | [0,64) | O18 | [0,64) | 4 | `true` | may | 27 |
 | subobject / delta +11 bytes | address calculation | O3 | unspecified | O4 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 10 |
-| subobject / delta +260 bytes | address calculation | O32 | unspecified | O35 | unspecified | 2 | `true` | must | 29 |
+| subobject / delta +260 bytes | address calculation | O33 | unspecified | O36 | unspecified | 2 | `true` | must | 29 |
 | subobject / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 3 | `true` | may | 13 |
-| subobject / delta +256 bytes | address calculation | O38 | unspecified | O33 | unspecified | 4 | `true` | may | 27 |
+| subobject / delta +256 bytes | address calculation | O40 | unspecified | O34 | unspecified | 4 | `true` | may | 27 |
 | address expression / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 9 |
 | address expression / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 3 | `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | may | 9 |
 | address expression / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 1 | `true` | must | 11 |
 | address expression / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 3 | `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | may | 11 |
-| address expression / delta +256 bytes | address calculation | O38 | unspecified | O33 | unspecified | 4 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | may | 25 |
-| address expression / delta +260 bytes | address calculation | O32 | unspecified | O35 | unspecified | 2 | `true` | must | 28 |
+| address expression / delta +256 bytes | address calculation | O40 | unspecified | O34 | unspecified | 4 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | may | 25 |
+| address expression / delta +260 bytes | address calculation | O33 | unspecified | O36 | unspecified | 2 | `true` | must | 28 |
 | subobject / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 9 |
 | subobject / delta +4 bytes | address calculation | O18 | unspecified | O15 | unspecified | 3 | `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | may | 9 |
 | subobject / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 1 | `true` | must | 11 |
 | subobject / delta +16 bytes | address calculation | O18 | unspecified | O16 | unspecified | 3 | `callsite(psm-function-sha256-v1-c1372ba281f38ff630d76f3cb28fb6fbdd974e9a59f934bdc83f264b9a3db504,op=5) && (true)` | may | 11 |
-| subobject / delta +256 bytes | address calculation | O38 | unspecified | O33 | unspecified | 4 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | may | 25 |
-| subobject / delta +260 bytes | address calculation | O32 | unspecified | O35 | unspecified | 2 | `true` | must | 28 |
+| subobject / delta +256 bytes | address calculation | O40 | unspecified | O34 | unspecified | 4 | `callsite(psm-function-sha256-v1-dfde8852cab2dca325c99aa5d696fda1a8cc7180cf54bac1f010ae4b5d155ced,op=3) && (true)` | may | 25 |
+| subobject / delta +260 bytes | address calculation | O33 | unspecified | O36 | unspecified | 2 | `true` | must | 28 |
+| exact bits | memory load | O21 | [0,8) | O37 | [0,8) | 4 | `target(fragmented_memory_relay@ram:8550400) && target(fragmented_memory_writer@ram:8552448)` | may | 29 |
+| exact bits | memory load | O21 | [24,32) | O37 | [24,32) | 4 | `target(fragmented_memory_relay@ram:8550400) && target(fragmented_memory_writer@ram:8552448)` | may | 29 |
+| exact bits | memory load | O7 | [0,16) | O37 | [8,24) | 4 | `target(fragmented_memory_relay@ram:8550400) && target(fragmented_memory_writer@ram:8552448)` | may | 29 |
 
 ## Independent machine oracle
 
@@ -461,6 +485,7 @@ flowchart LR
 - The raw resolver returns one complete memory alternative with byte components from two STORE operations.
 - Class Recovery retains one source fragment for each contributing callee: relay bytes 0 and 3, and leaf bytes 1-2.
 - The 32-bit constant is reconstructed from exact little-endian bit mappings, and both call hops remain bound.
+- An integer use of the loaded dword propagates backward to three exact source ranges, each labeled with its logical [0,32) LOAD view and original destination-bit interval.
 
 ### MAY
 
@@ -472,6 +497,7 @@ flowchart LR
 - The three fragments are represented as three mutually exclusive memory alternatives.
 - The computed memory value is called an exact COPY instead of retaining its bit-range composition.
 - The relay or writer call route is omitted from the composed memory result.
+- A partial source fragment is described as if its STORE operand itself were a full 32-bit scalar.
 
 ## Unresolved frontiers
 

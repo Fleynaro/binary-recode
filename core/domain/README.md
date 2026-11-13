@@ -21,6 +21,11 @@ The [high_pcode_graph.cppm](high_pcode_graph.cppm) module defines versioned High
 
 This directory contains immutable, serializable vocabulary shared by the C++23 services and runtime.
 
+[`digest.cppm`](digest.cppm) provides feature-neutral one-shot and streaming SHA-256 fingerprints. Long snapshots and
+machine-data streams can be hashed in bounded chunks without allocating a full-size scratch buffer. The module is
+registered in [`../CMakeLists.txt`](../CMakeLists.txt) and re-exported by [`domain.cppm`](domain.cppm); class-recovery
+snapshot locator tests exercise its streaming builder through [`../services/class-recovery`](../../services/class-recovery/README.md).
+
 [`type_aggregate_materializer.cppm`](type_aggregate_materializer.cppm) is the consumer-gated bridge from an eligible aggregate proposition to canonical `DataTypeDescriptor` snapshots. It requires explicit user size/alignment, checks the target source consumer's structure/union/packed-offset capabilities, retains unbound field meanings as deterministic byte arrays only after opt-in, and carries explicitly grouped overlaps as nested union descriptors. It does not publish types, choose field meanings, infer object extent/alignment, or keep a materialized snapshot synchronized after its source hypothesis changes; the project publisher owns currentness and event commits. The contract is exercised by [`../tests/type_aggregate_materializer_tests.cppm`](../tests/type_aggregate_materializer_tests.cppm), exported through [`domain.cppm`](domain.cppm), and built from [`../CMakeLists.txt`](../CMakeLists.txt); project-level support checks, bounded RPC/UI materialization, and durable type/header publication are implemented; automatic reevaluation and replacement of snapshots after later source changes remain integration work.
 
 `HighPcodeValue.referencedOperation` is a backward-compatible optional relation: the DFG encoder omits it when empty, preserving the canonical payload bytes and IDs of older graphs that contain no internal `iop` reference. A real resolved `iop` target remains serialized and changes DFG identity because it is semantic graph content. The contract is checked by [`../tests/high_pcode_graph_tests.cppm`](../tests/high_pcode_graph_tests.cppm) and the deterministic [`../tests/reports/graph-hypothesis-identity.md`](../tests/reports/graph-hypothesis-identity.md).

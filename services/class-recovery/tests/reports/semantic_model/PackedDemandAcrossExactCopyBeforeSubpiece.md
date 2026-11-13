@@ -15,7 +15,7 @@ One eight-byte LOAD reaches two independent SUBPIECE consumers only after a widt
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 23 / 3 / 11 / 0 |
+| Relations / fields / type uses / frontiers | 23 / 3 / 15 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -109,7 +109,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 16 | 8 bytes | whole access |  | read | floating point (subject bits [0,32), 32 bits, must)<br/>integer (subject bits [32,64), 32 bits, must) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | memory[0,32) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | value[0,32) -> memory[32,64) |  | read | integer (32 logical bits, must) | `true` | must | machine observation |
 
@@ -142,19 +142,23 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O14 (packed_copy_chain_reader / V6)` | floating point | 32 bits | lower alternative | none | must | - | `O5 (packed_copy_chain_reader / op6)` |
-| `O12 (packed_copy_chain_reader / V4)` | floating point | 32 bits | upper requirement | none | must | - | `O5 (packed_copy_chain_reader / op6)` |
-| `O15 (packed_copy_chain_reader / V7)` | integer | 32 bits | lower alternative | none | must | - | `O6 (packed_copy_chain_reader / op7)` |
-| `O13 (packed_copy_chain_reader / V5)` | integer | 32 bits | upper requirement | none | must | - | `O6 (packed_copy_chain_reader / op7)` |
-| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
-| `O16 (packed_copy_chain_reader / V8)` | integer | 32 bits | lower alternative | none | must | - | `O7 (packed_copy_chain_reader / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O14 (packed_copy_chain_reader / V6)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O5 (packed_copy_chain_reader / op6)` |
+| `O12 (packed_copy_chain_reader / V4)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O5 (packed_copy_chain_reader / op6)` |
+| `O15 (packed_copy_chain_reader / V7)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O6 (packed_copy_chain_reader / op7)` |
+| `O13 (packed_copy_chain_reader / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O6 (packed_copy_chain_reader / op7)` |
+| `O9 (packed_copy_chain_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O17 (packed_copy_chain_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_copy_chain_reader / op2)` |
+| `O11 (packed_copy_chain_reader / V3)` | floating point | 32 bits | [0,32) | upper requirement | none | must | - | `O3 (packed_copy_chain_reader / op4)` |
+| `O11 (packed_copy_chain_reader / V3)` | integer | 32 bits | [32,64) | upper requirement | none | must | - | `O4 (packed_copy_chain_reader / op5)` |
+| `O16 (packed_copy_chain_reader / V8)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O7 (packed_copy_chain_reader / op8)` |
+| `O10 (packed_copy_chain_reader / V2)` | floating point | 32 bits | [0,32) | upper requirement | none | must | - | `O2 (packed_copy_chain_reader / op3)` |
+| `O10 (packed_copy_chain_reader / V2)` | integer | 32 bits | [32,64) | upper requirement | none | must | - | `O2 (packed_copy_chain_reader / op3)` |
 
 ## Typed guard atoms
 

@@ -137,6 +137,21 @@ documentation-only oracles and are never passed to the analyzer.
   through the snapshot codec. See [the little-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossDirectCall.md),
   [the big-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossBigEndianDirectCall.md),
   and both raw graphs under [reports/global_dfg/bitfields/](reports/global_dfg/bitfields/).
+   The big-endian interprocedural projection deliberately retains its four byte mappings without propagating the
+   caller's 32-bit type requirement onto the entire 64-bit STORE value; the transfer span reports the scatter
+   rejection separately.
+  The `ProjectsTypeUseAcrossClosedIndirectMemoryRoute` and `RejectsTypeUseAcrossResidualIndirectMemoryRoute` cases
+  cover a CALLIND writer whose receiver-relative STORE feeds a caller LOAD and f32 use. A closed target set carries a
+  MAY type-use relation with the exact target and call provenance; a known candidate beside residual uncertainty
+  remains a MAY memory alternative and cannot create that exact relation. Their paired reports are
+  [ClosedIndirectMemoryRouteCarriesTypeUse](reports/semantic_model/ClosedIndirectMemoryRouteCarriesTypeUse.md) and
+  [ResidualIndirectMemoryRouteKeepsTypeFlowOpen](reports/semantic_model/ResidualIndirectMemoryRouteKeepsTypeFlowOpen.md),
+  with raw Global DFG views under [reports/global_dfg/memory/](reports/global_dfg/memory/).
+   `ProjectsTypeUseAcrossClosedIndirectMemoryRouteAlternatives` checks a closed two-target overlay: both distinct
+   writer STORE values receive separate MAY f32 requirements and target-qualified LOAD relations, while the test
+   rejects nominal type unification between those values. Its paired reports are
+   [ClosedIndirectMemoryRouteAlternativesCarryTypeUse](reports/semantic_model/ClosedIndirectMemoryRouteAlternativesCarryTypeUse.md)
+   and [the raw Global DFG report](reports/global_dfg/memory/ClosedIndirectMemoryRouteAlternativesCarryTypeUse.md).
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) also contains `ClassRecoveryQueryIndexSpillTest`, which
   checks sorted fixed-layout postings in the OS-managed opt-out mapping and in the default bounded page cache,
   checks authoritative type-use facts in temporary backing, combined resident and spill-budget/cancellation behavior,
@@ -234,7 +249,7 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryDispatchIntegration.ProjectsCallerAndCalleeGuardsAsScopedConjunction` guards a direct call on the
   caller's `kind` field and guards the callee payload read on an independent `enabled` field. It checks that the
   projected `+0x10` observation carries an explicit AND context linking caller- and callee-scoped typed predicates,
-  survives schema-v54 snapshot round-trip, appears in both semantic/raw reports, and emits projection span/log counts.
+   survives schema-v57 snapshot round-trip, appears in both semantic/raw reports, and emits projection span/log counts.
   Its paired artifacts are [the semantic guard-composition report](reports/semantic_model/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md)
   and [the raw Global DFG/CFG report](reports/global_dfg/control_flow/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md).
   The test also asserts that the report places the caller-relative projected field beside its callee source row and
@@ -426,8 +441,10 @@ documentation-only oracles and are never passed to the analyzer.
   and its paired [raw Global DFG report](reports/global_dfg/control_flow/S2_6SecondaryVfptrAdjustsToCompleteObject.md),
   which includes the traversal across the secondary call and thunk.
   The
-  hypothesis case keeps raw observations beside client proposals, checks input-order stability and stale-reference
-  rejection, and verifies that removing the active set restores machine-only model identity.
+   hypothesis case keeps raw observations beside client proposals, checks input-order stability and stale-reference
+   rejection, proves floating-point and pointer-use constraints cross explicit `SameType` only at equal persisted
+   widths, reloads the overlay snapshot, and verifies that replacing the active set retracts transferred evidence and
+   restores machine-only model identity.
 - [class_recovery_mega_integration_tests.cppm](class_recovery_mega_integration_tests.cppm) composes two independently
   discriminator-based object families (Entity/Vehicle/Ped and Device/Weapon/Tool), two untagged standalone types,
   guarded subtype fields, matching nested pointer-to-`+0x20` observation paths in both hierarchies, an affine array,
@@ -518,8 +535,8 @@ documentation-only oracles and are never passed to the analyzer.
   `PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot` adds a second route: a reader constrains an exact `+0x10/4B`
   field to f32 and a separate writer stores an XMM1 value through the same caller-owned object view. It checks that
   a provenance-backed MAY `type_assignability` relation carries the use constraint across functions while creating
-  neither exact-bit nor nominal-type identity. The schema-v54 round-trip preserves the directed rule, and a v50 marker
-  on that relation is rejected. A direct bounded-pass check confirms an exhausted field-row scan publishes a partial frontier.
+   neither exact-bit nor nominal-type identity. The schema-v57 round-trip preserves the directed rule, and a schema-v50 marker
+   on that relation is rejected. A direct bounded-pass check confirms an exhausted field-row scan publishes a partial frontier.
   The pass caps its scan at 2,000,000 rows, candidate storage at 250,000 fixed-size rows, and output at 100,000
   relations, further limited by the build work budget. Its paired reports are
   [semantic](reports/semantic_model/SharedCrossFunctionFieldSlotCarriesTypeUse.md) and
@@ -543,6 +560,9 @@ documentation-only oracles and are never passed to the analyzer.
   both LOADs preserved as support and no `ExactBits` or `SameType` claim. Its aggregate span and lifecycle log expose
   the `same_function_unguarded_slot_count`. Rule set v35 records this additional slot-constraint behavior without a
   snapshot-schema change.
+  `TransportsFieldSlotTypesAcrossMachineSameTypeOwnerViews` checks positive transport and rejects mismatched offsets,
+  widths, ambiguous owner roots, and unsupported machine SameType rows. It verifies MAY certainty and provenance,
+  bidirectional type-use propagation, owner-group separation, and aggregate OTel attributes and logging.
   `PropagatesTypeBoundsByStoreToLoadDirection` separately pins polarity: a STORE lower alternative reaches a LOAD,
   a LOAD upper requirement reaches the STORE, and the reverse lower/upper routes remain absent. It also protects the
   legacy symmetric rule for same-direction compatible observations. `PropagatesTypeUseAcrossMatchingPackedFieldCoordinates` proves that an identical packed lane map carries lower/upper
@@ -573,8 +593,11 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   rejection, upper-bound/capability filtering, separate provenance handles, OTel output counts, and the explicit type-
   constraint work budget. Opposing read/write requirements are also classified as a recursive SCC in the directed
   constraint graph, while a one-way covariance edge stays acyclic and neither is confused with recursive object layout;
-  span and structured-log counters expose that distinction. These shape constraints never become points-to or identity
-  edges. Recursive common-field projection now has a synthetic nested pointer pair whose regular equation self-closes;
+  span and structured-log counters expose that distinction. A further synthetic case composes a contravariant parent
+  with nested read and write requirements, checking that the nested read preserves the reversed endpoints and the
+  nested write reverses them again; the graph query reports separate counts for both variance directions. These
+  shape constraints never become points-to or identity edges. Recursive common-field projection now has a synthetic
+  nested pointer pair whose regular equation self-closes;
   the test checks the parent-to-child and self-dependency provenance, recursive equation SCC labeling, and absence of
   `SameType`/`ExactBits` fabrication. A packed decoy maps equal-width values to different physical lanes and must not
   decompose, while a six-by-six points-to alternative fixture proves the recursive work cap returns a partial prefix
@@ -801,7 +824,7 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   before local CFG epoch rows, zero remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v54 persistence, checks span attributes, and emits paired semantic/raw
+   round-trips the contract through current schema-v57 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. It also reverses provider order for multiple lifetime/no-write contracts and checks
   canonical compact-row ordering, stable model identity, and handoff span/log accounting. The handoff metrics
   distinguish the no-write ordinal directory released after insertion from the lifetime lookup directory retained
@@ -1274,8 +1297,8 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   measures the first-root lifetime-epoch index with two accesses to one receiver around a CFG-joined unknown call.
 - [reports/README.md](reports/README.md) describes generated semantic-model report snapshots. Field tables now show
   type-use candidates for the exact logical contents occurrence after composing packed read and write ranges, while
-  leaving untyped or ambiguous accesses explicit. Client hypothesis reports mark each proposal as hypothesis-strength
-  and retain its reversible ID beside the source operation.
+  leaving untyped or ambiguous accesses explicit. Uncertain machine-derived evidence is labeled with its strength and
+  retains operation provenance; no client-authored type proposal is accepted by the service.
 - [mermaid_validation/README.md](mermaid_validation/README.md) documents the pinned Mermaid parser used to validate
   every Mermaid fence in generated class-recovery, class-recovery baseline, Global DFG, and simple class-recovery
   reports. Install its test-only dependencies with `npm ci` in that directory; CTest runs the parser after the C++

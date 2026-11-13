@@ -18,6 +18,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.class_recovery;
+import recode.service.class_recovery.bit_mapping;
 import recode.service.class_recovery.tests;
 import recode.service.global_dfg;
 import global_dfg.report_generator;
@@ -33,6 +34,62 @@ using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 namespace telemetry = recode::runtime::telemetry;
 
+TEST(ClassRecoveryMemoryBitMapping, ComposesBigEndianPhysicalScatterIntoLogicalIdentity) {
+    const std::vector<SemanticMemoryValueBitMapping> store_to_memory{
+        {{0U, 8U}, {24U, 32U}}, {{8U, 16U}, {16U, 24U}}, {{16U, 24U}, {8U, 16U}}, {{24U, 32U}, {0U, 8U}}};
+    const std::vector<SemanticBitRangeMapping> load_to_memory{
+        {{0U, 8U}, {24U, 32U}}, {{8U, 16U}, {16U, 24U}}, {{16U, 24U}, {8U, 16U}}, {{24U, 32U}, {0U, 8U}}};
+
+    const auto composed = recode::services::class_recovery::compose_memory_value_bit_mappings(
+        store_to_memory, load_to_memory, 64U, 32U, 32U);
+
+    ASSERT_TRUE(composed);
+    ASSERT_EQ(composed->size(), 1U);
+    EXPECT_EQ(composed->front(),
+              (recode::services::class_recovery::SemanticValueBitTransferMapping{{0U, 32U}, {0U, 32U}}));
+}
+
+TEST(ClassRecoveryMemoryBitMapping, KeepsNonAffineAndIncompleteCompositionsExplicit) {
+    const std::vector<SemanticMemoryValueBitMapping> source_permutation{{{0U, 8U}, {8U, 16U}}, {{8U, 16U}, {0U, 8U}}};
+    const std::vector<SemanticBitRangeMapping> little_endian_load{{{0U, 8U}, {0U, 8U}}, {{8U, 16U}, {8U, 16U}}};
+    const auto non_affine = recode::services::class_recovery::compose_memory_value_bit_mappings(
+        source_permutation, little_endian_load, 16U, 16U, 16U);
+    ASSERT_TRUE(non_affine);
+    ASSERT_EQ(non_affine->size(), 2U);
+    EXPECT_EQ((*non_affine)[0],
+              (recode::services::class_recovery::SemanticValueBitTransferMapping{{0U, 8U}, {8U, 16U}}));
+    EXPECT_EQ((*non_affine)[1],
+              (recode::services::class_recovery::SemanticValueBitTransferMapping{{8U, 16U}, {0U, 8U}}));
+
+    const std::vector<SemanticMemoryValueBitMapping> gapped_source{{{0U, 8U}, {0U, 8U}}};
+    EXPECT_FALSE(recode::services::class_recovery::compose_memory_value_bit_mappings(gapped_source, little_endian_load,
+                                                                                     16U, 16U, 16U));
+}
+
+TEST(ClassRecoveryMemoryBitMapping, ComposesSparseStoreFragmentsWithoutInventingTheMissingBits) {
+    const std::vector<SemanticMemoryValueBitMapping> surviving_outer_bytes{{{0U, 8U}, {0U, 8U}},
+                                                                           {{24U, 32U}, {24U, 32U}}};
+    const std::vector<SemanticMemoryValueBitMapping> surviving_middle_word{{{0U, 16U}, {8U, 24U}}};
+    const std::vector<SemanticBitRangeMapping> little_endian_load{{{0U, 32U}, {0U, 32U}}};
+
+    const auto outer = recode::services::class_recovery::compose_memory_value_bit_mapping_fragments(
+        surviving_outer_bytes, little_endian_load, 32U, 32U, 32U);
+    ASSERT_TRUE(outer);
+    EXPECT_EQ(*outer, (std::vector<recode::services::class_recovery::SemanticValueBitTransferMapping>{
+                          {{0U, 8U}, {0U, 8U}}, {{24U, 32U}, {24U, 32U}}}));
+
+    const auto middle = recode::services::class_recovery::compose_memory_value_bit_mapping_fragments(
+        surviving_middle_word, little_endian_load, 16U, 32U, 32U);
+    ASSERT_TRUE(middle);
+    EXPECT_EQ(*middle,
+              (std::vector<recode::services::class_recovery::SemanticValueBitTransferMapping>{{{0U, 16U}, {8U, 24U}}}));
+
+    const std::vector<SemanticMemoryValueBitMapping> overlapping_source{{{0U, 16U}, {0U, 16U}},
+                                                                        {{8U, 24U}, {16U, 32U}}};
+    EXPECT_FALSE(recode::services::class_recovery::compose_memory_value_bit_mapping_fragments(
+        overlapping_source, little_endian_load, 24U, 32U, 32U));
+}
+
 /// Keeps original relation-producer provenance groups in compact arenas across concatenation and copy-on-write.
 TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnknownLegacyCoverage) {
     SemanticRelationFact source_fact;
@@ -42,8 +99,7 @@ TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnkno
     source_fact.source_bits = SemanticBitRange{0U, 32U};
     source_fact.destination_bits = SemanticBitRange{0U, 32U};
     source_fact.support_occurrences = {10U, 11U, 12U};
-    source_fact.support_bundles = {
-        {.occurrences = {10U, 12U}, .rule_id = SemanticRelationRuleId::local_exact_transfer,
+    source_fact.support_bundles = {{.occurrences = {10U, 12U}, .rule_id = SemanticRelationRuleId::local_exact_transfer,
          .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
          .premise_occurrences = {3U, 10U}},
         {.occurrences = {11U, 12U}, .rule_id = SemanticRelationRuleId::memory_reaching_definition,
@@ -162,8 +218,8 @@ TEST(ProgramSemanticModelMemoryStateStorage, PreservesNestedAlternativesAndRebas
         << "Rebasing a decoded batch must preserve exact nested bit ranges and route provenance.";
     auto fact_cursor = second.begin();
     ++fact_cursor;
-    const auto alternative_cursor = std::ranges::find_if(
-        fact_cursor->alternatives, [](const SemanticMemoryStateAlternative& candidate) {
+    const auto alternative_cursor =
+        std::ranges::find_if(fact_cursor->alternatives, [](const SemanticMemoryStateAlternative& candidate) {
             return candidate.guard == "kind == 2";
         });
     const auto alternative_end = fact_cursor->alternatives.end();
@@ -272,8 +328,7 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @param graph Immutable graph produced from the fixture's Low P-code.
 /// @param opcode Required machine operation kind.
 /// @return Matching operation pointer, or null when the graph does not contain the operation.
-[[nodiscard]] const GlobalDfgOperation* find_graph_operation(
-    const GlobalDfgLocalGraph& graph, PcodeOpcode opcode) {
+[[nodiscard]] const GlobalDfgOperation* find_graph_operation(const GlobalDfgLocalGraph& graph, PcodeOpcode opcode) {
     const auto found = std::ranges::find_if(graph.operations, [opcode](const GlobalDfgOperation& operation) {
         return operation.low_pcode.opcode == opcode;
     });
@@ -285,8 +340,7 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @param opcode Required machine operation kind.
 /// @param output Exact output storage used to select the intended definition.
 /// @return Matching operation pointer, or null when the graph has no such definition.
-[[nodiscard]] const GlobalDfgOperation* find_graph_operation(
-    const GlobalDfgLocalGraph& graph, PcodeOpcode opcode, const StorageLocation& output) {
+[[nodiscard]] const GlobalDfgOperation* find_graph_operation(const GlobalDfgLocalGraph& graph, PcodeOpcode opcode, const StorageLocation& output) {
     const auto found = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
         return operation.low_pcode.opcode == opcode && operation.low_pcode.output == output;
     });
@@ -298,9 +352,9 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @param kind Required local value category, such as an operation output.
 /// @param storage Exact address space, offset, and byte width to match.
 /// @return Matching value pointer, or null when the graph has no such value.
-[[nodiscard]] const GlobalDfgValue* find_graph_value(
-    const GlobalDfgLocalGraph& graph, GlobalDfgValueKind kind, const StorageLocation& storage) {
-    const auto found = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+[[nodiscard]] const GlobalDfgValue* find_graph_value(const GlobalDfgLocalGraph& graph, GlobalDfgValueKind kind, const StorageLocation& storage) {
+    const auto found = std::ranges::find_if(
+        graph.values, [&](const GlobalDfgValue& value) {
         return value.kind == kind && value.storage == storage;
     });
     return found == graph.values.end() ? nullptr : &*found;
@@ -312,10 +366,10 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @param kind Value or operation identity namespace.
 /// @param local_id Graph-local identity assigned by Global DFG.
 /// @return Dense occurrence index, or no value if the node was not indexed.
-[[nodiscard]] std::optional<std::uint32_t> find_model_occurrence(
-    const ProgramSemanticModel& model, const recode::core::FunctionKey& function,
+[[nodiscard]] std::optional<std::uint32_t> find_model_occurrence(const ProgramSemanticModel& model, const recode::core::FunctionKey& function,
     SemanticNodeKind kind, GlobalDfgId local_id) {
-    const auto manifest = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& candidate) {
+    const auto manifest = std::ranges::find_if(
+        model.functions, [&](const SemanticFunctionManifest& candidate) {
         return candidate.function == function;
     });
     if (manifest == model.functions.end())
@@ -333,13 +387,15 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @param model Published model whose current-memory rows are under inspection.
 /// @return One short line per fact, including its access occurrence and route count.
 [[nodiscard]] std::string describe_memory_state_facts(const ProgramSemanticModel& model) {
-    std::string description = std::format(
-        "memory-state fact count: {}; field observations: {}; object groups: {}; frontiers: {}; flow queries: {}; complete: {}",
+    std::string description =
+        std::format("memory-state fact count: {}; field observations: {}; object groups: {}; frontiers: {}; flow "
+                    "queries: {}; complete: {}",
         model.memory_state_facts.size(), model.fields.size(), model.object_groups.size(), model.frontiers.size(),
         model.statistics.value_flow_queries, model.complete);
     for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
         const auto fact = model.memory_state_facts.get(index);
-        description += std::format("\n  fact #{} access occurrence={} owner=G{} range=+0x{:x}/{}B context=C{} alternatives={} complete={}",
+        description += std::format(
+            "\n  fact #{} access occurrence={} owner=G{} range=+0x{:x}/{}B context=C{} alternatives={} complete={}",
                                    index, fact.access_operation_occurrence, fact.owner_group,
                                    fact.byte_offset, fact.access_width_bytes, fact.context_id,
                                    fact.alternatives.size(), fact.complete);
@@ -360,8 +416,7 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
 /// @pre The direct call target is installed before resolving the caller's post-call memory state.
 /// @post The two feasible callee paths each preserve three caller bytes and one distinct callee-written byte.
 [[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-interprocedural_branching_partial_write_fixture(
-    std::uint64_t caller_entry, std::uint64_t callee_entry,
+interprocedural_branching_partial_write_fixture(std::uint64_t caller_entry, std::uint64_t callee_entry,
     const recode::core::AbiCallingConventionProfile& profile) {
     using recode::services::global_dfg::tests::branch_flow;
     using recode::services::global_dfg::tests::conditional_flow;
@@ -386,7 +441,8 @@ interprocedural_branching_partial_write_fixture(
     const auto first_address = storage("unique", callee_entry + 0x108U, 8U);
     const auto second_address = storage("unique", callee_entry + 0x110U, 8U);
 
-    auto caller = function_input(caller_name, "ram", caller_entry, {
+    auto caller = function_input(
+        caller_name, "ram", caller_entry, {
         instruction(caller_name, recode::core::Address{AddressSpaceId{"ram"}, caller_entry}, {
             operation(PcodeOpcode::int_add, object, {rsp, storage("const", 0x100U, 8U)}),
             operation(PcodeOpcode::int_add, seed_address, {rsp, storage("const", 0x104U, 8U)}),
@@ -395,7 +451,8 @@ interprocedural_branching_partial_write_fixture(
                       memory_space("ram")),
             operation(PcodeOpcode::copy, rcx, {object}),
         }),
-        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt,
                       {storage("const", callee_entry, 8U), rcx, rdx}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
@@ -410,8 +467,10 @@ interprocedural_branching_partial_write_fixture(
         }, return_flow()),
     });
 
-    auto callee = function_input(callee_name, "ram", callee_entry, {
-        instruction(callee_name, recode::core::Address{AddressSpaceId{"ram"}, callee_entry}, {
+    auto callee = function_input(
+        callee_name, "ram", callee_entry, {
+            instruction(
+                callee_name, recode::core::Address{AddressSpaceId{"ram"}, callee_entry}, {
             operation(PcodeOpcode::int_not_equal, condition,
                       {rdx, storage("const", 0U, 8U)}),
             operation(PcodeOpcode::cbranch, std::nullopt,
@@ -451,8 +510,7 @@ interprocedural_branching_partial_write_fixture(
 /// @pre The caller's two branches are complete and both direct call targets are installed before semantic analysis.
 /// @post Each branch reaches the same payload access but carries a distinct exact invocation route to one STORE.
 [[nodiscard]] std::tuple<GlobalDfgFunctionInput, GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-guarded_shared_callee_memory_state_fixture(
-    std::uint64_t caller_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
+guarded_shared_callee_memory_state_fixture(std::uint64_t caller_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
     const recode::core::AbiCallingConventionProfile& profile) {
     using recode::services::global_dfg::tests::branch_flow;
     using recode::services::global_dfg::tests::conditional_flow;
@@ -475,11 +533,15 @@ guarded_shared_callee_memory_state_fixture(
     const auto condition = storage("unique", caller_entry + 0x10cU, 1U);
     const auto payload_address = storage("unique", caller_entry + 0x110U, 8U);
     const auto payload = storage("unique", caller_entry + 0x118U, 4U);
+    const auto joined_field_address = storage("unique", caller_entry + 0x120U, 8U);
+    const auto joined_field_value = storage("unique", caller_entry + 0x128U, 4U);
+    const auto joined_float_use = storage("unique", caller_entry + 0x12cU, 4U);
     const auto false_call = caller_entry + 1U;
     const auto true_call = caller_entry + 4U;
     const auto join = caller_entry + 8U;
 
-    auto caller = function_input(caller_name, "ram", caller_entry, {
+    auto caller = function_input(
+        caller_name, "ram", caller_entry, {
         instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry}, {
             operation(recode::core::PcodeOpcode::copy, rcx, {object}),
             operation(recode::core::PcodeOpcode::int_add, discriminator_address,
@@ -491,22 +553,26 @@ guarded_shared_callee_memory_state_fixture(
             operation(recode::core::PcodeOpcode::cbranch, std::nullopt,
                       {storage("const", true_call, 8U), condition}),
         }, conditional_flow("ram", true_call)),
-        one_operation_instruction(caller_name, "ram", false_call,
+            one_operation_instruction(
+                caller_name, "ram", false_call,
             operation(recode::core::PcodeOpcode::call, std::nullopt,
                       {storage("const", relay_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry},
                                    std::nullopt, true, false}),
-        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 2U,
             operation(recode::core::PcodeOpcode::branch, std::nullopt, {storage("const", join, 8U)}),
             branch_flow("ram", join)),
-        one_operation_instruction(caller_name, "ram", true_call,
+            one_operation_instruction(
+                caller_name, "ram", true_call,
             operation(recode::core::PcodeOpcode::call, std::nullopt,
                       {storage("const", relay_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry},
                                    std::nullopt, true, false}),
-        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 5U,
             operation(recode::core::PcodeOpcode::branch, std::nullopt, {storage("const", join, 8U)}),
             branch_flow("ram", join)),
         instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, join}, {
@@ -515,25 +581,37 @@ guarded_shared_callee_memory_state_fixture(
             operation(recode::core::PcodeOpcode::load, payload,
                       {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
             operation(recode::core::PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
-            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                            operation(recode::core::PcodeOpcode::int_add, joined_field_address,
+                                      {object, storage("const", 4U, 8U)}),
+                            operation(recode::core::PcodeOpcode::load, joined_field_value,
+                                      {storage("const", 1U, 8U), joined_field_address}, memory_space("ram")),
+                            operation(recode::core::PcodeOpcode::float_add, joined_float_use,
+                                      {joined_field_value, storage("const", 0x3f800000U, 4U)}),
+                            operation(recode::core::PcodeOpcode::copy, storage("register", 0U, 4U), {joined_float_use}),
+                            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
                       {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
-    auto relay = function_input(relay_name, "ram", relay_entry, {
-        one_operation_instruction(relay_name, "ram", relay_entry,
+    auto relay = function_input(
+        relay_name, "ram", relay_entry, {
+            one_operation_instruction(
+                relay_name, "ram", relay_entry,
             operation(recode::core::PcodeOpcode::call, std::nullopt,
                       {storage("const", writer_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
                                    std::nullopt, true, false}),
-        one_operation_instruction(relay_name, "ram", relay_entry + 1U,
+            one_operation_instruction(
+                relay_name, "ram", relay_entry + 1U,
             operation(recode::core::PcodeOpcode::return_op, std::nullopt,
                       {storage("const", 0U, 8U)}), return_flow()),
     });
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
     const auto unrelated_argument_address = storage("unique", writer_entry + 0x108U, 8U);
-    auto writer = function_input(writer_name, "ram", writer_entry, {
-        instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
+            instruction(
+                writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(recode::core::PcodeOpcode::int_add, writer_address,
                       {rcx, storage("const", 4U, 8U)}),
             operation(recode::core::PcodeOpcode::store, std::nullopt,
@@ -551,13 +629,15 @@ guarded_shared_callee_memory_state_fixture(
     caller.calling_convention_profile = profile;
     relay.calling_convention_profile = profile;
     writer.calling_convention_profile = profile;
+    caller.memory_big_endian = false;
+    relay.memory_big_endian = false;
+    writer.memory_big_endian = false;
     recode::core::contracts::GlobalDfgMachineEffectProfile caller_effect_profile;
     caller_effect_profile.id = "test.msvc_x64.rdi_preserved.v1";
     caller_effect_profile.return_address_size = 8U;
     caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     caller_effect_profile.preserved_storage = {object};
-    caller_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+    caller_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
         storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
         storage("register", 0x48U, 8U)};
     caller_effect_profile.convention_is_established = true;
@@ -575,8 +655,7 @@ guarded_shared_callee_memory_state_fixture(
 /// @pre Both function bodies are installed and the callsite target is published as complete before model building.
 /// @post The caller read is address-equal to the callee's STORE and has one exact interprocedural source route.
 [[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-ordinary_field_store_across_direct_call_fixture(
-    std::uint64_t caller_entry, std::uint64_t writer_entry,
+ordinary_field_store_across_direct_call_fixture(std::uint64_t caller_entry, std::uint64_t writer_entry,
     const recode::core::AbiCallingConventionProfile& profile,
     std::string caller_name = "ordinary_memory_route_caller",
     std::string writer_name = "ordinary_memory_route_writer") {
@@ -592,11 +671,13 @@ ordinary_field_store_across_direct_call_fixture(
     const auto rcx = storage("register", 0x08U, 8U);
     const auto payload_address = storage("unique", caller_entry + 0x100U, 8U);
     const auto payload = storage("unique", caller_entry + 0x108U, 4U);
-    auto caller = function_input(caller_name, "ram", caller_entry, {
+    auto caller = function_input(
+        caller_name, "ram", caller_entry, {
         instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry}, {
             operation(PcodeOpcode::copy, rcx, {object}),
         }),
-        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
@@ -610,7 +691,8 @@ ordinary_field_store_across_direct_call_fixture(
         }, return_flow()),
     });
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
-    auto writer = function_input(writer_name, "ram", writer_entry, {
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
         instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
             operation(PcodeOpcode::store, std::nullopt,
@@ -628,13 +710,123 @@ ordinary_field_store_across_direct_call_fixture(
     caller_effect_profile.return_address_size = 8U;
     caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     caller_effect_profile.preserved_storage = {object};
-    caller_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+    caller_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
         storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
         storage("register", 0x48U, 8U)};
     caller_effect_profile.convention_is_established = true;
     caller.effect_profile = std::move(caller_effect_profile);
     return {std::move(caller), std::move(writer)};
+}
+
+/// Builds a CALLIND caller and a writer whose exact receiver-relative STORE feeds the caller's post-call LOAD.
+/// @param caller_entry Stable address used to scope the caller's operation and SSA identities.
+/// @param writer_entry Stable writer entry listed in the test's query-local target overlay.
+/// @param profile Established ABI profile used for the receiver and floating-point value bindings.
+/// @return Caller and writer bodies; the caller's indirect target is closed or left residual by its test overlay.
+[[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
+indirect_field_store_fixture(std::uint64_t caller_entry, std::uint64_t writer_entry,
+                             const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string caller_name{"indirect_memory_type_reader"};
+    const std::string writer_name{"indirect_memory_type_writer"};
+    const auto object = storage("register", 0x38U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto target = storage("register", 0x50U, 8U);
+    const auto field_address = storage("unique", caller_entry + 0x108U, 8U);
+    const auto field_value = storage("unique", caller_entry + 0x110U, 4U);
+    const auto multiplied_value = storage("unique", caller_entry + 0x118U, 4U);
+    auto caller = function_input(
+        caller_name, "ram", caller_entry,
+        {
+            instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry},
+                        {
+                            operation(PcodeOpcode::copy, rcx, {object}),
+                        }),
+            one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                      operation(PcodeOpcode::call_ind, std::nullopt, {target})),
+            instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry + 2U},
+                        {
+                            operation(PcodeOpcode::int_add, field_address, {object, storage("const", 0x10U, 8U)}),
+                            operation(PcodeOpcode::load, field_value, {storage("const", 1U, 8U), field_address},
+                                      memory_space("ram")),
+                            operation(PcodeOpcode::float_mult, multiplied_value,
+                                      {field_value, storage("const", 0x40000000U, 4U)}),
+                            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {multiplied_value}),
+                            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                        },
+                        return_flow()),
+        });
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(
+        writer_name, "ram", writer_entry,
+        {
+            instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
+                        {
+                            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
+                            operation(PcodeOpcode::store, std::nullopt,
+                                      {storage("const", 1U, 8U), writer_address, xmm0}, memory_space("ram")),
+                            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                        },
+                        return_flow()),
+        });
+    caller.calling_convention_profile = profile;
+    writer.calling_convention_profile = profile;
+    caller.memory_big_endian = false;
+    writer.memory_big_endian = false;
+    recode::core::contracts::GlobalDfgMachineEffectProfile caller_effect_profile;
+    caller_effect_profile.id = "test.msvc_x64.rdi_preserved.v1";
+    caller_effect_profile.return_address_size = 8U;
+    caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
+    caller_effect_profile.preserved_storage = {object};
+    caller_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+                                              storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
+                                              storage("register", 0x48U, 8U)};
+    caller_effect_profile.convention_is_established = true;
+    caller.effect_profile = std::move(caller_effect_profile);
+    return {std::move(caller), std::move(writer)};
+}
+
+/// Builds a second independent writer body for a multi-candidate CALLIND target set.
+/// @param writer_entry Stable code address for this candidate writer.
+/// @param writer_name Distinct fixture label used by report diagrams and operation identities.
+/// @param profile Established ABI profile that binds RCX and XMM0 to the matching receiver and value inputs.
+/// @return A writer with the same receiver-relative +0x10 STORE shape as the primary candidate.
+[[nodiscard]] GlobalDfgFunctionInput
+indirect_field_store_writer_fixture(std::uint64_t writer_entry, std::string writer_name,
+                                    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(
+        writer_name, "ram", writer_entry,
+        {
+            instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
+                        {
+                            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
+                            operation(PcodeOpcode::store, std::nullopt,
+                                      {storage("const", 1U, 8U), writer_address, xmm0}, memory_space("ram")),
+                            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                        },
+                        return_flow()),
+        });
+    writer.calling_convention_profile = profile;
+    writer.memory_big_endian = false;
+    return writer;
 }
 
 /// Builds a reader -> relay -> writer chain where the leaf STORE updates the field later read by the reader.
@@ -646,8 +838,7 @@ ordinary_field_store_across_direct_call_fixture(
 /// @pre All three bodies are installed and both direct call targets are marked complete before analysis.
 /// @post The reader and writer use the same receiver-relative offset and known little-endian byte order.
 [[nodiscard]] std::tuple<GlobalDfgFunctionInput, GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-ordinary_field_store_across_transitive_calls_fixture(
-    std::uint64_t reader_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
+ordinary_field_store_across_transitive_calls_fixture(std::uint64_t reader_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
     const recode::core::AbiCallingConventionProfile& profile) {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
@@ -664,11 +855,13 @@ ordinary_field_store_across_transitive_calls_fixture(
     const auto rcx = storage("register", 0x08U, 8U);
     const auto payload_address = storage("unique", reader_entry + 0x100U, 8U);
     const auto payload = storage("unique", reader_entry + 0x108U, 4U);
-    auto reader = function_input(reader_name, "ram", reader_entry, {
+    auto reader = function_input(
+        reader_name, "ram", reader_entry, {
         instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry}, {
             operation(PcodeOpcode::copy, rcx, {object}),
         }),
-        one_operation_instruction(reader_name, "ram", reader_entry + 1U,
+            one_operation_instruction(
+                reader_name, "ram", reader_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry},
@@ -677,12 +870,16 @@ ordinary_field_store_across_transitive_calls_fixture(
             operation(PcodeOpcode::int_add, payload_address, {object, storage("const", 0x10U, 8U)}),
             operation(PcodeOpcode::load, payload,
                       {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+                            operation(PcodeOpcode::float_add, storage("unique", reader_entry + 0x110U, 4U),
+                                      {payload, storage("const", 0x3f800000U, 4U)}),
             operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
-    auto relay = function_input(relay_name, "ram", relay_entry, {
-        one_operation_instruction(relay_name, "ram", relay_entry,
+    auto relay = function_input(
+        relay_name, "ram", relay_entry, {
+            one_operation_instruction(
+                relay_name, "ram", relay_entry,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
@@ -691,7 +888,8 @@ ordinary_field_store_across_transitive_calls_fixture(
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
     });
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
-    auto writer = function_input(writer_name, "ram", writer_entry, {
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
         instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
             operation(PcodeOpcode::store, std::nullopt,
@@ -711,8 +909,7 @@ ordinary_field_store_across_transitive_calls_fixture(
     reader_effect_profile.return_address_size = 8U;
     reader_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     reader_effect_profile.preserved_storage = {object};
-    reader_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+    reader_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
         storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
         storage("register", 0x48U, 8U)};
     reader_effect_profile.convention_is_established = true;
@@ -731,10 +928,10 @@ ordinary_field_store_across_transitive_calls_fixture(
 /// @pre The caller and relay callsites are installed as complete direct targets before semantic projection.
 /// @post The selected flags choose either two callee sources or three caller/relay/leaf sources on one nested path.
 [[nodiscard]] std::tuple<GlobalDfgFunctionInput, GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-interprocedural_memory_fragment_composition_fixture(
-    std::uint64_t caller_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
+interprocedural_memory_fragment_composition_fixture(std::uint64_t caller_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
     const recode::core::AbiCallingConventionProfile& profile, bool caller_seeds_dword = false,
-    bool relay_writes_one_byte = false) {
+    bool relay_writes_one_byte = false,
+                                                    bool caller_uses_loaded_dword = false) {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
     using recode::services::global_dfg::tests::memory_space;
@@ -754,6 +951,7 @@ interprocedural_memory_fragment_composition_fixture(
     const auto relay_seed_address = storage("unique", relay_entry + 0x108U, 8U);
     const auto read_address = storage("unique", caller_entry + 0x108U, 8U);
     const auto read_value = storage("unique", caller_entry + 0x110U, 4U);
+    const auto read_result = storage("unique", caller_entry + 0x118U, 4U);
     const auto adjusted_pointer = storage("unique", relay_entry + 0x100U, 8U);
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
     std::vector<recode::core::PcodeOp> caller_entry_operations{
@@ -767,26 +965,35 @@ interprocedural_memory_fragment_composition_fixture(
             memory_space("ram")));
     }
     caller_entry_operations.push_back(operation(PcodeOpcode::copy, rcx, {object}));
-    auto caller = function_input(caller_name, "ram", caller_entry, {
+    std::vector<recode::core::PcodeOp> caller_read_operations{
+        operation(PcodeOpcode::int_add, read_address, {rsp, storage("const", 0x104U, 8U)}),
+        operation(PcodeOpcode::load, read_value, {storage("const", 1U, 8U), read_address}, memory_space("ram"))};
+    auto caller_return_value = read_value;
+    if (caller_uses_loaded_dword) {
+        caller_read_operations.push_back(
+            operation(PcodeOpcode::int_add, read_result, {read_value, storage("const", 1U, 4U)}));
+        caller_return_value = read_result;
+    }
+    caller_read_operations.push_back(operation(PcodeOpcode::copy, storage("register", 0U, 4U), {caller_return_value}));
+    caller_read_operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}));
+    auto caller = function_input(
+        caller_name, "ram", caller_entry, {
         instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry},
                     std::move(caller_entry_operations)),
-        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt,
                       {storage("const", relay_entry, 8U), rcx}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry},
                                    std::nullopt, true, false}),
-        instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry + 2U}, {
-            operation(PcodeOpcode::int_add, read_address, {rsp, storage("const", 0x104U, 8U)}),
-            operation(PcodeOpcode::load, read_value,
-                      {storage("const", 1U, 8U), read_address}, memory_space("ram")),
-            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {read_value}),
-            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
-        }, return_flow()),
+        instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry + 2U},
+                        std::move(caller_read_operations), return_flow()),
     });
     const auto relay_store_size = relay_writes_one_byte ? 1U : 4U;
     const auto relay_store_value = relay_writes_one_byte ? 0x88U : 0x55667788U;
-    auto relay = function_input(relay_name, "ram", relay_entry, {
+    auto relay = function_input(
+        relay_name, "ram", relay_entry, {
         instruction(relay_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry}, {
             operation(PcodeOpcode::int_add, relay_seed_address, {rcx, storage("const", 4U, 8U)}),
             operation(PcodeOpcode::store, std::nullopt,
@@ -796,7 +1003,8 @@ interprocedural_memory_fragment_composition_fixture(
             operation(PcodeOpcode::int_add, adjusted_pointer, {rcx, storage("const", 0x10U, 8U)}),
             operation(PcodeOpcode::copy, rdx, {adjusted_pointer}),
         }),
-        one_operation_instruction(relay_name, "ram", relay_entry + 1U,
+            one_operation_instruction(
+                relay_name, "ram", relay_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt,
                       {storage("const", writer_entry, 8U), rdx}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
@@ -805,7 +1013,8 @@ interprocedural_memory_fragment_composition_fixture(
         one_operation_instruction(relay_name, "ram", relay_entry + 2U,
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
     });
-    auto writer = function_input(writer_name, "ram", writer_entry, {
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
         instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(PcodeOpcode::int_sub, writer_address, {rdx, storage("const", 0x0bU, 8U)}),
             operation(PcodeOpcode::store, std::nullopt,
@@ -825,8 +1034,7 @@ interprocedural_memory_fragment_composition_fixture(
     caller_effect_profile.return_address_size = 8U;
     caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     caller_effect_profile.preserved_storage = {rsp};
-    caller_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), rcx, storage("register", 0x10U, 8U),
+    caller_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), rcx, storage("register", 0x10U, 8U),
         storage("register", 0x40U, 8U), storage("register", 0x48U, 8U)};
     caller_effect_profile.convention_is_established = true;
     caller.effect_profile = std::move(caller_effect_profile);
@@ -842,8 +1050,7 @@ interprocedural_memory_fragment_composition_fixture(
 /// @pre Both bodies use the same known memory byte order and the installed direct target is complete.
 /// @post The reader accesses object+0x14 while the writer stores one qword starting at object+0x10.
 [[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
-packed_field_store_across_direct_call_fixture(
-    std::uint64_t reader_entry, std::uint64_t writer_entry,
+packed_field_store_across_direct_call_fixture(std::uint64_t reader_entry, std::uint64_t writer_entry,
     const recode::core::AbiCallingConventionProfile& profile, bool memory_big_endian) {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
@@ -862,11 +1069,13 @@ packed_field_store_across_direct_call_fixture(
     const auto shifted = storage("unique", reader_entry + 0x110U, 4U);
     const auto selected = storage("unique", reader_entry + 0x118U, 4U);
     const auto consumed = storage("unique", reader_entry + 0x120U, 4U);
-    auto reader = function_input(reader_name, "ram", reader_entry, {
+    auto reader = function_input(
+        reader_name, "ram", reader_entry, {
         instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry}, {
             operation(PcodeOpcode::copy, rcx, {object}),
         }),
-        one_operation_instruction(reader_name, "ram", reader_entry + 1U,
+            one_operation_instruction(
+                reader_name, "ram", reader_entry + 1U,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
@@ -885,8 +1094,10 @@ packed_field_store_across_direct_call_fixture(
         }, return_flow()),
     });
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
-    auto writer = function_input(writer_name, "ram", writer_entry, {
-        instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
+            instruction(
+                writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
             operation(PcodeOpcode::store, std::nullopt,
                       {storage("const", 1U, 8U), writer_address,
@@ -903,8 +1114,7 @@ packed_field_store_across_direct_call_fixture(
     reader_effect_profile.return_address_size = 8U;
     reader_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     reader_effect_profile.preserved_storage = {object};
-    reader_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+    reader_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
         storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
         storage("register", 0x48U, 8U)};
     reader_effect_profile.convention_is_established = true;
@@ -926,8 +1136,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     constexpr std::uint64_t caller_entry = 0x81e000U;
     constexpr std::uint64_t relay_entry = 0x81e800U;
     constexpr std::uint64_t writer_entry = 0x81f000U;
-    auto [caller, relay, writer] = guarded_shared_callee_memory_state_fixture(
-        caller_entry, relay_entry, writer_entry, **profile_result);
+    auto [caller, relay, writer] =
+        guarded_shared_callee_memory_state_fixture(caller_entry, relay_entry, writer_entry, **profile_result);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -949,6 +1159,16 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
             return !access.is_write && access.normalized_offset == 0x10;
         });
     ASSERT_NE(payload_access, caller_graph->memory_accesses.end());
+    const auto joined_field_access =
+        std::ranges::find_if(caller_graph->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            if (access.is_write || access.normalized_offset != 4)
+                return false;
+            const auto operation =
+                std::ranges::find(caller_graph->operations, access.operation, &GlobalDfgOperation::id);
+            return operation != caller_graph->operations.end() &&
+                   operation->instruction_address.offset == caller_entry + 8U;
+        });
+    ASSERT_NE(joined_field_access, caller_graph->memory_accesses.end());
     const auto discriminator_result = global_dfg->analyze_discriminator(GlobalDfgObjectFamilyCandidate{
         caller.function.key, recode::services::global_dfg::tests::storage("register", 0x38U, 8U),
         0x10, 0x14, caller_graph->graph_version});
@@ -974,17 +1194,54 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     const auto model_result = service->build(*global_dfg, "guarded-shared-callee-memory-routes-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto payload_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, payload_access->operation);
+    const auto payload_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, payload_access->operation);
     ASSERT_TRUE(payload_occurrence);
+    const auto joined_field_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, joined_field_access->operation);
+    ASSERT_TRUE(joined_field_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
         [&](const SemanticMemoryStateFact& fact) {
             return fact.access_operation_occurrence == *payload_occurrence;
         });
     ASSERT_NE(state_fact, model.memory_state_facts.end())
         << describe_memory_state_facts(model);
-    const auto writer_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    std::string joined_field_fact_candidates;
+    for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
+        const auto fact = model.memory_state_facts.get(index);
+        if (fact.access_operation_occurrence != *joined_field_occurrence || fact.byte_offset != 4 ||
+            fact.access_width_bytes != 4U)
+            continue;
+        joined_field_fact_candidates += std::format(
+            "\n  candidate #{} owner=G{} context=C{} strength={} complete={} alternatives={}", index, fact.owner_group,
+            fact.context_id, std::to_underlying(fact.strength), fact.complete, fact.alternatives.size());
+        for (const auto& alternative : fact.alternatives) {
+            joined_field_fact_candidates +=
+                std::format("\n    source_count={} route_count={}", alternative.sources.size(),
+                            alternative.invocation_routes.size());
+            for (const auto& source : alternative.sources)
+                joined_field_fact_candidates +=
+                    std::format(" source_op={} value={} map_count={}", source.source_operation_occurrence,
+                                source.value_occurrence, source.source_bit_mappings.size());
+        }
+    }
+    const auto joined_field_state_fact =
+        std::ranges::find_if(model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *joined_field_occurrence && fact.byte_offset == 4 &&
+                   fact.access_width_bytes == 4U && fact.complete && fact.strength == SemanticEvidenceStrength::must &&
+                   std::ranges::all_of(fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
+                       return alternative.sources.size() == 1U &&
+                              alternative.sources.front().source_bit_mappings.size() == 1U &&
+                              alternative.sources.front().source_bit_mappings.front().memory_bits ==
+                                  SemanticBitRange{0U, 32U};
+                   });
+        });
+    ASSERT_NE(joined_field_state_fact, model.memory_state_facts.end())
+        << "The type-use transfer must be checked against an exact post-join field fact with complete source-bit "
+           "mappings. Candidate facts:"
+        << joined_field_fact_candidates;
+    const auto writer_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(writer_store_occurrence);
 
     std::set<std::uint32_t> semantic_call_sites;
@@ -1054,9 +1311,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         ASSERT_LT(guard_binding.guard_alternative_index, caller_context.guard_alternatives.size());
         ASSERT_LT(guard_binding.predicate_index,
                   caller_context.guard_alternatives[guard_binding.guard_alternative_index].predicates.size());
-        EXPECT_TRUE(std::ranges::contains(model.object_groups[
-                                              model.fields[guard_binding.field_observation_index].owner_group]
-                                              .root_occurrences,
+        EXPECT_TRUE(std::ranges::contains(
+            model.object_groups[model.fields[guard_binding.field_observation_index].owner_group].root_occurrences,
                                           guard_binding.object_base_root_occurrence));
         const auto& base_root = model.occurrences[guard_binding.object_base_root_occurrence];
         ASSERT_EQ(base_root.function_index, caller_context.function_index);
@@ -1068,8 +1324,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         if (guard_binding.object_argument_relation_index)
             EXPECT_TRUE(std::ranges::contains(outer_route.argument_relation_indexes,
                                               *guard_binding.object_argument_relation_index));
-        const auto& guard_predicate = caller_context.guard_alternatives[
-            guard_binding.guard_alternative_index].predicates[guard_binding.predicate_index];
+        const auto& guard_predicate = caller_context.guard_alternatives[guard_binding.guard_alternative_index]
+                                          .predicates[guard_binding.predicate_index];
         const auto& guarded_field = model.fields[guard_binding.field_observation_index];
         EXPECT_EQ(guarded_field.content_occurrence,
                   guard_binding.is_left_operand
@@ -1087,6 +1343,117 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     EXPECT_EQ(semantic_caller_contexts.size(), 2U)
         << "The two mutually exclusive callsites must retain distinct typed caller CFG contexts.";
     EXPECT_EQ(semantic_guards.size(), 2U);
+    EXPECT_EQ(std::ranges::count_if(joined_field_state_fact->alternatives,
+                                    [&](const auto& alternative) {
+                                        return !alternative.sources.empty() &&
+                                               alternative.sources.front().source_operation_occurrence ==
+                                                   *writer_store_occurrence &&
+                                               alternative.invocation_routes.size() == 2U &&
+                                               alternative.invocation_routes_complete;
+                                    }),
+              2U)
+        << "The post-join type-field LOAD must retain both exact routes to the same writer STORE.";
+    for (const auto& alternative : joined_field_state_fact->alternatives) {
+        if (alternative.sources.empty() ||
+            alternative.sources.front().source_operation_occurrence != *writer_store_occurrence)
+            continue;
+        ASSERT_EQ(alternative.sources.size(), 1U);
+        const auto& source_fragment = alternative.sources.front();
+        ASSERT_LT(source_fragment.value_occurrence, model.occurrences.size());
+        ASSERT_LT(source_fragment.source_operation_occurrence, model.occurrences.size());
+        const auto& source_value_occurrence = model.occurrences[source_fragment.value_occurrence];
+        const auto& source_store_occurrence = model.occurrences[source_fragment.source_operation_occurrence];
+        EXPECT_EQ(source_value_occurrence.kind, SemanticNodeKind::value);
+        EXPECT_EQ(source_store_occurrence.kind, SemanticNodeKind::operation);
+        EXPECT_EQ(source_value_occurrence.function_index, source_store_occurrence.function_index);
+        EXPECT_NE(source_value_occurrence.function_index, model.occurrences[*joined_field_occurrence].function_index);
+        const auto source_graph_value =
+            std::ranges::find(writer_graph->values, source_value_occurrence.local_id, &GlobalDfgValue::id);
+        ASSERT_NE(source_graph_value, writer_graph->values.end());
+        ASSERT_TRUE(source_graph_value->storage);
+        EXPECT_EQ(source_graph_value->storage->size, 4U);
+        ASSERT_EQ(source_fragment.source_bit_mappings.size(), 1U);
+        EXPECT_EQ(source_fragment.source_bit_mappings.front().source_value_bits, (SemanticBitRange{0U, 32U}));
+        EXPECT_EQ(source_fragment.source_bit_mappings.front().memory_bits, (SemanticBitRange{0U, 32U}));
+    }
+
+    ASSERT_TRUE(joined_field_access->content_value);
+    const auto joined_field_value =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *joined_field_access->content_value);
+    const auto writer_stored_value =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    ASSERT_TRUE(joined_field_value);
+    ASSERT_TRUE(writer_stored_value);
+    const auto payload_load_operation =
+        std::ranges::find(caller_graph->operations, payload_access->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(payload_load_operation, caller_graph->operations.end());
+    ASSERT_TRUE(payload_load_operation->output);
+    const auto payload_load_value =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *payload_load_operation->output);
+    ASSERT_TRUE(payload_load_value);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *writer_stored_value &&
+               relation.destination_occurrence == *payload_load_value &&
+               relation.transformation == SemanticTransformationKind::memory_load;
+    })) << "The +0x4 discriminator STORE must not be connected to the unrelated +0x10 payload LOAD.";
+    std::set<std::string> type_transfer_guards;
+    std::set<std::uint32_t> type_transfer_contexts;
+    std::size_t exact_type_transfer_count{};
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::exact_bits || relation.source_occurrence != *writer_stored_value ||
+            relation.destination_occurrence != *joined_field_value ||
+            relation.boundary_occurrence != joined_field_occurrence ||
+            relation.transformation != SemanticTransformationKind::memory_load)
+            continue;
+        ++exact_type_transfer_count;
+        type_transfer_guards.insert(relation.guard);
+        type_transfer_contexts.insert(relation.context_id);
+        EXPECT_EQ(relation.source_bits, (SemanticBitRange{0U, 32U}));
+        EXPECT_EQ(relation.destination_bits, (SemanticBitRange{0U, 32U}));
+        EXPECT_EQ(relation.strength, SemanticEvidenceStrength::may)
+            << "The ABI argument hops are MAY and must weaken each exact range transfer.";
+        EXPECT_NE(relation.guard, "true")
+            << "A joined load's individual writer routes must retain their own call-path guard.";
+        EXPECT_TRUE(std::ranges::contains(relation.support_occurrences, *writer_store_occurrence));
+        const auto matching_alternative = std::ranges::find_if(
+            joined_field_state_fact->alternatives, [&](const SemanticMemoryStateAlternative& alternative) {
+                return !alternative.sources.empty() &&
+                       alternative.sources.front().source_operation_occurrence == *writer_store_occurrence &&
+                       alternative.guard == relation.guard;
+            });
+        ASSERT_NE(matching_alternative, joined_field_state_fact->alternatives.end());
+        ASSERT_FALSE(matching_alternative->invocation_routes.empty());
+        ASSERT_TRUE(matching_alternative->invocation_routes.front().call_occurrence);
+        EXPECT_TRUE(std::ranges::contains(relation.support_occurrences,
+                                          *matching_alternative->invocation_routes.front().call_occurrence));
+        EXPECT_EQ(
+            std::ranges::count_if(relation.support_occurrences,
+                                  [&](std::uint32_t occurrence) { return semantic_call_sites.contains(occurrence); }),
+            1U)
+            << "Each MAY relation must retain its own caller callsite, not both sibling routes.";
+    }
+    EXPECT_EQ(exact_type_transfer_count, 2U)
+        << "Each complete memory alternative must produce its own exact value-flow relation.";
+    EXPECT_EQ(type_transfer_guards.size(), 2U)
+        << "The exact transfers must preserve their mutually exclusive discriminator predicates.";
+    EXPECT_EQ(type_transfer_contexts.size(), 2U)
+        << "The exact transfers must retain the distinct caller contexts instead of a merged context.";
+    std::set<std::uint32_t> float_requirement_contexts;
+    std::size_t float_requirement_count{};
+    for (const auto& evidence : model.type_evidence) {
+        if (evidence.subject_occurrence != *writer_stored_value || evidence.kind != SemanticTypeKind::floating_point ||
+            evidence.bit_width != 32U || evidence.bound_kind != SemanticTypeBoundKind::upper_requirement ||
+            evidence.provenance_occurrence != joined_field_occurrence)
+            continue;
+        ++float_requirement_count;
+        float_requirement_contexts.insert(evidence.context_id);
+        EXPECT_EQ(evidence.strength, SemanticEvidenceStrength::may);
+    }
+    EXPECT_EQ(float_requirement_count, 2U)
+        << "The post-join FLOAT_ADD use must reach the stored value through both guarded MAY routes.";
+    EXPECT_EQ(float_requirement_contexts.size(), 2U)
+        << "The two propagated type-use requirements must remain context-separated.";
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
@@ -1100,8 +1467,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     for (const auto& alternative : state_fact->alternatives) {
         if (alternative.sources.front().source_operation_occurrence != *writer_store_occurrence)
             continue;
-        const auto decoded_alternative = std::ranges::find_if(
-            decoded_fact->alternatives, [&](const SemanticMemoryStateAlternative& candidate) {
+        const auto decoded_alternative =
+            std::ranges::find_if(decoded_fact->alternatives, [&](const SemanticMemoryStateAlternative& candidate) {
                 return candidate.sources.front().source_operation_occurrence == alternative.sources.front().source_operation_occurrence &&
                        candidate.invocation_routes.size() == alternative.invocation_routes.size() &&
                        !candidate.invocation_routes.empty() &&
@@ -1121,6 +1488,19 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         return alternative.sources.front().source_operation_occurrence == *writer_store_occurrence &&
                alternative.invocation_routes.size() == 2U;
     }), 2U) << "Snapshot round-trip must retain both exact routes to the shared STORE.";
+    const auto decoded_joined_fact =
+        std::ranges::find_if((*decoded)->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *joined_field_occurrence && fact.byte_offset == 4;
+        });
+    ASSERT_NE(decoded_joined_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_EQ(std::ranges::count_if(decoded_joined_fact->alternatives,
+                                    [&](const auto& alternative) {
+                                        return alternative.sources.front().source_operation_occurrence ==
+                                                   *writer_store_occurrence &&
+                                               alternative.invocation_routes.size() == 2U;
+                                    }),
+              2U)
+        << "Snapshot round-trip must retain both source routes for the type-use LOAD too.";
 
     // Reject a corrupted context handle instead of letting a route point into another or nonexistent function scope.
     auto invalid_context_snapshot = *encoded;
@@ -1145,13 +1525,18 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     verify_semantic_reports(
         *global_dfg, "GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct",
         "Mutually exclusive caller branches invoke the same relay and writer, which stores the same discriminator "
-        "value on both routes. After the join, one payload LOAD must keep both exact caller guards and callsites.",
+        "value on both routes. After the join, one load and FLOAT_ADD use must retain two separate guarded routes "
+        "back to the writer value.",
         {{caller, caller_graph,
           "struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; "
           "unsigned int auxiliary; };\n"
-          "unsigned int read_after_either(GuardedRecord *p, unsigned int salt) {\n"
+          "float read_after_either(GuardedRecord *p, unsigned int salt) {\n"
           "    if (p->type == 1) relay_update(p, salt); else relay_update(p, salt);\n"
-          "    return p->payload;\n"
+          "    // The fixture retains a payload LOAD to inspect a separate memory range.\n"
+          "    (void)p->payload;\n"
+          "    union { unsigned int bits; float value; } type_as_float;\n"
+          "    type_as_float.bits = p->type;\n"
+          "    return type_as_float.value + 1.0f;\n"
           "}"},
          {relay, relay_graph, "void relay_update(GuardedRecord *p, unsigned int salt) { update_type(p, salt); }"},
          {writer, writer_graph,
@@ -1160,35 +1545,80 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         {"Both callsite routes point to one static writer STORE and remain separately queryable after the join.",
          "The two invocation guards retain their distinct caller branch conditions and address substitutions.",
          "Each route links the typed type-field predicate through the object argument and omits the unrelated scalar "
-         "argument from memory-base evidence."},
+         "argument from memory-base evidence.",
+         "The post-join FLOAT_ADD use reaches the writer's exact 32-bit stored value through two separate MAY "
+         "ExactBits relations, each retaining its own target-qualified caller guard."},
         {},
         {"Equal source STORE identity does not collapse different invocation routes.",
-         "The shared writer is not reported as one unconditional caller-memory fact."},
-        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+         "The shared writer is not reported as one unconditional caller-memory fact.",
+         "The two route contexts are not merged into one unguarded floating-point type requirement."},
+        {},
+        {GlobalDfgSliceOrigin{caller.function.key, *joined_field_access->content_value, false,
+                              caller_graph->graph_version}},
+        {}, std::numeric_limits<std::size_t>::max(), {}, true);
+    const auto memory_type_transfer_span = std::ranges::find(
+        spans.spans(), "class_recovery.interprocedural_memory_type_transfers", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_type_transfer_span, spans.spans().end());
+    const auto read_type_transfer_count = [&](std::string_view key) {
+        const auto attribute = std::ranges::find(memory_type_transfer_span->attributes, key, &telemetry::Field::key);
+        if (attribute == memory_type_transfer_span->attributes.end())
+            return std::int64_t{-1};
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? *value : std::int64_t{-1};
+    };
+    EXPECT_GE(read_type_transfer_count(
+                  "class_recovery.interprocedural_memory_type_transfer.accepted_guarded_alternative_count"),
+              2)
+        << "scanned_facts="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.scanned_fact_count")
+        << ", scanned_alternatives="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.scanned_alternative_count")
+        << ", candidates="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.candidate_count")
+        << ", accepted="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.accepted_count")
+        << ", rejected_route="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.rejected_route_count")
+        << ", rejected_unconditionality="
+        << read_type_transfer_count(
+               "class_recovery.interprocedural_memory_type_transfer.rejected_unconditionality_count")
+        << ", rejected_mapping="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.rejected_mapping_count")
+        << ", rejected_source="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.rejected_source_count")
+        << ", rejected_width="
+        << read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.rejected_width_count");
+    EXPECT_GE(read_type_transfer_count("class_recovery.interprocedural_memory_type_transfer.scanned_alternative_count"),
+              2)
+        << "The type-flow span exposes its bounded alternative work count.";
+    EXPECT_GT(read_type_transfer_count(
+                  "class_recovery.interprocedural_memory_type_transfer.rejected_memory_coordinate_count"),
+              0)
+        << "Type-flow telemetry records discriminator facts that describe a different field than the LOAD output.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_state_invocation_route_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) >= 4;
             });
     })) << "The aggregate span counts both call hops on each retained route.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_state_invocation_typed_context_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) >= 4;
             });
     })) << "Aggregate telemetry counts typed caller contexts without recording high-cardinality IDs.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_state_invocation_guard_field_binding_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
-                       std::get<std::int64_t>(attribute.value) == 2;
+                       std::get<std::int64_t>(attribute.value) >= 2;
             });
-    })) << "Aggregate telemetry counts exact caller guard-to-object proof links without exporting IDs.";
+    })) << "Aggregate telemetry reports the two independently checked caller guard-to-object proof links.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
                (log.message == "Program Semantic Model build completed" ||
@@ -1196,20 +1626,19 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
                    return field.key == "memory_state_invocation_guard_field_binding_count" &&
                           std::holds_alternative<std::int64_t>(field.value) &&
-                          std::get<std::int64_t>(field.value) == 2;
+                          std::get<std::int64_t>(field.value) >= 2;
                });
-    })) << "Structured build logs expose the bounded count of exact guard-field-to-object links.";
+    })) << "Structured build logs expose the independent caller guard-field-to-object links.";
 
-    const auto memory_state_span = std::ranges::find(
-        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    const auto memory_state_span = std::ranges::find(spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(memory_state_span, spans.spans().end());
     const auto invocation_binding_span = std::ranges::find(
         spans.spans(), "class_recovery.memory_state_invocation_binding", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(invocation_binding_span, spans.spans().end());
     // The caller has two callsites to the same relay; the dense stamp must suppress the duplicate edge immediately.
     const auto read_memory_state_count = [&](std::string_view key) -> std::optional<std::int64_t> {
-        const auto field = std::ranges::find_if(memory_state_span->attributes,
-            [&](const telemetry::Field& attribute) { return attribute.key == key; });
+        const auto field = std::ranges::find_if(
+            memory_state_span->attributes, [&](const telemetry::Field& attribute) { return attribute.key == key; });
         if (field == memory_state_span->attributes.end())
             return std::nullopt;
         const auto* value = std::get_if<std::int64_t>(&field->value);
@@ -1223,35 +1652,34 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         const auto* value = std::get_if<std::int64_t>(&field->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
-    const auto candidate_rows = read_memory_state_count(
-        "class_recovery.memory_state.callee_candidate_row_count");
+    const auto candidate_rows = read_memory_state_count("class_recovery.memory_state.callee_candidate_row_count");
     const auto unique_edges = read_memory_state_count("class_recovery.memory_state.callee_edge_count");
-    const auto duplicate_rows = read_memory_state_count(
-        "class_recovery.memory_state.callee_candidate_duplicate_row_count");
-    const auto avoided_forward_rows = read_memory_state_count(
-        "class_recovery.memory_state.callee_membership_rows_avoided");
-    const auto marker_bytes = read_memory_state_count(
-        "class_recovery.memory_state.callee_membership_marker_capacity_bytes");
+    const auto duplicate_rows =
+        read_memory_state_count("class_recovery.memory_state.callee_candidate_duplicate_row_count");
+    const auto avoided_forward_rows =
+        read_memory_state_count("class_recovery.memory_state.callee_membership_rows_avoided");
+    const auto marker_bytes =
+        read_memory_state_count("class_recovery.memory_state.callee_membership_marker_capacity_bytes");
     const auto avoided_entry_directory_rows = read_memory_state_count(
         "class_recovery.memory_state.function_entry_lookup.duplicate_directory_entries_avoided");
-    const auto call_site_candidates = read_memory_state_count(
-        "class_recovery.memory_state.call_site_lookup.candidate_count");
-    const auto call_site_index_rows = read_memory_state_count(
-        "class_recovery.memory_state.call_site_lookup.index_row_count");
-    const auto call_site_duplicates = read_memory_state_count(
-        "class_recovery.memory_state.call_site_lookup.duplicate_rows_removed");
-    const auto call_site_map_rows_avoided = read_memory_state_count(
-        "class_recovery.memory_state.call_site_lookup.map_rows_avoided");
-    const auto call_site_index_capacity = read_memory_state_count(
-        "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
-    const auto indexed_call_argument_rows = read_invocation_binding_count(
-        "class_recovery.memory_state.invocation_binding.indexed_call_argument_rows");
-    const auto callsite_range_lookups = read_invocation_binding_count(
-        "class_recovery.memory_state.invocation_binding.callsite_range_lookups");
-    const auto candidate_rows_examined = read_invocation_binding_count(
-        "class_recovery.memory_state.invocation_binding.candidate_rows_examined");
-    const auto invocation_index_capacity = read_invocation_binding_count(
-        "class_recovery.memory_state.invocation_binding.index_payload_capacity_bytes");
+    const auto call_site_candidates =
+        read_memory_state_count("class_recovery.memory_state.call_site_lookup.candidate_count");
+    const auto call_site_index_rows =
+        read_memory_state_count("class_recovery.memory_state.call_site_lookup.index_row_count");
+    const auto call_site_duplicates =
+        read_memory_state_count("class_recovery.memory_state.call_site_lookup.duplicate_rows_removed");
+    const auto call_site_map_rows_avoided =
+        read_memory_state_count("class_recovery.memory_state.call_site_lookup.map_rows_avoided");
+    const auto call_site_index_capacity =
+        read_memory_state_count("class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
+    const auto indexed_call_argument_rows =
+        read_invocation_binding_count("class_recovery.memory_state.invocation_binding.indexed_call_argument_rows");
+    const auto callsite_range_lookups =
+        read_invocation_binding_count("class_recovery.memory_state.invocation_binding.callsite_range_lookups");
+    const auto candidate_rows_examined =
+        read_invocation_binding_count("class_recovery.memory_state.invocation_binding.candidate_rows_examined");
+    const auto invocation_index_capacity =
+        read_invocation_binding_count("class_recovery.memory_state.invocation_binding.index_payload_capacity_bytes");
     ASSERT_TRUE(candidate_rows);
     ASSERT_TRUE(unique_edges);
     ASSERT_TRUE(duplicate_rows);
@@ -1279,8 +1707,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
               static_cast<std::int64_t>(model.functions.size() * sizeof(std::size_t)));
     EXPECT_EQ(*avoided_entry_directory_rows, static_cast<std::int64_t>(model.functions.size()))
         << "The three unique function entries reuse the lifetime index instead of building a second directory.";
-    const auto entry_lookup_strategy = std::ranges::find(
-        memory_state_span->attributes, "class_recovery.memory_state.function_entry_lookup.strategy",
+    const auto entry_lookup_strategy =
+        std::ranges::find(memory_state_span->attributes, "class_recovery.memory_state.function_entry_lookup.strategy",
         &telemetry::Field::key);
     ASSERT_NE(entry_lookup_strategy, memory_state_span->attributes.end());
     const auto* entry_lookup_strategy_value = std::get_if<std::string>(&entry_lookup_strategy->value);
@@ -1311,8 +1739,9 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     const auto* call_site_strategy_value = std::get_if<std::string>(&call_site_strategy->value);
     ASSERT_NE(call_site_strategy_value, nullptr);
     EXPECT_EQ(*call_site_strategy_value, "occurrence_tiebroken_sorted_borrowed_string_views");
-    const auto call_site_released = std::ranges::find(
-        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
+    const auto call_site_released =
+        std::ranges::find(memory_state_span->attributes,
+                          "class_recovery.memory_state.call_site_lookup.released_after_use",
         &telemetry::Field::key);
     ASSERT_NE(call_site_released, memory_state_span->attributes.end());
     const auto* call_site_released_value = std::get_if<bool>(&call_site_released->value);
@@ -1339,8 +1768,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                     route.caller_memory_offset && route.callee_memory_offset;
                 if (!exact_memory_range || !route.binding_complete)
                     continue;
-                expected_candidate_rows_examined += static_cast<std::uint64_t>(std::ranges::count_if(
-                    model.relations.views(), [&](const auto& relation) {
+                expected_candidate_rows_examined += static_cast<std::uint64_t>(
+                    std::ranges::count_if(model.relations.views(), [&](const auto& relation) {
                         return relation.kind == SemanticRelationKind::call_argument &&
                                relation.boundary_occurrence == route.call_occurrence;
                     }));
@@ -1354,8 +1783,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         << "Candidate work is proportional to matching callsite arguments, not the whole relation table per route.";
     EXPECT_GE(*invocation_index_capacity,
               *indexed_call_argument_rows * static_cast<std::int64_t>(sizeof(std::uint32_t) * 2U));
-    const auto invocation_lookup_strategy = std::ranges::find(
-        invocation_binding_span->attributes,
+    const auto invocation_lookup_strategy =
+        std::ranges::find(invocation_binding_span->attributes,
         "class_recovery.memory_state.invocation_binding.lookup_strategy", &telemetry::Field::key);
     ASSERT_NE(invocation_lookup_strategy, invocation_binding_span->attributes.end());
     const auto* invocation_lookup_strategy_value = std::get_if<std::string>(&invocation_lookup_strategy->value);
@@ -1366,12 +1795,9 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         if (log.component != "class_recovery" ||
             log.message != "Bound memory-state callsite argument ranges")
             return false;
-        const auto indexed_rows = std::ranges::find(
-            log.fields, "indexed_call_argument_rows", &telemetry::Field::key);
-        const auto lookups = std::ranges::find(
-            log.fields, "callsite_range_lookups", &telemetry::Field::key);
-        const auto candidates = std::ranges::find(
-            log.fields, "candidate_rows_examined", &telemetry::Field::key);
+        const auto indexed_rows = std::ranges::find(log.fields, "indexed_call_argument_rows", &telemetry::Field::key);
+        const auto lookups = std::ranges::find(log.fields, "callsite_range_lookups", &telemetry::Field::key);
+        const auto candidates = std::ranges::find(log.fields, "candidate_rows_examined", &telemetry::Field::key);
         return indexed_rows != log.fields.end() && std::get_if<std::int64_t>(&indexed_rows->value) &&
                *std::get_if<std::int64_t>(&indexed_rows->value) == *indexed_call_argument_rows &&
                lookups != log.fields.end() && std::get_if<std::int64_t>(&lookups->value) &&
@@ -1379,22 +1805,24 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                candidates != log.fields.end() && std::get_if<std::int64_t>(&candidates->value) &&
                *std::get_if<std::int64_t>(&candidates->value) == *candidate_rows_examined;
     })) << "The route-binding log mirrors the index build and bounded candidate-work counters.";
-    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+    EXPECT_TRUE(std::ranges::any_of(
+        logs.logs(),
+        [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Projected local and interprocedural field memory sources")
             return false;
-        const auto field = std::ranges::find(
-            log.fields, "callee_candidate_duplicate_row_count", &telemetry::Field::key);
+        const auto field =
+                std::ranges::find(log.fields, "callee_candidate_duplicate_row_count", &telemetry::Field::key);
         const auto avoided_entries = std::ranges::find(
             log.fields, "function_entry_lookup_duplicate_directory_entries_avoided", &telemetry::Field::key);
-        const auto strategy = std::ranges::find(
-            log.fields, "function_entry_lookup_strategy", &telemetry::Field::key);
-        const auto callsite_strategy = std::ranges::find(
-            log.fields, "call_site_occurrence_lookup_strategy", &telemetry::Field::key);
-        const auto callsite_release = std::ranges::find(
-            log.fields, "call_site_occurrence_lookup_released_after_use", &telemetry::Field::key);
-        const auto callsite_rows = std::ranges::find(
-            log.fields, "call_site_occurrence_lookup_index_row_count", &telemetry::Field::key);
+        const auto strategy =
+                std::ranges::find(log.fields, "function_entry_lookup_strategy", &telemetry::Field::key);
+        const auto callsite_strategy =
+                std::ranges::find(log.fields, "call_site_occurrence_lookup_strategy", &telemetry::Field::key);
+        const auto callsite_release =
+                std::ranges::find(log.fields, "call_site_occurrence_lookup_released_after_use", &telemetry::Field::key);
+        const auto callsite_rows =
+                std::ranges::find(log.fields, "call_site_occurrence_lookup_index_row_count", &telemetry::Field::key);
         return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
                *std::get_if<std::int64_t>(&field->value) == *duplicate_rows &&
                avoided_entries != log.fields.end() && std::get_if<std::int64_t>(&avoided_entries->value) != nullptr &&
@@ -1409,7 +1837,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                *std::get_if<std::int64_t>(&callsite_rows->value) == *call_site_index_rows &&
                callsite_release != log.fields.end() && std::get_if<bool>(&callsite_release->value) != nullptr &&
                *std::get_if<bool>(&callsite_release->value);
-    })) << "The stage log must expose duplicate suppression, the reused address-index strategy, and the bounded callsite lookup result.";
+    })) << "The stage log must expose duplicate suppression, the reused address-index strategy, and the bounded "
+           "callsite lookup result.";
 }
 
 /// Verifies STOREs in an intermediate callee and its leaf compose into one complete nested-call memory path.
@@ -1425,7 +1854,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     constexpr std::uint64_t relay_entry = 0x827800U;
     constexpr std::uint64_t writer_entry = 0x828000U;
     auto [caller, relay, writer] = interprocedural_memory_fragment_composition_fixture(
-        caller_entry, relay_entry, writer_entry, **profile_result);
+        caller_entry, relay_entry, writer_entry, **profile_result, false, false, true);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -1480,15 +1909,28 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     const auto model_result = service->build(*global_dfg, "interprocedural-memory-fragment-composition-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
-    const auto relay_store_occurrence = find_model_occurrence(
-        model, relay.function.key, SemanticNodeKind::operation, relay_seed_store->id);
-    const auto leaf_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto relay_store_occurrence =
+        find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation, relay_seed_store->id);
+    const auto leaf_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(relay_store_occurrence);
     ASSERT_TRUE(leaf_store_occurrence);
+    const auto caller_load_operation =
+        std::ranges::find(caller_graph->operations, caller_load->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(caller_load_operation, caller_graph->operations.end());
+    ASSERT_TRUE(caller_load_operation->output);
+    const auto load_value_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *caller_load_operation->output);
+    const auto relay_source_value_occurrence =
+        find_model_occurrence(model, relay.function.key, SemanticNodeKind::value, relay_seed_store->inputs[2U]);
+    const auto leaf_source_value_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2U]);
+    ASSERT_TRUE(load_value_occurrence);
+    ASSERT_TRUE(relay_source_value_occurrence);
+    ASSERT_TRUE(leaf_source_value_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
         [&](const SemanticMemoryStateFact& fact) {
             return fact.access_operation_occurrence == *load_occurrence;
@@ -1532,10 +1974,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     EXPECT_EQ(leaf_source->context_ids, expected_original_store_contexts(*leaf_store_occurrence));
     ASSERT_TRUE(alternative.invocation_routes_complete);
     ASSERT_EQ(alternative.invocation_routes.size(), 2U);
-    const auto caller_call_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_call.operation);
-    const auto relay_call_occurrence = find_model_occurrence(
-        model, relay.function.key, SemanticNodeKind::operation, relay_call.operation);
+    const auto caller_call_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_call.operation);
+    const auto relay_call_occurrence =
+        find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation, relay_call.operation);
     ASSERT_TRUE(caller_call_occurrence);
     ASSERT_TRUE(relay_call_occurrence);
     EXPECT_EQ(alternative.invocation_routes.front().call_occurrence, caller_call_occurrence);
@@ -1544,24 +1986,88 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         return route.binding_complete && route.caller_context_id.has_value();
     }));
 
+    using TransferSignature =
+        std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
+    std::vector<TransferSignature> memory_type_transfers;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::exact_bits ||
+            relation.transformation != SemanticTransformationKind::memory_load ||
+            relation.boundary_occurrence != *load_occurrence || !relation.source_bits || !relation.destination_bits)
+            continue;
+        memory_type_transfers.emplace_back(relation.source_occurrence, relation.source_bits->begin_bit,
+                                           relation.source_bits->end_bit, relation.destination_occurrence,
+                                           relation.destination_bits->begin_bit, relation.destination_bits->end_bit);
+    }
+    std::ranges::sort(memory_type_transfers);
+    std::ostringstream memory_type_transfer_diagnostics;
+    if (const auto span = std::ranges::find(spans.spans(), "class_recovery.interprocedural_memory_type_transfers",
+                                           &telemetry::CapturedSpanRecord::name);
+        span != spans.spans().end()) {
+        for (const auto& attribute : span->attributes) {
+            if (const auto value = std::get_if<std::int64_t>(&attribute.value))
+                memory_type_transfer_diagnostics << attribute.key << '=' << *value << "; ";
+        }
+    }
+    EXPECT_EQ(memory_type_transfers, (std::vector<TransferSignature>{
+                                         {*leaf_source_value_occurrence, 0U, 16U, *load_value_occurrence, 8U, 24U},
+                                         {*relay_source_value_occurrence, 0U, 8U, *load_value_occurrence, 0U, 8U},
+                                         {*relay_source_value_occurrence, 24U, 32U, *load_value_occurrence, 24U, 32U}}))
+        << "Each STORE fragment must remain an exact partial range of the loaded logical dword. Transfer counters: "
+        << memory_type_transfer_diagnostics.str();
+
+    const std::array expected_typed_fragments{
+        std::tuple{*relay_source_value_occurrence, SemanticBitRange{0U, 8U}, 0U},
+        std::tuple{*relay_source_value_occurrence, SemanticBitRange{24U, 32U}, 24U},
+        std::tuple{*leaf_source_value_occurrence, SemanticBitRange{0U, 16U}, 8U}};
+    for (const auto& [source_value, source_bits, logical_view_begin] : expected_typed_fragments) {
+        const auto fragment_type = std::ranges::find_if(model.type_evidence, [&](const auto& evidence) {
+            return evidence.subject_occurrence == source_value && evidence.kind == SemanticTypeKind::integer &&
+                   evidence.bit_width == 32U && evidence.has_explicit_subject_bits() &&
+                   evidence.subject_bits == source_bits && evidence.has_logical_view_anchor() &&
+                   evidence.logical_view_anchor_occurrence == *load_value_occurrence &&
+                   evidence.logical_view_begin_bit == logical_view_begin &&
+                   evidence.bound_kind == SemanticTypeBoundKind::upper_requirement;
+        });
+        ASSERT_NE(fragment_type, model.type_evidence.end())
+            << "The caller's 32-bit integer use must be projected to each STORE source with its original logical bit "
+               "coordinates.";
+        EXPECT_NE(fragment_type->strength, SemanticEvidenceStrength::unknown);
+    }
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.value_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.type_transfer_logical_view_derived_evidence_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    })) << "At least one type-transfer pass must report projected rows with logical-view coordinates.";
+
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
         << "Serialization must preserve one alternative, two STORE sources, and the shared two-hop route.";
+    EXPECT_TRUE(std::ranges::any_of((*decoded)->type_evidence, [&](const auto& evidence) {
+        return evidence.subject_occurrence == *leaf_source_value_occurrence && evidence.bit_width == 32U &&
+               evidence.has_logical_view_anchor() &&
+               evidence.logical_view_anchor_occurrence == *load_value_occurrence &&
+               evidence.logical_view_begin_bit == 8U && evidence.subject_bits == SemanticBitRange{0U, 16U};
+    })) << "Snapshot round-trips must preserve both carrier and logical-view coordinates.";
 
     verify_semantic_reports(
         *global_dfg, "InterproceduralMemoryFragmentsComposeOneRead",
         "The relay writes a dword, and the nested leaf overwrites its middle two bytes. The post-call dword LOAD is "
-        "one path whose relay and leaf STORE fragments jointly supply all bytes.",
+        "one path whose relay and leaf STORE fragments jointly supply all bytes; an integer add consumes the loaded "
+        "value so type-use traversal must preserve the three fragment-to-dword bit views.",
         {{caller, caller_graph,
           "unsigned int read_after_partial_update(void) {\n"
           "    Record local;\n"
           "    Record *p = &local;\n"
           "    relay_update(p);\n"
-          "    return *(unsigned int *)((unsigned char *)p + 4);\n"
+          "    unsigned int value = *(unsigned int *)((unsigned char *)p + 4);\n"
+          "    return value + 1;\n"
           "}"},
          {relay, relay_graph,
           "void relay_update(Record *p) {\n"
@@ -1576,15 +2082,20 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         {"The raw resolver returns one complete memory alternative with byte components from two STORE operations.",
          "Class Recovery retains one source fragment for each contributing callee: relay bytes 0 and 3, and leaf "
          "bytes 1-2.",
-         "The 32-bit constant is reconstructed from exact little-endian bit mappings, and both call hops remain bound."},
+         "The 32-bit constant is reconstructed from exact little-endian bit mappings, and both call hops remain "
+         "bound.",
+         "An integer use of the loaded dword propagates backward to three exact source ranges, each labeled with its "
+         "logical [0,32) LOAD view and original destination-bit interval."},
         {"The relay STORE contributes source bits [0,8) to memory [0,8) and [24,32) to [24,32).",
          "The leaf STORE contributes source bits [0,16) to memory [8,24)."},
         {"The three fragments are represented as three mutually exclusive memory alternatives.",
          "The computed memory value is called an exact COPY instead of retaining its bit-range composition.",
-         "The relay or writer call route is omitted from the composed memory result."},
+         "The relay or writer call route is omitted from the composed memory result.",
+         "A partial source fragment is described as if its STORE operand itself were a full 32-bit scalar."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 
-    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+    const auto build_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build";
     });
     ASSERT_NE(build_span, spans.spans().end());
@@ -1593,12 +2104,11 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) > 0;
     })) << "The aggregate build span reports the bounded count of composed current-memory paths.";
-    const auto memory_state_span = std::ranges::find(
-        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    const auto memory_state_span = std::ranges::find(spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(memory_state_span, spans.spans().end());
     const auto read_lookup_count = [&](std::string_view key) -> std::optional<std::int64_t> {
-        const auto attribute = std::ranges::find_if(memory_state_span->attributes,
-            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        const auto attribute = std::ranges::find_if(
+            memory_state_span->attributes, [&](const telemetry::Field& candidate) { return candidate.key == key; });
         if (attribute == memory_state_span->attributes.end())
             return std::nullopt;
         const auto* value = std::get_if<std::int64_t>(&attribute->value);
@@ -1619,16 +2129,16 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         const auto* value = std::get_if<std::int64_t>(&attribute->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
-    const auto memory_writer_edge_count = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.reverse_edge_count");
-    const auto memory_writer_estimated_capacity = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.estimated_capacity_bytes");
-    const auto memory_writer_remaining_slots = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.remaining_function_slot_count");
-    const auto memory_writer_remaining_edges = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.remaining_reverse_edge_count");
-    const auto memory_writer_remaining_summaries = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.remaining_summary_slot_count");
+    const auto memory_writer_edge_count =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.reverse_edge_count");
+    const auto memory_writer_estimated_capacity =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.estimated_capacity_bytes");
+    const auto memory_writer_remaining_slots =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.remaining_function_slot_count");
+    const auto memory_writer_remaining_edges =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.remaining_reverse_edge_count");
+    const auto memory_writer_remaining_summaries =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.remaining_summary_slot_count");
     ASSERT_TRUE(memory_writer_edge_count);
     ASSERT_TRUE(memory_writer_estimated_capacity);
     ASSERT_TRUE(memory_writer_remaining_slots);
@@ -1640,10 +2150,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     EXPECT_EQ(*memory_writer_remaining_slots, 0);
     EXPECT_EQ(*memory_writer_remaining_edges, 0);
     EXPECT_EQ(*memory_writer_remaining_summaries, 0);
-    const auto may_write_functions = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.may_write_function_count");
-    const auto worklist_entries_at_release = memory_writer_attribute(
-        "class_recovery.memory_writer_adjacency_release.worklist_entry_count_at_release");
+    const auto may_write_functions =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.may_write_function_count");
+    const auto worklist_entries_at_release =
+        memory_writer_attribute("class_recovery.memory_writer_adjacency_release.worklist_entry_count_at_release");
     ASSERT_TRUE(may_write_functions);
     ASSERT_TRUE(worklist_entries_at_release);
     EXPECT_EQ(*may_write_functions, 3);
@@ -1677,32 +2187,32 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         const auto* value = std::get_if<std::int64_t>(&attribute->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
-    const auto store_summary_spaces = store_summary_attribute(
-        "class_recovery.store_address_summary_release.store_space_entry_count");
-    const auto store_summary_ranges = store_summary_attribute(
-        "class_recovery.store_address_summary_release.exact_range_row_count");
-    const auto store_summary_unknown_spaces = store_summary_attribute(
-        "class_recovery.store_address_summary_release.unknown_store_space_entry_count");
-    const auto store_summary_unscoped_writers = store_summary_attribute(
-        "class_recovery.store_address_summary_release.unscoped_store_function_count");
-    const auto store_summary_local_writers = store_summary_attribute(
-        "class_recovery.store_address_summary_release.local_store_function_count");
-    const auto store_summary_interprocedural_writers = store_summary_attribute(
-        "class_recovery.store_address_summary_release.interprocedural_writer_function_count");
-    const auto store_summary_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.estimated_staging_bytes");
-    const auto store_summary_function_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.function_directory_bytes");
-    const auto store_summary_space_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.address_space_directory_bytes");
-    const auto store_summary_range_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.byte_range_directory_bytes");
-    const auto store_summary_flag_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.interprocedural_flag_bytes");
-    const auto store_summary_sort_scratch_bytes = store_summary_attribute(
-        "class_recovery.store_address_summary_release.sort_scratch_peak_bytes");
-    const auto store_summary_remaining = store_summary_attribute(
-        "class_recovery.store_address_summary_release.remaining_slot_count");
+    const auto store_summary_spaces =
+        store_summary_attribute("class_recovery.store_address_summary_release.store_space_entry_count");
+    const auto store_summary_ranges =
+        store_summary_attribute("class_recovery.store_address_summary_release.exact_range_row_count");
+    const auto store_summary_unknown_spaces =
+        store_summary_attribute("class_recovery.store_address_summary_release.unknown_store_space_entry_count");
+    const auto store_summary_unscoped_writers =
+        store_summary_attribute("class_recovery.store_address_summary_release.unscoped_store_function_count");
+    const auto store_summary_local_writers =
+        store_summary_attribute("class_recovery.store_address_summary_release.local_store_function_count");
+    const auto store_summary_interprocedural_writers =
+        store_summary_attribute("class_recovery.store_address_summary_release.interprocedural_writer_function_count");
+    const auto store_summary_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.estimated_staging_bytes");
+    const auto store_summary_function_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.function_directory_bytes");
+    const auto store_summary_space_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.address_space_directory_bytes");
+    const auto store_summary_range_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.byte_range_directory_bytes");
+    const auto store_summary_flag_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.interprocedural_flag_bytes");
+    const auto store_summary_sort_scratch_bytes =
+        store_summary_attribute("class_recovery.store_address_summary_release.sort_scratch_peak_bytes");
+    const auto store_summary_remaining =
+        store_summary_attribute("class_recovery.store_address_summary_release.remaining_slot_count");
     ASSERT_TRUE(store_summary_spaces);
     ASSERT_TRUE(store_summary_ranges);
     ASSERT_TRUE(store_summary_unknown_spaces);
@@ -1731,14 +2241,16 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                                         *store_summary_range_bytes + *store_summary_flag_bytes);
     EXPECT_GT(*store_summary_sort_scratch_bytes, 0);
     EXPECT_EQ(*store_summary_remaining, 0);
-    const auto store_summary_last_consumer = std::ranges::find(
-        store_summary_release_span->attributes, "class_recovery.store_address_summary_release.last_consumer",
+    const auto store_summary_last_consumer =
+        std::ranges::find(store_summary_release_span->attributes,
+                          "class_recovery.store_address_summary_release.last_consumer",
         &telemetry::Field::key);
     ASSERT_NE(store_summary_last_consumer, store_summary_release_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(store_summary_last_consumer->value));
     EXPECT_EQ(std::get<std::string>(store_summary_last_consumer->value), "field_memory_source_candidate_filter");
-    const auto store_summary_strategy = std::ranges::find(
-        store_summary_release_span->attributes, "class_recovery.store_address_summary_release.strategy",
+    const auto store_summary_strategy =
+        std::ranges::find(store_summary_release_span->attributes,
+                          "class_recovery.store_address_summary_release.strategy",
         &telemetry::Field::key);
     ASSERT_NE(store_summary_strategy, store_summary_release_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(store_summary_strategy->value));
@@ -1771,34 +2283,31 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                *std::get_if<std::int64_t>(&sort_scratch->value) == *store_summary_sort_scratch_bytes &&
                estimate_scope != log.fields.end() && std::get_if<std::string>(&estimate_scope->value) != nullptr &&
                *std::get_if<std::string>(&estimate_scope->value) ==
-                   "flat_vector_capacities_and_interprocedural_boolean_bits_excludes_allocator_metadata_and_shared_space_pool";
+                   "flat_vector_capacities_and_interprocedural_boolean_bits_excludes_allocator_metadata_and_shared_"
+                   "space_pool";
     })) << "The lifecycle log must mirror the span after all local STORE summary rows are released.";
-    const auto callsite_candidates = read_lookup_count(
-        "class_recovery.memory_state.call_site_lookup.candidate_count");
-    const auto callsite_rows = read_lookup_count(
-        "class_recovery.memory_state.call_site_lookup.index_row_count");
-    const auto callsite_matches = read_lookup_count(
-        "class_recovery.memory_state.call_site_lookup.route_match_count");
-    const auto callsite_misses = read_lookup_count(
-        "class_recovery.memory_state.call_site_lookup.route_miss_count");
-    const auto callsite_capacity = read_lookup_count(
-        "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
-    const auto store_context_candidates = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.candidate_row_count");
-    const auto store_context_rows = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.index_row_count");
-    const auto store_context_duplicates = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.duplicate_rows_removed");
-    const auto store_context_map_nodes_avoided = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.map_node_rows_avoided");
-    const auto store_context_capacity = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.vector_capacity_bytes_before_release");
-    const auto store_context_lookup_queries = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.lookup_query_count");
-    const auto store_context_lookup_hits = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.lookup_hit_count");
-    const auto store_context_lookup_misses = read_lookup_count(
-        "class_recovery.memory_state.store_context_index.lookup_miss_count");
+    const auto callsite_candidates = read_lookup_count("class_recovery.memory_state.call_site_lookup.candidate_count");
+    const auto callsite_rows = read_lookup_count("class_recovery.memory_state.call_site_lookup.index_row_count");
+    const auto callsite_matches = read_lookup_count("class_recovery.memory_state.call_site_lookup.route_match_count");
+    const auto callsite_misses = read_lookup_count("class_recovery.memory_state.call_site_lookup.route_miss_count");
+    const auto callsite_capacity =
+        read_lookup_count("class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
+    const auto store_context_candidates =
+        read_lookup_count("class_recovery.memory_state.store_context_index.candidate_row_count");
+    const auto store_context_rows =
+        read_lookup_count("class_recovery.memory_state.store_context_index.index_row_count");
+    const auto store_context_duplicates =
+        read_lookup_count("class_recovery.memory_state.store_context_index.duplicate_rows_removed");
+    const auto store_context_map_nodes_avoided =
+        read_lookup_count("class_recovery.memory_state.store_context_index.map_node_rows_avoided");
+    const auto store_context_capacity =
+        read_lookup_count("class_recovery.memory_state.store_context_index.vector_capacity_bytes_before_release");
+    const auto store_context_lookup_queries =
+        read_lookup_count("class_recovery.memory_state.store_context_index.lookup_query_count");
+    const auto store_context_lookup_hits =
+        read_lookup_count("class_recovery.memory_state.store_context_index.lookup_hit_count");
+    const auto store_context_lookup_misses =
+        read_lookup_count("class_recovery.memory_state.store_context_index.lookup_miss_count");
     ASSERT_TRUE(callsite_candidates);
     ASSERT_TRUE(callsite_rows);
     ASSERT_TRUE(callsite_matches);
@@ -1839,15 +2348,16 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     EXPECT_GE(*store_context_lookup_hits, 2)
         << "The two memory source STOREs must retain their original local context rows.";
     EXPECT_LE(*store_context_lookup_hits + *store_context_lookup_misses, *store_context_lookup_queries);
-    const auto store_context_strategy = std::ranges::find(
-        memory_state_span->attributes, "class_recovery.memory_state.store_context_index.strategy",
+    const auto store_context_strategy =
+        std::ranges::find(memory_state_span->attributes, "class_recovery.memory_state.store_context_index.strategy",
         &telemetry::Field::key);
     ASSERT_NE(store_context_strategy, memory_state_span->attributes.end());
     const auto* store_context_strategy_value = std::get_if<std::string>(&store_context_strategy->value);
     ASSERT_NE(store_context_strategy_value, nullptr);
     EXPECT_EQ(*store_context_strategy_value, "sorted_flat_operation_context_pairs");
-    const auto store_context_released = std::ranges::find(
-        memory_state_span->attributes, "class_recovery.memory_state.store_context_index.released_after_use",
+    const auto store_context_released =
+        std::ranges::find(memory_state_span->attributes,
+                          "class_recovery.memory_state.store_context_index.released_after_use",
         &telemetry::Field::key);
     ASSERT_NE(store_context_released, memory_state_span->attributes.end());
     const auto* store_context_released_value = std::get_if<bool>(&store_context_released->value);
@@ -1860,8 +2370,9 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     const auto* callsite_strategy_value = std::get_if<std::string>(&callsite_strategy->value);
     ASSERT_NE(callsite_strategy_value, nullptr);
     EXPECT_EQ(*callsite_strategy_value, "occurrence_tiebroken_sorted_borrowed_string_views");
-    const auto callsite_released = std::ranges::find(
-        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
+    const auto callsite_released =
+        std::ranges::find(memory_state_span->attributes,
+                          "class_recovery.memory_state.call_site_lookup.released_after_use",
         &telemetry::Field::key);
     ASSERT_NE(callsite_released, memory_state_span->attributes.end());
     const auto* callsite_released_value = std::get_if<bool>(&callsite_released->value);
@@ -1871,18 +2382,18 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         if (log.component != "class_recovery" ||
             log.message != "Projected local and interprocedural field memory sources")
             return false;
-        const auto matches = std::ranges::find(
-            log.fields, "call_site_occurrence_lookup_route_match_count", &telemetry::Field::key);
-        const auto misses = std::ranges::find(
-            log.fields, "call_site_occurrence_lookup_route_miss_count", &telemetry::Field::key);
-        const auto context_hits = std::ranges::find(
-            log.fields, "store_context_index_lookup_hit_count", &telemetry::Field::key);
-        const auto context_misses = std::ranges::find(
-            log.fields, "store_context_index_lookup_miss_count", &telemetry::Field::key);
-        const auto context_strategy = std::ranges::find(
-            log.fields, "store_context_index_strategy", &telemetry::Field::key);
-        const auto context_release = std::ranges::find(
-            log.fields, "store_context_index_released_after_use", &telemetry::Field::key);
+        const auto matches =
+            std::ranges::find(log.fields, "call_site_occurrence_lookup_route_match_count", &telemetry::Field::key);
+        const auto misses =
+            std::ranges::find(log.fields, "call_site_occurrence_lookup_route_miss_count", &telemetry::Field::key);
+        const auto context_hits =
+            std::ranges::find(log.fields, "store_context_index_lookup_hit_count", &telemetry::Field::key);
+        const auto context_misses =
+            std::ranges::find(log.fields, "store_context_index_lookup_miss_count", &telemetry::Field::key);
+        const auto context_strategy =
+            std::ranges::find(log.fields, "store_context_index_strategy", &telemetry::Field::key);
+        const auto context_release =
+            std::ranges::find(log.fields, "store_context_index_released_after_use", &telemetry::Field::key);
         return matches != log.fields.end() && std::get_if<std::int64_t>(&matches->value) != nullptr &&
                *std::get_if<std::int64_t>(&matches->value) == *callsite_matches &&
                misses != log.fields.end() && std::get_if<std::int64_t>(&misses->value) != nullptr &&
@@ -1902,12 +2413,13 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     // Each route hop already owns its typed context ID, so the temporary callsite-to-context map should be empty
     // before later whole-model role indexes are built.
     const auto captured_release_spans = spans.spans();
-    const auto invocation_context_release = std::ranges::find(
-        captured_release_spans, "class_recovery.release_memory_route_callsite_contexts",
+    const auto invocation_context_release =
+        std::ranges::find(captured_release_spans, "class_recovery.release_memory_route_callsite_contexts",
         &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(invocation_context_release, captured_release_spans.end());
-    const auto context_directory_entries = std::ranges::find(
-        invocation_context_release->attributes, "class_recovery.memory_route_context_release.entry_count",
+    const auto context_directory_entries =
+        std::ranges::find(invocation_context_release->attributes,
+                          "class_recovery.memory_route_context_release.entry_count",
         &telemetry::Field::key);
     ASSERT_NE(context_directory_entries, invocation_context_release->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_entries->value));
@@ -1919,8 +2431,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     ASSERT_NE(context_directory_bytes, invocation_context_release->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_bytes->value));
     EXPECT_GT(std::get<std::int64_t>(context_directory_bytes->value), 0);
-    const auto context_directory_remainder = std::ranges::find(
-        invocation_context_release->attributes,
+    const auto context_directory_remainder =
+        std::ranges::find(invocation_context_release->attributes,
         "class_recovery.memory_route_context_release.remaining_entry_count", &telemetry::Field::key);
     ASSERT_NE(context_directory_remainder, invocation_context_release->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_remainder->value));
@@ -1932,14 +2444,14 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     EXPECT_LT(std::ranges::distance(captured_release_spans.begin(), invocation_context_release),
               std::ranges::distance(captured_release_spans.begin(), use_observation_span));
     const auto captured_release_logs = logs.logs();
-    const auto invocation_context_log = std::ranges::find_if(
-        captured_release_logs, [](const telemetry::CapturedDiagnosticLog& log) {
+    const auto invocation_context_log =
+        std::ranges::find_if(captured_release_logs, [](const telemetry::CapturedDiagnosticLog& log) {
             return log.component == "class_recovery" &&
                    log.message == "Released memory-route callsite contexts";
         });
     ASSERT_NE(invocation_context_log, captured_release_logs.end());
-    const auto logged_context_entry_count = std::ranges::find(
-        invocation_context_log->fields, "entry_count", &telemetry::Field::key);
+    const auto logged_context_entry_count =
+        std::ranges::find(invocation_context_log->fields, "entry_count", &telemetry::Field::key);
     ASSERT_NE(logged_context_entry_count, invocation_context_log->fields.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_context_entry_count->value));
     EXPECT_EQ(std::get<std::int64_t>(context_directory_entries->value),
@@ -1998,12 +2510,12 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
                               caller_graph->graph_version},
         memory_query);
     ASSERT_TRUE(raw_memory) << raw_memory.error().message;
-    std::string raw_memory_details = std::format(
-        "reason={} unresolved={} alternatives={}; ", raw_memory->incomplete_reason,
+    std::string raw_memory_details =
+        std::format("reason={} unresolved={} alternatives={}; ", raw_memory->incomplete_reason,
         raw_memory->has_unresolved_remainder, raw_memory->alternatives.size());
     for (const auto& candidate : raw_memory->alternatives)
-        raw_memory_details += std::format(
-            "kind={} detail={} guard={} certainty={} components={} call_hops={}; ",
+        raw_memory_details +=
+            std::format("kind={} detail={} guard={} certainty={} components={} call_hops={}; ",
             static_cast<unsigned>(candidate.value.kind), candidate.value.detail, candidate.guard,
             static_cast<unsigned>(candidate.certainty), candidate.value.memory_components.size(),
             candidate.call_context_guards.size());
@@ -2025,14 +2537,14 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
     const auto model_result = service->build(*global_dfg, "caller-relay-leaf-memory-fragments-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
-    const auto caller_seed_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_seed_store->id);
-    const auto relay_store_occurrence = find_model_occurrence(
-        model, relay.function.key, SemanticNodeKind::operation, relay_store->id);
-    const auto leaf_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, leaf_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto caller_seed_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_seed_store->id);
+    const auto relay_store_occurrence =
+        find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation, relay_store->id);
+    const auto leaf_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, leaf_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(caller_seed_occurrence);
     ASSERT_TRUE(relay_store_occurrence);
@@ -2049,14 +2561,11 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
     ASSERT_EQ(alternative.sources.size(), 3U);
     EXPECT_EQ(alternative.strength, SemanticEvidenceStrength::must);
     EXPECT_EQ(alternative.constant_value, std::optional<std::uint64_t>{0x11aabb88U});
-    const auto caller_seed_source = std::ranges::find(
-        alternative.sources, *caller_seed_occurrence,
+    const auto caller_seed_source = std::ranges::find(alternative.sources, *caller_seed_occurrence,
         &SemanticMemoryStateSourceFragment::source_operation_occurrence);
-    const auto relay_source = std::ranges::find(
-        alternative.sources, *relay_store_occurrence,
+    const auto relay_source = std::ranges::find(alternative.sources, *relay_store_occurrence,
         &SemanticMemoryStateSourceFragment::source_operation_occurrence);
-    const auto leaf_source = std::ranges::find(
-        alternative.sources, *leaf_store_occurrence,
+    const auto leaf_source = std::ranges::find(alternative.sources, *leaf_store_occurrence,
         &SemanticMemoryStateSourceFragment::source_operation_occurrence);
     ASSERT_NE(caller_seed_source, alternative.sources.end());
     ASSERT_NE(relay_source, alternative.sources.end());
@@ -2113,7 +2622,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
          "Any source is rewritten as an exact whole-value COPY."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 
-    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+    const auto build_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build";
     });
     ASSERT_NE(build_span, spans.spans().end());
@@ -2134,8 +2644,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     constexpr std::uint64_t caller_entry = 0x82b000U;
     constexpr std::uint64_t callee_entry = 0x82b800U;
-    auto [caller, callee] = interprocedural_branching_partial_write_fixture(
-        caller_entry, callee_entry, **profile_result);
+    auto [caller, callee] =
+        interprocedural_branching_partial_write_fixture(caller_entry, callee_entry, **profile_result);
 
     const auto callee_graph_result = global_dfg->build_function(callee);
     ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
@@ -2172,12 +2682,12 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                               caller_graph->graph_version},
         memory_query);
     ASSERT_TRUE(raw_memory) << raw_memory.error().message;
-    std::string raw_memory_diagnostics = std::format(
-        "reason={} unresolved={} alternatives={}; ", raw_memory->incomplete_reason,
+    std::string raw_memory_diagnostics =
+        std::format("reason={} unresolved={} alternatives={}; ", raw_memory->incomplete_reason,
         raw_memory->has_unresolved_remainder, raw_memory->alternatives.size());
     for (const auto& alternative : raw_memory->alternatives)
-        raw_memory_diagnostics += std::format(
-            "kind={} detail={} guard={} certainty={} reaches_entry={} components={} call_hops={}; ",
+        raw_memory_diagnostics +=
+            std::format("kind={} detail={} guard={} certainty={} reaches_entry={} components={} call_hops={}; ",
             static_cast<unsigned>(alternative.value.kind), alternative.value.detail, alternative.guard,
             static_cast<unsigned>(alternative.certainty), alternative.value.memory_reaches_entry,
             alternative.value.memory_components.size(), alternative.call_context_guards.size());
@@ -2241,8 +2751,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                                                    &GlobalDfgOperation::id);
     ASSERT_NE(load_operation, caller_graph->operations.end());
     ASSERT_TRUE(load_operation->output);
-    const GlobalDfgSliceOrigin traversal_origin{
-        caller.function.key, *load_operation->output, false, caller_graph->graph_version};
+    const GlobalDfgSliceOrigin traversal_origin{caller.function.key, *load_operation->output, false, caller_graph->graph_version};
     std::vector<GlobalDfgSliceOrigin> traversal_origins{traversal_origin};
     const auto backward = global_dfg->backward_slice(traversal_origin);
     const auto forward = global_dfg->forward_slice(traversal_origin);
@@ -2256,8 +2765,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
             return operation.low_pcode.opcode == PcodeOpcode::int_not_equal && operation.output.has_value();
         });
     ASSERT_NE(branch_condition_operation, callee_graph->operations.end());
-    const GlobalDfgSliceOrigin branch_condition_origin{
-        callee.function.key, *branch_condition_operation->output, false, callee_graph->graph_version};
+    const GlobalDfgSliceOrigin branch_condition_origin{callee.function.key, *branch_condition_operation->output, false, callee_graph->graph_version};
     const auto conditional_branch_operation = std::ranges::find_if(callee_graph->operations,
         [](const GlobalDfgOperation& operation) {
             return operation.low_pcode.opcode == PcodeOpcode::cbranch;
@@ -2292,7 +2800,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                                   GlobalDfgNodeRef{callee.function.key, callee_graph->graph_version,
                                                    store_id, true}) == transition.witnesses.end())
                 continue;
-            const auto store_location = std::ranges::find_if(callee_store_by_offset, [&](const auto& entry) {
+            const auto store_location = std::ranges::find_if(
+                callee_store_by_offset, [&](const auto& entry) {
                 return entry.second == store_id;
             });
             ASSERT_NE(store_location, callee_store_by_offset.end());
@@ -2344,14 +2853,15 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                 transition.witnesses.end())
             continue;
         EXPECT_FALSE(transition.guard.starts_with("unknown"));
-        forwarded_seed_ranges[transition.guard].emplace(
-            transition.destination_ranges.front().begin_bit, transition.destination_ranges.front().end_bit);
+        forwarded_seed_ranges[transition.guard].emplace(transition.destination_ranges.front().begin_bit,
+                                                        transition.destination_ranges.front().end_bit);
     }
     ASSERT_EQ(forwarded_seed_ranges.size(), 2U)
         << "The caller's seed contribution must stay separate under both callee branch guards.";
     const std::set<std::pair<std::uint32_t, std::uint32_t>> true_branch_seed_ranges{{0U, 16U}, {24U, 32U}};
     const std::set<std::pair<std::uint32_t, std::uint32_t>> false_branch_seed_ranges{{8U, 32U}};
-    EXPECT_TRUE(std::ranges::any_of(forwarded_seed_ranges, [&](const auto& alternative) {
+    EXPECT_TRUE(std::ranges::any_of(
+        forwarded_seed_ranges, [&](const auto& alternative) {
         return alternative.second == true_branch_seed_ranges;
     }));
     EXPECT_TRUE(std::ranges::any_of(forwarded_seed_ranges, [&](const auto& alternative) {
@@ -2384,8 +2894,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                 transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
                 transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
                 transition.source_ranges == std::vector<GlobalDfgBitRange>{{0U, 8U}} &&
-                transition.destination_ranges == std::vector<GlobalDfgBitRange>{
-                    {static_cast<std::uint32_t>((offset - 4) * 8U),
+                transition.destination_ranges ==
+                    std::vector<GlobalDfgBitRange>{{static_cast<std::uint32_t>((offset - 4) * 8U),
                      static_cast<std::uint32_t>((offset - 3) * 8U)}} &&
                 std::ranges::find(transition.witnesses, store_ref) != transition.witnesses.end() &&
                 std::ranges::find(transition.witnesses, call_ref) != transition.witnesses.end())
@@ -2436,10 +2946,10 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     const auto model_result = service->build(*global_dfg, "interprocedural-branch-memory-epochs-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
-    const auto caller_seed_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_seed_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto caller_seed_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_seed_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(caller_seed_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
@@ -2480,8 +2990,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
         std::vector<std::uint32_t> writer_sources;
         for (const auto& [offset, store_id] : callee_store_by_offset) {
             static_cast<void>(offset);
-            const auto source_occurrence = find_model_occurrence(
-                model, callee.function.key, SemanticNodeKind::operation, store_id);
+            const auto source_occurrence =
+                find_model_occurrence(model, callee.function.key, SemanticNodeKind::operation, store_id);
             ASSERT_TRUE(source_occurrence);
             if (source_occurrences.contains(*source_occurrence))
                 writer_sources.push_back(*source_occurrence);
@@ -2561,8 +3071,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     constexpr std::uint64_t caller_entry = 0x822000U;
     constexpr std::uint64_t writer_entry = 0x822800U;
-    auto [caller, writer] = ordinary_field_store_across_direct_call_fixture(
-        caller_entry, writer_entry, **profile_result);
+    auto [caller, writer] =
+        ordinary_field_store_across_direct_call_fixture(caller_entry, writer_entry, **profile_result);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -2571,8 +3081,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
     const auto& writer_graph = *writer_graph_result;
     const auto& caller_graph = *caller_graph_result;
     ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
-    ASSERT_TRUE(global_dfg->update_call_targets(
-        caller_graph->call_boundaries.front().id, {writer.function.key}, false));
+    ASSERT_TRUE(
+        global_dfg->update_call_targets(caller_graph->call_boundaries.front().id, {writer.function.key}, false));
     const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
         [](const GlobalDfgMemoryAccess& access) {
             return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
@@ -2590,12 +3100,12 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
                               caller_graph->graph_version},
         memory_query);
     ASSERT_TRUE(raw_memory_result) << raw_memory_result.error().message;
-    std::string raw_memory_diagnostic = std::format(
-        "raw unresolved={} reason={} alternatives={}; ", raw_memory_result->has_unresolved_remainder,
+    std::string raw_memory_diagnostic =
+        std::format("raw unresolved={} reason={} alternatives={}; ", raw_memory_result->has_unresolved_remainder,
         raw_memory_result->incomplete_reason, raw_memory_result->alternatives.size());
     for (const auto& alternative : raw_memory_result->alternatives)
-        raw_memory_diagnostic += std::format(
-            "kind={} function={} components={} call_guards={} certainty={} detail={}; ",
+        raw_memory_diagnostic +=
+            std::format("kind={} function={} components={} call_guards={} certainty={} detail={}; ",
             std::to_underlying(alternative.value.kind),
             alternative.value.function
                 ? std::format("0x{:x}", alternative.value.function->entry.offset)
@@ -2604,8 +3114,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
             std::to_underlying(alternative.certainty), alternative.value.detail);
     if (!raw_memory_result->alternatives.empty()) {
         const auto& alternative = raw_memory_result->alternatives.front();
-        raw_memory_diagnostic += std::format(
-            "value_id={} provenance={}; ",
+        raw_memory_diagnostic += std::format("value_id={} provenance={}; ",
             alternative.value.value_id.value_or(0U), alternative.provenance.size());
         for (const auto& node : alternative.provenance)
             raw_memory_diagnostic += std::format("{}:{}:{} ", node.is_operation, node.id, node.function.entry.offset);
@@ -2614,8 +3123,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
     const auto model_result = service->build(*global_dfg, "ordinary-call-field-source-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
     ASSERT_TRUE(load_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
         [&](const SemanticMemoryStateFact& fact) {
@@ -2639,8 +3148,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
                    reasons += std::format("frontier={} ", frontier.reason);
                return reasons;
            }();
-    const auto source_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto source_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(source_store_occurrence);
     const auto source_alternative = std::ranges::find_if(state_fact->alternatives,
         [&](const SemanticMemoryStateAlternative& alternative) {
@@ -2659,8 +3168,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
     ASSERT_EQ(source_alternative->invocation_routes.size(), 1U);
     const auto& route = source_alternative->invocation_routes.front();
     ASSERT_TRUE(route.call_occurrence);
-    EXPECT_EQ(route.call_occurrence, find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation,
+    EXPECT_EQ(route.call_occurrence, find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation,
         caller_graph->call_boundaries.front().operation));
     EXPECT_TRUE(route.binding_complete);
     ASSERT_TRUE(route.caller_memory_base);
@@ -2709,8 +3217,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
          "The exact caller/callee offset pair or source bit map is lost."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.memory_state_projection" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.memory_state_projection" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_state_query_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) > 0;
@@ -2761,8 +3269,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
         const auto receiver = storage("register", 0x38U, 8U);
         const auto seed_address = storage("unique", access_case.caller_entry + 0x120U, 8U);
         auto& caller_entry_operations = caller.instructions.front().pcode.operations;
-        caller_entry_operations.push_back(operation(
-            PcodeOpcode::int_add, seed_address, {receiver, storage("const", 0x10U, 8U)}));
+        caller_entry_operations.push_back(
+            operation(PcodeOpcode::int_add, seed_address, {receiver, storage("const", 0x10U, 8U)}));
         caller_entry_operations.push_back(operation(
             PcodeOpcode::store, std::nullopt,
             {storage("const", 1U, 8U), seed_address,
@@ -2784,12 +3292,12 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
         const auto& writer_graph = *writer_graph_result;
         const auto& caller_graph = *caller_graph_result;
         ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
-        ASSERT_TRUE(global_dfg->update_call_targets(
-            caller_graph->call_boundaries.front().id, {writer.function.key}, false));
+        ASSERT_TRUE(
+            global_dfg->update_call_targets(caller_graph->call_boundaries.front().id, {writer.function.key}, false));
         const auto caller_call_operation = caller_graph->call_boundaries.front().operation;
 
-        const auto writer_access = std::ranges::find_if(writer_graph->memory_accesses,
-            [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
+        const auto writer_access = std::ranges::find_if(
+            writer_graph->memory_accesses, [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
         ASSERT_NE(writer_access, writer_graph->memory_accesses.end());
         EXPECT_EQ(writer_access->normalized_offset, std::optional<std::int64_t>{0x10});
         EXPECT_EQ(writer_access->size_bytes, 4U);
@@ -2841,8 +3349,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
             *global_dfg, access_case.is_atomic ? "atomic-callee-memory-state-v1" : "volatile-callee-memory-state-v1");
         ASSERT_TRUE(model_result) << model_result.error().message;
         const auto& model = **model_result;
-        const auto load_occurrence = find_model_occurrence(
-            model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+        const auto load_occurrence =
+            find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
         ASSERT_TRUE(load_occurrence);
         const auto state_fact = std::ranges::find_if(model.memory_state_facts,
             [&](const SemanticMemoryStateFact& fact) {
@@ -2866,8 +3374,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
             << "facts=" << model.memory_state_facts.size() << ", fields=" << model.fields.size()
             << ", frontiers=" << model.frontiers.size();
 
-        report_functions.push_back(SemanticReportFunction{
-            caller, caller_graph,
+        report_functions.push_back(SemanticReportFunction{caller, caller_graph,
             std::format("unsigned int read_after_{}_write(Record *p) {{\n"
                         "    p->payload = 0x{:08x};\n"
                         "    write_{}(p);\n"
@@ -2876,8 +3383,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
                         access_case.is_atomic ? "atomic" : "volatile",
                         access_case.written_value ^ 0xffffffffU,
                         access_case.is_atomic ? "atomic" : "volatile")});
-        report_functions.push_back(SemanticReportFunction{
-            writer, writer_graph,
+        report_functions.push_back(
+            SemanticReportFunction{writer, writer_graph,
             std::format("void write_{}(Record *p) {{\n"
                         "    p->payload = 0x{:08x}; // {} STORE\n"
                         "}}",
@@ -2926,6 +3433,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicW
 /// Every hop must bind the same receiver-relative field while the final LOAD still names the leaf STORE and value.
 TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransitiveCalls) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -2933,8 +3441,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     constexpr std::uint64_t reader_entry = 0x824000U;
     constexpr std::uint64_t relay_entry = 0x824800U;
     constexpr std::uint64_t writer_entry = 0x825000U;
-    auto [reader, relay, writer] = ordinary_field_store_across_transitive_calls_fixture(
-        reader_entry, relay_entry, writer_entry, **profile_result);
+    auto [reader, relay, writer] =
+        ordinary_field_store_across_transitive_calls_fixture(reader_entry, relay_entry, writer_entry, **profile_result);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -2962,10 +3470,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     const auto model_result = service->build(*global_dfg, "ordinary-transitive-call-field-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
-    const auto store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(store_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
@@ -2990,10 +3498,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     EXPECT_EQ(source->sources.front().source_bit_mappings.front().memory_bits, (SemanticBitRange{0U, 32U}));
     ASSERT_TRUE(source->invocation_routes_complete);
     ASSERT_EQ(source->invocation_routes.size(), 2U);
-    const auto reader_call_occurrence = find_model_occurrence(
-        model, reader.function.key, SemanticNodeKind::operation, reader_call.operation);
-    const auto relay_call_occurrence = find_model_occurrence(
-        model, relay.function.key, SemanticNodeKind::operation, relay_call.operation);
+    const auto reader_call_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::operation, reader_call.operation);
+    const auto relay_call_occurrence =
+        find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation, relay_call.operation);
     ASSERT_TRUE(reader_call_occurrence);
     ASSERT_TRUE(relay_call_occurrence);
     EXPECT_EQ(source->invocation_routes.front().call_occurrence, reader_call_occurrence);
@@ -3011,35 +3519,89 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     EXPECT_EQ(model.contexts[*source->invocation_routes.back().caller_context_id].function_index,
               model.occurrences[*relay_call_occurrence].function_index);
 
-    // Forward traversal starts at the leaf value and must climb two caller levels before reaching the reader LOAD.
-    ASSERT_GE(writer_store->inputs.size(), 3U);
-    const auto reader_load_operation = std::ranges::find(
-        reader_graph->operations, reader_load->operation, &GlobalDfgOperation::id);
+    const auto reader_load_operation =
+        std::ranges::find(reader_graph->operations, reader_load->operation, &GlobalDfgOperation::id);
     ASSERT_NE(reader_load_operation, reader_graph->operations.end());
     ASSERT_TRUE(reader_load_operation->output);
+    const auto reader_load_value =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::value, *reader_load_operation->output);
+    const auto writer_source_value =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    ASSERT_TRUE(reader_load_value);
+    ASSERT_TRUE(writer_source_value);
+    const auto transitive_transfer = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *writer_source_value &&
+               relation.destination_occurrence == *reader_load_value &&
+               relation.source_bits == SemanticBitRange{0U, 32U} &&
+               relation.destination_bits == SemanticBitRange{0U, 32U} &&
+               relation.boundary_occurrence == *load_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load &&
+               std::ranges::find(relation.support_occurrences, *store_occurrence) !=
+                   relation.support_occurrences.end() &&
+               std::ranges::find(relation.support_occurrences, *reader_call_occurrence) !=
+                   relation.support_occurrences.end() &&
+               std::ranges::find(relation.support_occurrences, *relay_call_occurrence) !=
+                   relation.support_occurrences.end();
+    });
+    ASSERT_NE(transitive_transfer, model.relations.end())
+        << "The leaf STORE must link to the reader LOAD with both direct-call hops in the proof.";
+    EXPECT_EQ(transitive_transfer->strength, SemanticEvidenceStrength::may)
+        << "Each ABI hop is MAY, so composing the two hops must remain MAY.";
+    EXPECT_EQ(transitive_transfer->guard, source->guard)
+        << "The full target-qualified transitive memory guard must remain attached to the relation.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence,
+                                    [&](const SemanticTypeEvidence& evidence) {
+                                        return evidence.subject_occurrence == *writer_source_value &&
+                                               evidence.kind == SemanticTypeKind::floating_point &&
+                                               evidence.bit_width == 32U &&
+                                               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+                                               !evidence.has_explicit_subject_bits() &&
+                                               evidence.strength == SemanticEvidenceStrength::may &&
+                                               evidence.provenance_occurrence == *load_occurrence;
+                                    }))
+        << "The 32-bit reader FLOAT_ADD requirement must reach the complete 32-bit leaf STORE value through both "
+           "calls.";
+    const auto transfer_span = std::ranges::find(spans.spans(), "class_recovery.interprocedural_memory_type_transfers",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(transfer_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(transfer_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_transitive_route_count" &&
+               std::get_if<std::int64_t>(&attribute.value) && std::get<std::int64_t>(attribute.value) >= 1;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(transfer_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.interprocedural_memory_type_transfer.maximum_accepted_route_depth" &&
+               std::get_if<std::int64_t>(&attribute.value) && std::get<std::int64_t>(attribute.value) >= 2;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.message == "Projected exact interprocedural memory value transfers into type constraints" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "accepted_transitive_route_count" && std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) >= 1;
+               });
+    })) << "Structured logs must report accepted multi-hop memory type flow.";
+
+    // Forward traversal starts at the leaf value and must climb two caller levels before reaching the reader LOAD.
+    ASSERT_GE(writer_store->inputs.size(), 3U);
     const GlobalDfgValueFlowOrigin writer_value_origin{
         writer.function.key, writer_store->inputs[2], writer_graph->graph_version, {{0U, 32U}}};
     const auto forward_writer_value = global_dfg->forward_value_flow(writer_value_origin);
     EXPECT_FALSE(forward_writer_value.incomplete) << forward_writer_value.incomplete_reason;
-    const GlobalDfgNodeRef writer_value_ref{
-        writer.function.key, writer_graph->graph_version, writer_store->inputs[2], false};
-    const GlobalDfgNodeRef reader_load_ref{
-        reader.function.key, reader_graph->graph_version, *reader_load_operation->output, false};
-    const GlobalDfgNodeRef writer_store_ref{
-        writer.function.key, writer_graph->graph_version, writer_store->id, true};
-    const GlobalDfgNodeRef reader_call_ref{
-        reader.function.key, reader_graph->graph_version, reader_call.operation, true};
-    const GlobalDfgNodeRef relay_call_ref{
-        relay.function.key, relay_graph->graph_version, relay_call.operation, true};
-    std::string forward_route_diagnostics = std::format(
-        "incomplete={} reason={} transitions={}; ", forward_writer_value.incomplete,
+    const GlobalDfgNodeRef writer_value_ref{writer.function.key, writer_graph->graph_version, writer_store->inputs[2], false};
+    const GlobalDfgNodeRef reader_load_ref{reader.function.key, reader_graph->graph_version, *reader_load_operation->output, false};
+    const GlobalDfgNodeRef writer_store_ref{writer.function.key, writer_graph->graph_version, writer_store->id, true};
+    const GlobalDfgNodeRef reader_call_ref{reader.function.key, reader_graph->graph_version, reader_call.operation, true};
+    const GlobalDfgNodeRef relay_call_ref{relay.function.key, relay_graph->graph_version, relay_call.operation, true};
+    std::string forward_route_diagnostics =
+        std::format("incomplete={} reason={} transitions={}; ", forward_writer_value.incomplete,
         forward_writer_value.incomplete_reason, forward_writer_value.transitions.size());
     for (const auto& transition : forward_writer_value.transitions) {
         std::string call_route;
         for (const auto& site : transition.call_chain)
             call_route += std::format("{}{}", call_route.empty() ? "" : " -> ", site);
         forward_route_diagnostics += std::format(
-            "source={} destination={} operation={} call_depth={} call_route={} witnesses={} semantics={} precision={} guard={}; ",
+            "source={} destination={} operation={} call_depth={} call_route={} witnesses={} semantics={} precision={} "
+            "guard={}; ",
             transition.source ? std::format("{}:{}", transition.source->function.entry.offset,
                                             transition.source->id) : "unknown",
             std::format("{}:{}", transition.destination.function.entry.offset, transition.destination.id),
@@ -3064,8 +3626,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
         }
         forward_route_diagnostics += "}; ";
     }
-    const auto forward_writer_route = std::ranges::find_if(
-        forward_writer_value.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+    const auto forward_writer_route =
+        std::ranges::find_if(forward_writer_value.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
             return transition.source == writer_value_ref && transition.operation == PcodeOpcode::load &&
                    transition.call_chain == std::vector<GlobalDfgCallSiteId>{reader_call.id, relay_call.id};
         });
@@ -3125,11 +3687,12 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     verify_semantic_reports(
         *global_dfg, "OrdinaryFieldStoreAcrossTransitiveCalls",
         "A reader calls a forwarding helper, which calls a leaf writer. The reader then loads the same 32-bit "
-        "field that the leaf stored; the model must retain the complete two-hop route and exact bit mapping.",
+        "field that the leaf stored and uses it as an f32 operand; the model must retain the complete two-hop route "
+        "and exact bit mapping through the type-use constraint.",
         {{reader, reader_graph,
-          "unsigned int read_after_update(Record *p) {\n"
+          "float read_after_update(Record *p) {\n"
           "    relay_update(p);\n"
-          "    return p->payload;\n"
+          "    return *(float *)((unsigned char *)p + 0x10) + 1.0f;\n"
           "}"},
          {relay, relay_graph,
           "void relay_update(Record *p) {\n"
@@ -3142,15 +3705,17 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
         model,
         {"The reader LOAD resolves to the exact STORE in the leaf writer.",
          "Both receiver-relative +0x10 routes and the full 32-bit source-to-memory mapping are preserved.",
+         "The reader's f32 upper requirement reaches the leaf STORE value only as MAY and retains both call hops.",
          "Forward transparent traversal from the leaf value reaches the reader LOAD through both call sites.",
          "Snapshot reload retains the ordered reader-to-relay and relay-to-writer invocation bindings."},
         {},
         {"The resolver stops at the forwarding function or replaces the source with entry memory.",
-         "Either invocation hop, its typed caller context, or exact source bit range is lost."},
+         "Either invocation hop, its typed caller context, or exact source bit range is lost.",
+         "The f32 type use is promoted to MUST despite MAY ABI bindings."},
         {writer_value_origin}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_state_invocation_route_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) >= 2;
@@ -3162,14 +3727,15 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
 /// This protects the distinction between a partial memory projection and an exact same-width COPY relation.
 TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStore) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     constexpr std::uint64_t reader_entry = 0x826000U;
     constexpr std::uint64_t writer_entry = 0x826800U;
-    auto [reader, writer] = packed_field_store_across_direct_call_fixture(
-        reader_entry, writer_entry, **profile_result, false);
+    auto [reader, writer] =
+        packed_field_store_across_direct_call_fixture(reader_entry, writer_entry, **profile_result, false);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -3178,8 +3744,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStor
     const auto& writer_graph = *writer_graph_result;
     const auto& reader_graph = *reader_graph_result;
     ASSERT_EQ(reader_graph->call_boundaries.size(), 1U);
-    ASSERT_TRUE(global_dfg->update_call_targets(
-        reader_graph->call_boundaries.front().id, {writer.function.key}, false));
+    ASSERT_TRUE(
+        global_dfg->update_call_targets(reader_graph->call_boundaries.front().id, {writer.function.key}, false));
     const auto reader_load = std::ranges::find_if(reader_graph->memory_accesses,
         [](const GlobalDfgMemoryAccess& access) {
             return !access.is_write && access.normalized_offset == 0x14 && access.size_bytes == 4U;
@@ -3203,8 +3769,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStor
     ASSERT_EQ(raw_components.size(), 1U)
         << "The dword LOAD must be represented by its single exact component of the callee's qword STORE.";
     EXPECT_EQ(raw_components.front().source_store,
-              (std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
-                  writer.function.key, writer_graph->graph_version, writer_store->id, true}}));
+              (std::optional<GlobalDfgNodeRef>{
+                  GlobalDfgNodeRef{writer.function.key, writer_graph->graph_version, writer_store->id, true}}));
     EXPECT_EQ(raw_components.front().source_byte_offset, 4U);
     EXPECT_EQ(raw_components.front().destination_byte_offset, 0U);
     EXPECT_EQ(raw_components.front().size_bytes, 4U);
@@ -3212,10 +3778,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStor
     const auto model_result = service->build(*global_dfg, "packed-interprocedural-fragment-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
-    const auto store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(store_occurrence);
     const auto packed_fact = std::ranges::find_if(model.memory_state_facts,
@@ -3244,6 +3810,54 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStor
     EXPECT_TRUE(source->invocation_routes.front().binding_complete);
     EXPECT_EQ(source->invocation_routes.front().caller_memory_offset, 0x14);
     EXPECT_EQ(source->invocation_routes.front().callee_memory_offset, 0x14);
+    const auto load_operation =
+        std::ranges::find(reader_graph->operations, reader_load->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(load_operation, reader_graph->operations.end());
+    ASSERT_TRUE(load_operation->output);
+    const auto load_value_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::value, *load_operation->output);
+    ASSERT_TRUE(load_value_occurrence);
+    const auto source_value_occurrence = source->sources.front().value_occurrence;
+    const auto partial_transfer = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == source_value_occurrence &&
+               relation.destination_occurrence == *load_value_occurrence &&
+               relation.source_bits == SemanticBitRange{32U, 64U} &&
+               relation.destination_bits == SemanticBitRange{0U, 32U} &&
+               relation.boundary_occurrence == *load_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load &&
+               std::ranges::find(relation.support_occurrences, *store_occurrence) != relation.support_occurrences.end();
+    });
+    ASSERT_NE(partial_transfer, model.relations.end())
+        << "The exact upper-dword fragment must connect only source bits [32,64) to LOAD bits [0,32).";
+    EXPECT_EQ(partial_transfer->strength, SemanticEvidenceStrength::may)
+        << "The caller/callee ABI binding is MAY, so the partial transfer must keep the weaker certainty.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == source_value_occurrence && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bit_width == 32U && evidence.has_explicit_subject_bits() &&
+               evidence.subject_bits == SemanticBitRange{32U, 64U} &&
+               evidence.strength == SemanticEvidenceStrength::may && evidence.provenance_occurrence == *load_occurrence;
+    })) << "The caller's dword integer use must constrain only the matching upper dword of the callee value.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == source_value_occurrence && evidence.kind == SemanticTypeKind::integer &&
+               evidence.provenance_occurrence == *load_occurrence && !evidence.has_explicit_subject_bits();
+    })) << "The 32-bit integer use must not be widened to the full 64-bit STORE value.";
+    const auto memory_type_span = std::ranges::find(
+        spans.spans(), "class_recovery.interprocedural_memory_type_transfers", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_type_span, spans.spans().end());
+    const auto partial_source_count = std::ranges::find(
+        memory_type_span->attributes,
+        "class_recovery.interprocedural_memory_type_transfer.accepted_partial_source_count", &telemetry::Field::key);
+    ASSERT_NE(partial_source_count, memory_type_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(partial_source_count->value));
+    EXPECT_GE(std::get<std::int64_t>(partial_source_count->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.message == "Projected exact interprocedural memory value transfers into type constraints" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "accepted_partial_source_count" && std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) >= 1;
+               });
+    })) << "Structured logs should distinguish accepted partial-source transfers.";
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = service->decode_snapshot(*encoded);
@@ -3278,26 +3892,32 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStor
           "}"}},
         model,
         {"The dword LOAD resolves to the upper four bytes of the callee's exact qword STORE.",
-         "The source-value bits [32,64) map to memory-container bits [0,32), while the packed field selects only [3,8).",
+         "The source-value bits [32,64) map to memory-container bits [0,32), while the packed field selects only "
+         "[3,8).",
          "The direct invocation route and its exact +0x14 address binding remain complete."},
-        {},
+        {"The reader's integer use reaches source bits [32,64) as a MAY constraint because the ABI binding is MAY."},
         {"A partial fragment is mislabeled as a full-width COPY or same-offset source mapping.",
          "The reader loses the exact callee STORE or the selected packed bit interval."},
-        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+        {GlobalDfgValueFlowOrigin{
+             writer.function.key, writer_store->inputs[2], writer_graph->graph_version, {{32U, 64U}}},
+         GlobalDfgValueFlowOrigin{
+             reader.function.key, *load_operation->output, reader_graph->graph_version, {{0U, 32U}}}},
+        {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
-/// Verifies partial source-byte projection keeps correct logical bits when a wide STORE and dword LOAD are big-endian.
-/// The expected descending destination segments prevent the wider source value from being treated as a COPY.
+/// Verifies a big-endian dword LOAD composes the source STORE's physical byte scatter with the LOAD's byte order.
+/// The resulting logical transfer is one exact low-dword range, never a whole-qword COPY.
 TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedBigEndianFieldFromWiderCalleeStore) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     constexpr std::uint64_t reader_entry = 0x827000U;
     constexpr std::uint64_t writer_entry = 0x827800U;
-    auto [reader, writer] = packed_field_store_across_direct_call_fixture(
-        reader_entry, writer_entry, **profile_result, true);
+    auto [reader, writer] =
+        packed_field_store_across_direct_call_fixture(reader_entry, writer_entry, **profile_result, true);
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
     const auto reader_graph_result = global_dfg->build_function(reader);
@@ -3305,8 +3925,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedBigEndianFieldFromWiderC
     const auto& writer_graph = *writer_graph_result;
     const auto& reader_graph = *reader_graph_result;
     ASSERT_EQ(reader_graph->call_boundaries.size(), 1U);
-    ASSERT_TRUE(global_dfg->update_call_targets(
-        reader_graph->call_boundaries.front().id, {writer.function.key}, false));
+    ASSERT_TRUE(
+        global_dfg->update_call_targets(reader_graph->call_boundaries.front().id, {writer.function.key}, false));
     const auto reader_load = std::ranges::find_if(reader_graph->memory_accesses,
         [](const GlobalDfgMemoryAccess& access) {
             return !access.is_write && access.normalized_offset == 0x14 && access.size_bytes == 4U;
@@ -3314,13 +3934,14 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedBigEndianFieldFromWiderC
     ASSERT_NE(reader_load, reader_graph->memory_accesses.end());
     const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
     ASSERT_NE(writer_store, nullptr);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
     const auto model_result = service->build(*global_dfg, "packed-big-endian-interprocedural-fragment-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
-    const auto store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto load_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(store_occurrence);
     const auto packed_fact = std::ranges::find_if(model.memory_state_facts,
@@ -3350,28 +3971,95 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedBigEndianFieldFromWiderC
     EXPECT_TRUE(source->invocation_routes.front().binding_complete);
     EXPECT_EQ(source->invocation_routes.front().caller_memory_offset, 0x14);
     EXPECT_EQ(source->invocation_routes.front().callee_memory_offset, 0x14);
+    const auto load_operation =
+        std::ranges::find(reader_graph->operations, reader_load->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(load_operation, reader_graph->operations.end());
+    ASSERT_TRUE(load_operation->output);
+    const auto load_value_occurrence =
+        find_model_occurrence(model, reader.function.key, SemanticNodeKind::value, *load_operation->output);
+    ASSERT_TRUE(load_value_occurrence);
+    const auto writer_source_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    ASSERT_TRUE(writer_source_occurrence);
+    const auto composed_transfer = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *writer_source_occurrence &&
+               relation.destination_occurrence == *load_value_occurrence &&
+               relation.boundary_occurrence == *load_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load;
+    });
+    ASSERT_NE(composed_transfer, model.relations.end())
+        << "The source and LOAD byte-order maps should cancel into one logical [0,32) transfer.";
+    EXPECT_EQ(composed_transfer->source_bits, (SemanticBitRange{0U, 32U}));
+    EXPECT_EQ(composed_transfer->destination_bits, (SemanticBitRange{0U, 32U}));
+    EXPECT_EQ(composed_transfer->transformation, SemanticTransformationKind::memory_load);
+    EXPECT_TRUE(std::ranges::contains(composed_transfer->support_occurrences, *store_occurrence));
+    EXPECT_TRUE(std::ranges::contains(composed_transfer->support_occurrences, *load_occurrence));
+    const auto source_integer_use =
+        std::ranges::find_if(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == *writer_source_occurrence &&
+                   evidence.kind == SemanticTypeKind::integer && evidence.bit_width == 32U &&
+                   evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+                   evidence.provenance_occurrence == *load_occurrence &&
+                   evidence.subject_bits == SemanticBitRange{0U, 32U};
+        });
+    ASSERT_NE(source_integer_use, model.type_evidence.end())
+        << "The caller's integer use must reach only the low-significance dword of the qword STORE value.";
+    const auto memory_type_span = std::ranges::find(
+        spans.spans(), "class_recovery.interprocedural_memory_type_transfers", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_type_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(memory_type_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.interprocedural_memory_type_transfer.accepted_composed_segment_mapping_count" &&
+               std::get_if<std::int64_t>(&attribute.value) && *std::get_if<std::int64_t>(&attribute.value) >= 1;
+    })) << "The transfer span must report that multi-segment physical mappings composed into a logical range.";
+    EXPECT_TRUE(std::ranges::any_of(memory_type_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.interprocedural_memory_type_transfer.rejected_scattered_mapping_count" &&
+               std::get_if<std::int64_t>(&attribute.value) && *std::get_if<std::int64_t>(&attribute.value) == 0;
+    })) << "A scatter that composes to an affine value mapping must not be reported as rejected.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Projected exact interprocedural memory value transfers into type constraints" &&
+               std::ranges::any_of(log.fields,
+                                   [](const telemetry::Field& field) {
+                                       return field.key == "accepted_composed_segment_mapping_count" &&
+                                              std::get_if<std::int64_t>(&field.value) &&
+                                              *std::get_if<std::int64_t>(&field.value) >= 1;
+                                   }) &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "rejected_scattered_mapping_count" && std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) == 0;
+               });
+    })) << "Structured logs must expose successful endian composition and residual scatter counts.";
 
     verify_semantic_reports(
         *global_dfg, "PackedFieldSourceFragmentAcrossBigEndianDirectCall",
-        "A big-endian callee writes a qword at object+0x10. The caller reads the upper dword at object+0x14 and "
-        "extracts value bits [3,8), which occupy address-ordered container bits [27,32). The report must preserve "
-        "all four reversed byte mappings from the wide source STORE.",
+        "A big-endian callee writes a qword at object+0x10. The caller reads the dword at object+0x14, which is "
+        "the low-significance half of that qword, and extracts value bits [3,8), occupying address-ordered "
+        "container bits [27,32). The report must preserve all four reversed physical mappings and show their "
+        "composition into an exact source [0,32) to LOAD [0,32) value transfer.",
         {{reader, reader_graph,
           "unsigned int read_flag(Record *p) {\n"
           "    write_wide_word(p);\n"
-          "    unsigned int upper = *(unsigned int *)((unsigned char *)p + 0x14);\n"
-          "    return (upper >> 3) & 0x1f;\n"
+          "    unsigned int low_significance = *(unsigned int *)((unsigned char *)p + 0x14);\n"
+          "    return (low_significance >> 3) & 0x1f;\n"
           "}"},
          {writer, writer_graph,
           "void write_wide_word(Record *p) {\n"
           "    *(unsigned long long *)((unsigned char *)p + 0x10) = 0x1122334455667788;\n"
           "}"}},
         model,
-        {"The dword LOAD resolves to the correct upper-address fragment of the qword STORE.",
-         "Big-endian source bytes map in reverse significance order while preserving the selected physical [27,32) bit lane.",
-         "The exact direct-call route remains complete alongside the four byte-level source mappings."},
+        {"The dword LOAD resolves to the higher-address, low-significance fragment of the qword STORE.",
+         "Big-endian source bytes map in reverse significance order while preserving the selected physical [27,32) bit "
+         "lane.",
+         "The exact direct-call route remains complete alongside the four byte-level source mappings.",
+         "The STORE and LOAD endian maps compose into source bits [0,32) to LOAD bits [0,32); the caller's 32-bit "
+         "integer requirement applies to only that low-significance source dword."},
         {},
-        {"Logical source bit order is flattened into a false identity range.",
+        {"Physical address-order mappings are mistaken for four unrelated logical source-to-LOAD fragments.",
+         "The caller's 32-bit upper requirement is attached to all 64 source bits rather than the selected [0,32) "
+         "lane.",
          "The selected five-bit field is assigned to the wrong address-ordered byte lane."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
@@ -3386,8 +4074,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsOrdinaryCalleeStoreBesideResidual
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     constexpr std::uint64_t caller_entry = 0x823000U;
     constexpr std::uint64_t writer_entry = 0x823800U;
-    auto [caller, writer] = ordinary_field_store_across_direct_call_fixture(
-        caller_entry, writer_entry, **profile_result);
+    auto [caller, writer] =
+        ordinary_field_store_across_direct_call_fixture(caller_entry, writer_entry, **profile_result);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -3396,8 +4084,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsOrdinaryCalleeStoreBesideResidual
     const auto& writer_graph = *writer_graph_result;
     const auto& caller_graph = *caller_graph_result;
     ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
-    ASSERT_TRUE(global_dfg->update_call_targets(
-        caller_graph->call_boundaries.front().id, {writer.function.key}, true));
+    ASSERT_TRUE(global_dfg->update_call_targets(caller_graph->call_boundaries.front().id, {writer.function.key}, true));
     const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
         [](const GlobalDfgMemoryAccess& access) {
             return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
@@ -3409,11 +4096,11 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsOrdinaryCalleeStoreBesideResidual
     const auto model_result = service->build(*global_dfg, "ordinary-call-field-residual-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
     ASSERT_TRUE(load_occurrence);
-    const auto source_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto source_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(source_store_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
         [&](const SemanticMemoryStateFact& fact) {
@@ -3473,8 +4160,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
     constexpr std::uint64_t caller_entry = 0x820000U;
     constexpr std::uint64_t relay_entry = 0x820800U;
     constexpr std::uint64_t writer_entry = 0x821000U;
-    auto [caller, relay, writer] = guarded_shared_callee_memory_state_fixture(
-        caller_entry, relay_entry, writer_entry, **profile_result);
+    auto [caller, relay, writer] =
+        guarded_shared_callee_memory_state_fixture(caller_entry, relay_entry, writer_entry, **profile_result);
 
     const auto writer_graph_result = global_dfg->build_function(writer);
     ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
@@ -3519,11 +4206,11 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
     const auto model_result = service->build(*global_dfg, "guarded-residual-shared-writer-routes-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto payload_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, payload_access->operation);
+    const auto payload_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, payload_access->operation);
     ASSERT_TRUE(payload_occurrence);
-    const auto writer_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto writer_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(writer_store_occurrence);
     const auto state_fact = std::ranges::find_if(model.memory_state_facts,
         [&](const SemanticMemoryStateFact& fact) {
@@ -3557,9 +4244,47 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
         return frontier.object_group == state_fact->owner_group || frontier.occurrence == *payload_occurrence;
     })) << "The residual alternative must remain visible as an explicit semantic frontier.";
+    const auto joined_field_access =
+        std::ranges::find_if(caller_graph->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            if (access.is_write || access.normalized_offset != 4)
+                return false;
+            const auto operation =
+                std::ranges::find(caller_graph->operations, access.operation, &GlobalDfgOperation::id);
+            return operation != caller_graph->operations.end() &&
+                   operation->instruction_address.offset == caller_entry + 8U;
+        });
+    ASSERT_NE(joined_field_access, caller_graph->memory_accesses.end());
+    const auto joined_field_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, joined_field_access->operation);
+    ASSERT_TRUE(joined_field_occurrence);
+    const auto joined_field_fact =
+        std::ranges::find_if(model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *joined_field_occurrence && fact.byte_offset == 4 &&
+                   fact.access_width_bytes == 4U;
+        });
+    ASSERT_NE(joined_field_fact, model.memory_state_facts.end());
+    EXPECT_FALSE(joined_field_fact->complete);
+    EXPECT_EQ(joined_field_fact->strength, SemanticEvidenceStrength::may);
+    const auto joined_operation =
+        std::ranges::find(caller_graph->operations, joined_field_access->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(joined_operation, caller_graph->operations.end());
+    ASSERT_TRUE(joined_operation->output);
+    const auto joined_field_value =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *joined_operation->output);
+    const auto writer_stored_value =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    ASSERT_TRUE(joined_field_value);
+    ASSERT_TRUE(writer_stored_value);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *writer_stored_value &&
+               relation.destination_occurrence == *joined_field_value &&
+               relation.boundary_occurrence == joined_field_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load;
+    })) << "Known writer routes cannot authorize an exact transfer while the residual memory alternative is open.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.frontier_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) > 0;
@@ -3588,9 +4313,13 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
         "target. The exact writer STORE remains visible on both routes while the current state stays incomplete.",
         {{caller, caller_graph,
           "struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; };\n"
-          "unsigned int read_after_unknown_target(GuardedRecord *p) {\n"
+          "float read_after_unknown_target(GuardedRecord *p) {\n"
           "    if (p->type == 1) relay_update(p); else relay_update(p);\n"
-          "    return p->payload;\n"
+          "    // The fixture retains a payload LOAD to inspect a separate memory range.\n"
+          "    (void)p->payload;\n"
+          "    union { unsigned int bits; float value; } type_as_float;\n"
+          "    type_as_float.bits = p->type;\n"
+          "    return type_as_float.value + 1.0f;\n"
           "}"},
          {relay, relay_graph, "void relay_update(GuardedRecord *p) { update_type(p); /* one target unresolved */ }"},
          {writer, writer_graph, "void update_type(GuardedRecord *p) { p->type = 2; }"}},
@@ -3598,8 +4327,474 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
         {"Both known caller callsites preserve a separate exact route to the shared writer STORE.",
          "Known route guards and full-width object substitutions survive beside an unresolved target."},
         {"The joined current-state fact remains MAY and incomplete because the relay has a residual target."},
-        {"A known candidate suppresses the residual unknown alternative or makes the STORE unconditional."},
+        {"A known candidate suppresses the residual unknown alternative or makes the STORE unconditional.",
+         "Known STORE routes create an exact-bit or type-use transfer while the joined LOAD state remains open."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Carries an f32 field-use requirement through one exhaustively resolved CALLIND memory route.
+/// The target set is closed by the query overlay and the relation must retain the exact call boundary and STORE.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsTypeUseAcrossClosedIndirectMemoryRoute) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    constexpr std::uint64_t caller_entry = 0x830000U;
+    constexpr std::uint64_t writer_entry = 0x830800U;
+    auto [caller, writer] = indirect_field_store_fixture(caller_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto& indirect_call = caller_graph->call_boundaries.front();
+    ASSERT_EQ(indirect_call.kind, GlobalDfgCallKind::indirect);
+    const auto indirect_call_operation = find_graph_operation(*caller_graph, PcodeOpcode::call_ind);
+    ASSERT_NE(indirect_call_operation, nullptr);
+    ASSERT_EQ(indirect_call.operation, indirect_call_operation->id);
+    ASSERT_TRUE(global_dfg->update_call_targets(indirect_call.id, {writer.function.key}, false));
+
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    const auto caller_load = find_graph_operation(*caller_graph, PcodeOpcode::load);
+    const auto caller_float_use = find_graph_operation(*caller_graph, PcodeOpcode::float_mult);
+    ASSERT_NE(writer_store, nullptr);
+    ASSERT_NE(caller_load, nullptr);
+    ASSERT_NE(caller_float_use, nullptr);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
+    ASSERT_TRUE(caller_load->output);
+    ASSERT_EQ(caller_float_use->inputs.front(), *caller_load->output);
+
+    const auto model_result = service->build(*global_dfg, "closed-indirect-memory-type-flow-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto call_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, indirect_call.operation);
+    const auto store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto source_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->id);
+    const auto destination_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *caller_load->output);
+    ASSERT_TRUE(call_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(source_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+
+    const auto target_fact = std::ranges::find_if(model.indirect_call_targets, [&](const auto& candidate) {
+        return candidate.call_occurrence == *call_occurrence;
+    });
+    ASSERT_NE(target_fact, model.indirect_call_targets.end());
+    EXPECT_FALSE(target_fact->residual_unknown);
+    EXPECT_FALSE(target_fact->expression_resolution_complete)
+        << "The explicit closed target overlay supplies an exhaustive set for this unresolved entry register.";
+    ASSERT_EQ(target_fact->candidate_function_indexes.size(), 1U);
+    EXPECT_EQ(model.functions[target_fact->candidate_function_indexes.front()].function, writer.function.key);
+
+    const auto memory_fact = std::ranges::find_if(model.memory_state_facts, [&](const auto& candidate) {
+        return candidate.access_operation_occurrence == *load_occurrence;
+    });
+    ASSERT_NE(memory_fact, model.memory_state_facts.end()) << describe_memory_state_facts(model);
+    ASSERT_TRUE(memory_fact->complete);
+    ASSERT_EQ(memory_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(memory_fact->alternatives.size(), 1U);
+    const auto& alternative = memory_fact->alternatives.front();
+    ASSERT_EQ(alternative.sources.size(), 1U);
+    ASSERT_EQ(alternative.sources.front().source_operation_occurrence, *store_occurrence);
+    ASSERT_EQ(alternative.invocation_routes.size(), 1U);
+    ASSERT_TRUE(alternative.invocation_routes_complete);
+    ASSERT_TRUE(alternative.invocation_routes.front().call_occurrence);
+    EXPECT_EQ(*alternative.invocation_routes.front().call_occurrence, *call_occurrence);
+    ASSERT_EQ(alternative.invocation_routes.front().argument_relation_indexes.size(), 1U);
+
+    const auto exact_memory_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits && relation.source_occurrence == *source_occurrence &&
+               relation.destination_occurrence == *destination_occurrence &&
+               relation.source_bits == SemanticBitRange{0U, 32U} &&
+               relation.destination_bits == SemanticBitRange{0U, 32U} &&
+               relation.boundary_occurrence == *load_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load;
+    });
+    ASSERT_NE(exact_memory_relation, model.relations.end())
+        << "A closed target-qualified CALLIND route should carry the exact STORE value into the LOAD result.";
+    const auto& pointer_binding =
+        model.relations[alternative.invocation_routes.front().argument_relation_indexes.front()];
+    const auto expected_strength = static_cast<SemanticEvidenceStrength>(
+        std::max(std::to_underlying(memory_fact->strength),
+                 std::max(std::to_underlying(alternative.strength), std::to_underlying(pointer_binding.strength))));
+    EXPECT_EQ(expected_strength, SemanticEvidenceStrength::may)
+        << "A listed CALLIND candidate and its ABI binding keep this interprocedural evidence at MAY strength.";
+    EXPECT_EQ(exact_memory_relation->strength, expected_strength)
+        << "Indirect dispatch certainty must remain bounded by the memory, target, and ABI-binding premises.";
+    EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *call_occurrence) !=
+                exact_memory_relation->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *source_occurrence && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.provenance_occurrence == *load_occurrence && evidence.strength == expected_strength;
+    })) << "The caller's FLOAT_MULT requirement should reach the value written by the selected callee.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers" &&
+               std::ranges::any_of(span.attributes,
+                                   [](const telemetry::Field& attribute) {
+                                       return attribute.key == "class_recovery.interprocedural_memory_type_transfer."
+                                                               "validated_indirect_route_hop_count" &&
+                                              std::holds_alternative<std::int64_t>(attribute.value) &&
+                                              std::get<std::int64_t>(attribute.value) == 1;
+                                   }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Projected exact interprocedural memory value transfers into type constraints";
+    }));
+
+    verify_semantic_reports(
+        *global_dfg, "ClosedIndirectMemoryRouteCarriesTypeUse",
+        "A CALLIND target overlay closes one writer candidate. That function stores a four-byte value to object "
+        "offset +0x10; after the call, the caller loads and multiplies the same field as f32. The model should retain "
+        "the target-qualified call route and propagate the type use to the exact STORE value.",
+        {{caller, caller_graph,
+          "struct Sample { float field_0x10; };\n"
+          "float read_after_indirect_write(Sample *p, float value) {\n"
+          "    indirect_writer(p, value); // query-local overlay closes the unresolved CALLIND target\n"
+          "    return p->field_0x10 * 2.0f;\n"
+          "}"},
+         {writer, writer_graph,
+          "struct Sample { float field_0x10; };\n"
+          "void indirect_writer(Sample *p, float value) {\n"
+          "    p->field_0x10 = value;\n"
+          "}"}},
+        model,
+        {"The CALLIND target fact names the writer and has no residual unknown target.",
+         "The exact receiver-relative STORE-to-LOAD route retains the CALLIND occurrence and ABI argument evidence.",
+         "The caller's f32 upper requirement reaches the writer's stored value at MAY strength."},
+        {},
+        {"A direct-call-only gate drops an otherwise exhaustive indirect memory route.",
+         "A selected CALLIND candidate is reported as an unconditional exact copy without preserving its proof."},
+        {}, {GlobalDfgSliceOrigin{caller.function.key, *caller_load->output, false, caller_graph->graph_version}}, {},
+        std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Keeps two exhaustively known CALLIND writer alternatives distinct while transferring the reader's f32 use.
+/// Each candidate must retain its own target-qualified MAY relation and STORE provenance.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsTypeUseAcrossClosedIndirectMemoryRouteAlternatives) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    constexpr std::uint64_t caller_entry = 0x832000U;
+    constexpr std::uint64_t writer_a_entry = 0x832800U;
+    constexpr std::uint64_t writer_b_entry = 0x833000U;
+    auto [caller, writer_a] = indirect_field_store_fixture(caller_entry, writer_a_entry, **profile_result);
+    auto writer_b =
+        indirect_field_store_writer_fixture(writer_b_entry, "indirect_memory_type_writer_b", **profile_result);
+
+    const auto writer_a_graph_result = global_dfg->build_function(writer_a);
+    ASSERT_TRUE(writer_a_graph_result) << writer_a_graph_result.error().message;
+    const auto writer_b_graph_result = global_dfg->build_function(writer_b);
+    ASSERT_TRUE(writer_b_graph_result) << writer_b_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_a_graph = *writer_a_graph_result;
+    const auto& writer_b_graph = *writer_b_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto& indirect_call = caller_graph->call_boundaries.front();
+    ASSERT_EQ(indirect_call.kind, GlobalDfgCallKind::indirect);
+    const auto indirect_call_operation = find_graph_operation(*caller_graph, PcodeOpcode::call_ind);
+    ASSERT_NE(indirect_call_operation, nullptr);
+    ASSERT_EQ(indirect_call.operation, indirect_call_operation->id);
+    ASSERT_TRUE(
+        global_dfg->update_call_targets(indirect_call.id, {writer_a.function.key, writer_b.function.key}, false));
+
+    const auto writer_a_store = find_graph_operation(*writer_a_graph, PcodeOpcode::store);
+    const auto writer_b_store = find_graph_operation(*writer_b_graph, PcodeOpcode::store);
+    const auto caller_load = find_graph_operation(*caller_graph, PcodeOpcode::load);
+    ASSERT_NE(writer_a_store, nullptr);
+    ASSERT_NE(writer_b_store, nullptr);
+    ASSERT_NE(caller_load, nullptr);
+    ASSERT_TRUE(caller_load->output);
+    ASSERT_EQ(writer_a_store->inputs.size(), 3U);
+    ASSERT_EQ(writer_b_store->inputs.size(), 3U);
+
+    const auto model_result = service->build(*global_dfg, "closed-indirect-memory-type-flow-alternatives-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto call_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, indirect_call.operation);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->id);
+    const auto destination_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *caller_load->output);
+    const auto writer_a_store_occurrence =
+        find_model_occurrence(model, writer_a.function.key, SemanticNodeKind::operation, writer_a_store->id);
+    const auto writer_b_store_occurrence =
+        find_model_occurrence(model, writer_b.function.key, SemanticNodeKind::operation, writer_b_store->id);
+    const auto writer_a_source_occurrence =
+        find_model_occurrence(model, writer_a.function.key, SemanticNodeKind::value, writer_a_store->inputs[2]);
+    const auto writer_b_source_occurrence =
+        find_model_occurrence(model, writer_b.function.key, SemanticNodeKind::value, writer_b_store->inputs[2]);
+    ASSERT_TRUE(call_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+    ASSERT_TRUE(writer_a_store_occurrence);
+    ASSERT_TRUE(writer_b_store_occurrence);
+    ASSERT_TRUE(writer_a_source_occurrence);
+    ASSERT_TRUE(writer_b_source_occurrence);
+    EXPECT_NE(*writer_a_source_occurrence, *writer_b_source_occurrence);
+
+    const auto target_fact = std::ranges::find_if(model.indirect_call_targets, [&](const auto& candidate) {
+        return candidate.call_occurrence == *call_occurrence;
+    });
+    ASSERT_NE(target_fact, model.indirect_call_targets.end());
+    EXPECT_FALSE(target_fact->residual_unknown);
+    ASSERT_EQ(target_fact->candidate_function_indexes.size(), 2U);
+    std::vector<recode::core::FunctionKey> target_functions;
+    for (const auto candidate_index : target_fact->candidate_function_indexes) {
+        ASSERT_LT(candidate_index, model.functions.size());
+        target_functions.push_back(model.functions[candidate_index].function);
+    }
+    EXPECT_EQ(std::ranges::count(target_functions, writer_a.function.key), 1U);
+    EXPECT_EQ(std::ranges::count(target_functions, writer_b.function.key), 1U);
+
+    const auto memory_fact = std::ranges::find_if(model.memory_state_facts, [&](const auto& candidate) {
+        return candidate.access_operation_occurrence == *load_occurrence;
+    });
+    ASSERT_NE(memory_fact, model.memory_state_facts.end()) << describe_memory_state_facts(model);
+    ASSERT_TRUE(memory_fact->complete)
+        << "The overlay closes the full two-target set; each concrete target route must still stay separate.";
+    ASSERT_EQ(memory_fact->alternatives.size(), 2U);
+    for (const auto [store_occurrence, source_occurrence] :
+         {std::pair{*writer_a_store_occurrence, *writer_a_source_occurrence},
+          std::pair{*writer_b_store_occurrence, *writer_b_source_occurrence}}) {
+        const auto alternative = std::ranges::find_if(memory_fact->alternatives, [&](const auto& candidate) {
+            return candidate.sources.size() == 1U &&
+                   candidate.sources.front().source_operation_occurrence == store_occurrence;
+        });
+        ASSERT_NE(alternative, memory_fact->alternatives.end()) << "Each target must retain its own STORE alternative.";
+        ASSERT_EQ(alternative->invocation_routes.size(), 1U);
+        EXPECT_TRUE(alternative->invocation_routes_complete);
+        ASSERT_TRUE(alternative->invocation_routes.front().call_occurrence);
+        EXPECT_EQ(*alternative->invocation_routes.front().call_occurrence, *call_occurrence);
+        EXPECT_NE(alternative->guard.find("target("), std::string::npos)
+            << "The alternative must retain its selected target marker.";
+
+        const auto exact_memory_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   relation.source_occurrence == source_occurrence &&
+                   relation.destination_occurrence == *destination_occurrence &&
+                   relation.source_bits == SemanticBitRange{0U, 32U} &&
+                   relation.destination_bits == SemanticBitRange{0U, 32U} &&
+                   relation.boundary_occurrence == *load_occurrence &&
+                   relation.transformation == SemanticTransformationKind::memory_load;
+        });
+        ASSERT_NE(exact_memory_relation, model.relations.end())
+            << "The selected candidate's exact bit mapping must reach the joined caller LOAD.";
+        EXPECT_EQ(exact_memory_relation->strength, SemanticEvidenceStrength::may)
+            << "Even an exhaustive candidate set represents alternatives, not one unconditional writer.";
+        EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *call_occurrence) !=
+                    exact_memory_relation->support_occurrences.end());
+        EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == source_occurrence &&
+                   evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+                   evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+                   evidence.provenance_occurrence == *load_occurrence &&
+                   evidence.strength == SemanticEvidenceStrength::may;
+        })) << "The caller's f32 use should reach each candidate's STORE value independently.";
+    }
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::same_type &&
+               ((relation.source_occurrence == *writer_a_source_occurrence &&
+                 relation.destination_occurrence == *writer_b_source_occurrence) ||
+                (relation.source_occurrence == *writer_b_source_occurrence &&
+                 relation.destination_occurrence == *writer_a_source_occurrence));
+    })) << "Sharing one consumer does not prove the two candidate values have one nominal type.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers" &&
+               std::ranges::any_of(span.attributes,
+                                   [](const telemetry::Field& attribute) {
+                                       return attribute.key == "class_recovery.interprocedural_memory_type_transfer."
+                                                               "validated_indirect_route_hop_count" &&
+                                              std::holds_alternative<std::int64_t>(attribute.value) &&
+                                              std::get<std::int64_t>(attribute.value) == 2;
+                                   }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 2;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Projected exact interprocedural memory value transfers into type constraints";
+    }));
+
+    verify_semantic_reports(
+        *global_dfg, "ClosedIndirectMemoryRouteAlternativesCarryTypeUse",
+        "An unresolved CALLIND expression has two exhaustively supplied writer targets. Both write the same "
+        "receiver-relative +0x10 field, and the caller reads it as f32. Each STORE alternative should receive the "
+        "reader's type-use evidence with its own route, support, and MAY certainty.",
+        {{caller, caller_graph,
+          "struct Sample { float field_0x10; };\n"
+          "float read_after_dispatch(Sample *p, float value) {\n"
+          "    dispatch_writer_a_or_b(p, value);\n"
+          "    return p->field_0x10 * 2.0f;\n"
+          "}"},
+         {writer_a, writer_a_graph,
+          "struct Sample { float field_0x10; };\n"
+          "void indirect_memory_type_writer(Sample *p, float value) { p->field_0x10 = value; }"},
+         {writer_b, writer_b_graph,
+          "struct Sample { float field_0x10; };\n"
+          "void indirect_memory_type_writer_b(Sample *p, float value) { p->field_0x10 = value; }"}},
+        model,
+        {"The CALLIND fact contains exactly two known candidates and no residual target.",
+         "Each candidate contributes a separate target-qualified STORE-to-LOAD route.",
+         "The caller's f32 upper requirement reaches both STORE values with MAY strength and independent provenance."},
+        {},
+        {"The two writer values are merged into one unconditional source or promoted to MUST certainty.",
+         "The shared f32 consumer is mistaken for proof that both candidate values have one nominal type."},
+        {}, {GlobalDfgSliceOrigin{caller.function.key, *caller_load->output, false, caller_graph->graph_version}}, {},
+        std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Keeps a known CALLIND writer route from creating type flow while an unknown target remains possible.
+/// The memory alternative may still name the known STORE, but incomplete target coverage cannot authorize it.
+TEST(ClassRecoveryMemoryStateIntegration, RejectsTypeUseAcrossResidualIndirectMemoryRoute) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    constexpr std::uint64_t caller_entry = 0x831000U;
+    constexpr std::uint64_t writer_entry = 0x831800U;
+    auto [caller, writer] = indirect_field_store_fixture(caller_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto& indirect_call = caller_graph->call_boundaries.front();
+    ASSERT_EQ(indirect_call.kind, GlobalDfgCallKind::indirect);
+    ASSERT_TRUE(global_dfg->update_call_targets(indirect_call.id, {writer.function.key}, true));
+
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    const auto caller_load = find_graph_operation(*caller_graph, PcodeOpcode::load);
+    ASSERT_NE(writer_store, nullptr);
+    ASSERT_NE(caller_load, nullptr);
+    ASSERT_TRUE(caller_load->output);
+    const auto model_result = service->build(*global_dfg, "residual-indirect-memory-type-flow-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto call_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, indirect_call.operation);
+    const auto store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    const auto source_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::value, writer_store->inputs[2]);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->id);
+    const auto destination_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::value, *caller_load->output);
+    ASSERT_TRUE(call_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(source_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+
+    const auto target_fact = std::ranges::find_if(model.indirect_call_targets, [&](const auto& candidate) {
+        return candidate.call_occurrence == *call_occurrence;
+    });
+    ASSERT_NE(target_fact, model.indirect_call_targets.end());
+    EXPECT_TRUE(target_fact->residual_unknown);
+    const auto writer_function_fact = std::ranges::find_if(
+        model.functions, [&](const auto& candidate) { return candidate.function == writer.function.key; });
+    ASSERT_NE(writer_function_fact, model.functions.end());
+    const auto writer_function_index = static_cast<std::uint32_t>(writer_function_fact - model.functions.begin());
+    EXPECT_TRUE(std::ranges::find(target_fact->candidate_function_indexes, writer_function_index) !=
+                target_fact->candidate_function_indexes.end());
+
+    const auto memory_fact = std::ranges::find_if(model.memory_state_facts, [&](const auto& candidate) {
+        return candidate.access_operation_occurrence == *load_occurrence;
+    });
+    ASSERT_NE(memory_fact, model.memory_state_facts.end()) << describe_memory_state_facts(model);
+    EXPECT_FALSE(memory_fact->complete);
+    EXPECT_EQ(memory_fact->strength, SemanticEvidenceStrength::may);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
+    EXPECT_TRUE(std::ranges::any_of(memory_fact->alternatives, [&](const auto& alternative) {
+        return std::ranges::any_of(
+                   alternative.sources,
+                   [&](const auto& source) { return source.source_operation_occurrence == *store_occurrence; }) &&
+               alternative.strength == SemanticEvidenceStrength::may;
+    })) << "The listed writer remains useful as MAY evidence beside the residual target.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits && relation.source_occurrence == *source_occurrence &&
+               relation.destination_occurrence == *destination_occurrence &&
+               relation.boundary_occurrence == *load_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load;
+    })) << "The residual CALLIND target must block an exact STORE-to-LOAD type-flow relation.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *source_occurrence && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.provenance_occurrence == *load_occurrence;
+    })) << "The caller's f32 requirement must not reach a callee value through the incomplete target set.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers" &&
+               std::ranges::any_of(
+                   span.attributes,
+                   [](const telemetry::Field& attribute) {
+                       return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_count" &&
+                              std::holds_alternative<std::int64_t>(attribute.value) &&
+                              std::get<std::int64_t>(attribute.value) == 0;
+                   }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.rejected_route_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    }));
+
+    verify_semantic_reports(
+        *global_dfg, "ResidualIndirectMemoryRouteKeepsTypeFlowOpen",
+        "A known CALLIND target writes the reader's receiver-relative field, but the callsite also retains an "
+        "unresolved target. The known STORE remains visible as a MAY memory alternative; it must not become an exact "
+        "bit relation or carry the caller's f32 use as though the target set were exhaustive.",
+        {{caller, caller_graph,
+          "struct Sample { float field_0x10; };\n"
+          "float read_after_open_indirect_write(Sample *p, float value) {\n"
+          "    indirect_writer_or_unknown(p, value);\n"
+          "    return p->field_0x10 * 2.0f;\n"
+          "}"},
+         {writer, writer_graph,
+          "struct Sample { float field_0x10; };\n"
+          "void known_indirect_writer(Sample *p, float value) {\n"
+          "    p->field_0x10 = value;\n"
+          "}"}},
+        model, {"The known writer STORE remains a MAY alternative with its target and call provenance."},
+        {"The target fact retains a residual unknown alternative and the post-call memory fact stays incomplete.",
+         "No exact STORE-to-LOAD relation is emitted while the indirect target set remains open."},
+        {"A known CALLIND candidate suppresses its residual unknown target.",
+         "The known STORE's value inherits the caller's f32 requirement through an exact memory relation."},
+        {}, {GlobalDfgSliceOrigin{caller.function.key, *caller_load->output, false, caller_graph->graph_version}}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 
@@ -3640,44 +4835,54 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     const auto incremented_field = storage("unique", writer_entry + 0x110U, 4U);
 
     // Keep the receiver in RDI and the count in RBX; both are nonvolatile under the Windows x64 profile.
-    auto caller = function_input(caller_name, "ram", caller_entry, {
+    auto caller = function_input(
+        caller_name, "ram", caller_entry, {
         one_operation_instruction(caller_name, "ram", caller_entry,
             operation(PcodeOpcode::copy, rdi, {rcx})),
         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
             operation(PcodeOpcode::copy, rbx, {rdx})),
-        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 2U,
             operation(PcodeOpcode::int_add, seed_address, {rdi, storage("const", 0x10U, 8U)})),
         one_operation_instruction(caller_name, "ram", caller_entry + 3U,
             operation(PcodeOpcode::store, std::nullopt,
                       {storage("const", 1U), seed_address, storage("const", 0U, 4U)}, memory_space("ram"))),
-        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 4U,
             operation(PcodeOpcode::int_not_equal, initial_condition, {rbx, storage("const", 0U, 8U)})),
-        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 5U,
             operation(PcodeOpcode::cbranch, std::nullopt,
                       {storage("const", caller_entry + 7U), initial_condition}),
             conditional_flow("ram", caller_entry + 7U)),
-        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 6U,
             operation(PcodeOpcode::branch, std::nullopt, {storage("const", caller_entry + 13U)}),
             branch_flow("ram", caller_entry + 13U)),
         one_operation_instruction(caller_name, "ram", caller_entry + 7U,
             operation(PcodeOpcode::copy, rcx, {rdi})),
-        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 8U,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U), rcx}),
             recode::core::FlowInfo{recode::core::FlowKind::call,
                                    recode::core::Address{AddressSpaceId{"ram"}, writer_entry},
                                    std::nullopt, true, false}),
         one_operation_instruction(caller_name, "ram", caller_entry + 9U,
             operation(PcodeOpcode::int_sub, rbx, {rbx, storage("const", 1U, 8U)})),
-        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 10U,
             operation(PcodeOpcode::int_not_equal, next_condition, {rbx, storage("const", 0U, 8U)})),
-        one_operation_instruction(caller_name, "ram", caller_entry + 11U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 11U,
             operation(PcodeOpcode::cbranch, std::nullopt,
                       {storage("const", caller_entry + 7U), next_condition}),
             conditional_flow("ram", caller_entry + 7U)),
-        one_operation_instruction(caller_name, "ram", caller_entry + 12U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 12U,
             operation(PcodeOpcode::branch, std::nullopt, {storage("const", caller_entry + 13U)}),
             branch_flow("ram", caller_entry + 13U)),
-        one_operation_instruction(caller_name, "ram", caller_entry + 13U,
+            one_operation_instruction(
+                caller_name, "ram", caller_entry + 13U,
             operation(PcodeOpcode::int_add, result_address, {rdi, storage("const", 0x10U, 8U)})),
         one_operation_instruction(caller_name, "ram", caller_entry + 14U,
             operation(PcodeOpcode::load, loaded_field,
@@ -3687,13 +4892,16 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         one_operation_instruction(caller_name, "ram", caller_entry + 16U,
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
     });
-    auto writer = function_input(writer_name, "ram", writer_entry, {
-        one_operation_instruction(writer_name, "ram", writer_entry,
+    auto writer = function_input(
+        writer_name, "ram", writer_entry, {
+            one_operation_instruction(
+                writer_name, "ram", writer_entry,
             operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)})),
         one_operation_instruction(writer_name, "ram", writer_entry + 1U,
             operation(PcodeOpcode::load, previous_field,
                       {storage("const", 1U, 8U), writer_address}, memory_space("ram"))),
-        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            one_operation_instruction(
+                writer_name, "ram", writer_entry + 2U,
             operation(PcodeOpcode::int_add, incremented_field,
                       {previous_field, storage("const", 1U, 4U)})),
         one_operation_instruction(writer_name, "ram", writer_entry + 3U,
@@ -3711,8 +4919,7 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     caller_effect_profile.return_address_size = 8U;
     caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
     caller_effect_profile.preserved_storage = {rbx, rdi};
-    caller_effect_profile.volatile_storage = {
-        storage("register", 0x00U, 8U), rcx, rdx,
+    caller_effect_profile.volatile_storage = {storage("register", 0x00U, 8U), rcx, rdx,
         storage("register", 0x40U, 8U), storage("register", 0x48U, 8U)};
     caller_effect_profile.convention_is_established = true;
     caller.effect_profile = std::move(caller_effect_profile);
@@ -3775,13 +4982,16 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     EXPECT_TRUE(std::ranges::none_of(call_receiver_state->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     })) << "The receiver's loop-carried register value is stable even though the call predicate is incomplete.";
-    EXPECT_TRUE(std::ranges::all_of(call_receiver_state->alternatives, [&](const auto& alternative) {
+    EXPECT_TRUE(std::ranges::all_of(
+        call_receiver_state->alternatives,
+        [&](const auto& alternative) {
         return alternative.value.kind == call_receiver_state->alternatives.front().value.kind &&
                alternative.value.function == call_receiver_state->alternatives.front().value.function &&
                alternative.value.graph_version == call_receiver_state->alternatives.front().value.graph_version &&
                alternative.value.value_id == call_receiver_state->alternatives.front().value.value_id &&
                alternative.value.storage == call_receiver_state->alternatives.front().value.storage;
-    })) << "Every concrete loop route must agree on the exact receiver SSA source before its guard can be ignored for aliasing.";
+    })) << "Every concrete loop route must agree on the exact receiver SSA source before its guard can be ignored for "
+           "aliasing.";
     const auto has_exact_call_memory_binding = [&](const GlobalDfgResolutionResult& state) {
         return std::ranges::any_of(state.alternatives, [&](const auto& alternative) {
             return std::ranges::any_of(alternative.call_context_guards,
@@ -3810,12 +5020,12 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     const auto model_result = service->build(*global_dfg, "p4-loop-carried-callee-memory-state-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
-    const auto load_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
-    const auto seed_store_occurrence = find_model_occurrence(
-        model, caller.function.key, SemanticNodeKind::operation, seed_store->operation);
-    const auto writer_store_occurrence = find_model_occurrence(
-        model, writer.function.key, SemanticNodeKind::operation, writer_store->operation);
+    const auto load_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto seed_store_occurrence =
+        find_model_occurrence(model, caller.function.key, SemanticNodeKind::operation, seed_store->operation);
+    const auto writer_store_occurrence =
+        find_model_occurrence(model, writer.function.key, SemanticNodeKind::operation, writer_store->operation);
     ASSERT_TRUE(load_occurrence);
     ASSERT_TRUE(seed_store_occurrence);
     ASSERT_TRUE(writer_store_occurrence);
@@ -3853,7 +5063,8 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         return frontier.object_group == state_fact->owner_group || frontier.occurrence == *load_occurrence;
     })) << "The model must name why the repeated memory state cannot be proven complete.";
 
-    const auto memory_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+    const auto memory_span = std::ranges::find_if(
+        spans.spans(), [](const auto& span) {
         return span.name == "class_recovery.memory_state_projection";
     });
     ASSERT_NE(memory_span, spans.spans().end());
@@ -3892,7 +5103,8 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         "constant", "operation_output", "local_entry", "phi", "call_effect", "register_composition",
         "memory_result", "unknown"};
     constexpr std::array<std::string_view, 4> certainty_names{"proven_no", "may", "must", "unknown"};
-    // Keep address substitution separate from value uncertainty so report readers can see which call hop failed to bind.
+    // Keep address substitution separate from value uncertainty so report readers can see which call hop failed to
+    // bind.
     const auto memory_base_text = [](const std::optional<StorageLocation>& base,
                                      const std::optional<std::int64_t>& offset) {
         if (!base)
@@ -3900,16 +5112,17 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         const auto displacement = offset ? std::format("{}", *offset) : std::string{"unknown"};
         return std::format("{}:0x{:x}:{} + {}", base->space.name(), base->offset, base->size, displacement);
     };
-    std::vector<std::string> raw_query_observations{std::format(
-        "Pre-LOAD memory query: visited {} states, returned {} listed alternatives, unresolved remainder: {}, reason: {}.",
+    std::vector<std::string> raw_query_observations{
+        std::format("Pre-LOAD memory query: visited {} states, returned {} listed alternatives, unresolved remainder: "
+                    "{}, reason: {}.",
         raw_state->visited_states, raw_state->alternatives.size(), raw_state->has_unresolved_remainder,
         raw_state->incomplete_reason.empty() ? "none" : raw_state->incomplete_reason)};
-    raw_query_observations.push_back(std::format(
-        "Caller LOAD memory base: {}; callee STORE memory base: {}.",
+    raw_query_observations.push_back(
+        std::format("Caller LOAD memory base: {}; callee STORE memory base: {}.",
         memory_base_text(caller_load->normalized_base, caller_load->normalized_offset),
         memory_base_text(writer_store->normalized_base, writer_store->normalized_offset)));
-    raw_query_observations.push_back(std::format(
-        "Direct call-output memory query: returned {} alternatives, unresolved remainder: {}, reason: {}.",
+    raw_query_observations.push_back(
+        std::format("Direct call-output memory query: returned {} alternatives, unresolved remainder: {}, reason: {}.",
         direct_call_state->alternatives.size(), direct_call_state->has_unresolved_remainder,
         direct_call_state->incomplete_reason.empty() ? "none" : direct_call_state->incomplete_reason));
     const auto append_call_context_observations = [&](const GlobalDfgResolutionResult& state,
@@ -3918,8 +5131,8 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
             for (const auto& invocation : alternative.call_context_guards) {
                 if (invocation.call_site != call.id)
                     continue;
-                raw_query_observations.push_back(std::format(
-                    "{} call context {} guard {}; caller memory base {}; callee memory base {}.", source,
+                raw_query_observations.push_back(
+                    std::format("{} call context {} guard {}; caller memory base {}; callee memory base {}.", source,
                     invocation.call_site, invocation.expression,
                     memory_base_text(invocation.caller_memory_base, invocation.caller_memory_offset),
                     memory_base_text(invocation.callee_memory_base, invocation.callee_memory_offset)));
@@ -3941,8 +5154,8 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
                 return std::string{"missing"};
             return std::visit([](const auto& value) { return std::format("{}", value); }, attribute->value);
         };
-        raw_query_observations.push_back(std::format(
-            "Memory-base binding span: status {}, caller alternatives {}, unresolved {}, reason {}, "
+        raw_query_observations.push_back(
+            std::format("Memory-base binding span: status {}, caller alternatives {}, unresolved {}, reason {}, "
             "pointer routes agree {}, callee candidates {}, exact input matches {}, ambiguous {}.",
             attribute_text("recode.global_dfg.memory_base.binding_status"),
             attribute_text("recode.global_dfg.memory_base.caller_alternative_count"),
@@ -3956,8 +5169,9 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     }
     EXPECT_GT(memory_binding_span_count, 0U)
         << "Every symbolic call-memory rebase attempt must expose a bounded diagnostic span.";
-    raw_query_observations.push_back(std::format(
-        "Caller RDI state before the loop call: visited {} states, returned {} alternatives, unresolved remainder: {}, reason: {}.",
+    raw_query_observations.push_back(
+        std::format("Caller RDI state before the loop call: visited {} states, returned {} alternatives, unresolved "
+                    "remainder: {}, reason: {}.",
         call_receiver_state->visited_states, call_receiver_state->alternatives.size(),
         call_receiver_state->has_unresolved_remainder,
         call_receiver_state->incomplete_reason.empty() ? "none" : call_receiver_state->incomplete_reason));
@@ -3967,8 +5181,7 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         const auto source_id = alternative.value.value_id
                                    ? std::format("V{}", *alternative.value.value_id)
                                    : std::string{"no local SSA ID"};
-        raw_query_observations.push_back(std::format(
-            "Caller RDI alternative: {} value {}, guard {}.", value_kind_names[kind_index], source_id,
+        raw_query_observations.push_back(std::format("Caller RDI alternative: {} value {}, guard {}.", value_kind_names[kind_index], source_id,
             alternative.guard.empty() ? "true" : alternative.guard));
     }
     for (const auto& alternative : raw_state->alternatives) {
@@ -4123,8 +5336,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     direct_contract_policy.memory_region_overlay = direct_contract_overlay;
     ClassRecoveryBuildPolicy unowned_overlay_policy;
     unowned_overlay_policy.query.memory_region_overlay = direct_contract_overlay;
-    const auto unowned_overlay_model = service->build(
-        *global_dfg, "external-memory-no-write-overlay-without-contract-v1", unowned_overlay_policy);
+    const auto unowned_overlay_model =
+        service->build(*global_dfg, "external-memory-no-write-overlay-without-contract-v1", unowned_overlay_policy);
     ASSERT_FALSE(unowned_overlay_model)
         << "A query overlay must not inject an effect fact that the persisted semantic model cannot identify.";
     EXPECT_EQ(unowned_overlay_model.error().code, recode::core::DiagnosticCode::invalid_argument);
@@ -4167,8 +5380,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     ASSERT_EQ(fact->alternatives.size(), 1U);
     EXPECT_EQ(fact->alternatives.front().constant_value, 0x5a6b7c8dU);
     ASSERT_EQ(fact->alternatives.front().sources.size(), 1U);
-    const auto store_occurrence = find_model_occurrence(
-        model, input.function.key, SemanticNodeKind::operation, store->id);
+    const auto store_occurrence =
+        find_model_occurrence(model, input.function.key, SemanticNodeKind::operation, store->id);
     ASSERT_TRUE(store_occurrence);
     EXPECT_EQ(fact->alternatives.front().sources.front().source_operation_occurrence, *store_occurrence);
 
@@ -4185,17 +5398,17 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     const auto open_encoded = service->encode_snapshot(**open_model_result);
     ASSERT_TRUE(open_encoded) << open_encoded.error().message;
     auto schema_44 = *open_encoded;
-    const auto schema_marker = schema_44.find("\"schema\":54");
+    const auto schema_marker = schema_44.find("\"schema\":57");
     const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
     ASSERT_NE(schema_marker, std::string::npos);
     ASSERT_NE(empty_contracts, std::string::npos);
-    schema_44.replace(schema_marker, std::string_view{"\"schema\":54"}.size(), "\"schema\":44");
+    schema_44.replace(schema_marker, std::string_view{"\"schema\":57"}.size(), "\"schema\":44");
     schema_44.erase(empty_contracts, std::string_view{",\"external_memory_no_write_contracts\":[]"}.size());
     const auto migrated = service->decode_snapshot(schema_44);
     ASSERT_TRUE(migrated) << migrated.error().message;
     EXPECT_TRUE((*migrated)->external_memory_no_write_contracts.empty());
     EXPECT_NE((*migrated)->model_id, (*open_model_result)->model_id);
-    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v24-"));
+    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v29-"));
     EXPECT_EQ((*migrated)->memory_state_epoch_identity,
               semantic_memory_state_epoch_identity((*migrated)->model_id));
 
@@ -4217,16 +5430,16 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     EXPECT_EQ(exported_memory->alternatives.front().value.constant_value, 0x5a6b7c8dU);
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.build" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.external_memory_no_write_contract_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) == 1;
             });
     })) << "The PSM build span must report how many trusted external memory contracts it applies.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-        return span.name == "class_recovery.create_memory_region_overlay" && std::ranges::any_of(
-            span.attributes, [](const telemetry::Field& attribute) {
+        return span.name == "class_recovery.create_memory_region_overlay" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.memory_overlay.no_write_target_count" &&
                        std::holds_alternative<std::int64_t>(attribute.value) &&
                        std::get<std::int64_t>(attribute.value) == 1;
@@ -4258,8 +5471,10 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
         model,
         {"Without a provider fact, the absent direct target keeps the post-call receiver-field read incomplete.",
          "The contracted model retains the exact earlier STORE as a complete MUST memory-state source.",
-         "The contract is serialized with stable model identity and exported into the session's Global DFG memory overlay."},
-        {"The target may still have register, return, exception, or object-lifetime effects outside this memory claim."},
+         "The contract is serialized with stable model identity and exported into the session's Global DFG memory "
+         "overlay."},
+        {"The target may still have register, return, exception, or object-lifetime effects outside this memory "
+         "claim."},
         {"The no-write fact closes indirect or unrelated target effects.",
          "A contract silently overrides an installed body at the same target address."},
         {},

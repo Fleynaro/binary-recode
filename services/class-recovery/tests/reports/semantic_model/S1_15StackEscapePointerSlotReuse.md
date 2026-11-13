@@ -314,99 +314,99 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O13 (receiver_spill_and_object_field / V6)` | integer | 64 bits | lower alternative | none | must | - | `O6 (receiver_spill_and_object_field / op7)` |
-| `O43 (stack_slot_reuse_after_unknown_effect / V5)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
-| `O39 (stack_slot_reuse_after_unknown_effect / V1)` | integer | 64 bits | upper requirement | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
-| `O61 (stack_address_escape_publisher / V4)` | integer | 64 bits | lower alternative | none | must | - | `O56 (stack_address_escape_publisher / op6)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
-| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
-| `O48 (stack_slot_reuse_after_unknown_effect / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O34 (stack_slot_reuse_after_unknown_effect / op4)` |
-| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O53 (stack_address_escape_publisher / op3)` |
-| `O13 (receiver_spill_and_object_field / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (receiver_spill_and_object_field / op7)` |
-| `O61 (stack_address_escape_publisher / V4)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O56 (stack_address_escape_publisher / op6)` |
-| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O53 (stack_address_escape_publisher / op3)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
-| `O10 (receiver_spill_and_object_field / V3)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O10 (receiver_spill_and_object_field / V3)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
-| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | upper requirement | none | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
-| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O13 (receiver_spill_and_object_field / V6)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O6 (receiver_spill_and_object_field / op7)` |
+| `O43 (stack_slot_reuse_after_unknown_effect / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
+| `O39 (stack_slot_reuse_after_unknown_effect / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
+| `O61 (stack_address_escape_publisher / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O56 (stack_address_escape_publisher / op6)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
+| `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
+| `O48 (stack_slot_reuse_after_unknown_effect / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O34 (stack_slot_reuse_after_unknown_effect / op4)` |
+| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O10 (receiver_spill_and_object_field / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O40 (stack_slot_reuse_after_unknown_effect / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O14 (receiver_spill_and_object_field / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O44 (stack_slot_reuse_after_unknown_effect / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `true` | `O21 (stack_address_escape_reader / op2)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O53 (stack_address_escape_publisher / op3)` |
+| `O13 (receiver_spill_and_object_field / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (receiver_spill_and_object_field / op7)` |
+| `O61 (stack_address_escape_publisher / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O56 (stack_address_escape_publisher / op6)` |
+| `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O53 (stack_address_escape_publisher / op3)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O59 (stack_address_escape_publisher / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O58 (stack_address_escape_publisher / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O62 (stack_address_escape_publisher / V5)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
+| `O10 (receiver_spill_and_object_field / V3)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O10 (receiver_spill_and_object_field / V3)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | whole value | upper requirement | none | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
 
 ## Typed guard atoms
 

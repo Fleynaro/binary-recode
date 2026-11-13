@@ -3,6 +3,7 @@
 export module recode.core.domain;
 
 export import recode.core.identifiers;
+export import recode.core.digest;
 export import recode.core.diagnostics;
 export import recode.core.bytes;
 export import recode.core.address_space;

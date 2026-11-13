@@ -200,35 +200,35 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O20 (interprocedural_unknown_alias_caller / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (interprocedural_unknown_alias_caller / op5)` |
-| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
-| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O11 (interprocedural_unknown_alias_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O4 (interprocedural_unknown_alias_caller / op5)` |
-| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
-| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
-| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
-| `O19 (interprocedural_unknown_alias_caller / V11)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O3 (interprocedural_unknown_alias_caller / op4)` |
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
-| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
-| `O11 (interprocedural_unknown_alias_caller / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O4 (interprocedural_unknown_alias_caller / op5)` |
-| `O19 (interprocedural_unknown_alias_caller / V11)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O3 (interprocedural_unknown_alias_caller / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O10 (interprocedural_unknown_alias_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O12 (interprocedural_unknown_alias_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O20 (interprocedural_unknown_alias_caller / V12)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O4 (interprocedural_unknown_alias_caller / op5)` |
+| `O25 (interprocedural_may_alias_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
+| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O11 (interprocedural_unknown_alias_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O4 (interprocedural_unknown_alias_caller / op5)` |
+| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (interprocedural_unknown_alias_caller / op3)` |
+| `O9 (interprocedural_unknown_alias_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (interprocedural_unknown_alias_caller / op7)` |
+| `O26 (interprocedural_may_alias_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O23 (interprocedural_may_alias_writer / op2)` |
+| `O19 (interprocedural_unknown_alias_caller / V11)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O3 (interprocedural_unknown_alias_caller / op4)` |
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
+| `O15 (interprocedural_unknown_alias_caller / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O0 (interprocedural_unknown_alias_caller / op1)` |
+| `O11 (interprocedural_unknown_alias_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O4 (interprocedural_unknown_alias_caller / op5)` |
+| `O19 (interprocedural_unknown_alias_caller / V11)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-449c0f347f48af16445cc14b07c767bc8e9175fa86fdbb14e346f7efa28f56e3,op=5) && (true)` | `O3 (interprocedural_unknown_alias_caller / op4)` |
 
 ## Invocation-context field views
 
@@ -354,4 +354,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **unknown_call_or_memory_history** at `interprocedural_unknown_alias_caller/O7` / G0 / context C0: Some memory paths or STORE-to-container mappings remain unresolved; retained routes are exact only for the listed source bit intervals.
-- **memory_state_invocation_binding_incomplete** at `interprocedural_unknown_alias_caller/O5` / G0: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.
+- **memory_state_invocation_binding_incomplete** at `interprocedural_unknown_alias_caller/O5` / G0 / context C2: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

@@ -15,7 +15,7 @@ The upper byte selected from a sign-extended one-byte LOAD depends on its origin
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 25 / 2 / 17 / 0 |
+| Relations / fields / type uses / frontiers | 25 / 2 / 27 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -105,8 +105,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 56 | 1 bytes | whole access |  | read | integer (8 bits, must) | `true` | must | machine observation |
-| G0 | 56 | 1 bytes | memory[7,8) |  | read | integer (1 logical bits, 8-bit carrier, must) | `true` | must | machine observation |
+| G0 | 56 | 1 bytes | whole access |  | read | integer (8 bits, must)<br/>integer (subject bits [0,8), 32 bits, must) | `true` | must | machine observation |
+| G0 | 56 | 1 bytes | memory[7,8) |  | read | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,8), 1 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -137,25 +137,35 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (packed_sign_extension_reader / op3)` |
-| `O10 (packed_sign_extension_reader / V2)` | integer | 8 bits | upper requirement | none | must | - | `O2 (packed_sign_extension_reader / op3)` |
-| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | lower alternative | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
-| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | upper requirement | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
-| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | lower alternative | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
-| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | upper requirement | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
-| `O14 (packed_sign_extension_reader / V6)` | integer | 32 bits | lower alternative | none | must | - | `O5 (packed_sign_extension_reader / op6)` |
-| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | upper requirement | none | must | - | `O5 (packed_sign_extension_reader / op6)` |
-| `O15 (packed_sign_extension_reader / V7)` | integer | 64 bits | lower alternative | none | must | - | `O6 (packed_sign_extension_reader / op7)` |
-| `O14 (packed_sign_extension_reader / V6)` | integer | 32 bits | upper requirement | none | must | - | `O6 (packed_sign_extension_reader / op7)` |
-| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
-| `O16 (packed_sign_extension_reader / V8)` | integer | 64 bits | lower alternative | none | must | - | `O7 (packed_sign_extension_reader / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O2 (packed_sign_extension_reader / op3)` |
+| `O10 (packed_sign_extension_reader / V2)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O2 (packed_sign_extension_reader / op3)` |
+| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
+| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
+| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
+| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
+| `O14 (packed_sign_extension_reader / V6)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O5 (packed_sign_extension_reader / op6)` |
+| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O5 (packed_sign_extension_reader / op6)` |
+| `O15 (packed_sign_extension_reader / V7)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O6 (packed_sign_extension_reader / op7)` |
+| `O14 (packed_sign_extension_reader / V6)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O6 (packed_sign_extension_reader / op7)` |
+| `O9 (packed_sign_extension_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O17 (packed_sign_extension_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (packed_sign_extension_reader / op2)` |
+| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | [0,24); logical view `O11 (packed_sign_extension_reader / V3)` [8,32) | lower alternative | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
+| `O10 (packed_sign_extension_reader / V2)` | integer | 32 bits | [0,8); logical view `O11 (packed_sign_extension_reader / V3)` [0,8) | upper requirement | none | must | - | `O2 (packed_sign_extension_reader / op3)` |
+| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | [0,8); logical view `O12 (packed_sign_extension_reader / V4)` [0,8) | lower alternative | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
+| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | [8,32); logical view `O12 (packed_sign_extension_reader / V4)` [0,24) | upper requirement | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
+| `O12 (packed_sign_extension_reader / V4)` | integer | 32 bits | [0,8); logical view `O13 (packed_sign_extension_reader / V5)` [0,8) | upper requirement | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
+| `O15 (packed_sign_extension_reader / V7)` | integer | 32 bits | [0,32) | lower alternative | none | must | - | `O6 (packed_sign_extension_reader / op7)` |
+| `O16 (packed_sign_extension_reader / V8)` | integer | 64 bits | [0,32); logical view `O15 (packed_sign_extension_reader / V7)` [0,32) | lower alternative | none | must | - | `O7 (packed_sign_extension_reader / op8)` |
+| `O16 (packed_sign_extension_reader / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O7 (packed_sign_extension_reader / op8)` |
+| `O13 (packed_sign_extension_reader / V5)` | integer | 32 bits | [0,8); logical view `O11 (packed_sign_extension_reader / V3)` [8,16) | lower alternative | none | must | - | `O4 (packed_sign_extension_reader / op5)` |
+| `O11 (packed_sign_extension_reader / V3)` | integer | 32 bits | [8,16); logical view `O13 (packed_sign_extension_reader / V5)` [0,8) | upper requirement | none | must | - | `O3 (packed_sign_extension_reader / op4)` |
+| `O16 (packed_sign_extension_reader / V8)` | integer | 32 bits | [0,32) | lower alternative | none | must | - | `O7 (packed_sign_extension_reader / op8)` |
 
 ## Typed guard atoms
 

@@ -1335,7 +1335,7 @@ The mega-fixture must be a **sequence of canonical Global DFG snapshots**, not a
 | M15 | Swap two vbtable displacement values (data-only revision) | Recompute dynamic virtual-base relation | Rebuild unrelated function SSA |
 | M16 | Remove destructor target from vtable candidate set | Weaken destructor/proof hypotheses | Assume vtable slots unchanged |
 | M17 | Install/remove a function body referenced by known target address | Wake pending edge; unresolved when removed | Duplicate stale function versions |
-| M18 | Add then remove user `SameType`/field hypothesis | Derived projections updated; source DFG untouched | Persist transient generated facts as user events |
+| M18 | N/A: client-authored type/field proposals are outside the machine-evidence PSM contract | Machine-derived SameType field-slot transport remains covered by `TransportsFieldSlotTypesAcrossMachineSameTypeOwnerViews` | Add proposal-specific rows or mutate the source DFG to emulate a proposal |
 | M19 | Cancel a semantic update halfway | Readers continue seeing old complete generation | Expose half-retracted class layout |
 | M20 | Reload project and semantic caches | Same canonical results on same inputs | Stale handles bound to recycled node IDs |
 | M21 | Replay M1..M20 in different valid orders | Same final canonical semantic content | Insertion-order-dependent type merges |

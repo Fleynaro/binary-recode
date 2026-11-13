@@ -142,24 +142,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O10 (scalar_type_evidence / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O0 (scalar_type_evidence / op1)` |
-| `O17 (scalar_type_evidence / V8)` | floating point | 32 bits | upper requirement | none | must | - | `O0 (scalar_type_evidence / op1)` |
-| `O11 (scalar_type_evidence / V2)` | floating point | 32 bits | lower alternative | none | must | - | `O1 (scalar_type_evidence / op2)` |
-| `O19 (scalar_type_evidence / V10)` | integer | 32 bits | upper requirement | none | must | - | `O1 (scalar_type_evidence / op2)` |
-| `O12 (scalar_type_evidence / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (scalar_type_evidence / op3)` |
-| `O17 (scalar_type_evidence / V8)` | floating point | 32 bits | upper requirement | none | must | - | `O2 (scalar_type_evidence / op3)` |
-| `O13 (scalar_type_evidence / V4)` | integer | 32 bits | lower alternative | none | must | - | `O3 (scalar_type_evidence / op4)` |
-| `O19 (scalar_type_evidence / V10)` | integer | 32 bits | upper requirement | none | must | - | `O3 (scalar_type_evidence / op4)` |
-| `O14 (scalar_type_evidence / V5)` | boolean | 8 bits | lower alternative | none | must | - | `O4 (scalar_type_evidence / op5)` |
-| `O13 (scalar_type_evidence / V4)` | integer | 32 bits | upper requirement | none | must | - | `O4 (scalar_type_evidence / op5)` |
-| `O15 (scalar_type_evidence / V6)` | boolean | 8 bits | lower alternative | none | must | - | `O5 (scalar_type_evidence / op6)` |
-| `O10 (scalar_type_evidence / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O5 (scalar_type_evidence / op6)` |
-| `O14 (scalar_type_evidence / V5)` | boolean | 8 bits | upper requirement | none | must | - | `O5 (scalar_type_evidence / op6)` |
-| `O16 (scalar_type_evidence / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O6 (scalar_type_evidence / op7)` |
-| `O15 (scalar_type_evidence / V6)` | boolean | 8 bits | upper requirement | none | must | - | `O6 (scalar_type_evidence / op7)` |
-| `O16 (scalar_type_evidence / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O7 (scalar_type_evidence / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O10 (scalar_type_evidence / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O0 (scalar_type_evidence / op1)` |
+| `O17 (scalar_type_evidence / V8)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O0 (scalar_type_evidence / op1)` |
+| `O11 (scalar_type_evidence / V2)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O1 (scalar_type_evidence / op2)` |
+| `O19 (scalar_type_evidence / V10)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O1 (scalar_type_evidence / op2)` |
+| `O12 (scalar_type_evidence / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O2 (scalar_type_evidence / op3)` |
+| `O17 (scalar_type_evidence / V8)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O2 (scalar_type_evidence / op3)` |
+| `O13 (scalar_type_evidence / V4)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O3 (scalar_type_evidence / op4)` |
+| `O19 (scalar_type_evidence / V10)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3 (scalar_type_evidence / op4)` |
+| `O14 (scalar_type_evidence / V5)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O4 (scalar_type_evidence / op5)` |
+| `O13 (scalar_type_evidence / V4)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O4 (scalar_type_evidence / op5)` |
+| `O15 (scalar_type_evidence / V6)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O5 (scalar_type_evidence / op6)` |
+| `O10 (scalar_type_evidence / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O5 (scalar_type_evidence / op6)` |
+| `O14 (scalar_type_evidence / V5)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O5 (scalar_type_evidence / op6)` |
+| `O16 (scalar_type_evidence / V7)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O6 (scalar_type_evidence / op7)` |
+| `O15 (scalar_type_evidence / V6)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O6 (scalar_type_evidence / op7)` |
+| `O16 (scalar_type_evidence / V7)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O7 (scalar_type_evidence / op8)` |
 
 ## Typed guard atoms
 

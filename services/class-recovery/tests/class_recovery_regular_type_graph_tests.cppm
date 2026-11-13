@@ -1902,6 +1902,109 @@ TEST(ClassRecoveryRegularTypeGraph, PreservesContravarianceInNestedPointerFieldC
     }));
 }
 
+/// Composes nested read/write variance with an already contravariant parent constraint.
+/// A nested read preserves the parent's reversed direction, while a nested write reverses it again. This protects
+/// recursive shape closure from treating each member's local capability as if it replaced all enclosing variance.
+TEST(ClassRecoveryRegularTypeGraph, ComposesNestedPointerVarianceThroughContravariantParent) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+
+    /// Builds a nested pointer-shape query with a write-only outer use and the requested inner capability.
+    /// @param nested_capability Read or write requirement carried by the receiver-side nested pointer field.
+    /// @return Finite type-shape graph whose nested constraint direction can be checked independently.
+    const auto query_nested_capability = [&](SemanticPointerAccessCapability nested_capability) {
+        auto model = recursive_pointer_shape_model();
+        model.type_evidence.clear();
+        model.type_evidence.push_back(SemanticTypeEvidence{
+            .subject_occurrence = 1U,
+            .kind = SemanticTypeKind::data_pointer,
+            .bit_width = 64U,
+            .provenance_occurrence = 1U,
+            .strength = SemanticEvidenceStrength::must,
+            .context_id = no_context,
+            .bound_kind = SemanticTypeBoundKind::upper_requirement,
+            .pointer_capability = SemanticPointerAccessCapability::write_pointee});
+        // The outer write constraint reverses its endpoints, so the nested receiver-side view is occurrence 2.
+        model.type_evidence.push_back(SemanticTypeEvidence{
+            .subject_occurrence = 2U,
+            .kind = SemanticTypeKind::data_pointer,
+            .bit_width = 64U,
+            .provenance_occurrence = 2U,
+            .strength = SemanticEvidenceStrength::must,
+            .context_id = no_context,
+            .bound_kind = SemanticTypeBoundKind::upper_requirement,
+            .pointer_capability = nested_capability});
+        rebuild_semantic_query_index(model);
+        const auto graph = service->query_regular_type_graph(model, SemanticRegularTypeGraphQuery{0U});
+        EXPECT_TRUE(graph) << (graph ? "" : graph.error().message);
+        if (!graph)
+            return SemanticRegularTypeGraph{};
+        return *graph;
+    };
+
+    const auto nested_read_graph = query_nested_capability(SemanticPointerAccessCapability::read_pointee);
+    ASSERT_EQ(nested_read_graph.type_constraints.size(), 2U);
+    const auto& outer_write = nested_read_graph.type_constraints[0];
+    const auto& inner_read = nested_read_graph.type_constraints[1];
+    EXPECT_EQ(outer_write.variance, SemanticRegularTypeGraphVarianceKind::write_contravariant);
+    EXPECT_EQ(nested_read_graph.nodes[outer_write.source_node_index].object_group_id, 2U);
+    EXPECT_EQ(nested_read_graph.nodes[outer_write.destination_node_index].object_group_id, 1U);
+    EXPECT_EQ(inner_read.variance, SemanticRegularTypeGraphVarianceKind::read_covariant);
+    EXPECT_EQ(inner_read.parent_constraint_index, 0U);
+    EXPECT_EQ(nested_read_graph.nodes[inner_read.source_node_index].object_group_id, 4U)
+        << "A nested read preserves the parent constraint's already-reversed endpoint order.";
+    EXPECT_EQ(nested_read_graph.nodes[inner_read.destination_node_index].object_group_id, 3U);
+    EXPECT_EQ(inner_read.source_field_index, 3U);
+    EXPECT_EQ(inner_read.destination_field_index, 2U);
+
+    const auto nested_write_graph = query_nested_capability(SemanticPointerAccessCapability::write_pointee);
+    ASSERT_EQ(nested_write_graph.type_constraints.size(), 2U);
+    const auto& inner_write = nested_write_graph.type_constraints[1];
+    EXPECT_EQ(nested_write_graph.type_constraints[0].variance,
+              SemanticRegularTypeGraphVarianceKind::write_contravariant);
+    EXPECT_EQ(inner_write.variance, SemanticRegularTypeGraphVarianceKind::write_contravariant);
+    EXPECT_EQ(inner_write.parent_constraint_index, 0U);
+    EXPECT_EQ(nested_write_graph.nodes[inner_write.source_node_index].object_group_id, 3U)
+        << "The nested write reverses the contravariant parent's endpoints a second time.";
+    EXPECT_EQ(nested_write_graph.nodes[inner_write.destination_node_index].object_group_id, 4U);
+    EXPECT_EQ(inner_write.source_field_index, 2U);
+    EXPECT_EQ(inner_write.destination_field_index, 3U);
+    EXPECT_TRUE(nested_read_graph.complete);
+    EXPECT_TRUE(nested_write_graph.complete);
+
+    const auto has_variance_counts = [&](std::int64_t reads, std::int64_t writes) {
+        return std::ranges::any_of(spans.spans(), [&](const auto& span) {
+            if (span.name != "class_recovery.query_regular_type_graph")
+                return false;
+            const auto read = std::ranges::find(
+                span.attributes, "class_recovery.regular_type_graph_read_covariant_constraint_count",
+                &telemetry::Field::key);
+            const auto write = std::ranges::find(
+                span.attributes, "class_recovery.regular_type_graph_write_contravariant_constraint_count",
+                &telemetry::Field::key);
+            return read != span.attributes.end() && write != span.attributes.end() &&
+                   std::get_if<std::int64_t>(&read->value) &&
+                   *std::get_if<std::int64_t>(&read->value) == reads &&
+                   std::get_if<std::int64_t>(&write->value) &&
+                   *std::get_if<std::int64_t>(&write->value) == writes;
+        });
+    };
+    EXPECT_TRUE(has_variance_counts(1, 1));
+    EXPECT_TRUE(has_variance_counts(0, 2));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        const auto read = std::ranges::find(log.fields, "read_covariant_constraint_count",
+                                            &telemetry::Field::key);
+        const auto write = std::ranges::find(log.fields, "write_contravariant_constraint_count",
+                                             &telemetry::Field::key);
+        return log.message == "Built a finite contextual type-shape graph" &&
+               read != log.fields.end() && write != log.fields.end() &&
+               std::get_if<std::int64_t>(&read->value) &&
+               std::get_if<std::int64_t>(&write->value);
+    })) << "The structured query log carries both variance totals for operational diagnosis.";
+}
+
 /// Refuses recursive decomposition when packed lanes occupy different physical coordinates despite equal bit width.
 TEST(ClassRecoveryRegularTypeGraph, PackedNestedPointerFieldsRequireIdenticalBitCoordinates) {
     auto service = recode::services::class_recovery::make_class_recovery_service();

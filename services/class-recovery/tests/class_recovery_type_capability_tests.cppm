@@ -30,6 +30,8 @@ namespace recode::services::class_recovery::type_capability_tests {
 using namespace recode::core::contracts;
 using recode::core::Address;
 using recode::core::AddressSpaceId;
+using recode::core::FlowInfo;
+using recode::core::FlowKind;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 namespace telemetry = recode::runtime::telemetry;
@@ -282,7 +284,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->type_evidence, [](const SemanticTypeEvidence& evidence) {
@@ -523,6 +525,562 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossExactLocalMe
          "claimed as full-width type identity by this projection."});
 }
 
+/// Carries an f32 consumer requirement through a proven caller-memory STORE-to-callee-LOAD route.
+/// The rule accepts only complete, single-source, full-width memory paths with exact invocation bindings.
+TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossExactInterproceduralMemoryRoute) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+
+    constexpr std::uint64_t caller_entry = 0x846a00U;
+    constexpr std::uint64_t writer_entry = 0x846b00U;
+    const std::string caller_name{"call_writer_then_consume_field"};
+    const std::string writer_name{"write_float_field"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto caller_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto saved_pointer = storage("unique", caller_entry + 0x108U, 8U);
+    const auto loaded_value = storage("unique", caller_entry + 0x110U, 4U);
+    const auto multiplied_value = storage("unique", caller_entry + 0x118U, 4U);
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address, xmm0},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    writer.memory_big_endian = false;
+
+    const auto writer_target = storage("const", writer_entry, 8U);
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, saved_pointer, {rcx})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {writer_target}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::int_add, caller_address, {saved_pointer, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), caller_address},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::float_mult, multiplied_value,
+                      {loaded_value, storage("const", 0x40000000U, 4U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.memory_big_endian = false;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    writer.calling_convention_profile = **profile_result;
+    caller.calling_convention_profile = **profile_result;
+
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    const auto direct_writer_call = std::ranges::find_if((**caller_graph).call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == writer_entry;
+    });
+    ASSERT_NE(direct_writer_call, (**caller_graph).call_boundaries.end());
+    EXPECT_EQ(direct_writer_call->kind, GlobalDfgCallKind::direct);
+    const auto model_result = service->build(*global_dfg, "interprocedural-memory-type-flow-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto caller_load = std::ranges::find_if((**caller_graph).operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto writer_store = std::ranges::find_if((**writer_graph).operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto float_operation = std::ranges::find_if((**caller_graph).operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::float_mult;
+    });
+    ASSERT_NE(caller_load, (**caller_graph).operations.end());
+    ASSERT_NE(writer_store, (**writer_graph).operations.end());
+    ASSERT_NE(float_operation, (**caller_graph).operations.end());
+    ASSERT_TRUE(caller_load->output);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
+    ASSERT_EQ(float_operation->inputs.front(), *caller_load->output);
+
+    /// Resolves a graph-local node to the model's durable occurrence handle.
+    /// @param input Function owning the node identity.
+    /// @param graph Local graph containing the node.
+    /// @param kind Namespace distinguishing operation and value IDs.
+    /// @param local_id Function-local Global DFG identifier.
+    /// @return Durable occurrence index, or no value when the model omitted the node.
+    const auto occurrence_for = [&](const auto& input, const GlobalDfgLocalGraph& graph,
+                                    SemanticNodeKind kind, GlobalDfgId local_id)
+        -> std::optional<std::uint32_t> {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.kind == kind && candidate.local_id == local_id &&
+                   candidate.function_index < model.functions.size() &&
+                   model.functions[candidate.function_index].function == input.function.key;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto store_occurrence = occurrence_for(writer, **writer_graph, SemanticNodeKind::operation,
+                                                 writer_store->id);
+    const auto load_occurrence = occurrence_for(caller, **caller_graph, SemanticNodeKind::operation,
+                                                caller_load->id);
+    const auto source_occurrence = occurrence_for(writer, **writer_graph, SemanticNodeKind::value,
+                                                  writer_store->inputs[2]);
+    const auto destination_occurrence = occurrence_for(caller, **caller_graph, SemanticNodeKind::value,
+                                                       *caller_load->output);
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(source_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+
+    const auto memory_fact = std::ranges::find_if(model.memory_state_facts, [&](const auto& fact) {
+        return fact.access_operation_occurrence == *load_occurrence;
+    });
+    ASSERT_NE(memory_fact, model.memory_state_facts.end());
+    ASSERT_EQ(memory_fact->alternatives.size(), 1U);
+    ASSERT_EQ(memory_fact->alternatives.front().sources.size(), 1U);
+    ASSERT_EQ(memory_fact->alternatives.front().invocation_routes.size(), 1U);
+    EXPECT_TRUE(memory_fact->complete);
+    EXPECT_TRUE(memory_fact->alternatives.front().invocation_routes_complete);
+    EXPECT_EQ(memory_fact->alternatives.front().sources.front().source_operation_occurrence, *store_occurrence);
+    EXPECT_EQ(memory_fact->alternatives.front().sources.front().value_occurrence, *source_occurrence);
+    EXPECT_TRUE(memory_fact->alternatives.front().invocation_routes.front().binding_complete);
+    ASSERT_FALSE(memory_fact->alternatives.front().invocation_routes.front().argument_relation_indexes.empty());
+
+    const auto exact_memory_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *source_occurrence &&
+               relation.destination_occurrence == *destination_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load &&
+               relation.boundary_occurrence == *load_occurrence &&
+               std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::memory_reaching_definition &&
+                          bundle.premise_composition == SemanticPremiseComposition::all_of;
+               });
+    });
+    const auto transfer_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers";
+    });
+    const auto span_count = [&](std::string_view key) -> std::int64_t {
+        if (transfer_span == spans.spans().end())
+            return -1;
+        const auto attribute = std::ranges::find_if(transfer_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key && std::holds_alternative<std::int64_t>(field.value);
+        });
+        return attribute == transfer_span->attributes.end() ? -1 : std::get<std::int64_t>(attribute->value);
+    };
+    const auto& invocation_route = memory_fact->alternatives.front().invocation_routes.front();
+    ASSERT_NE(exact_memory_relation, model.relations.end())
+        << "The exact callee STORE-to-caller LOAD route must create a provenance-backed value relation. guard='"
+        << memory_fact->alternatives.front().guard << "' route_guard='"
+        << memory_fact->alternatives.front().invocation_routes.front().guard << "' fact_must="
+        << (memory_fact->strength == SemanticEvidenceStrength::must) << " alternative_must="
+        << (memory_fact->alternatives.front().strength == SemanticEvidenceStrength::must) << " route_complete="
+        << memory_fact->alternatives.front().invocation_routes_complete << " binding="
+        << memory_fact->alternatives.front().invocation_routes.front().binding_complete << " caller_context="
+        << memory_fact->alternatives.front().invocation_routes.front().caller_context_id.value_or(
+               std::numeric_limits<std::uint32_t>::max())
+        << " accepted=" << span_count("class_recovery.interprocedural_memory_type_transfer.accepted_count")
+        << " rejected_route="
+        << span_count("class_recovery.interprocedural_memory_type_transfer.rejected_route_count")
+        << " rejected_source="
+        << span_count("class_recovery.interprocedural_memory_type_transfer.rejected_source_count")
+        << " rejected_mapping="
+        << span_count("class_recovery.interprocedural_memory_type_transfer.rejected_mapping_count");
+    ASSERT_EQ(invocation_route.argument_relation_indexes.size(), 1U);
+    const auto& pointer_binding = model.relations[invocation_route.argument_relation_indexes.front()];
+    const auto expected_transfer_strength = static_cast<SemanticEvidenceStrength>(std::max(
+        std::to_underlying(memory_fact->strength),
+        std::max(std::to_underlying(memory_fact->alternatives.front().strength),
+                 std::to_underlying(pointer_binding.strength))));
+    EXPECT_EQ(expected_transfer_strength, pointer_binding.strength);
+    EXPECT_EQ(exact_memory_relation->strength, expected_transfer_strength);
+    EXPECT_EQ(exact_memory_relation->guard,
+              memory_fact->alternatives.front().guard == "true"
+                  ? pointer_binding.guard
+                  : memory_fact->alternatives.front().guard);
+    EXPECT_EQ(exact_memory_relation->context_id, pointer_binding.context_id);
+    EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *store_occurrence) !=
+                exact_memory_relation->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *load_occurrence) !=
+                exact_memory_relation->support_occurrences.end());
+    for (const auto& route : memory_fact->alternatives.front().invocation_routes) {
+        ASSERT_TRUE(route.call_occurrence);
+        EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *route.call_occurrence) !=
+                    exact_memory_relation->support_occurrences.end());
+        for (const auto argument_relation_index : route.argument_relation_indexes) {
+            ASSERT_LT(argument_relation_index, model.relations.size());
+            const auto& argument_relation = model.relations[argument_relation_index];
+            EXPECT_EQ(argument_relation.kind, SemanticRelationKind::call_argument);
+            EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences,
+                                          argument_relation.source_occurrence) !=
+                        exact_memory_relation->support_occurrences.end());
+            EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences,
+                                          argument_relation.destination_occurrence) !=
+                        exact_memory_relation->support_occurrences.end());
+        }
+    }
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *source_occurrence &&
+               evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.provenance_occurrence == *load_occurrence &&
+               evidence.strength == expected_transfer_strength &&
+               evidence.context_id == exact_memory_relation->context_id;
+    })) << "The caller FLOAT_MULT f32 requirement must reach the callee value stored in memory.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_may_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Projected exact interprocedural memory value transfers into type constraints";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, *caller_graph,
+         "struct Sample { float field_0x10; };\n"
+         "void write_float_field(Sample *p, float value);\n"
+         "float call_writer_then_consume_field(Sample *p, float value) {\n"
+         "    write_float_field(p, value);\n"
+         "    return p->field_0x10 * 2.0f;\n"
+         "}"},
+        {writer, *writer_graph,
+         "struct Sample { float field_0x10; };\n"
+         "void write_float_field(Sample *p, float value) {\n"
+         "    p->field_0x10 = value;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralMemoryRouteCarriesTypeUse",
+        "A callee writes one f32 field and returns; the caller then loads the same full-width field and uses it in "
+        "floating multiplication. The report shows the memory-state route and exact value transfer across the "
+        "matched call boundary.",
+        report_functions, model,
+        {"The memory-state fact has one complete must source, one full-width mapping, and a verified invocation "
+         "binding.",
+         "The caller FLOAT_MULT f32 upper requirement reaches the callee STORE value through a provenance-backed "
+         "memory_load exact-bits relation whose certainty is capped by every call-binding premise."},
+        {"The ABI call-argument route is MAY, so the projected exact-bits relation and propagated f32 requirement "
+         "remain MAY and retain the callsite context.",
+         "This case is restricted to one full-width callee-to-caller memory route with an exact ABI memory-base "
+         "binding."},
+        {"Guarded, partial, multi-source, ambiguous-target, or incomplete memory paths remain excluded from "
+         "unconditional exact-bits transfer."});
+}
+
+/// Carries an exact memory value and its type use only under the same complete caller-side branch guard.
+/// A guard on the call and load must remain attached to the derived relation instead of being widened away.
+TEST(ClassRecoveryTypeCapabilityIntegration, PreservesMatchingGuardOnInterproceduralMemoryTypeFlow) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t caller_entry = 0x846c00U;
+    constexpr std::uint64_t guarded_call = caller_entry + 0x10U;
+    constexpr std::uint64_t writer_entry = 0x846d00U;
+    const std::string caller_name{"guarded_memory_field_consumer"};
+    const std::string writer_name{"guarded_memory_field_writer"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto guard_condition = storage("unique", caller_entry + 0x100U, 1U);
+    const auto saved_pointer = storage("unique", caller_entry + 0x108U, 8U);
+    const auto caller_address = storage("unique", caller_entry + 0x110U, 8U);
+    const auto loaded_value = storage("unique", caller_entry + 0x118U, 4U);
+    const auto multiplied_value = storage("unique", caller_entry + 0x120U, 4U);
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address, xmm0}, memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    writer.calling_convention_profile = profile;
+    writer.memory_big_endian = false;
+
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::copy, saved_pointer, {rcx}),
+            operation(PcodeOpcode::int_equal, guard_condition, {rdx, storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", guarded_call, 8U), guard_condition}),
+        }, conditional_flow("ram", guarded_call)),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        one_operation_instruction(caller_name, "ram", guarded_call,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", guarded_call + 1U,
+            operation(PcodeOpcode::int_add, caller_address,
+                      {saved_pointer, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(caller_name, "ram", guarded_call + 2U,
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), caller_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", guarded_call + 3U,
+            operation(PcodeOpcode::float_mult, multiplied_value,
+                      {loaded_value, storage("const", 0x40000000U, 4U)})),
+        one_operation_instruction(caller_name, "ram", guarded_call + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {multiplied_value}), return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+    caller.memory_big_endian = false;
+
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    const auto model_result = service->build(*global_dfg, "guarded-interprocedural-memory-type-flow-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto caller_load = std::ranges::find_if((**caller_graph).operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto writer_store = std::ranges::find_if((**writer_graph).operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto caller_float_use = std::ranges::find_if((**caller_graph).operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::float_mult;
+    });
+    ASSERT_NE(caller_load, (**caller_graph).operations.end());
+    ASSERT_NE(writer_store, (**writer_graph).operations.end());
+    ASSERT_NE(caller_float_use, (**caller_graph).operations.end());
+    ASSERT_TRUE(caller_load->output);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
+
+    const auto occurrence_for = [&](const auto& input, SemanticNodeKind kind, GlobalDfgId local_id)
+        -> std::optional<std::uint32_t> {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.kind == kind && candidate.local_id == local_id &&
+                   candidate.function_index < model.functions.size() &&
+                   model.functions[candidate.function_index].function == input.function.key;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto load_occurrence = occurrence_for(caller, SemanticNodeKind::operation, caller_load->id);
+    const auto store_occurrence = occurrence_for(writer, SemanticNodeKind::operation, writer_store->id);
+    const auto source_occurrence = occurrence_for(writer, SemanticNodeKind::value, writer_store->inputs[2]);
+    const auto destination_occurrence = occurrence_for(caller, SemanticNodeKind::value, *caller_load->output);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(source_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+
+    const auto memory_fact = std::ranges::find_if(model.memory_state_facts, [&](const auto& fact) {
+        return fact.access_operation_occurrence == *load_occurrence;
+    });
+    ASSERT_NE(memory_fact, model.memory_state_facts.end());
+    ASSERT_EQ(memory_fact->alternatives.size(), 1U);
+    ASSERT_EQ(memory_fact->alternatives.front().sources.size(), 1U);
+    ASSERT_EQ(memory_fact->alternatives.front().invocation_routes.size(), 1U);
+    const auto& route = memory_fact->alternatives.front().invocation_routes.front();
+    ASSERT_TRUE(route.caller_context_id);
+    EXPECT_TRUE(memory_fact->complete);
+    EXPECT_EQ(memory_fact->strength, SemanticEvidenceStrength::must);
+    EXPECT_EQ(memory_fact->alternatives.front().strength, SemanticEvidenceStrength::must);
+    EXPECT_EQ(memory_fact->alternatives.front().sources.front().source_operation_occurrence, *store_occurrence);
+    EXPECT_TRUE(route.binding_complete);
+    ASSERT_EQ(route.argument_relation_indexes.size(), 1U);
+    const auto describe_context = [&](std::uint32_t context_id) {
+        const auto context = model.contexts.view(context_id);
+        std::string description = std::format(
+            "id={} function={} predicate='{}' typed={} alternatives={} conjunctions={} routes={}",
+            context.id, context.function_index, context.predicate, context.typed_predicates.size(),
+            context.alternative_contexts.size(), context.conjunctive_contexts.size(), context.guard_routes.size());
+        for (const auto child : context.conjunctive_contexts)
+            description += std::format(" conjunct={}", child);
+        for (const auto child : context.alternative_contexts)
+            description += std::format(" alternative={}", child);
+        for (std::size_t index = 0U; index < context.guard_routes.size(); ++index) {
+            const auto guard = context.guard_alternative(index);
+            description += std::format(" guard-route[{}]:complete={},predicates={}",
+                                       index, guard.complete, guard.predicates.size());
+            for (const auto& predicate : guard.predicates)
+                description += std::format(
+                    " [left={},right={},branch={},compare={},edge={},group={},op={},strength={},widths={}/{}]",
+                    predicate.left_occurrence,
+                    predicate.right_occurrence.value_or(std::numeric_limits<std::uint32_t>::max()),
+                    predicate.branch_condition_occurrence,
+                    predicate.comparison_operation_occurrence.value_or(std::numeric_limits<std::uint32_t>::max()),
+                    predicate.controlling_edge, predicate.alternative_group,
+                    static_cast<unsigned>(predicate.predicate), std::to_underlying(predicate.strength),
+                    predicate.left_width_bits, predicate.right_width_bits);
+        }
+        return description;
+    };
+    const auto load_guard_context = model.contexts.view(memory_fact->context_id);
+    const auto call_guard_context = model.contexts.view(*route.caller_context_id);
+    ASSERT_EQ(load_guard_context.guard_routes.size(), 1U);
+    ASSERT_EQ(call_guard_context.guard_routes.size(), 1U);
+    const auto load_guard = load_guard_context.guard_alternative(0U);
+    const auto call_guard = call_guard_context.guard_alternative(0U);
+    const auto same_guard_atom = [](const SemanticGuardPredicate& left, const SemanticGuardPredicate& right) {
+        return left.left_occurrence == right.left_occurrence && left.right_occurrence == right.right_occurrence &&
+            left.branch_condition_occurrence == right.branch_condition_occurrence &&
+            left.comparison_operation_occurrence == right.comparison_operation_occurrence &&
+            left.alternative_group == right.alternative_group && left.controlling_edge == right.controlling_edge &&
+            left.predicate == right.predicate && left.strength == right.strength &&
+            left.left_width_bits == right.left_width_bits && left.right_width_bits == right.right_width_bits &&
+            left.left_operand_mask == right.left_operand_mask && left.right_operand_mask == right.right_operand_mask;
+    };
+    EXPECT_TRUE(load_guard.complete && call_guard.complete && !load_guard.predicates.empty() &&
+                std::ranges::equal(load_guard.predicates, call_guard.predicates, same_guard_atom))
+        << "memory fact context: " << describe_context(memory_fact->context_id)
+        << "; caller route context: " << describe_context(*route.caller_context_id);
+
+    const auto exact_memory_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *source_occurrence &&
+               relation.destination_occurrence == *destination_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load &&
+               relation.boundary_occurrence == *load_occurrence;
+    });
+    const auto describe_transfer_span = [&] {
+        const auto span = std::ranges::find_if(spans.spans(), [](const auto& candidate) {
+            return candidate.name == "class_recovery.interprocedural_memory_type_transfers";
+        });
+        if (span == spans.spans().end())
+            return std::string{"<transfer span missing>"};
+        std::string description;
+        for (const auto& attribute : span->attributes) {
+            if (std::holds_alternative<std::int64_t>(attribute.value))
+                description += std::format(" {}={}", attribute.key, std::get<std::int64_t>(attribute.value));
+        }
+        return description;
+    };
+    ASSERT_NE(exact_memory_relation, model.relations.end())
+        << "Matching guarded memory route was not projected; fact context: "
+        << describe_context(memory_fact->context_id) << "; call context: "
+        << describe_context(route.caller_context_id.value_or(std::numeric_limits<std::uint32_t>::max()))
+        << "; alternative guard='" << memory_fact->alternatives.front().guard << "' route guard='"
+        << route.guard << "' route complete=" << memory_fact->alternatives.front().invocation_routes_complete
+        << " binding=" << route.binding_complete << "; transfer metrics:" << describe_transfer_span();
+    EXPECT_NE(exact_memory_relation->context_id, std::numeric_limits<std::uint32_t>::max());
+    EXPECT_EQ(exact_memory_relation->context_id, memory_fact->context_id);
+    EXPECT_EQ(exact_memory_relation->strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *store_occurrence) !=
+                exact_memory_relation->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(exact_memory_relation->support_occurrences, *load_occurrence) !=
+                exact_memory_relation->support_occurrences.end());
+
+    const auto caller_index = std::ranges::find_if(model.functions, [&](const auto& candidate) {
+        return candidate.function == caller.function.key;
+    });
+    ASSERT_NE(caller_index, model.functions.end());
+    const auto guarded_context = model.contexts.view(exact_memory_relation->context_id);
+    EXPECT_EQ(guarded_context.function_index,
+              static_cast<std::uint32_t>(caller_index - model.functions.begin()));
+    ASSERT_EQ(guarded_context.guard_routes.size(), 1U);
+    const auto guard_route = guarded_context.guard_alternative(0U);
+    EXPECT_TRUE(guard_route.complete);
+    ASSERT_FALSE(guard_route.predicates.empty());
+    EXPECT_TRUE(std::ranges::all_of(guard_route.predicates, [](const SemanticGuardPredicate& predicate) {
+        return predicate.strength == SemanticEvidenceStrength::must ||
+               predicate.strength == SemanticEvidenceStrength::may;
+    }));
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *source_occurrence &&
+               evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.provenance_occurrence == *load_occurrence &&
+               evidence.strength == SemanticEvidenceStrength::may &&
+               evidence.context_id == exact_memory_relation->context_id;
+    })) << "The f32 requirement must propagate without dropping the matching branch context.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.interprocedural_memory_type_transfers" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.interprocedural_memory_type_transfer.accepted_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.interprocedural_memory_type_transfer.accepted_may_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.interprocedural_memory_type_transfer.matching_guarded_context_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.interprocedural_memory_type_transfer.rejected_guard_context_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 0;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Projected exact interprocedural memory value transfers into type constraints";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, *caller_graph,
+         "struct Sample { float field_0x10; };\n"
+         "void guarded_memory_field_writer(Sample *p, float value);\n"
+         "float guarded_memory_field_consumer(Sample *p, int enabled) {\n"
+         "    if (enabled == 1) {\n"
+         "        guarded_memory_field_writer(p, 2.0f);\n"
+         "        return p->field_0x10 * 2.0f;\n"
+         "    }\n"
+         "    return 0.0f;\n"
+         "}"},
+        {writer, *writer_graph,
+         "struct Sample { float field_0x10; };\n"
+         "void guarded_memory_field_writer(Sample *p, float value) {\n"
+         "    p->field_0x10 = value;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralMemoryRoutePreservesCallPathGuard",
+        "The caller invokes a direct field writer and then loads the field only on the same complete branch path. "
+        "The derived exact bit mapping and f32 use must retain that local caller guard and remain MAY because the "
+        "ABI argument relation is MAY.",
+        report_functions, model,
+        {"The caller CALL and LOAD share one complete typed branch context, and the reaching memory fact has one "
+         "complete STORE source and one exact full-width invocation route.",
+         "The f32 upper requirement reaches the stored value through a provenance-backed `memory_load` mapping."},
+        {"The relation retains the exact caller path guard and stays MAY under the ABI argument contract."},
+        {"The type-use evidence is widened to an unconditional context.",
+         "A MAY ABI binding or incomplete memory path is promoted to MUST."});
+}
+
 /// Propagates scalar type constraints between two functions that access one exact caller-owned field slot.
 /// The relation is a compatibility constraint derived from the projected owner view, not an exact value-flow edge.
 TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot) {
@@ -709,7 +1267,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossF
     // Schema v51 introduces directional slot assignability; preserve it and reject it under schema v50.
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->relations, [&](const SemanticRelationFact& relation) {
@@ -722,9 +1280,9 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossF
                });
     })) << "Schema v51 must preserve directional slot semantics and its proof bundle.";
     auto mislabeled_v49 = *encoded;
-    const auto current_schema = mislabeled_v49.find("\"schema\":54");
+    const auto current_schema = mislabeled_v49.find("\"schema\":57");
     ASSERT_NE(current_schema, std::string::npos);
-    mislabeled_v49.replace(current_schema, std::string_view{"\"schema\":54"}.size(), "\"schema\":50");
+    mislabeled_v49.replace(current_schema, std::string_view{"\"schema\":57"}.size(), "\"schema\":50");
     EXPECT_FALSE(service->decode_snapshot(mislabeled_v49))
         << "Schema v50 predates directed field-slot assignability and must reject its rule identifier.";
 
@@ -1487,6 +2045,188 @@ TEST(ClassRecoveryTypeCapabilityConstraints, RelatesRepeatedUnguardedFieldReadsW
 
 }
 
+/// Transports field-slot type constraints across machine-derived SameType owner views and matching layouts.
+/// @invariants SameType never merges runtime object groups; mismatched offsets, widths, and ambiguous roots cannot
+///             create cross-owner field constraints.
+TEST(ClassRecoveryTypeCapabilityConstraints, TransportsFieldSlotTypesAcrossMachineSameTypeOwnerViews) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-same-type-field-slot-transport";
+    model.complete = true;
+
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    const auto append_occurrence = [&](std::uint32_t function_index, SemanticNodeKind kind,
+                                       GlobalDfgId local_id, std::uint32_t width_bits = 0U) {
+        const auto occurrence_index = static_cast<std::uint32_t>(model.occurrences.size());
+        SemanticOccurrence occurrence;
+        occurrence.function_index = function_index;
+        occurrence.kind = kind;
+        occurrence.local_id = local_id;
+        occurrence.value_width_bits = width_bits;
+        model.occurrences.push_back(occurrence);
+        value_widths.push_back(width_bits);
+        constant_values.push_back(0U);
+        return occurrence_index;
+    };
+    struct OwnerFixture final {
+        std::uint32_t root{};
+        std::vector<std::uint32_t> load_operations;
+        std::vector<std::uint32_t> loaded_values;
+    };
+    const auto append_owner = [&](std::uint32_t group_index, std::uint32_t function_index,
+                                  std::optional<std::uint32_t> shared_root, std::int64_t byte_offset,
+                                  std::uint32_t access_width_bytes, std::uint32_t read_count = 1U) {
+        const auto root = shared_root.value_or(append_occurrence(
+            function_index, SemanticNodeKind::value, 0x10U + group_index, 64U));
+        SemanticObjectGroup group;
+        group.id = group_index;
+        group.root_occurrences.push_back(root);
+        model.object_groups.push_back(std::move(group));
+        OwnerFixture result;
+        result.root = root;
+        for (std::uint32_t read_index = 0U; read_index < read_count; ++read_index) {
+            const auto operation = append_occurrence(
+                function_index, SemanticNodeKind::operation,
+                0x1000U + group_index * 0x10U + read_index);
+            const auto value = append_occurrence(
+                function_index, SemanticNodeKind::value,
+                0x1001U + group_index * 0x10U + read_index,
+                access_width_bytes * 8U);
+            SemanticFieldObservation field;
+            field.owner_group = group_index;
+            field.byte_offset = byte_offset;
+            field.access_width_bytes = access_width_bytes;
+            field.operation_occurrence = operation;
+            field.content_occurrence = value;
+            field.guard = "true";
+            field.strength = SemanticEvidenceStrength::must;
+            field.context_id = std::numeric_limits<std::uint32_t>::max();
+            model.fields.push_back(std::move(field));
+            result.load_operations.push_back(operation);
+            result.loaded_values.push_back(value);
+        }
+        return result;
+    };
+
+    const auto owner_a = append_owner(0U, 0U, std::nullopt, 0x08, 4U, 2U);
+    const auto owner_b = append_owner(1U, 1U, std::nullopt, 0x08, 4U);
+    const auto offset_mismatch_a = append_owner(2U, 2U, std::nullopt, 0x08, 4U);
+    const auto offset_mismatch_b = append_owner(3U, 3U, std::nullopt, 0x10, 4U);
+    const auto width_mismatch_a = append_owner(4U, 4U, std::nullopt, 0x08, 4U);
+    const auto width_mismatch_b = append_owner(5U, 5U, std::nullopt, 0x08, 8U);
+    const auto ambiguous_a = append_owner(6U, 6U, std::nullopt, 0x08, 4U);
+    const auto ambiguous_b = append_owner(7U, 7U, std::nullopt, 0x08, 4U);
+    static_cast<void>(append_owner(8U, 8U, ambiguous_b.root, 0x08, 4U));
+    const auto machine_same_type_a = append_owner(9U, 9U, std::nullopt, 0x08, 4U);
+    const auto machine_same_type_b = append_owner(10U, 10U, std::nullopt, 0x08, 4U);
+
+    const auto append_same_type = [&](std::uint32_t left, std::uint32_t right) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::same_type;
+        relation.source_occurrence = std::min(left, right);
+        relation.destination_occurrence = std::max(left, right);
+        relation.strength = SemanticEvidenceStrength::must;
+        relation.support_occurrences = {relation.source_occurrence, relation.destination_occurrence};
+        model.relations.push_back(std::move(relation));
+    };
+    append_same_type(owner_a.root, owner_b.root);
+    append_same_type(offset_mismatch_a.root, offset_mismatch_b.root);
+    append_same_type(width_mismatch_a.root, width_mismatch_b.root);
+    append_same_type(ambiguous_a.root, ambiguous_b.root);
+    append_same_type(machine_same_type_a.root, machine_same_type_b.root);
+
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        owner_a.loaded_values.front(), SemanticTypeKind::integer, 32U,
+        owner_a.load_operations.front(), SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        owner_b.loaded_values.front(), SemanticTypeKind::floating_point, 32U,
+        owner_b.load_operations.front(), SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 32U,
+        recode::services::class_recovery::detail::semantic_field_slot_type_scan_budget,
+        recode::services::class_recovery::detail::semantic_field_slot_type_mapping_scan_budget,
+        recode::services::class_recovery::detail::semantic_field_slot_type_guard_formula_token_budget,
+        recode::services::class_recovery::detail::semantic_field_slot_type_affine_term_budget);
+
+    EXPECT_EQ(summary.same_type_owner_link_count, 2U);
+    EXPECT_EQ(summary.same_type_field_relation_count, 2U);
+    EXPECT_EQ(summary.same_type_owner_rejection_count, 1U)
+        << "A SameType endpoint shared by two candidate owner groups is ambiguous and must not transport fields.";
+    EXPECT_EQ(summary.relation_count, 3U)
+        << "One local repeated-slot constraint and two SameType-linked owner constraints are emitted.";
+    EXPECT_FALSE(model.complete)
+        << "Ambiguous SameType owner membership is recorded as an explicit incompleteness frontier.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const auto& frontier) {
+        return frontier.reason == "same_type_field_owner_ambiguous";
+    }));
+    ASSERT_EQ(model.object_groups.size(), 11U);
+    ASSERT_EQ(model.relations.size(), 8U);
+    const auto transported = std::ranges::find_if(model.relations, [](const auto& relation) {
+        return std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::same_type_field_slot_type_transport;
+               });
+    });
+    ASSERT_NE(transported, model.relations.end());
+    EXPECT_EQ(transported->kind, SemanticRelationKind::compatible_type);
+    EXPECT_EQ(transported->strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::find(transported->support_occurrences, owner_a.root) !=
+                transported->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(transported->support_occurrences, owner_b.root) !=
+                transported->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(transported->support_occurrences, owner_a.load_operations.front()) !=
+                transported->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(transported->support_occurrences, owner_b.load_operations.front()) !=
+                transported->support_occurrences.end());
+    EXPECT_EQ(transported->support_bundles.front().premise_composition, SemanticPremiseComposition::all_of);
+    EXPECT_NE(owner_a.root, owner_b.root);
+    EXPECT_TRUE(std::ranges::none_of(model.relations, [](const auto& relation) {
+        return relation.kind == SemanticRelationKind::same_object ||
+               relation.kind == SemanticRelationKind::exact_bits;
+    })) << "Field type compatibility must not be promoted to object identity or exact bit equality.";
+    EXPECT_EQ(std::ranges::count_if(model.relations, [](const auto& relation) {
+        return std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+            return bundle.rule_id == SemanticRelationRuleId::same_type_field_slot_type_transport;
+        });
+    }), 2U) << "Only the exact positive field slots emit SameType-dependent constraints; mismatched coordinates are "
+               "rejected and ambiguous owner roots remain separate.";
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 16U);
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const auto& evidence) {
+        return evidence.subject_occurrence == owner_b.loaded_values.front() &&
+               evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    })) << "The same field-slot type interpretation reaches the other read without claiming exact value identity.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const auto& evidence) {
+        return evidence.subject_occurrence == owner_a.loaded_values.front() &&
+               evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        if (span.name != "class_recovery.field_slot_type_constraints")
+            return false;
+        const auto relations = std::ranges::find(span.attributes,
+            "class_recovery.field_slot_type_same_type_field_relation_count", &telemetry::Field::key);
+        return relations != span.attributes.end() &&
+               std::get_if<std::int64_t>(&relations->value) && *std::get_if<std::int64_t>(&relations->value) == 2;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(record.fields, [](const auto& field) {
+                   return field.key == "same_type_field_relation_count" &&
+                          std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) == 2;
+               });
+    }));
+}
+
 /// Relates element type uses of one affine array while keeping a distinct stride as a separate shape.
 /// @invariants Index occurrences identify dynamic instances and are retained as support, never as SameObject or
 ///             ExactBits evidence; only equal owner/base/width/stride shapes share an element type constraint.
@@ -1736,6 +2476,181 @@ TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesTypeBoundsByStoreToLoadDi
     EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
     })) << "Field-slot assignability is a type constraint, not machine identity or nominal type equality.";
+}
+
+/// Carries type evidence across exact subvalue mappings without widening it to the full register or vector.
+/// @test A scalar lane relation maps one vector slice to one scalar, while an adjacent lane remains independent.
+/// @invariants Range coordinates, type polarity, and weakest certainty survive; out-of-bounds and computed edges
+///             cannot carry the evidence.
+TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesTypeEvidenceAcrossExactBitRangesWithoutWidening) {
+    telemetry::SpanCaptureScope spans;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-range-qualified-type-evidence";
+    model.complete = true;
+    constexpr std::uint32_t wide_value = 0U;
+    constexpr std::uint32_t first_lane = 1U;
+    constexpr std::uint32_t second_lane = 2U;
+    constexpr std::uint32_t invalid_lane = 3U;
+    for (GlobalDfgId local_id = 0U; local_id < 4U; ++local_id)
+        model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+
+    const auto append_transfer = [&](const SemanticRelationKind kind, const std::uint32_t destination,
+                                     const SemanticBitRange source_bits,
+                                     const SemanticBitRange destination_bits) {
+        SemanticRelationFact relation;
+        relation.kind = kind;
+        relation.source_occurrence = wide_value;
+        relation.destination_occurrence = destination;
+        relation.source_bits = source_bits;
+        relation.destination_bits = destination_bits;
+        relation.strength = SemanticEvidenceStrength::may;
+        relation.guard = "true";
+        relation.transformation = kind == SemanticRelationKind::exact_bits
+            ? SemanticTransformationKind::memory_load : SemanticTransformationKind::computed;
+        relation.support_occurrences = {wide_value, destination};
+        model.relations.push_back(std::move(relation));
+    };
+    append_transfer(SemanticRelationKind::exact_bits, first_lane, {32U, 64U}, {0U, 32U});
+    append_transfer(SemanticRelationKind::exact_bits, second_lane, {64U, 96U}, {0U, 32U});
+    append_transfer(SemanticRelationKind::exact_bits, invalid_lane, {128U, 160U}, {0U, 32U});
+    append_transfer(SemanticRelationKind::computed_dependency, invalid_lane, {32U, 64U}, {0U, 32U});
+
+    const auto no_context = std::numeric_limits<std::uint32_t>::max();
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        wide_value, SemanticTypeKind::integer, 128U, wide_value, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        first_lane, SemanticTypeKind::floating_point, 32U, first_lane, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        second_lane, SemanticTypeKind::integer, 32U, second_lane, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        invalid_lane, SemanticTypeKind::boolean_value, 32U, invalid_lane, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::upper_requirement});
+
+    const std::array<std::uint32_t, 4U> value_widths{128U, 32U, 32U, 32U};
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == wide_value && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.subject_bits == SemanticBitRange{32U, 64U} &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    })) << "The first lane's upper use reaches only bits [32,64) of the 128-bit carrier.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == wide_value && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.subject_bits == SemanticBitRange{64U, 96U} &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    })) << "The second lane's integer requirement remains separate from the first lane.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == wide_value && evidence.kind == SemanticTypeKind::floating_point &&
+               !evidence.has_explicit_subject_bits();
+    })) << "A 32-bit lane use cannot become a whole-vector floating-point claim.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == wide_value && evidence.kind == SemanticTypeKind::boolean_value;
+    })) << "Out-of-bounds bit ranges and computed dependencies do not transfer type evidence.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type;
+    })) << "Range-aware type propagation does not invent nominal equality.";
+    const auto solver_span = std::ranges::find(spans.spans(), "class_recovery.value_type_constraints",
+                                                &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(solver_span, spans.spans().end());
+    const auto range_count = std::ranges::find(solver_span->attributes,
+        "class_recovery.type_transfer_range_qualified_evidence_count", &telemetry::Field::key);
+    ASSERT_NE(range_count, solver_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&range_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&range_count->value), 4)
+        << "Telemetry counts two reverse-projected lane requirements and two logical lane views; rejected or "
+           "widened transitions are excluded.";
+    const auto logical_view_count = std::ranges::find(solver_span->attributes,
+        "class_recovery.type_transfer_logical_view_derived_evidence_count", &telemetry::Field::key);
+    ASSERT_NE(logical_view_count, solver_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logical_view_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logical_view_count->value), 2)
+        << "The two forward-projected lane interpretations retain distinct logical-view anchors.";
+}
+
+/// Verifies explicit type equality transfers whole-value bounds symmetrically but never claims runtime value identity.
+/// @test A hypothesis-strength SameType edge shares alternatives/requirements only at equal known widths and compatible contexts.
+/// @invariants Width-mismatched or context-conflicting edges stay closed, and type flow creates no ExactBits/SameObject fact.
+TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesTypeBoundsAcrossExplicitSameTypeOnlyWhenSound) {
+    telemetry::SpanCaptureScope spans;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-same-type-type-use-flow";
+    model.complete = true;
+    constexpr std::array<std::uint32_t, 6U> widths{32U, 32U, 32U, 32U, 32U, 0U};
+    for (std::uint32_t occurrence = 0U; occurrence < widths.size(); ++occurrence)
+        model.occurrences.push_back(SemanticOccurrence{
+            0U, SemanticNodeKind::value, occurrence,
+            std::numeric_limits<std::uint32_t>::max(), std::numeric_limits<std::uint32_t>::max(), widths[occurrence]});
+
+    /// Adds an explicit whole-type relation without declaring that endpoint values are bit-identical.
+    /// @param source First endpoint of the symmetric type constraint.
+    /// @param destination Second endpoint of the symmetric type constraint.
+    /// @param context Context that must match any context-qualified type seed.
+    const auto append_same_type = [&](std::uint32_t source, std::uint32_t destination, std::uint32_t context) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::same_type;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::hypothesis;
+        relation.context_id = context;
+        relation.guard = "true";
+        relation.support_occurrences = {source, destination};
+        model.relations.push_back(std::move(relation));
+    };
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    append_same_type(0U, 1U, no_context);
+    append_same_type(2U, 3U, 22U);
+    append_same_type(4U, 5U, no_context);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::integer, 32U, 0U, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        1U, SemanticTypeKind::floating_point, 32U, 1U, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        2U, SemanticTypeKind::boolean_value, 32U, 2U, SemanticEvidenceStrength::must,
+        11U, SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        4U, SemanticTypeKind::code_pointer, 32U, 4U, SemanticEvidenceStrength::must,
+        no_context, SemanticTypeBoundKind::lower_alternative});
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, widths, 8U);
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 1U && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative &&
+               evidence.strength == SemanticEvidenceStrength::hypothesis;
+    })) << "The lower alternative crosses the explicit type-equality edge while retaining its hypothesis certainty.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 0U && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.strength == SemanticEvidenceStrength::hypothesis;
+    })) << "The upper requirement flows symmetrically across SameType.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 3U && evidence.kind == SemanticTypeKind::boolean_value;
+    })) << "A context-qualified seed does not cross a conflicting SameType context.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 5U && evidence.kind == SemanticTypeKind::code_pointer;
+    })) << "An unknown-width endpoint cannot transport a type interpretation.";
+    EXPECT_EQ(model.relations.size(), 3U);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits || relation.kind == SemanticRelationKind::same_object;
+    })) << "Type interpretation flow never synthesizes value or object identity.";
+
+    const auto captured = spans.spans();
+    const auto solver_span = std::ranges::find(captured, "class_recovery.value_type_constraints",
+                                                &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(solver_span, captured.end());
+    const auto same_type_count = std::ranges::find(solver_span->attributes,
+        "class_recovery.type_transfer_same_type_relation_count", &telemetry::Field::key);
+    ASSERT_NE(same_type_count, solver_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&same_type_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&same_type_count->value), 2)
+        << "Telemetry counts both equal-width SameType rows before the context-conflicting route is rejected.";
 }
 
 /// Checks lower and upper type bounds reach a fixed point through a cyclic assignability component.

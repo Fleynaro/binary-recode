@@ -1,7 +1,11 @@
 // Module purpose: This module defines the durable, value-only contract for whole-program semantic recovery over
-// Global DFG. It separates exact bit identity, object views, type evidence, contextual field observations, and tags
-// client hypotheses, and tags so downstream binary-lifting clients can query one compact model without retaining
+// Global DFG. It separates exact bit identity, object views, type evidence, contextual field observations, and semantic
+// tags so downstream binary-lifting clients can query one compact model without retaining
 // source graph pointers.
+module;
+
+#include <cstddef>
+
 export module recode.core.contracts.class_recovery;
 
 import std;
@@ -214,8 +218,8 @@ struct SemanticSourceBodyRangeView final {
     /// @return Independent source-body range with owned address-space and digest strings.
     [[nodiscard]] SemanticSourceBodyRange to_value() const {
         SemanticSourceBodyRange value;
-        value.absolute_start = recode::core::Address{
-            recode::core::AddressSpaceId{std::string{address_space}}, absolute_start};
+        value.absolute_start =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{address_space}}, absolute_start};
         if (has_module_identity)
             value.module_identity = std::string{module_identity};
         value.module_relative_start = module_relative_start;
@@ -375,8 +379,7 @@ public:
         const auto module_relative_start = (row.presence_flags & module_relative_flag) != 0U
             ? std::optional<std::uint64_t>{row.module_relative_start} : std::nullopt;
         if (!text_bytes_.is_paged_backed()) {
-            return SemanticSourceBodyRangeView{
-                text_range(row.address_space_offset, row.address_space_size), row.absolute_start,
+            return SemanticSourceBodyRangeView{text_range(row.address_space_offset, row.address_space_size), row.absolute_start,
                 text_range(row.module_identity_offset, row.module_identity_size), module_relative_start,
                 row.size_bytes, row.instruction_count, text_range(row.content_id_offset, row.content_id_size),
                 row.stability, has_module_identity};
@@ -407,8 +410,7 @@ public:
                 throw std::logic_error{"Semantic source-body text field escapes its copied range bundle"};
             return {text_owner->data() + static_cast<std::size_t>(relative_offset), size};
         };
-        SemanticSourceBodyRangeView result{
-            selected_view(row.address_space_offset, row.address_space_size), row.absolute_start,
+        SemanticSourceBodyRangeView result{selected_view(row.address_space_offset, row.address_space_size), row.absolute_start,
             selected_view(row.module_identity_offset, row.module_identity_size), module_relative_start,
             row.size_bytes, row.instruction_count, selected_view(row.content_id_offset, row.content_id_size),
             row.stability, has_module_identity};
@@ -722,8 +724,7 @@ inline bool semantic_program_source_manifest_is_valid(const SemanticProgramSourc
 /// @param manifest Canonically validated module mappings for the current program image.
 /// @param address Address-space-qualified function entry or operation address.
 /// @return Matching module mapping, or null when the source manifest has no mapping for this address.
-inline const SemanticModuleImageMapping* semantic_module_for_address(
-    const SemanticProgramSourceManifest& manifest, const Address& address) {
+inline const SemanticModuleImageMapping* semantic_module_for_address(const SemanticProgramSourceManifest& manifest, const Address& address) {
     // A validated source manifest is ordered by address space and load base, so find the last image base
     // not greater than this address. This keeps repeated provenance mapping logarithmic in module count.
     const auto address_space = address.space.name();
@@ -752,8 +753,7 @@ inline const SemanticModuleImageMapping* semantic_module_for_address(
 /// @param start Address of the first byte in the candidate range.
 /// @param size_bytes Number of bytes that must fit inside the same module mapping.
 /// @return The containing module, or null when the range crosses or misses every mapped image.
-inline const SemanticModuleImageMapping* semantic_module_for_range(
-    const SemanticProgramSourceManifest& manifest, const Address& start, std::uint64_t size_bytes) {
+inline const SemanticModuleImageMapping* semantic_module_for_range(const SemanticProgramSourceManifest& manifest, const Address& start, std::uint64_t size_bytes) {
     if (size_bytes == 0U)
         return nullptr;
     const auto* module = semantic_module_for_address(manifest, start);
@@ -779,8 +779,7 @@ inline bool semantic_digest_label_is_valid(std::string_view value, std::string_v
 /// @param data Digest-only machine data and relocation facts loaded from or staged for the semantic model.
 /// @param source_manifest Canonical module mappings used to map exact ranges and expected image extents.
 /// @return True for a consistent legacy-empty manifest or a fully canonical current data inventory.
-inline bool semantic_program_data_manifest_is_valid(
-    const SemanticProgramDataManifest& data, const SemanticProgramSourceManifest& source_manifest) {
+inline bool semantic_program_data_manifest_is_valid(const SemanticProgramDataManifest& data, const SemanticProgramSourceManifest& source_manifest) {
     constexpr std::size_t maximum_machine_data_rows = 1'000'000U;
     constexpr std::size_t maximum_module_count = 4096U;
     // Schema migrations deliberately preserve a distinct empty representation until current snapshots carry a source
@@ -875,8 +874,8 @@ inline bool semantic_program_data_manifest_is_valid(
         const auto compact_row = data.regions.row_segment().read(absolute_regions.size());
         if (!compact_row)
             return false;
-        absolute_regions.push_back({compact_row->absolute_start.address_space.offset,
-                                    region.absolute_start.offset, region.size_bytes});
+        absolute_regions.push_back(
+            {compact_row->absolute_start.address_space.offset, region.absolute_start.offset, region.size_bytes});
     }
     std::ranges::sort(absolute_regions, [](const auto& left, const auto& right) {
         return std::tuple{left.address_space_key, left.start} <
@@ -994,8 +993,7 @@ inline bool semantic_program_data_manifest_is_valid(
 }
 
 /// Hashes exact storage identity for process-local profile interning; hash equality is always followed by value equality.
-[[nodiscard]] inline std::size_t semantic_profile_hash_storage(
-    const recode::core::StorageLocation& storage) noexcept {
+[[nodiscard]] inline std::size_t semantic_profile_hash_storage(const recode::core::StorageLocation& storage) noexcept {
     auto seed = std::hash<std::string_view>{}(storage.space.name());
     seed ^= std::hash<std::uint64_t>{}(storage.offset) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
     seed ^= std::hash<std::uint32_t>{}(storage.size) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -1079,8 +1077,8 @@ struct SemanticMachineEffectProfileHash final {
 /// Estimates the owned ABI-profile capacity retained by the bounded handoff interner.
 /// @param profile Exact ABI register map whose shared candidate storage is measured.
 /// @return Saturated bytes for the profile object, vector capacities, and owned identity strings.
-[[nodiscard]] inline std::size_t semantic_profile_capacity_bytes(
-    const recode::core::AbiCallingConventionProfile& profile) noexcept {
+[[nodiscard]] inline std::size_t
+semantic_profile_capacity_bytes(const recode::core::AbiCallingConventionProfile& profile) noexcept {
     auto total = sizeof(profile);
     const auto add = [&](std::size_t amount) {
         total = amount > std::numeric_limits<std::size_t>::max() - total
@@ -1115,8 +1113,8 @@ struct SemanticMachineEffectProfileHash final {
 /// Estimates the owned machine-effect profile capacity retained by the bounded handoff interner.
 /// @param profile Exact stack and register-effect contract whose shared candidate storage is measured.
 /// @return Saturated bytes for the profile object, vector capacities, and owned identity strings.
-[[nodiscard]] inline std::size_t semantic_profile_capacity_bytes(
-    const GlobalDfgMachineEffectProfile& profile) noexcept {
+[[nodiscard]] inline std::size_t
+semantic_profile_capacity_bytes(const GlobalDfgMachineEffectProfile& profile) noexcept {
     auto total = sizeof(profile);
     const auto add = [&](std::size_t amount) {
         total = amount > std::numeric_limits<std::size_t>::max() - total
@@ -1311,6 +1309,9 @@ struct SemanticOccurrence final {
     std::uint32_t exact_value_group{std::numeric_limits<std::uint32_t>::max()};
     /// Semantic-domain ID for policy-approved quantity propagation, or UINT32_MAX when unassigned.
     std::uint32_t semantic_domain{std::numeric_limits<std::uint32_t>::max()};
+    /// Exact storage width in bits for value nodes, or zero when the source graph did not provide one.
+    /// Operations and legacy snapshot rows keep the zero sentinel.
+    std::uint32_t value_width_bits{};
 };
 static_assert(std::is_trivially_copyable_v<SemanticOccurrence>);
 
@@ -1379,6 +1380,8 @@ struct SemanticNodeIndexEntry final {
     std::uint32_t exact_value_group{std::numeric_limits<std::uint32_t>::max()};
     /// Semantic-domain ID, or UINT32_MAX when no approved quantity domain contains this occurrence.
     std::uint32_t semantic_domain{std::numeric_limits<std::uint32_t>::max()};
+    /// Exact machine width in bits for SSA value nodes; zero denotes unknown or a non-value node.
+    std::uint32_t value_width_bits{};
 };
 
 /// Fixed row for the sorted durable node directory; variable identity bytes live in a shared flat arena.
@@ -1405,8 +1408,12 @@ struct SemanticNodeIndexRow final {
     std::uint32_t exact_value_group{std::numeric_limits<std::uint32_t>::max()};
     /// Semantic-domain ID, or UINT32_MAX when no approved quantity domain contains this occurrence.
     std::uint32_t semantic_domain{std::numeric_limits<std::uint32_t>::max()};
+    /// Exact machine width in bits for SSA value nodes; stored in the row's previous tail padding.
+    std::uint32_t value_width_bits{};
 };
 static_assert(std::is_trivially_copyable_v<SemanticNodeIndexRow>);
+static_assert(offsetof(SemanticNodeIndexRow, value_width_bits) == 60U);
+static_assert(sizeof(SemanticNodeIndexRow) == 64U);
 
 /// View of one node identity while its owning model generation remains alive and unmodified.
 /// Contiguous tables expose allocation-free strings; page-backed tables attach an owner for the two copied strings so
@@ -1430,6 +1437,8 @@ struct SemanticNodeIndexEntryView final {
     std::uint32_t exact_value_group{std::numeric_limits<std::uint32_t>::max()};
     /// Semantic-domain ID, or UINT32_MAX when no approved quantity domain contains this occurrence.
     std::uint32_t semantic_domain{std::numeric_limits<std::uint32_t>::max()};
+    /// Exact machine width in bits for SSA value nodes; zero denotes unknown or a non-value node.
+    std::uint32_t value_width_bits{};
     /// Owns only this entry's copied identity strings when the source text arena is page-backed.
     std::shared_ptr<const std::vector<char>> owned_identity_text;
 
@@ -1438,7 +1447,7 @@ struct SemanticNodeIndexEntryView final {
     [[nodiscard]] SemanticNodeIndexEntry to_value() const {
         return SemanticNodeIndexEntry{function_index, kind, local_id, occurrence_index,
                                       std::string{stable_anchor}, std::string{canonical_identity}, stability,
-                                      exact_value_group, semantic_domain};
+                                      exact_value_group, semantic_domain, value_width_bits};
     }
 };
 
@@ -1600,7 +1609,8 @@ public:
                                               read_text(row.stable_anchor_offset, row.stable_anchor_size),
                                               read_text(row.canonical_identity_offset,
                                                         row.canonical_identity_size),
-                                              row.stability, row.exact_value_group, row.semantic_domain};
+                                              row.stability, row.exact_value_group, row.semantic_domain,
+                                              row.value_width_bits};
         }
 
         const auto read_text = [&](std::uint64_t offset, std::size_t size) {
@@ -1638,6 +1648,7 @@ public:
                                           text_view(stable_anchor_offset, row.stable_anchor_size),
                                           text_view(canonical_identity_offset, row.canonical_identity_size),
                                           row.stability, row.exact_value_group, row.semantic_domain,
+                                          row.value_width_bits,
                                           std::move(text_owner)};
     }
 
@@ -1670,7 +1681,7 @@ public:
     [[nodiscard]] SemanticOccurrence occurrence(std::size_t index) const {
         const auto entry = (*this)[index];
         return SemanticOccurrence{entry.function_index, entry.kind, entry.local_id,
-                                  entry.exact_value_group, entry.semantic_domain};
+                                  entry.exact_value_group, entry.semantic_domain, entry.value_width_bits};
     }
 
     /// Random-access iterator that adapts identity/fact rows to the established occurrence-value contract.
@@ -1828,11 +1839,10 @@ public:
         rows_.reserve_for_append(1U);
         const auto [stable_offset, canonical_offset] =
             append_identity_text(entry.stable_anchor, entry.canonical_identity);
-        rows_.push_back(SemanticNodeIndexRow{
-            entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
+        rows_.push_back(SemanticNodeIndexRow{entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
             stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
             static_cast<std::uint32_t>(entry.canonical_identity.size()), entry.exact_value_group,
-            entry.semantic_domain});
+            entry.semantic_domain, entry.value_width_bits});
         if (can_extend_occurrence_map) {
             row_by_occurrence_.push_back(static_cast<std::uint32_t>(previous_row_count));
         } else {
@@ -1852,7 +1862,8 @@ public:
         push_back(SemanticNodeIndexEntry{occurrence.function_index, occurrence.kind, occurrence.local_id,
                                          static_cast<std::uint32_t>(size()), {}, {},
                                          SemanticIdentityStability::local_fallback,
-                                         occurrence.exact_value_group, occurrence.semantic_domain});
+                                         occurrence.exact_value_group, occurrence.semantic_domain,
+                                         occurrence.value_width_bits});
     }
 
     /// Updates occurrence memberships while keeping identity and provenance in their single canonical row.
@@ -1865,7 +1876,7 @@ public:
     void modify(std::size_t index, Mutator&& mutator) {
         const auto entry = (*this)[index];
         SemanticOccurrence occurrence{entry.function_index, entry.kind, entry.local_id,
-                                      entry.exact_value_group, entry.semantic_domain};
+                                      entry.exact_value_group, entry.semantic_domain, entry.value_width_bits};
         std::invoke(std::forward<Mutator>(mutator), occurrence);
         const auto row_index = row_index_for_occurrence(index);
         rows_.modify(row_index, [&](SemanticNodeIndexRow& row) {
@@ -1874,6 +1885,7 @@ public:
                 throw std::logic_error{"Semantic occurrence identity changed while updating memberships"};
             row.exact_value_group = occurrence.exact_value_group;
             row.semantic_domain = occurrence.semantic_domain;
+            row.value_width_bits = occurrence.value_width_bits;
         });
     }
 
@@ -1978,7 +1990,7 @@ public:
                 entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
                 stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
                 static_cast<std::uint32_t>(entry.canonical_identity.size()), entry.exact_value_group,
-                entry.semantic_domain});
+                entry.semantic_domain, entry.value_width_bits});
         }
         row_by_occurrence_.clear();
         occurrence_order_matches_rows_ = false;
@@ -2005,11 +2017,11 @@ public:
         rows_.reserve(rows_.capacity());
         const auto [stable_offset, canonical_offset] =
             append_identity_text(entry.stable_anchor, entry.canonical_identity);
-        SemanticNodeIndexRow replacement{
-            entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
+        SemanticNodeIndexRow replacement{entry.function_index,
+                                         entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
             stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
             static_cast<std::uint32_t>(entry.canonical_identity.size()), entry.exact_value_group,
-            entry.semantic_domain};
+            entry.semantic_domain, entry.value_width_bits};
         rows_.replace(index, replacement);
     }
 
@@ -2069,8 +2081,7 @@ private:
     /// @param text Exact descriptor bytes being appended.
     /// @param hash Precomputed dictionary hash for `text`.
     /// @return Existing 32-bit arena offset only after a full byte comparison, or no value.
-    [[nodiscard]] std::optional<std::uint32_t> find_interned_canonical_identity(
-        std::string_view text, std::uint64_t hash) const {
+    [[nodiscard]] std::optional<std::uint32_t> find_interned_canonical_identity(std::string_view text, std::uint64_t hash) const {
         if (text.empty() || canonical_identity_intern_slots_.empty())
             return std::nullopt;
         const auto mask = canonical_identity_intern_slots_.size() - 1U;
@@ -2099,8 +2110,8 @@ private:
         constexpr std::size_t maximum_capacity = 1U << 18U;
         if (canonical_identity_intern_slots_.empty()) {
             canonical_identity_intern_slots_.resize(initial_capacity);
-            canonical_identity_intern_peak_capacity_bytes_ = std::max(
-                canonical_identity_intern_peak_capacity_bytes_, canonical_identity_intern_table_capacity_bytes());
+            canonical_identity_intern_peak_capacity_bytes_ = std::max(canonical_identity_intern_peak_capacity_bytes_,
+                                                                      canonical_identity_intern_table_capacity_bytes());
         }
         const auto exceeds_load = [](std::size_t entries, std::size_t capacity) {
             return entries * 10U > capacity * 7U;
@@ -2120,8 +2131,8 @@ private:
                 replacement[slot_index] = existing;
             }
             canonical_identity_intern_slots_.swap(replacement);
-            canonical_identity_intern_peak_capacity_bytes_ = std::max(
-                canonical_identity_intern_peak_capacity_bytes_, canonical_identity_intern_table_capacity_bytes());
+            canonical_identity_intern_peak_capacity_bytes_ = std::max(canonical_identity_intern_peak_capacity_bytes_,
+                                                                      canonical_identity_intern_table_capacity_bytes());
         }
         return !exceeds_load(canonical_identity_intern_entry_count_ + 1U,
                              canonical_identity_intern_slots_.size());
@@ -2147,8 +2158,7 @@ private:
     /// @param stable_anchor Versioned digest label owned by the new identity row.
     /// @param canonical_identity Exact node-specific preimage retained for post-reload collision verification.
     /// @return Stable digest offset and canonical descriptor offset in the shared text arena.
-    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> append_identity_text(
-        std::string_view stable_anchor, std::string_view canonical_identity) {
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> append_identity_text(std::string_view stable_anchor, std::string_view canonical_identity) {
         if (canonical_identity.size() > std::numeric_limits<std::size_t>::max() - stable_anchor.size() ||
             stable_anchor.size() > std::numeric_limits<std::uint32_t>::max() ||
             canonical_identity.size() > std::numeric_limits<std::uint32_t>::max())
@@ -2180,8 +2190,7 @@ private:
         if (!existing_offset) {
             text_bytes_.append_range(canonical_identity.begin(), canonical_identity.end());
             if (can_index_new_identity)
-                insert_interned_canonical_identity(
-                    canonical_identity, static_cast<std::uint32_t>(canonical_offset), hash);
+                insert_interned_canonical_identity(canonical_identity, static_cast<std::uint32_t>(canonical_offset), hash);
         } else {
             ++canonical_identity_intern_hit_count_;
             const auto saved = static_cast<std::uint64_t>(canonical_identity.size());
@@ -2414,8 +2423,8 @@ public:
     /// @param identity Edge identity appended after existing rows.
     /// @return No value; stable row order is preserved.
     /// @errors Throws std::length_error when text offsets exceed their 32-bit coordinates.
-    void push_back(const SemanticCfgEdgeIdentity& identity) { append_view(SemanticCfgEdgeIdentityView{
-        identity.function_index, identity.local_id, identity.stable_anchor, identity.canonical_identity,
+    void push_back(const SemanticCfgEdgeIdentity& identity) {
+        append_view(SemanticCfgEdgeIdentityView{identity.function_index, identity.local_id, identity.stable_anchor, identity.canonical_identity,
         identity.stability}); }
 
     /// Encodes one moved identity into the fixed row and shared text segments.
@@ -2763,8 +2772,8 @@ public:
                                                           static_cast<std::size_t>(row.access_count)};
             }
         }
-        return SemanticGlobalStorageIdentityView{
-            stable_anchor, canonical_identity, memory_space, module,
+        return SemanticGlobalStorageIdentityView{stable_anchor,
+                                                 canonical_identity, memory_space, module,
             row.has_module_relative_start != 0U ? std::optional<std::uint64_t>{row.module_relative_start}
                                                 : std::nullopt,
             row.absolute_start, row.size_bytes, row.stability, accesses, std::move(access_page_copy),
@@ -3511,6 +3520,25 @@ struct SemanticTypeEvidence final {
     SemanticTypeBoundKind bound_kind{SemanticTypeBoundKind::legacy_symmetric};
     /// Pointee read/write requirement carried by pointer-use evidence, or none for ordinary type observations.
     SemanticPointerAccessCapability pointer_capability{SemanticPointerAccessCapability::none};
+    /// Explicit interpretation range within the subject value; [0,0) means the entire value.
+    /// This fixed-width sentinel keeps whole-value evidence compact while allowing lane-specific evidence.
+    SemanticBitRange subject_bits{};
+    /// Logical value whose type view is represented by this evidence when one exact value is assembled from several
+    /// source fragments. UINT32_MAX means the evidence describes an ordinary whole value or a local slice.
+    std::uint32_t logical_view_anchor_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// First bit in the anchored logical value represented by subject_bits; the represented width is subject_bits'
+    /// width.
+    std::uint32_t logical_view_begin_bit{};
+
+    /// Reports whether the evidence is scoped to an explicit value-bit range.
+    [[nodiscard]] bool has_explicit_subject_bits() const noexcept {
+        return subject_bits.begin_bit != 0U || subject_bits.end_bit != 0U;
+    }
+
+    /// Reports whether subject_bits is a fragment of a wider logical typed value.
+    [[nodiscard]] bool has_logical_view_anchor() const noexcept {
+        return logical_view_anchor_occurrence != std::numeric_limits<std::uint32_t>::max();
+    }
 };
 
 /// Classifies how one source value participates at a machine operation or resolved interprocedural boundary.
@@ -5186,19 +5214,17 @@ public:
         if (!compacted_) {
             const auto& group = staging_.at(index);
             const auto origin = group.origin;
-            return SemanticObjectGroupStorageView{group.id,
-                                           SemanticRowRangeView<std::uint32_t>::borrowed(
-                                               std::span<const std::uint32_t>{group.root_occurrences}),
-                                           SemanticRowRangeView<std::uint32_t>::borrowed(
-                                               std::span<const std::uint32_t>{group.field_indexes}),
+            return SemanticObjectGroupStorageView{
+                group.id,
+                SemanticRowRangeView<std::uint32_t>::borrowed(std::span<const std::uint32_t>{group.root_occurrences}),
+                SemanticRowRangeView<std::uint32_t>::borrowed(std::span<const std::uint32_t>{group.field_indexes}),
                                            SemanticRowRangeView<std::uint32_t>::borrowed(
                                                std::span<const std::uint32_t>{group.related_object_groups}),
                                            group.incomplete,
                                            group.stack_activation_ambiguous, group.observed_layout_shape,
                                            std::move(origin), group.abstract_region, group.lifetime_epoch,
                                            SemanticRowRangeView<std::uint32_t>::borrowed(
-                                               std::span<const std::uint32_t>{
-                                                   group.memory_state_fact_indexes})};
+                                               std::span<const std::uint32_t>{group.memory_state_fact_indexes})};
         }
         const auto row_result = rows_.read(index);
         if (!row_result)
@@ -5242,8 +5268,7 @@ public:
             if (row.has_origin_address != 0U)
                 address = Address{AddressSpaceId{address_space_name_copy(row.origin_address_space)},
                                   row.origin_address_offset};
-            origin = SemanticObjectOrigin{
-                row.origin_kind, address,
+            origin = SemanticObjectOrigin{row.origin_kind, address,
                 row.has_origin_function_scope != 0U ? std::optional<std::uint32_t>{row.origin_function_scope}
                                                     : std::nullopt,
                 row.origin_strength};
@@ -5758,8 +5783,6 @@ struct SemanticFieldObservation final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// True when the memory operation writes the represented bytes.
     bool is_write{};
-    /// Stable client hypothesis identity; empty means this row is grounded only in machine observations.
-    std::string user_hypothesis_id;
     /// Immediate prior field row in the call-projection provenance chain. The first row points to an original local
     /// observation; a projected source may itself be projected, so consumers can reconstruct every call boundary.
     std::optional<std::uint32_t> projection_source_field;
@@ -5809,10 +5832,6 @@ struct SemanticFieldObservationRow final {
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
     /// Context row qualifying this access, or the invalid-index sentinel when absent.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
-    /// First byte in the flat client-hypothesis-text arena.
-    std::uint32_t hypothesis_text_offset{};
-    /// Client-hypothesis-text byte count.
-    std::uint32_t hypothesis_text_size{};
     /// Immediate source field row for call-projected observations, or the invalid-index sentinel.
     std::uint32_t projection_source_field{std::numeric_limits<std::uint32_t>::max()};
     /// Call operation occurrence for a projected field, or the invalid-index sentinel.
@@ -5835,8 +5854,6 @@ struct SemanticFieldObservationViewPayload final {
     std::vector<SemanticAddressIndexTerm> address_terms;
     /// Guard bytes selected for one field observation.
     std::vector<char> guard_text;
-    /// User-hypothesis identity bytes selected for one field observation.
-    std::vector<char> hypothesis_text;
 };
 
 /// Read-only view over one packed field row and its flat payload ranges.
@@ -5868,8 +5885,6 @@ struct SemanticFieldObservationView final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// True when the memory operation writes the represented bytes.
     bool is_write{};
-    /// Stable client hypothesis identity; empty for machine-only facts.
-    std::string_view user_hypothesis_id;
     /// Immediate prior field row in a call-projection provenance chain.
     std::optional<std::uint32_t> projection_source_field;
     /// Call operation occurrence that supplies the projected receiver.
@@ -5898,7 +5913,6 @@ struct SemanticFieldObservationView final {
         value.strength = strength;
         value.context_id = context_id;
         value.is_write = is_write;
-        value.user_hypothesis_id = std::string{user_hypothesis_id};
         value.projection_source_field = projection_source_field;
         value.projection_call_occurrence = projection_call_occurrence;
         value.projection_actual_occurrence = projection_actual_occurrence;
@@ -5908,7 +5922,7 @@ struct SemanticFieldObservationView final {
 };
 
 /// Stores canonical field observations as fixed scalar rows plus flat typed payload arenas.
-/// Construction is append-only except for guard and hypothesis text replacement; copies share immutable spill owners
+/// Construction is append-only except for guard-text replacement; copies share immutable spill owners
 /// through SemanticRowTable and detach before a later projection mutates row membership. Paged numeric side arenas
 /// copy only the selected row ranges into view-owned storage so cache eviction cannot invalidate client spans.
 class SemanticFieldObservationTable final {
@@ -6134,8 +6148,7 @@ public:
                                          selected_bit_mappings.error().message};
             auto& owned = ensure_payload_owner();
             owned.bit_mappings = std::move(*selected_bit_mappings);
-            bit_mappings = std::span<const SemanticBitRangeMapping>{
-                owned.bit_mappings.data(), owned.bit_mappings.size()};
+            bit_mappings = std::span<const SemanticBitRangeMapping>{owned.bit_mappings.data(), owned.bit_mappings.size()};
         } else {
             bit_mappings = arena_range(bit_mappings_, row.bit_mapping_offset, row.bit_mapping_count);
         }
@@ -6145,43 +6158,30 @@ public:
                 throw std::runtime_error{"Cannot read affine field terms: " + selected_address_terms.error().message};
             auto& owned = ensure_payload_owner();
             owned.address_terms = std::move(*selected_address_terms);
-            address_terms = std::span<const SemanticAddressIndexTerm>{
-                owned.address_terms.data(), owned.address_terms.size()};
+            address_terms = std::span<const SemanticAddressIndexTerm>{owned.address_terms.data(), owned.address_terms.size()};
         } else {
             address_terms = arena_range(address_terms_, row.address_term_offset, row.address_term_count);
         }
         std::string_view guard;
-        std::string_view hypothesis;
         if (text_bytes_.is_paged_backed()) {
             // Copy the selected strings because a cache frame may be reused as soon as this read returns.
             auto selected_guard = text_bytes_.read_range(row.guard_text_offset, row.guard_text_size);
             if (!selected_guard)
                 throw std::runtime_error{"Cannot read field guard text: " + selected_guard.error().message};
-            auto selected_hypothesis = text_bytes_.read_range(row.hypothesis_text_offset,
-                                                              row.hypothesis_text_size);
-            if (!selected_hypothesis)
-                throw std::runtime_error{"Cannot read field hypothesis text: " +
-                                         selected_hypothesis.error().message};
             auto& owned = ensure_payload_owner();
             owned.guard_text = std::move(*selected_guard);
-            owned.hypothesis_text = std::move(*selected_hypothesis);
             guard = owned.guard_text.empty()
                         ? std::string_view{}
                         : std::string_view{owned.guard_text.data(), owned.guard_text.size()};
-            hypothesis = owned.hypothesis_text.empty()
-                             ? std::string_view{}
-                             : std::string_view{owned.hypothesis_text.data(), owned.hypothesis_text.size()};
         } else {
             guard = view_text(row.guard_text_offset, row.guard_text_size);
-            hypothesis = view_text(row.hypothesis_text_offset, row.hypothesis_text_size);
         }
         return SemanticFieldObservationView{
             .owner_group = row.owner_group,
             .byte_offset = row.byte_offset,
             .access_width_bytes = row.access_width_bytes,
             .logical_bits = row_has(has_logical_bits)
-                                ? std::optional<SemanticBitRange>{
-                                      SemanticBitRange{row.logical_begin_bit, row.logical_end_bit}}
+                                ? std::optional<SemanticBitRange>{SemanticBitRange{row.logical_begin_bit, row.logical_end_bit}}
                                 : std::nullopt,
             .bit_mappings = bit_mappings,
             .array_stride_bytes = row_has(has_array_stride)
@@ -6196,7 +6196,6 @@ public:
             .strength = row.strength,
             .context_id = row.context_id,
             .is_write = row_has(is_write),
-            .user_hypothesis_id = hypothesis,
             .projection_source_field = row_has(has_projection_source)
                                            ? std::optional<std::uint32_t>{row.projection_source_field}
                                            : std::nullopt,
@@ -6282,7 +6281,6 @@ public:
         row.context_id = value.context_id;
         if (value.is_write)
             row.flags |= is_write;
-        append_text(value.user_hypothesis_id, row.hypothesis_text_offset, row.hypothesis_text_size);
         if (value.projection_source_field) {
             row.flags |= has_projection_source;
             row.projection_source_field = *value.projection_source_field;
@@ -6338,7 +6336,6 @@ public:
             row.bit_mapping_offset += mapping_base;
             row.address_term_offset += address_term_base;
             row.guard_text_offset += text_base;
-            row.hypothesis_text_offset += text_base;
             rows_.push_back(std::move(row));
         }
         bit_mappings_.append_range(source.bit_mappings_.begin(), source.bit_mappings_.end());
@@ -6358,16 +6355,6 @@ public:
         rows_.replace(index, row);
     }
 
-    /// Replaces only the client hypothesis identity for one field row.
-    /// @param index Dense field row to update.
-    /// @param text New stable hypothesis identity, or empty for a machine-only fact.
-    /// @return No value; the previous arena bytes remain unreachable until final table spill/rebuild.
-    /// @errors Throws std::out_of_range for an invalid row and std::length_error for an oversized arena.
-    void replace_hypothesis(std::size_t index, std::string_view text) {
-        auto row = read_row(index);
-        append_text(text, row.hypothesis_text_offset, row.hypothesis_text_size);
-        rows_.replace(index, row);
-    }
 
     /// Replaces the optional callsite handle used to validate projected field provenance.
     /// @param index Dense field row whose callsite handle changes.
@@ -6540,7 +6527,7 @@ private:
     SemanticRowTable<SemanticBitRangeMapping> bit_mappings_;
     /// Flat affine address-index terms shared by all field rows.
     SemanticRowTable<SemanticAddressIndexTerm> address_terms_;
-    /// Flat guard and client-hypothesis UTF-8 bytes addressed by row ranges.
+    /// Flat guard UTF-8 bytes addressed by row ranges.
     SemanticRowTable<char> text_bytes_;
 };
 
@@ -7843,8 +7830,7 @@ public:
                                              row.typed_predicate_count);
             context.guard_routes = range(guard_alternatives_, row.guard_alternative_offset,
                                          row.guard_alternative_count);
-            context.guard_predicate_arena = std::span<const SemanticGuardPredicate>{
-                guard_predicates_.data(), guard_predicates_.size()};
+            context.guard_predicate_arena = std::span<const SemanticGuardPredicate>{guard_predicates_.data(), guard_predicates_.size()};
             return context;
         }
 
@@ -8163,8 +8149,7 @@ private:
         typed_predicates_.append_range(context.typed_predicates.begin(), context.typed_predicates.end());
         for (const auto& route : context.guard_alternatives) {
             const auto predicate_count = checked_count(route.predicates.size());
-            guard_alternatives_.push_back(SemanticGuardAlternativeRow{
-                route_predicate_offset, predicate_count, static_cast<std::uint8_t>(route.complete)});
+            guard_alternatives_.push_back(SemanticGuardAlternativeRow{route_predicate_offset, predicate_count, static_cast<std::uint8_t>(route.complete)});
             guard_predicates_.append_range(route.predicates.begin(), route.predicates.end());
             route_predicate_offset += predicate_count;
         }
@@ -8295,12 +8280,12 @@ enum class SemanticRelationRuleId : std::uint16_t {
     call_return_binding = 13U,
     /// An explicit environment contract binds a registration capture or dispatch event to a callback.
     external_callback_binding = 14U,
-    /// A client-supplied hypothesis directly establishes the represented relation.
-    user_hypothesis = 15U,
     /// Two exact accesses constrain one compatible field slot across separate function bodies.
     field_slot_type_compatibility = 16U,
     /// A STORE-side type alternative flows to a LOAD-side value, with consumer requirements flowing back.
     field_slot_type_assignability = 17U,
+    /// Explicit SameType evidence permits compatible field-slot constraints across distinct owner views.
+    same_type_field_slot_type_transport = 18U,
 };
 
 /// States how explicitly listed logical premises within one derivation combine.
@@ -8354,8 +8339,6 @@ struct SemanticRelationFact final {
     std::string guard{"true"};
     /// Transformation semantics retained separately from path certainty and range precision.
     SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
-    /// Stable client hypothesis identity; empty means the relation was derived from machine facts.
-    std::string user_hypothesis_id;
     /// Signed byte displacement for an address expression, or a byte-relative destination view for a subobject
     /// relation. A subobject relation describes an adjusted pointer view, not allocation identity or type equality.
     std::optional<std::int64_t> byte_displacement;
@@ -8404,10 +8387,6 @@ struct SemanticRelationFactRow final {
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
     /// Transformation semantics retained separately from certainty and range precision.
     SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
-    /// First UTF-8 byte of the client hypothesis identity.
-    std::uint32_t hypothesis_offset{};
-    /// Number of hypothesis identity bytes.
-    std::uint32_t hypothesis_size{};
     /// First UTF-8 byte of the external environment contract identity.
     std::uint32_t environment_contract_offset{};
     /// Number of environment contract identity bytes.
@@ -8451,8 +8430,6 @@ struct SemanticRelationFactViewPayload final {
     std::vector<std::uint32_t> support_bundle_occurrences;
     /// Guard bytes selected for this relation.
     std::vector<char> guard_text;
-    /// User-hypothesis identity bytes selected for this relation.
-    std::vector<char> hypothesis_text;
     /// Environment-contract identity bytes selected for this relation.
     std::vector<char> environment_contract_text;
 };
@@ -8490,8 +8467,6 @@ struct SemanticRelationFactView final {
     std::string_view guard{"true"};
     /// Transformation semantics retained separately from path certainty and range precision.
     SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
-    /// Stable client hypothesis identity; empty means machine-derived relation.
-    std::string_view user_hypothesis_id;
     /// Signed byte displacement for an address expression or rebased subobject view.
     std::optional<std::int64_t> byte_displacement;
     /// Stable provider contract authorizing an opaque asynchronous callback edge.
@@ -8580,7 +8555,6 @@ struct SemanticRelationFactView final {
         value.strength = strength;
         value.guard = std::string{guard};
         value.transformation = transformation;
-        value.user_hypothesis_id = std::string{user_hypothesis_id};
         value.byte_displacement = byte_displacement;
         value.environment_contract_id = std::string{environment_contract_id};
         value.support_bundles_complete = support_bundles_complete;
@@ -8815,8 +8789,8 @@ public:
                 arena_begin = 0U;
             if (arena_end < arena_begin)
                 throw std::logic_error{"Semantic relation proof bundle ranges are not representable"};
-            auto selected_bundle_occurrences = support_bundle_occurrences_.read_range(
-                arena_begin, arena_end - arena_begin);
+            auto selected_bundle_occurrences =
+                support_bundle_occurrences_.read_range(arena_begin, arena_end - arena_begin);
             if (!selected_bundle_occurrences)
                 throw std::runtime_error{"Cannot read relation proof occurrence payloads: " +
                                          selected_bundle_occurrences.error().message};
@@ -8837,23 +8811,17 @@ public:
         } else {
             support_occurrences = support_range(row.support_offset, row.support_count);
             support_bundle_rows = support_bundle_range(row.support_bundle_offset, row.support_bundle_count);
-            support_bundle_occurrence_arena = std::span<const std::uint32_t>{
-                support_bundle_occurrences_.data(), support_bundle_occurrences_.size()};
+            support_bundle_occurrence_arena = std::span<const std::uint32_t>{support_bundle_occurrences_.data(), support_bundle_occurrences_.size()};
         }
         std::string_view guard;
-        std::string_view hypothesis;
         std::string_view environment_contract;
         if (text_bytes_.is_paged_backed()) {
             // Own the selected strings before releasing each short page lease to the shared cache.
             auto selected_guard = text_bytes_.read_range(row.guard_offset, row.guard_size);
             if (!selected_guard)
                 throw std::runtime_error{"Cannot read relation guard text: " + selected_guard.error().message};
-            auto selected_hypothesis = text_bytes_.read_range(row.hypothesis_offset, row.hypothesis_size);
-            if (!selected_hypothesis)
-                throw std::runtime_error{"Cannot read relation hypothesis text: " +
-                                         selected_hypothesis.error().message};
-            auto selected_environment_contract = text_bytes_.read_range(
-                row.environment_contract_offset, row.environment_contract_size);
+            auto selected_environment_contract =
+                text_bytes_.read_range(row.environment_contract_offset, row.environment_contract_size);
             if (!selected_environment_contract)
                 throw std::runtime_error{"Cannot read relation environment-contract text: " +
                                          selected_environment_contract.error().message};
@@ -8861,21 +8829,16 @@ public:
                 payload_owner = std::make_shared<SemanticRelationFactViewPayload>();
             auto& owned = *payload_owner;
             owned.guard_text = std::move(*selected_guard);
-            owned.hypothesis_text = std::move(*selected_hypothesis);
             owned.environment_contract_text = std::move(*selected_environment_contract);
             guard = owned.guard_text.empty()
                         ? std::string_view{}
                         : std::string_view{owned.guard_text.data(), owned.guard_text.size()};
-            hypothesis = owned.hypothesis_text.empty()
-                             ? std::string_view{}
-                             : std::string_view{owned.hypothesis_text.data(), owned.hypothesis_text.size()};
             environment_contract = owned.environment_contract_text.empty()
                                        ? std::string_view{}
                                        : std::string_view{owned.environment_contract_text.data(),
                                                           owned.environment_contract_text.size()};
         } else {
             guard = view_text(row.guard_offset, row.guard_size);
-            hypothesis = view_text(row.hypothesis_offset, row.hypothesis_size);
             environment_contract = view_text(row.environment_contract_offset,
                                               row.environment_contract_size);
         }
@@ -8901,7 +8864,6 @@ public:
             .strength = row.strength,
             .guard = guard,
             .transformation = row.transformation,
-            .user_hypothesis_id = hypothesis,
             .byte_displacement = has(has_byte_displacement)
                                      ? std::optional<std::int64_t>{row.byte_displacement}
                                      : std::nullopt,
@@ -8990,7 +8952,6 @@ public:
             row.support_offset += support_base;
             row.support_bundle_offset += bundle_base;
             row.guard_offset += text_base;
-            row.hypothesis_offset += text_base;
             row.environment_contract_offset += text_base;
             rows_.push_back(std::move(row));
         }
@@ -9073,7 +9034,7 @@ public:
     /// @return Flat support-bundle occurrence segment.
     [[nodiscard]] auto& support_bundle_occurrence_segment() noexcept { return support_bundle_occurrences_; }
 
-    /// Exposes shared guard/hypothesis/environment text to an atomic shared spill writer.
+    /// Exposes shared guard/environment text to an atomic shared spill writer.
     /// @return Mutable flat UTF-8 byte segment.
     [[nodiscard]] auto& text_segment() noexcept { return text_bytes_; }
 
@@ -9166,7 +9127,6 @@ private:
         append_text(value.guard, row.guard_offset, row.guard_size);
         row.strength = value.strength;
         row.transformation = value.transformation;
-        append_text(value.user_hypothesis_id, row.hypothesis_offset, row.hypothesis_size);
         if (value.byte_displacement) {
             row.flags |= has_byte_displacement;
             row.byte_displacement = *value.byte_displacement;
@@ -9230,13 +9190,11 @@ private:
     /// @param count Number of contiguous bundle rows.
     /// @return Empty or bounded span into the bundle directory.
     /// @errors Throws std::logic_error when the range exceeds the directory.
-    [[nodiscard]] std::span<const SemanticRelationSupportBundleRow> support_bundle_range(
-        std::uint32_t offset, std::uint32_t count) const {
+    [[nodiscard]] std::span<const SemanticRelationSupportBundleRow> support_bundle_range(std::uint32_t offset, std::uint32_t count) const {
         if (offset > support_bundle_rows_.size() || count > support_bundle_rows_.size() - offset)
             throw std::logic_error{"Semantic relation support-bundle range is outside its directory"};
         return count == 0U ? std::span<const SemanticRelationSupportBundleRow>{}
-                           : std::span<const SemanticRelationSupportBundleRow>{
-                                 support_bundle_rows_.data() + offset, static_cast<std::size_t>(count)};
+                           : std::span<const SemanticRelationSupportBundleRow>{support_bundle_rows_.data() + offset, static_cast<std::size_t>(count)};
     }
 
     /// Returns one text subrange while avoiding pointer arithmetic for empty strings.
@@ -9256,32 +9214,8 @@ private:
     SemanticRowTable<SemanticRelationSupportBundleRow> support_bundle_rows_;
     /// Flat source occurrence handles grouped by their original relation producer.
     SemanticRowTable<std::uint32_t> support_bundle_occurrences_;
-    /// Flat guard, hypothesis, and environment-contract UTF-8 bytes.
+    /// Flat guard and environment-contract UTF-8 bytes.
     SemanticRowTable<char> text_bytes_;
-};
-
-/// Selects one reversible client assertion that adds an interpretation without editing machine-derived facts.
-enum class SemanticUserHypothesisKind : std::uint8_t {
-    /// The two selected value occurrences should be treated as one source type for this model generation.
-    same_type,
-    /// A machine-observed field access is hypothesized at a caller-supplied byte offset and optional bit range.
-    field_layout,
-};
-
-/// Describes one stable, replaceable client hypothesis applied to a machine-derived semantic model.
-struct SemanticUserHypothesis final {
-    /// Caller-stable nonempty identity used to trace or revoke this assertion.
-    std::string id;
-    /// Interpretation relation proposed by the client.
-    SemanticUserHypothesisKind kind{SemanticUserHypothesisKind::same_type};
-    /// First value endpoint for SameType, or the observed LOAD/STORE operation for field_layout.
-    StableGlobalDfgNodeRef subject;
-    /// Second value endpoint required only for SameType.
-    std::optional<StableGlobalDfgNodeRef> related_value;
-    /// Signed owner-relative byte offset required only for field_layout.
-    std::optional<std::int64_t> field_byte_offset;
-    /// Optional logical lane in the existing physical access; absent preserves its whole-access interpretation.
-    std::optional<SemanticBitRange> logical_bits;
 };
 
 /// Records one bounded analysis limitation and its strongest unambiguous source coordinates.
@@ -9504,7 +9438,8 @@ public:
             throw std::logic_error{"A page-backed frontier requires owning access through get()"};
         const auto& row = rows_[index];
         validate_row(row);
-        return SemanticFrontierView{text_range(row.reason_offset, row.reason_size),
+        return SemanticFrontierView{
+            text_range(row.reason_offset, row.reason_size),
                                     row.has_occurrence != 0U
                                         ? std::optional<std::uint32_t>{row.occurrence}
                                         : std::nullopt,
@@ -9514,8 +9449,7 @@ public:
                                     text_range(row.explanation_offset, row.explanation_size),
                                     row.context_id,
                                     row.has_bit_range != 0U
-                                        ? std::optional<SemanticBitRange>{
-                                              SemanticBitRange{row.bit_range_begin, row.bit_range_end}}
+                                        ? std::optional<SemanticBitRange>{SemanticBitRange{row.bit_range_begin, row.bit_range_end}}
                                         : std::nullopt};
     }
 
@@ -9549,7 +9483,8 @@ public:
             throw std::runtime_error{"A page-backed semantic frontier row could not be read: " +
                                      row.error().message};
         validate_row(*row);
-        return SemanticFrontier{copy_text_range(row->reason_offset, row->reason_size),
+        return SemanticFrontier{
+            copy_text_range(row->reason_offset, row->reason_size),
                                 row->has_occurrence != 0U
                                     ? std::optional<std::uint32_t>{row->occurrence}
                                     : std::nullopt,
@@ -9559,8 +9494,7 @@ public:
                                 copy_text_range(row->explanation_offset, row->explanation_size),
                                 row->context_id,
                                 row->has_bit_range != 0U
-                                    ? std::optional<SemanticBitRange>{
-                                          SemanticBitRange{row->bit_range_begin, row->bit_range_end}}
+                                    ? std::optional<SemanticBitRange>{SemanticBitRange{row->bit_range_begin, row->bit_range_end}}
                                     : std::nullopt};
     }
 
@@ -10590,8 +10524,8 @@ public:
     [[nodiscard]] SemanticIndirectCallTargetFactView view(std::size_t index) const {
         const auto row = read_row(index);
         validate_row_ranges(row);
-        SemanticIndirectCallTargetFactView result{
-            row.call_occurrence, {}, {}, {}, {}, {},
+        SemanticIndirectCallTargetFactView result{row.call_occurrence,
+                                                  {}, {}, {}, {}, {},
             (text_bytes_.empty() || text_bytes_.is_paged_backed())
                 ? std::string_view{} : std::string_view{text_bytes_.data(), text_bytes_.size()},
             row.residual_unknown != 0U, row.expression_resolution_complete != 0U, {}};
@@ -10608,8 +10542,8 @@ public:
                 owned->value_flow_edges = read_range(value_flow_edges_, row.value_flow_offset, row.value_flow_count,
                                                      "indirect-call value-flow proof");
             if (candidate_functions_.is_paged_backed())
-                owned->candidate_function_indexes = read_range(
-                    candidate_functions_, row.candidate_function_offset, row.candidate_function_count,
+                owned->candidate_function_indexes =
+                    read_range(candidate_functions_, row.candidate_function_offset, row.candidate_function_count,
                     "indirect-call candidate functions");
             const bool candidate_dictionary_is_paged = address_spaces_.is_paged_backed() ||
                 text_bytes_.is_paged_backed();
@@ -10652,8 +10586,8 @@ public:
                                                         entry.address_space_index);
                     if (found == referenced_address_spaces.end() || *found != entry.address_space_index)
                         throw std::logic_error{"Indirect-call candidate dictionary rebasing lost a referenced space"};
-                    entry.address_space_index = checked_count(static_cast<std::size_t>(
-                        std::distance(referenced_address_spaces.begin(), found)));
+                    entry.address_space_index = checked_count(
+                        static_cast<std::size_t>(std::distance(referenced_address_spaces.begin(), found)));
                 }
                 result.address_space_text = owned->address_space_text.empty()
                     ? std::string_view{}
@@ -10763,8 +10697,8 @@ public:
         for (const auto& entry : source.candidate_entries_) {
             if (entry.address_space_index >= address_space_remap.size())
                 throw std::logic_error{"Decoded indirect-call entry references a missing address space"};
-            candidate_entries_.push_back(SemanticIndirectCallAddressRow{
-                address_space_remap[entry.address_space_index], entry.offset});
+            candidate_entries_.push_back(
+                SemanticIndirectCallAddressRow{address_space_remap[entry.address_space_index], entry.offset});
         }
         for (const auto& source_row : source.rows_) {
             auto row = source_row;
@@ -11026,8 +10960,8 @@ private:
         candidate_entries_.reserve_for_append(fact.candidate_entries.size());
         rows_.reserve_for_append(1U);
         for (const auto& entry : fact.candidate_entries)
-            candidate_entries_.push_back(SemanticIndirectCallAddressRow{
-                intern_address_space(entry.space.name()), entry.offset});
+            candidate_entries_.push_back(
+                SemanticIndirectCallAddressRow{intern_address_space(entry.space.name()), entry.offset});
         image_reads_.append_range(std::make_move_iterator(fact.image_read_indexes.begin()),
                                   std::make_move_iterator(fact.image_read_indexes.end()));
         value_flow_edges_.append_range(std::make_move_iterator(fact.value_flow_edges.begin()),
@@ -11585,7 +11519,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v48"};
+    std::string rule_set_version{"program-semantic-model.rules.v52"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     SemanticExternalEffectContractTable<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.
@@ -11620,8 +11554,8 @@ struct ProgramSemanticModel final {
 /// @param model Immutable semantic model whose port table owns the range.
 /// @param occurrence_index Dense semantic occurrence handle being inspected.
 /// @return Exact address-space-qualified storage, or no value when the occurrence is not an input port.
-[[nodiscard]] inline std::optional<StorageLocation> semantic_implicit_entry_port_storage(
-    const ProgramSemanticModel& model, std::uint32_t occurrence_index) {
+[[nodiscard]] inline std::optional<StorageLocation>
+semantic_implicit_entry_port_storage(const ProgramSemanticModel& model, std::uint32_t occurrence_index) {
     const auto fact = std::ranges::lower_bound(model.implicit_entry_ports, occurrence_index, {},
                                                &SemanticImplicitEntryPortFact::occurrence_index);
     if (fact == model.implicit_entry_ports.end() || fact->occurrence_index != occurrence_index ||
@@ -11637,8 +11571,8 @@ struct ProgramSemanticModel final {
 /// @param row Fixed-layout group row containing the generation-local member coordinates.
 /// @return Lifetime-safe member range, or an empty range if the row range is invalid or empty.
 /// @invariants Published models validate every row range before exposure; the empty fallback keeps diagnostics safe.
-[[nodiscard]] inline SemanticRowRangeView<std::uint32_t> semantic_exact_value_group_members(
-    const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) {
+[[nodiscard]] inline SemanticRowRangeView<std::uint32_t>
+semantic_exact_value_group_members(const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) {
     const auto member_count = model.exact_value_group_members.size();
     if (row.member_offset > member_count || row.member_count > member_count - row.member_offset ||
         row.member_count == 0U)
@@ -11651,8 +11585,7 @@ struct ProgramSemanticModel final {
 /// @param model Immutable model owning the fixed row and flat member arena.
 /// @param row Fixed-layout group row to expand for a value-oriented result.
 /// @return Group value with an independently owned, canonically ordered member vector.
-[[nodiscard]] inline SemanticExactValueGroup semantic_exact_value_group(
-    const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) {
+[[nodiscard]] inline SemanticExactValueGroup semantic_exact_value_group(const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) {
     const auto members = semantic_exact_value_group_members(model, row);
     return SemanticExactValueGroup{row.id, std::vector<std::uint32_t>{members.begin(), members.end()}};
 }
@@ -11673,8 +11606,8 @@ inline void append_semantic_exact_value_group(ProgramSemanticModel& model, Seman
     model.exact_value_group_members.reserve_for_append(group.members.size());
     model.exact_value_groups.reserve_for_append(1U);
     model.exact_value_group_members.append_range(group.members.begin(), group.members.end());
-    model.exact_value_groups.push_back(SemanticExactValueGroupRow{
-        group.id, member_offset, static_cast<std::uint64_t>(group.members.size())});
+    model.exact_value_groups.push_back(
+        SemanticExactValueGroupRow{group.id, member_offset, static_cast<std::uint64_t>(group.members.size())});
 }
 
 /// Appends a streamed batch of exact-value groups and rebases every flat member range.
@@ -11703,7 +11636,8 @@ inline void append_semantic_exact_value_groups(ProgramSemanticModel& destination
     auto expected_group_id = destination.exact_value_groups.size();
     for (const auto& source_row : source.exact_value_groups) {
         if (source_row.id != expected_group_id)
-            throw std::invalid_argument{"Source exact-value group IDs are not contiguous in the destination generation"};
+            throw std::invalid_argument{
+                "Source exact-value group IDs are not contiguous in the destination generation"};
         ++expected_group_id;
         if (source_row.member_offset != expected_source_offset ||
             source_row.member_offset > source_member_count ||
@@ -11760,8 +11694,7 @@ inline void append_semantic_exact_value_groups(ProgramSemanticModel& destination
 /// @param row Fixed-layout domain row containing generation-local member coordinates.
 /// @return Lifetime-safe member range, or an empty range when the row range is invalid or empty.
 /// @invariants Published models validate contiguous in-bounds ranges; the empty fallback makes diagnostics safe.
-[[nodiscard]] inline SemanticRowRangeView<std::uint32_t> semantic_domain_members(
-    const ProgramSemanticModel& model, const SemanticDomainRow& row) {
+[[nodiscard]] inline SemanticRowRangeView<std::uint32_t> semantic_domain_members(const ProgramSemanticModel& model, const SemanticDomainRow& row) {
     const auto member_count = model.semantic_domain_members.size();
     if (row.member_offset > member_count || row.member_count > member_count - row.member_offset ||
         row.member_count == 0U)
@@ -11775,8 +11708,8 @@ inline void append_semantic_exact_value_groups(ProgramSemanticModel& destination
 /// @param row Fixed-layout domain row containing generation-local rule coordinates.
 /// @return Lifetime-safe rule range, or an empty range when the row range is invalid or empty.
 /// @invariants Published models validate contiguous in-bounds ranges and supported enum values.
-[[nodiscard]] inline SemanticRowRangeView<SemanticDomainRuleKind> semantic_domain_rule_kinds(
-    const ProgramSemanticModel& model, const SemanticDomainRow& row) {
+[[nodiscard]] inline SemanticRowRangeView<SemanticDomainRuleKind>
+semantic_domain_rule_kinds(const ProgramSemanticModel& model, const SemanticDomainRow& row) {
     const auto rule_count = model.semantic_domain_rules.size();
     if (row.rule_offset > rule_count || row.rule_count > rule_count - row.rule_offset || row.rule_count == 0U)
         return {};
@@ -11833,8 +11766,7 @@ inline void append_semantic_domain(ProgramSemanticModel& model, std::uint32_t id
     model.semantic_domains.reserve_for_append(1U);
     model.semantic_domain_members.append_range(members.begin(), members.end());
     model.semantic_domain_rules.append_range(rules.begin(), rules.end());
-    model.semantic_domains.push_back(SemanticDomainRow{
-        id, member_offset, static_cast<std::uint64_t>(members.size()), rule_offset,
+    model.semantic_domains.push_back(SemanticDomainRow{id, member_offset, static_cast<std::uint64_t>(members.size()), rule_offset,
         static_cast<std::uint64_t>(rules.size())});
 }
 
@@ -11949,15 +11881,14 @@ inline void append_semantic_domains(ProgramSemanticModel& destination, const Pro
 /// @param row Fixed-layout points-to row containing the generation-local range.
 /// @return Lifetime-safe support range, or an empty range if the row range is invalid or empty.
 /// @invariants Published models validate every row range before exposure; the empty fallback keeps diagnostics safe.
-[[nodiscard]] inline SemanticRowRangeView<std::uint32_t> semantic_points_to_supports(
-    const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) {
+[[nodiscard]] inline SemanticRowRangeView<std::uint32_t>
+semantic_points_to_supports(const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) {
     const auto support_count = model.points_to_support_occurrences.size();
     if (row.support_occurrence_offset > support_count ||
         row.support_occurrence_count > support_count - row.support_occurrence_offset ||
         row.support_occurrence_count == 0U)
         return {};
-    return model.points_to_support_occurrences.read_range_view(
-        static_cast<std::size_t>(row.support_occurrence_offset),
+    return model.points_to_support_occurrences.read_range_view(static_cast<std::size_t>(row.support_occurrence_offset),
         static_cast<std::size_t>(row.support_occurrence_count));
 }
 
@@ -11965,8 +11896,7 @@ inline void append_semantic_domains(ProgramSemanticModel& destination, const Pro
 /// @param model Immutable model owning the fixed row and its flat support array.
 /// @param row Fixed-layout points-to row to expand for an owning query result.
 /// @return Value-oriented fact with an independently owned support-occurrence vector.
-[[nodiscard]] inline SemanticPointsToFact semantic_points_to_fact(
-    const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) {
+[[nodiscard]] inline SemanticPointsToFact semantic_points_to_fact(const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) {
     const auto supports = semantic_points_to_supports(model, row);
     return SemanticPointsToFact{row.pointer_occurrence, row.region_id, row.target_object_group, row.context_id,
                                 std::vector<std::uint32_t>{supports.begin(), supports.end()}, row.strength,
@@ -11991,8 +11921,8 @@ inline void append_semantic_points_to_fact(ProgramSemanticModel& model, Semantic
     model.points_to_facts.reserve_for_append(1U);
     model.points_to_support_occurrences.append_range(fact.support_occurrences.begin(),
                                                       fact.support_occurrences.end());
-    model.points_to_facts.push_back(SemanticPointsToFactRow{
-        fact.pointer_occurrence, fact.region_id, fact.target_object_group, fact.context_id, support_offset,
+    model.points_to_facts.push_back(
+        SemanticPointsToFactRow{fact.pointer_occurrence, fact.region_id, fact.target_object_group, fact.context_id, support_offset,
         static_cast<std::uint64_t>(fact.support_occurrences.size()), fact.strength, fact.target_set_open,
         fact.byte_displacement});
 }
@@ -12124,8 +12054,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
             }
         }
         for (const auto occurrence : occurrences)
-            index.memory_state_facts_by_occurrence.push_back(
-                SemanticOccurrencePosting{occurrence, state_index});
+            index.memory_state_facts_by_occurrence.push_back(SemanticOccurrencePosting{occurrence, state_index});
     }
     for (std::uint32_t points_to_index = 0; points_to_index < model.points_to_facts.size(); ++points_to_index) {
         const auto fact_result = model.points_to_facts.read(points_to_index);
@@ -12137,8 +12066,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         const auto supports = semantic_points_to_supports(model, fact);
         occurrences.insert(supports.begin(), supports.end());
         for (const auto occurrence : occurrences)
-            index.points_to_facts_by_occurrence.push_back(
-                SemanticOccurrencePosting{occurrence, points_to_index});
+            index.points_to_facts_by_occurrence.push_back(SemanticOccurrencePosting{occurrence, points_to_index});
     }
     for (std::uint32_t escape_index = 0; escape_index < model.escape_facts.size(); ++escape_index) {
         const auto fact_result = model.escape_facts.read(escape_index);
@@ -12162,8 +12090,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     }
     for (std::uint32_t frontier_index = 0; frontier_index < model.frontiers.size(); ++frontier_index)
         if (const auto occurrence = model.frontiers.occurrence_at(frontier_index))
-            index.frontiers_by_occurrence.push_back(
-                SemanticOccurrencePosting{*occurrence, frontier_index});
+            index.frontiers_by_occurrence.push_back(SemanticOccurrencePosting{*occurrence, frontier_index});
     for (std::uint32_t read_index = 0; read_index < model.machine_data_reads.size(); ++read_index)
         index.machine_data_reads_by_occurrence.push_back(
             SemanticOccurrencePosting{model.machine_data_reads.load_occurrence_at(read_index), read_index});
@@ -12185,7 +12112,8 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         });
     };
     order_postings(index.relations_by_occurrence);
-    index.call_bindings_by_context.sort([](const SemanticContextRelationPosting& left,
+    index.call_bindings_by_context.sort(
+        [](const SemanticContextRelationPosting& left,
                                            const SemanticContextRelationPosting& right) {
         return std::tie(left.context_id, left.relation_index) <
                std::tie(right.context_id, right.relation_index);
@@ -12205,8 +12133,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         if (use.related_occurrence)
             occurrences.insert(*use.related_occurrence);
         for (const auto occurrence : occurrences)
-            index.use_observations_by_occurrence.push_back(
-                SemanticOccurrencePosting{occurrence, use_index});
+            index.use_observations_by_occurrence.push_back(SemanticOccurrencePosting{occurrence, use_index});
     }
     order_postings(index.use_observations_by_occurrence);
     order_postings(index.frontiers_by_occurrence);
@@ -12225,8 +12152,8 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param model Model whose function manifest and node indexes own the referenced identity.
 /// @param node Stable reference produced for an earlier or current model generation.
 /// @return Matching node-index view, or no value for stale, absent, or unanchored identities.
-[[nodiscard]] inline std::optional<SemanticNodeIndexEntryView> find_semantic_node_identity(
-    const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node) {
+[[nodiscard]] inline std::optional<SemanticNodeIndexEntryView>
+find_semantic_node_identity(const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node) {
     if (node.function_anchor.empty() || node.function_content_id.empty())
         return std::nullopt;
     const auto function = std::ranges::find(model.functions, node.function_anchor,
@@ -12291,11 +12218,10 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param occurrence_index Dense row in ProgramSemanticModel::occurrences.
 /// @return Content-qualified node reference that does not contain process-local graph revisions.
 /// @errors Returns invalid_argument when occurrence_index or its function manifest reference is out of range.
-[[nodiscard]] inline Result<StableGlobalDfgNodeRef> stable_node_reference(
-    const ProgramSemanticModel& model, std::uint32_t occurrence_index) {
+[[nodiscard]] inline Result<StableGlobalDfgNodeRef> stable_node_reference(const ProgramSemanticModel& model, std::uint32_t occurrence_index) {
     if (occurrence_index >= model.occurrences.size())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic occurrence index is outside the model"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic occurrence index is outside the model"));
     const auto& occurrence = model.occurrences[occurrence_index];
     if (occurrence.function_index >= model.functions.size())
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -12313,13 +12239,14 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
             end = middle;
     }
     if (begin >= model.occurrences.size())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic occurrence has no canonical node-index row"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic occurrence has no canonical node-index row"));
     const auto row = model.occurrences.view(begin);
     if (std::tuple{row.function_index, row.kind, row.local_id} != key || row.occurrence_index != occurrence_index)
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic occurrence has no canonical node-index row"));
-    return StableGlobalDfgNodeRef{function.function_anchor, function.function_content_id,
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic occurrence has no canonical node-index row"));
+    return StableGlobalDfgNodeRef{
+        function.function_anchor,      function.function_content_id,
                                   occurrence.kind, occurrence.local_id, std::nullopt,
                                   std::string{row.stable_anchor}};
 }
@@ -12328,15 +12255,14 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param model Model owning the edge identity and its function manifest.
 /// @param edge_index Dense row in ProgramSemanticModel::cfg_edge_identities.
 /// @return Stable edge reference or invalid_argument if the directory row is inconsistent.
-[[nodiscard]] inline Result<StableGlobalDfgEdgeRef> stable_cfg_edge_reference(
-    const ProgramSemanticModel& model, std::uint32_t edge_index) {
+[[nodiscard]] inline Result<StableGlobalDfgEdgeRef> stable_cfg_edge_reference(const ProgramSemanticModel& model, std::uint32_t edge_index) {
     if (edge_index >= model.cfg_edge_identities.size())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic CFG edge index is outside the model"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic CFG edge index is outside the model"));
     const auto edge = model.cfg_edge_identities.view(edge_index);
     if (edge.function_index >= model.functions.size() || edge.stable_anchor.empty())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic CFG edge identity is incomplete"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic CFG edge identity is incomplete"));
     const auto& function = model.functions[edge.function_index];
     return StableGlobalDfgEdgeRef{function.function_anchor, function.function_content_id,
                                   std::string{edge.stable_anchor}, edge.local_id};
@@ -12346,8 +12272,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param model Model generation that owns the edge directory and current content manifests.
 /// @param edge Stable edge reference produced for an earlier or current model generation.
 /// @return Current local edge ID when owner content and canonical edge identity still match; otherwise no value.
-[[nodiscard]] inline std::optional<GlobalDfgId> resolve_stable_cfg_edge(
-    const ProgramSemanticModel& model, const StableGlobalDfgEdgeRef& edge) {
+[[nodiscard]] inline std::optional<GlobalDfgId> resolve_stable_cfg_edge(const ProgramSemanticModel& model, const StableGlobalDfgEdgeRef& edge) {
     if (edge.function_anchor.empty() || edge.function_content_id.empty())
         return std::nullopt;
     const auto function = std::ranges::find(model.functions, edge.function_anchor,
@@ -12384,15 +12309,14 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param model Model owning the canonical global-storage directory.
 /// @param storage_index Dense row in ProgramSemanticModel::global_storage_identities.
 /// @return Stable content-addressed range reference or invalid_argument for an absent/invalid row.
-[[nodiscard]] inline Result<StableGlobalStorageRef> stable_global_storage_reference(
-    const ProgramSemanticModel& model, std::uint32_t storage_index) {
+[[nodiscard]] inline Result<StableGlobalStorageRef> stable_global_storage_reference(const ProgramSemanticModel& model, std::uint32_t storage_index) {
     if (storage_index >= model.global_storage_identities.size())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic global-storage index is outside the model"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic global-storage index is outside the model"));
     const auto storage = model.global_storage_identities.view(storage_index);
     if (storage.stable_anchor.empty() || storage.canonical_identity.empty())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic global-storage identity is incomplete"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic global-storage identity is incomplete"));
     return StableGlobalStorageRef{std::string{storage.stable_anchor},
                                   std::string{storage.canonical_identity}, storage.stability};
 }
@@ -12401,8 +12325,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 /// @param model Model whose current range directory is queried.
 /// @param storage Stable range reference containing both its digest and collision-verification material.
 /// @return Current directory row when both canonical identity components match; otherwise no value.
-[[nodiscard]] inline std::optional<std::uint32_t> resolve_stable_global_storage(
-    const ProgramSemanticModel& model, const StableGlobalStorageRef& storage) {
+[[nodiscard]] inline std::optional<std::uint32_t> resolve_stable_global_storage(const ProgramSemanticModel& model, const StableGlobalStorageRef& storage) {
     const auto& rows = model.query_index.stable_global_storage_index_rows;
     const auto found = std::ranges::lower_bound(rows, storage.storage_anchor, {}, [&](std::uint32_t row_index) {
         return model.global_storage_identities.view(row_index).stable_anchor;
@@ -12862,8 +12785,8 @@ public:
     /// @return Immutable value-only model whose references remain valid after graph bodies are released.
     /// @errors Returns invalid_argument for malformed policy/identity, resource_unavailable for a changing graph
     /// inventory, cancelled for explicit cancellation, and resource_unavailable when a hard work limit is reached.
-    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> build(
-        IGlobalDataFlowService& global_dfg, std::string_view program_identity,
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>>
+    build(IGlobalDataFlowService& global_dfg, std::string_view program_identity,
         const ClassRecoveryBuildPolicy& policy = {},
         const SemanticProgramSourceManifest& source_manifest = {}) = 0;
 
@@ -12877,8 +12800,8 @@ public:
     /// @errors Propagates build/codec/store diagnostics; cancellation or failures before atomic store publication leave
     ///         existing generations untouched and do not return a locator for a partial generation.
     /// @sideeffects May commit one immutable content-addressed snapshot; it never changes Global DFG source revisions.
-    [[nodiscard]] virtual Result<SemanticSnapshotPublication> build_and_publish_snapshot(
-        IGlobalDataFlowService& global_dfg, std::string_view program_identity,
+    [[nodiscard]] virtual Result<SemanticSnapshotPublication>
+    build_and_publish_snapshot(IGlobalDataFlowService& global_dfg, std::string_view program_identity,
         ISemanticSnapshotStore& snapshot_store, const ClassRecoveryBuildPolicy& policy = {},
         const SemanticProgramSourceManifest& source_manifest = {}) = 0;
 
@@ -12888,18 +12811,8 @@ public:
     /// @return A new immutable generation with newly derived points-to and escape facts and any remaining work.
     /// @errors Returns invalid_argument for a stale/malformed generation, zero budget, or invalid pending dependency;
     ///         the input model is never modified and other unresolved analysis limits remain explicit in frontiers.
-    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> resume_pending_dependencies(
-        const ProgramSemanticModel& partial_model, std::uint64_t additional_work_items) = 0;
-
-    /// Reprojects a machine-derived model with a complete replacement set of reversible client hypotheses.
-    /// @param machine_model Immutable model whose machine observations and graph identities remain authoritative.
-    /// @param hypotheses Full active hypothesis set for the derived generation; an empty span removes all client input.
-    /// @return New immutable model containing separately marked hypothesis rows and rebuilt query postings.
-    /// @errors Returns invalid_argument for stale source references, conflicting hypothesis shapes, duplicate IDs,
-    ///         invalid field ranges, or a malformed source model; the input model is never modified.
-    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> apply_user_hypotheses(
-        const ProgramSemanticModel& machine_model,
-        std::span<const SemanticUserHypothesis> hypotheses) = 0;
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>>
+    resume_pending_dependencies(const ProgramSemanticModel& partial_model, std::uint64_t additional_work_items) = 0;
 
     /// Resolves one durable node reference to all supported contexts and semantic views.
     /// @param model Immutable model generation that owns the requested result.
@@ -12908,8 +12821,7 @@ public:
     ///         body/content anchor is not in this model. Incomplete routes remain provenance and do not project
     ///         outer caller contexts onto the queried object.
     /// @errors Returns invalid_argument for malformed digests and resource_exhausted for an invalid page limit.
-    [[nodiscard]] virtual Result<std::vector<SemanticNodeViews>> find_node_views(
-        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+    [[nodiscard]] virtual Result<std::vector<SemanticNodeViews>> find_node_views(const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
         SemanticQueryPage page = {}) const = 0;
 
     /// Resolves a persisted function-local node reference back to the exact current Global DFG graph revision.
@@ -12921,8 +12833,8 @@ public:
     /// @return Current graph-version-qualified reference suitable for a subsequent bounded Global DFG query.
     /// @errors Returns invalid_argument when the reference is malformed or absent from the model, conflict when the
     ///         reloaded body no longer matches the model's content identity, and forwards lease/storage failures.
-    [[nodiscard]] virtual Result<GlobalDfgNodeRef> resolve_source_node(
-        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+    [[nodiscard]] virtual Result<GlobalDfgNodeRef>
+    resolve_source_node(const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
         const IGlobalDataFlowService& global_dfg) const = 0;
 
     /// Resolves one object-group identity to its fields, type-use constraints, relations, and frontiers.
@@ -12931,8 +12843,8 @@ public:
     /// @param page Common offset and maximum result size applied independently to each fact category.
     /// @return Group header plus bounded evidence pages, or invalid_argument when group_id is absent.
     /// @errors Returns invalid_argument for an invalid page or out-of-range group identity.
-    [[nodiscard]] virtual Result<SemanticObjectGroupView> get_group(
-        const ProgramSemanticModel& model, std::uint32_t group_id,
+    [[nodiscard]] virtual Result<SemanticObjectGroupView>
+    get_group(const ProgramSemanticModel& model, std::uint32_t group_id,
         SemanticQueryPage page = {}) const = 0;
 
     /// Expands candidate object views into a bounded finite graph of field contents and possible pointee views.
@@ -12942,8 +12854,8 @@ public:
     /// and points-to provenance plus references to compatible field-content type-use facts; no edge implies SameType
     /// or SameObject.
     /// @errors Returns invalid_argument for a stale model index, invalid root/context, or a zero/oversized budget.
-    [[nodiscard]] virtual Result<SemanticRegularTypeGraph> query_regular_type_graph(
-        const ProgramSemanticModel& model, SemanticRegularTypeGraphQuery query) const = 0;
+    [[nodiscard]] virtual Result<SemanticRegularTypeGraph>
+    query_regular_type_graph(const ProgramSemanticModel& model, SemanticRegularTypeGraphQuery query) const = 0;
 
     /// Resolves an observed-layout shape into bounded descriptors, members, and supporting machine field rows.
     /// @param model Immutable semantic generation owning the selected shape and all returned handles.
@@ -12951,8 +12863,8 @@ public:
     /// @param page Common offset and limit applied independently to descriptors, object groups, and support rows.
     /// @return Shape summary plus deterministic evidence pages, or invalid_argument for a missing shape/page.
     /// @errors Returns invalid_argument for invalid page, shape identity, or stale/malformed model query indexes.
-    [[nodiscard]] virtual Result<SemanticObservedLayoutShapeView> get_observed_layout_shape(
-        const ProgramSemanticModel& model, std::uint32_t shape_id,
+    [[nodiscard]] virtual Result<SemanticObservedLayoutShapeView>
+    get_observed_layout_shape(const ProgramSemanticModel& model, std::uint32_t shape_id,
         SemanticQueryPage page = {}) const = 0;
 
     /// Queries field observations across the model or narrows them to one group and/or node occurrence.
@@ -12962,8 +12874,8 @@ public:
     /// @param page Offset and maximum result size for the deterministic filtered sequence.
     /// @return Matching field observations and their pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page or filter handle.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticFieldObservation>> query_fields(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticFieldObservation>>
+    query_fields(const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
@@ -12973,8 +12885,8 @@ public:
     /// @param page Offset and maximum row count for the deterministic filtered sequence.
     /// @return Matching role observations and their pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page or occurrence handle.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticUseObservation>> query_use_observations(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticUseObservation>>
+    query_use_observations(const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
     /// Queries current memory-state facts globally or by owner group/access/source/value occurrence.
@@ -12984,8 +12896,8 @@ public:
     /// @param page Offset and maximum result size for the deterministic filtered sequence.
     /// @return Matching state facts and the complete pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page, group, or occurrence handle.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticMemoryStateFact>> query_memory_state_facts(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticMemoryStateFact>>
+    query_memory_state_facts(const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
@@ -12995,8 +12907,8 @@ public:
     /// @param right_field_index Second physical memory access in the generation's field table.
     /// @return Exact, partial, possible, disjoint, or unresolved byte-range alias evidence with bit mappings.
     /// @errors Returns invalid_argument for a stale model index or either field handle.
-    [[nodiscard]] virtual Result<SemanticMemoryAliasResult> query_memory_alias(
-        const ProgramSemanticModel& model, std::uint32_t left_field_index,
+    [[nodiscard]] virtual Result<SemanticMemoryAliasResult>
+    query_memory_alias(const ProgramSemanticModel& model, std::uint32_t left_field_index,
         std::uint32_t right_field_index) const = 0;
 
     /// Materializes a session-local Global DFG overlay from exact process-global/TLS fields, bounded local-frame
@@ -13022,8 +12934,8 @@ public:
     /// @param page Offset and maximum row count for the deterministic filtered sequence.
     /// @return Matching points-to rows with a complete pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page, occurrence, or stale query index.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticPointsToFact>> query_points_to_facts(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticPointsToFact>>
+    query_points_to_facts(const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
     /// Queries possible region escapes globally or by region, pointer value, or boundary occurrence.
@@ -13033,8 +12945,8 @@ public:
     /// @param page Offset and maximum row count for the deterministic filtered sequence.
     /// @return Matching escape rows with a complete pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page or filter handle.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticEscapeFact>> query_escape_facts(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> region_id = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticEscapeFact>>
+    query_escape_facts(const ProgramSemanticModel& model, std::optional<std::uint32_t> region_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
@@ -13045,8 +12957,8 @@ public:
     /// @param page Offset and maximum result size for the deterministic filtered sequence.
     /// @return Matching relation facts and their pre-pagination count.
     /// @errors Returns invalid_argument for an invalid page or occurrence handle.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>> query_relations(
-        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>>
+    query_relations(const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
         std::optional<SemanticRelationKind> kind = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
@@ -13056,8 +12968,8 @@ public:
     /// @param page Offset and maximum result count for the deterministic context-local binding sequence.
     /// @return Bounded primary call-binding relations and their complete matching-row count.
     /// @errors Returns invalid_argument for an invalid page, context handle, or stale model query index.
-    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>> query_context_call_bindings(
-        const ProgramSemanticModel& model, std::uint32_t context_id,
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>>
+    query_context_call_bindings(const ProgramSemanticModel& model, std::uint32_t context_id,
         SemanticQueryPage page = {}) const = 0;
 
     /// Produces a bounded explanation of one durable node, including positive facts and unresolved frontiers.
@@ -13066,8 +12978,7 @@ public:
     /// @param page Common offset and limit used for each explanation fact category.
     /// @return Context-separated views and bounded evidence rows for this node.
     /// @errors Returns invalid_argument for malformed query inputs and resource_exhausted for an invalid page.
-    [[nodiscard]] virtual Result<SemanticExplanation> explain(
-        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+    [[nodiscard]] virtual Result<SemanticExplanation> explain(const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
         SemanticQueryPage page = {}) const = 0;
 
     /// Propagates explicit semantic labels through only the relation categories approved by the caller.
@@ -13076,8 +12987,8 @@ public:
     /// @param policy Exact/domain/object/type propagation switches; false switches never infer a relation.
     /// @return Deterministic overlay whose bindings retain the originating seed and propagation relation.
     /// @errors Returns invalid_argument for stale model IDs, empty labels, or out-of-range occurrence/context IDs.
-    [[nodiscard]] virtual Result<SemanticTagOverlay> build_tag_overlay(
-        const ProgramSemanticModel& model, std::span<const SemanticTagSeed> seeds,
+    [[nodiscard]] virtual Result<SemanticTagOverlay>
+    build_tag_overlay(const ProgramSemanticModel& model, std::span<const SemanticTagSeed> seeds,
         const SemanticTagPropagationPolicy& policy = {}) const = 0;
 
     /// Encodes one model in the human-readable JSON diagnostic representation.
@@ -13087,8 +12998,7 @@ public:
     /// @return Deterministic versioned JSON bytes, without source graph pointers or machine payloads.
     /// @errors Returns cancelled when the probe requests a stop, invalid_argument for noncanonical handles or a
     ///         throwing probe, and resource_unavailable for oversized data.
-    [[nodiscard]] virtual Result<std::string> encode_snapshot(
-        const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const = 0;
+    [[nodiscard]] virtual Result<std::string> encode_snapshot(const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const = 0;
 
     /// Encodes one model as the compact binary table format intended for durable snapshot publication.
     /// @param model Complete or partial immutable semantic model to serialize.
@@ -13096,8 +13006,8 @@ public:
     ///                     binary output. It must not block or reenter the service.
     /// @return Versioned CBOR table-container bytes with a checksummed offset directory and no graph payloads.
     /// @errors Returns cancelled, invalid_argument for invalid model facts/text, and resource_unavailable for limits.
-    [[nodiscard]] virtual Result<std::string> encode_compact_snapshot(
-        const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const = 0;
+    [[nodiscard]] virtual Result<std::string>
+    encode_compact_snapshot(const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const = 0;
 
     /// Decodes and validates one durable semantic model snapshot.
     /// @param encoded_snapshot Versioned JSON diagnostic or compact binary bytes returned by this service.
@@ -13107,8 +13017,8 @@ public:
     /// @errors Returns cancelled when the probe requests a stop, invalid_argument for malformed, stale, unsupported
     ///         schema/container data or a throwing probe, and resource_unavailable when the snapshot exceeds the byte
     ///         limit.
-    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> decode_snapshot(
-        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) const = 0;
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>>
+    decode_snapshot(std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) const = 0;
 };
 
 /// Bounds one durable artifact repository without coupling the contract to a filesystem implementation.
@@ -13161,8 +13071,7 @@ public:
     /// @errors Returns invalid_argument for an empty payload, invalid limits, or a throwing cancellation probe;
     ///         cancelled for requested cancellation, resource_unavailable for a byte budget or I/O failure, and
     ///         conflict only if a content-address collision is detected.
-    [[nodiscard]] virtual Result<std::string> publish_snapshot(
-        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) = 0;
+    [[nodiscard]] virtual Result<std::string> publish_snapshot(std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) = 0;
 
     /// Publishes bytes produced directly into bounded store-owned staging rather than a caller-owned whole-snapshot buffer.
     /// @param produce Synchronous producer that appends canonical bytes and may patch only an already-emitted header.
@@ -13174,8 +13083,8 @@ public:
     ///         resource_unavailable for size/quota/I/O failures, and conflict for an existing locator mismatch.
     /// @sideeffects Writes a bounded transient staging file and atomically publishes at most one immutable generation;
     ///              any pre-commit failure removes unpublished staging and releases its quota reservation.
-    [[nodiscard]] virtual Result<std::string> publish_snapshot_stream(
-        const std::function<Result<void>(ISemanticSnapshotOutput&)>& produce,
+    [[nodiscard]] virtual Result<std::string>
+    publish_snapshot_stream(const std::function<Result<void>(ISemanticSnapshotOutput&)>& produce,
         const std::function<bool()>& is_cancelled = {}) = 0;
 
     /// Loads and verifies one previously published immutable generation.

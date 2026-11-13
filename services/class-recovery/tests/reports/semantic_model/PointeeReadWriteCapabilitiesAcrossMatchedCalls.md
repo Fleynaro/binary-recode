@@ -235,34 +235,34 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O7 (read_record_value / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O7 (read_record_value / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O4 (read_record_value / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O4 (read_record_value / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O15 (write_record_value / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O15 (write_record_value / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O14 (write_record_value / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O14 (write_record_value / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O4 (read_record_value / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O14 (write_record_value / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O32 (use_record_capabilities / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (use_record_capabilities / op3)` |
-| `O34 (use_record_capabilities / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O25 (use_record_capabilities / op6)` |
-| `O28 (use_record_capabilities / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O22 (use_record_capabilities / op3)` |
-| `O29 (use_record_capabilities / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O25 (use_record_capabilities / op6)` |
-| `O7 (read_record_value / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (read_record_value / op2)` |
-| `O15 (write_record_value / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O12 (write_record_value / op2)` |
-| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O21 (use_record_capabilities / op2)` |
-| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O23 (use_record_capabilities / op4)` |
-| `O28 (use_record_capabilities / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O22 (use_record_capabilities / op3)` |
-| `O29 (use_record_capabilities / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O25 (use_record_capabilities / op6)` |
-| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O20 (use_record_capabilities / op1)` |
-| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O20 (use_record_capabilities / op1)` |
-| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O21 (use_record_capabilities / op2)` |
-| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O23 (use_record_capabilities / op4)` |
-| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O20 (use_record_capabilities / op1)` |
-| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O20 (use_record_capabilities / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O7 (read_record_value / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O7 (read_record_value / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O4 (read_record_value / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O4 (read_record_value / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O15 (write_record_value / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O15 (write_record_value / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O14 (write_record_value / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O14 (write_record_value / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O4 (read_record_value / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O14 (write_record_value / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O32 (use_record_capabilities / V6)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O22 (use_record_capabilities / op3)` |
+| `O34 (use_record_capabilities / V8)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O25 (use_record_capabilities / op6)` |
+| `O28 (use_record_capabilities / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O22 (use_record_capabilities / op3)` |
+| `O29 (use_record_capabilities / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O25 (use_record_capabilities / op6)` |
+| `O7 (read_record_value / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (read_record_value / op2)` |
+| `O15 (write_record_value / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O12 (write_record_value / op2)` |
+| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O21 (use_record_capabilities / op2)` |
+| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O23 (use_record_capabilities / op4)` |
+| `O28 (use_record_capabilities / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O22 (use_record_capabilities / op3)` |
+| `O29 (use_record_capabilities / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O25 (use_record_capabilities / op6)` |
+| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O20 (use_record_capabilities / op1)` |
+| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O20 (use_record_capabilities / op1)` |
+| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O21 (use_record_capabilities / op2)` |
+| `O27 (use_record_capabilities / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O23 (use_record_capabilities / op4)` |
+| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` | `O20 (use_record_capabilities / op1)` |
+| `O31 (use_record_capabilities / V5)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` | `O20 (use_record_capabilities / op1)` |
 
 ## Invocation-context field views
 

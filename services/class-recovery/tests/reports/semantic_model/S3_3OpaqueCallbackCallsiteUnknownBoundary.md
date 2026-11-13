@@ -240,23 +240,23 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O33 (registered_callback_machine / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O27 (registered_callback_machine / op1)` |
-| `O36 (registered_callback_machine / V4)` | integer | 32 bits | upper requirement | none | must | - | `O27 (registered_callback_machine / op1)` |
-| `O33 (registered_callback_machine / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O28 (registered_callback_machine / op2)` |
-| `O5 (opaque_event_dispatch_machine / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (opaque_event_dispatch_machine / op2)` |
-| `O25 (opaque_callback_registry_registration_machine / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O11 (opaque_callback_registry_registration_machine / op5)` |
-| `O25 (opaque_callback_registry_registration_machine / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (opaque_callback_registry_registration_machine / op8)` |
-| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
-| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
-| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
-| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O33 (registered_callback_machine / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O27 (registered_callback_machine / op1)` |
+| `O36 (registered_callback_machine / V4)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O27 (registered_callback_machine / op1)` |
+| `O33 (registered_callback_machine / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O28 (registered_callback_machine / op2)` |
+| `O5 (opaque_event_dispatch_machine / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O1 (opaque_event_dispatch_machine / op2)` |
+| `O25 (opaque_callback_registry_registration_machine / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O11 (opaque_callback_registry_registration_machine / op5)` |
+| `O25 (opaque_callback_registry_registration_machine / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O14 (opaque_callback_registry_registration_machine / op8)` |
+| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `(true && register:16:4 == const:1:4)` | `O31 (registered_callback_machine / op5)` |
+| `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
+| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
+| `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
 
 ## Typed guard atoms
 

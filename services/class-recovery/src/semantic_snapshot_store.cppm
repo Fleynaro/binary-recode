@@ -24,7 +24,7 @@ export module recode.service.class_recovery.snapshot_store;
 import std;
 import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.runtime.telemetry;
 import recode.service.class_recovery.snapshot_quota_ledger;
 
@@ -1690,7 +1690,7 @@ private:
     /// @param encoded_snapshot Exact portable bytes being published or just read.
     /// @return Versioned lower-case SHA-256 identity for this immutable byte sequence.
     [[nodiscard]] static std::string make_snapshot_locator(std::string_view encoded_snapshot) {
-        return "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(encoded_snapshot);
+        return "psm-snapshot-sha256-v1-" + recode::core::sha256_digest_hex(encoded_snapshot);
     }
 
     /// Hashes one bounded scratch file incrementally so store publication does not rematerialize the encoded artifact.
@@ -1715,7 +1715,7 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
                                                "Semantic snapshot file could not be opened for hashing"));
         try {
-            recode::core::HypothesisDigestBuilder digest;
+            recode::core::Sha256DigestBuilder digest;
             std::array<char, chunk_bytes> chunk{};
             std::uint64_t remaining = expected_bytes;
             while (remaining != 0U) {

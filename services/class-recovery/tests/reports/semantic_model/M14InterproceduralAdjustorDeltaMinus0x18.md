@@ -175,21 +175,21 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O17 (m14_adjustor_thunk / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O11 (m14_adjustor_thunk / op3)` |
-| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
-| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
-| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O17 (m14_adjustor_thunk / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O11 (m14_adjustor_thunk / op3)` |
+| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
+| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
+| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
+| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
+| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
+| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
 
 ## Invocation-context field views
 

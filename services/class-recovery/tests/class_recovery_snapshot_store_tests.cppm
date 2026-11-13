@@ -22,7 +22,7 @@ export module recode.service.class_recovery.snapshot_store_tests;
 import std;
 import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.runtime.telemetry;
 import recode.service.class_recovery.snapshot_quota_ledger;
 import recode.service.class_recovery.snapshot_store;
@@ -185,7 +185,7 @@ private:
 /// @param bytes Exact payload whose address is needed for a legacy or crash-recovery directory.
 /// @return Canonical SHA-256-v1 snapshot locator accepted by the store and quota ledger.
 [[nodiscard]] std::string fixture_snapshot_locator(std::string_view bytes) {
-    return "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(bytes);
+    return "psm-snapshot-sha256-v1-" + recode::core::sha256_digest_hex(bytes);
 }
 
 /// Finds one signed integer telemetry field without depending on vector position or attribute ordering.
@@ -407,7 +407,7 @@ TEST(ClassRecoverySnapshotStore, DiskBudgetFailurePreservesPriorGeneration) {
     EXPECT_EQ(*prior_generation, first_snapshot);
 
     const auto absent_new_generation = store.load_snapshot(
-        "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(second_snapshot));
+        "psm-snapshot-sha256-v1-" + recode::core::sha256_digest_hex(second_snapshot));
     ASSERT_FALSE(absent_new_generation);
     EXPECT_EQ(absent_new_generation.error().code, DiagnosticCode::resource_unavailable);
 }
@@ -940,9 +940,9 @@ TEST(ClassRecoverySnapshotStore, CancellationBeforeAtomicPublishDiscardsStagingA
     EXPECT_TRUE(saw_staged_payload)
         << "The test must cancel at the publication boundary after the complete temporary snapshot was written.";
     EXPECT_FALSE(std::filesystem::exists(
-        directory.path() / ("psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(cancelled_snapshot))));
+        directory.path() / ("psm-snapshot-sha256-v1-" + recode::core::sha256_digest_hex(cancelled_snapshot))));
     const auto cancelled_reload = store.load_snapshot(
-        "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(cancelled_snapshot));
+        "psm-snapshot-sha256-v1-" + recode::core::sha256_digest_hex(cancelled_snapshot));
     ASSERT_FALSE(cancelled_reload);
     EXPECT_EQ(cancelled_reload.error().code, DiagnosticCode::resource_unavailable);
     const auto prior_reload = store.load_snapshot(*prior_locator);

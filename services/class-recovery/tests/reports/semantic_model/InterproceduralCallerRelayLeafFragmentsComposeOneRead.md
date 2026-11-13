@@ -15,7 +15,7 @@ The caller seeds a dword, the relay replaces byte zero, and the nested leaf repl
 | Memory accesses / transparent queries | 4 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 49 / 6 / 42 / 1 |
+| Relations / fields / type uses / frontiers | 51 / 6 / 42 / 1 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -261,50 +261,50 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O11 (fragmented_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | - | `O2 (fragmented_memory_reader / op3)` |
-| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O21 (fragmented_memory_reader / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (fragmented_memory_reader / op5)` |
-| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O37 (fragmented_memory_relay / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (fragmented_memory_relay / op5)` |
-| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O12 (fragmented_memory_reader / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
-| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
-| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
-| `O10 (fragmented_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O3 (fragmented_memory_reader / op4)` |
-| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
-| `O12 (fragmented_memory_reader / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
-| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O16 (fragmented_memory_reader / V8)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O10 (fragmented_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O3 (fragmented_memory_reader / op4)` |
-| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
-| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
-| `O16 (fragmented_memory_reader / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
-| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O23 (fragmented_memory_relay / op1)` |
-| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
-| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
-| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (fragmented_memory_relay / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O11 (fragmented_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | - | `O2 (fragmented_memory_reader / op3)` |
+| `O13 (fragmented_memory_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O21 (fragmented_memory_reader / V13)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O4 (fragmented_memory_reader / op5)` |
+| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O37 (fragmented_memory_relay / V9)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O27 (fragmented_memory_relay / op5)` |
+| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O12 (fragmented_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
+| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O9 (fragmented_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (fragmented_memory_reader / op7)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O24 (fragmented_memory_relay / op2)` |
+| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
+| `O10 (fragmented_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O3 (fragmented_memory_reader / op4)` |
+| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
+| `O12 (fragmented_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
+| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O43 (fragmented_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O16 (fragmented_memory_reader / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O10 (fragmented_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O3 (fragmented_memory_reader / op4)` |
+| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O26 (fragmented_memory_relay / op4)` |
+| `O42 (fragmented_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O40 (fragmented_memory_writer / op2)` |
+| `O16 (fragmented_memory_reader / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-56ae0ccd0cb2642dd671582b45f0573c5a5ef2fe9fbc23fab0105c6409dd35b6,op=5) && (true)` | `O4 (fragmented_memory_reader / op5)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O27 (fragmented_memory_relay / op5)` |
+| `O29 (fragmented_memory_relay / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | `O23 (fragmented_memory_relay / op1)` |
+| `O30 (fragmented_memory_relay / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
+| `O32 (fragmented_memory_relay / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O25 (fragmented_memory_relay / op3)` |
+| `O31 (fragmented_memory_relay / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (fragmented_memory_relay / op4)` |
 
 ## Invocation-context field views
 
@@ -362,10 +362,12 @@ flowchart LR
   O31["F1 / V3"]
   O32["F1 / V4"]
   O33["F1 / V5"]
+  O35["F1 / V7"]
   O36["F1 / V8"]
   O42["F2 / V1"]
   O43["F2 / V2"]
   O44["F2 / V3"]
+  O46["F2 / V5"]
   O9 -->|address expression / delta +260 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O13
   O32 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O24| O29
   O43 -->|address expression / delta -11 bytes / address calculation / unspecified to unspecified / c2 / boundary O40| O42
@@ -415,6 +417,8 @@ flowchart LR
   O32 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c4 / boundary O23| O29
   O32 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O25| O30
   O32 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O30
+  O35 -.->|exact bits / memory load / 0..8 to 0..8 / c3 / boundary O6| O14
+  O46 -.->|exact bits / memory load / 0..16 to 8..24 / c3 / boundary O6| O14
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -468,6 +472,8 @@ flowchart LR
 | subobject / delta +4 bytes | address calculation | O32 | unspecified | O29 | unspecified | 4 | `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | may | 23 |
 | subobject / delta +16 bytes | address calculation | O32 | unspecified | O30 | unspecified | 1 | `true` | must | 25 |
 | subobject / delta +16 bytes | address calculation | O32 | unspecified | O30 | unspecified | 4 | `callsite(psm-function-sha256-v1-be3ebf6f2c47b85d5f3d0e3008257c2e9de0eb3c6fa3d5307635bebfddb0bf68,op=5) && (true)` | may | 25 |
+| exact bits | memory load | O35 | [0,8) | O14 | [0,8) | 3 | `(target(fragmented_memory_relay@ram:8558592) && target(fragmented_memory_writer@ram:8560640))` | may | 6 |
+| exact bits | memory load | O46 | [0,16) | O14 | [8,24) | 3 | `(target(fragmented_memory_relay@ram:8558592) && target(fragmented_memory_writer@ram:8560640))` | may | 6 |
 
 ## Independent machine oracle
 

@@ -173,25 +173,25 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O5 (unique_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O5 (unique_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O3 (unique_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O3 (unique_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O14 (support_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O14 (support_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O16 (support_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O16 (support_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O3 (unique_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O14 (support_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O16 (support_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O5 (unique_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (support_reader / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (unique_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O5 (unique_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O3 (unique_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O3 (unique_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O14 (support_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O14 (support_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O16 (support_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O16 (support_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O3 (unique_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O14 (support_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O16 (support_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O5 (unique_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O10 (support_reader / op2)` |
 
 ## Typed guard atoms
 

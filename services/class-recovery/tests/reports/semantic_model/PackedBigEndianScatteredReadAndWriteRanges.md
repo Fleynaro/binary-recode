@@ -15,7 +15,7 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 36 / 8 / 20 / 4 |
+| Relations / fields / type uses / frontiers | 36 / 8 / 29 / 4 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -109,14 +109,14 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 32 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | read | integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | read | integer (4 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | read | integer (4 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | whole access |  | write | integer (16 bits, may) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | write | integer (8 logical bits, 16-bit carrier, may)<br/>integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | whole access |  | read | integer (16 bits, must)<br/>integer (subject bits [0,4), 16 bits, may)<br/>integer (subject bits [12,16), 16 bits, may)<br/>integer (subject bits [4,12), 16 bits, must)<br/>integer (subject bits [4,16), 16 bits, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | read | integer (8 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,8), 8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | read | integer (4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [4,12), 4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | read | integer (4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [4,12), 4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | whole access |  | write | integer (16 bits, may)<br/>integer (subject bits [4,12), 16 bits, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | write | integer (8 logical bits, 16-bit carrier, may)<br/>integer (8 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,8), 8 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | write | integer (4 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,4), 4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [12,16), 4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [4,12), 4 logical bits, 16-bit carrier, must)<br/>integer (subject bits [4,16), 4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | write | integer (4 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,4), 4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [12,16), 4 logical bits, 16-bit carrier, may)<br/>integer (subject bits [4,12), 4 logical bits, 16-bit carrier, must)<br/>integer (subject bits [4,16), 4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -147,28 +147,37 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
-| `O10 (big_endian_scattered_field_update / V3)` | integer | 16 bits | lower alternative | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
-| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | upper requirement | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
-| `O11 (big_endian_scattered_field_update / V4)` | integer | 16 bits | lower alternative | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
-| `O10 (big_endian_scattered_field_update / V3)` | integer | 16 bits | upper requirement | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
-| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | lower alternative | none | must | - | `O4 (big_endian_scattered_field_update / op5)` |
-| `O11 (big_endian_scattered_field_update / V4)` | integer | 16 bits | upper requirement | none | must | - | `O4 (big_endian_scattered_field_update / op5)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
-| `O13 (big_endian_scattered_field_update / V6)` | integer | 16 bits | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
-| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
+| `O10 (big_endian_scattered_field_update / V3)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
+| `O11 (big_endian_scattered_field_update / V4)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
+| `O10 (big_endian_scattered_field_update / V3)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
+| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O4 (big_endian_scattered_field_update / op5)` |
+| `O11 (big_endian_scattered_field_update / V4)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O4 (big_endian_scattered_field_update / op5)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O11 (big_endian_scattered_field_update / V4)` | integer | 16 bits | [0,8); logical view `O10 (big_endian_scattered_field_update / V3)` [0,8) | lower alternative | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | [4,16); logical view `O10 (big_endian_scattered_field_update / V3)` [0,12) | upper requirement | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | [4,12); logical view `O10 (big_endian_scattered_field_update / V3)` [0,8) | upper requirement | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
+| `O10 (big_endian_scattered_field_update / V3)` | integer | 16 bits | [0,8); logical view `O11 (big_endian_scattered_field_update / V4)` [0,8) | upper requirement | none | must | - | `O3 (big_endian_scattered_field_update / op4)` |
+| `O13 (big_endian_scattered_field_update / V6)` | integer | 16 bits | [4,12); logical view `O12 (big_endian_scattered_field_update / V5)` [0,8) | lower alternative | none | must | - | `O5 (big_endian_scattered_field_update / op6)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | [4,12); logical view `O11 (big_endian_scattered_field_update / V4)` [0,8) | upper requirement | none | must | - | `O2 (big_endian_scattered_field_update / op3)` |
+| `O13 (big_endian_scattered_field_update / V6)` | integer | 16 bits | whole value | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
+| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | whole value | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | [0,4); logical view `O13 (big_endian_scattered_field_update / V6)` [0,4) | upper requirement | none | may | - | `O5 (big_endian_scattered_field_update / op6)` |
+| `O9 (big_endian_scattered_field_update / V2)` | integer | 16 bits | [12,16); logical view `O13 (big_endian_scattered_field_update / V6)` [12,16) | upper requirement | none | may | - | `O5 (big_endian_scattered_field_update / op6)` |
+| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | [0,8); logical view `O13 (big_endian_scattered_field_update / V6)` [4,12) | upper requirement | none | may | - | `O5 (big_endian_scattered_field_update / op6)` |
 
 ## Typed guard atoms
 

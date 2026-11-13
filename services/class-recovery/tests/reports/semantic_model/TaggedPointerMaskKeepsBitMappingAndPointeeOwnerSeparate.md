@@ -15,7 +15,7 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 19 / 3 / 14 / 1 |
+| Relations / fields / type uses / frontiers | 19 / 3 / 16 / 1 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -104,7 +104,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 0 | 8 bytes | whole access |  | read | data pointer (subject bits [3,64), 64 bits, must, C0: true) | `true` | must | machine observation |
 | G0 | 0 | 8 bytes | memory[3,64) |  | read | data pointer (61 logical bits, 64-bit carrier, must, C0: true)<br/>data pointer (61 logical bits, must, C0: true) | `true` | must | machine observation |
 | G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
@@ -140,22 +140,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O8 (tagged_pointer_reader / V2)` | data pointer | 64 bits | [3,64); logical view `O9 (tagged_pointer_reader / V3)` [3,64) | upper requirement | none | must | C0 / `true` | `O2 (tagged_pointer_reader / op3)` |
+| `O8 (tagged_pointer_reader / V2)` | data pointer | 64 bits | [3,64); logical view `O9 (tagged_pointer_reader / V3)` [3,64) | upper requirement | read pointee | must | C0 / `true` | `O2 (tagged_pointer_reader / op3)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
 
 ## Typed guard atoms
 
@@ -240,6 +242,7 @@ flowchart LR
 - The tagged-pointer slot is an exact eight-byte read at +0x00.
 - The pointee payload is a separate four-byte read at +0x10 from the transformed pointer view.
 - The upper bits retain an exact range map while the full transform remains explicitly marked as a mask.
+- Only tagged bits [3,64) receive a pointer type view, anchored to the normalized logical pointer.
 - An opaque-address frontier keeps the exact child view while recording that its parent-object relation is unresolved.
 
 ### MAY
@@ -249,6 +252,7 @@ flowchart LR
 ### MUST NOT
 
 - Clearing tag bits is a full-width exact copy or exact-value identity.
+- The raw tagged carrier receives a whole-value pointer interpretation.
 - The pointee's +0x10 read is a field at +0x10 in the wrapper object.
 
 ## Unresolved frontiers

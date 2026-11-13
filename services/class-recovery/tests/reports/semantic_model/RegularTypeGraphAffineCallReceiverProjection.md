@@ -183,25 +183,25 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O15 (affine_receiver_indexed_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (affine_receiver_indexed_caller / op5)` |
-| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O9 (affine_receiver_indexed_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O4 (affine_receiver_indexed_caller / op5)` |
-| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
-| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
-| `O8 (affine_receiver_indexed_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O3 (affine_receiver_indexed_caller / op4)` |
-| `O9 (affine_receiver_indexed_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O4 (affine_receiver_indexed_caller / op5)` |
-| `O8 (affine_receiver_indexed_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O3 (affine_receiver_indexed_caller / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O6 (affine_receiver_indexed_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O15 (affine_receiver_indexed_caller / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O4 (affine_receiver_indexed_caller / op5)` |
+| `O20 (affine_receiver_field_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O9 (affine_receiver_indexed_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O4 (affine_receiver_indexed_caller / op5)` |
+| `O10 (affine_receiver_indexed_caller / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (affine_receiver_indexed_caller / op2)` |
+| `O22 (affine_receiver_field_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (affine_receiver_field_reader / op2)` |
+| `O8 (affine_receiver_indexed_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O3 (affine_receiver_indexed_caller / op4)` |
+| `O9 (affine_receiver_indexed_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O4 (affine_receiver_indexed_caller / op5)` |
+| `O8 (affine_receiver_indexed_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-496c9a640486233f42bf8054053b829ef55b54a8d7794ca6df530f2f43e3f62a,op=5) && (true)` | `O3 (affine_receiver_indexed_caller / op4)` |
 
 ## Invocation-context field views
 

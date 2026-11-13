@@ -153,34 +153,34 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
-| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
-| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
-| `O12 (ordinary_memory_state_source / V2)` | boolean | 8 bits | lower alternative | none | must | - | `O1 (ordinary_memory_state_source / op2)` |
-| `O18 (ordinary_memory_state_source / V8)` | integer | 32 bits | upper requirement | none | must | - | `O1 (ordinary_memory_state_source / op2)` |
-| `O12 (ordinary_memory_state_source / V2)` | boolean | 8 bits | upper requirement | none | must | - | `O2 (ordinary_memory_state_source / op3)` |
-| `O13 (ordinary_memory_state_source / V3)` | integer | 32 bits | lower alternative | none | must | - | `O3 (ordinary_memory_state_source / op4)` |
-| `O21 (ordinary_memory_state_source / V11)` | integer | 32 bits | upper requirement | none | must | - | `O3 (ordinary_memory_state_source / op4)` |
-| `O14 (ordinary_memory_state_source / V4)` | integer | 32 bits | lower alternative | none | must | - | `O6 (ordinary_memory_state_source / op7)` |
-| `O21 (ordinary_memory_state_source / V11)` | integer | 32 bits | upper requirement | none | must | - | `O6 (ordinary_memory_state_source / op7)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
-| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O0 (ordinary_memory_state_source / op1)` |
-| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O0 (ordinary_memory_state_source / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
+| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
+| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
+| `O12 (ordinary_memory_state_source / V2)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O1 (ordinary_memory_state_source / op2)` |
+| `O18 (ordinary_memory_state_source / V8)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O1 (ordinary_memory_state_source / op2)` |
+| `O12 (ordinary_memory_state_source / V2)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O2 (ordinary_memory_state_source / op3)` |
+| `O13 (ordinary_memory_state_source / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O3 (ordinary_memory_state_source / op4)` |
+| `O21 (ordinary_memory_state_source / V11)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3 (ordinary_memory_state_source / op4)` |
+| `O14 (ordinary_memory_state_source / V4)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O6 (ordinary_memory_state_source / op7)` |
+| `O21 (ordinary_memory_state_source / V11)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O6 (ordinary_memory_state_source / op7)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O26 (ordinary_memory_state_source / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O9 (ordinary_memory_state_source / op10)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `(true && register:0:4 == const:0:4)` | `O4 (ordinary_memory_state_source / op5)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `(true && register:0:4 != const:0:4)` | `O7 (ordinary_memory_state_source / op8)` |
+| `O11 (ordinary_memory_state_source / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O0 (ordinary_memory_state_source / op1)` |
+| `O16 (ordinary_memory_state_source / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | `O0 (ordinary_memory_state_source / op1)` |
 
 ## Typed guard atoms
 

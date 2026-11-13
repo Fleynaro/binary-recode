@@ -168,55 +168,55 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O22 (guarded_affine_array_element / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O3 (guarded_affine_array_element / op4)` |
-| `O21 (guarded_affine_array_element / V3)` | integer | 32 bits | upper requirement | none | must | - | `O3 (guarded_affine_array_element / op4)` |
-| `O22 (guarded_affine_array_element / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O4 (guarded_affine_array_element / op5)` |
-| `O26 (guarded_affine_array_element / V8)` | integer | 32 bits | lower alternative | none | must | - | `O9 (guarded_affine_array_element / op10)` |
-| `O25 (guarded_affine_array_element / V7)` | integer | 32 bits | upper requirement | none | must | - | `O9 (guarded_affine_array_element / op10)` |
-| `O30 (guarded_affine_array_element / V12)` | floating point | 32 bits | lower alternative | none | must | - | `O13 (guarded_affine_array_element / op14)` |
-| `O29 (guarded_affine_array_element / V11)` | floating point | 32 bits | upper requirement | none | must | - | `O13 (guarded_affine_array_element / op14)` |
-| `O34 (guarded_affine_array_element / V16)` | integer | 32 bits | lower alternative | none | must | - | `O17 (guarded_affine_array_element / op18)` |
-| `O33 (guarded_affine_array_element / V15)` | integer | 32 bits | upper requirement | none | must | - | `O17 (guarded_affine_array_element / op18)` |
-| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O19 (guarded_affine_array_element / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O19 (guarded_affine_array_element / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
-| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
-| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
-| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O7 (guarded_affine_array_element / op8)` |
-| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | upper requirement | none | must | C6 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O11 (guarded_affine_array_element / op12)` |
-| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | upper requirement | none | must | C8 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O15 (guarded_affine_array_element / op16)` |
-| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O7 (guarded_affine_array_element / op8)` |
-| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O11 (guarded_affine_array_element / op12)` |
-| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O15 (guarded_affine_array_element / op16)` |
-| `O29 (guarded_affine_array_element / V11)` | integer | 32 bits | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O25 (guarded_affine_array_element / V7)` | floating point | 32 bits | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O25 (guarded_affine_array_element / V7)` | integer | 32 bits | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
-| `O29 (guarded_affine_array_element / V11)` | floating point | 32 bits | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O35 (guarded_affine_array_element / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O22 (guarded_affine_array_element / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O3 (guarded_affine_array_element / op4)` |
+| `O21 (guarded_affine_array_element / V3)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3 (guarded_affine_array_element / op4)` |
+| `O22 (guarded_affine_array_element / V4)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O4 (guarded_affine_array_element / op5)` |
+| `O26 (guarded_affine_array_element / V8)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O9 (guarded_affine_array_element / op10)` |
+| `O25 (guarded_affine_array_element / V7)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O9 (guarded_affine_array_element / op10)` |
+| `O30 (guarded_affine_array_element / V12)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O13 (guarded_affine_array_element / op14)` |
+| `O29 (guarded_affine_array_element / V11)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O13 (guarded_affine_array_element / op14)` |
+| `O34 (guarded_affine_array_element / V16)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O17 (guarded_affine_array_element / op18)` |
+| `O33 (guarded_affine_array_element / V15)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O17 (guarded_affine_array_element / op18)` |
+| `O20 (guarded_affine_array_element / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O24 (guarded_affine_array_element / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O28 (guarded_affine_array_element / V10)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O32 (guarded_affine_array_element / V14)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O19 (guarded_affine_array_element / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O19 (guarded_affine_array_element / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_affine_array_element / op3)` |
+| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O12 (guarded_affine_array_element / op13)` |
+| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O16 (guarded_affine_array_element / op17)` |
+| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O7 (guarded_affine_array_element / op8)` |
+| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O11 (guarded_affine_array_element / op12)` |
+| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C8 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O15 (guarded_affine_array_element / op16)` |
+| `O23 (guarded_affine_array_element / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O7 (guarded_affine_array_element / op8)` |
+| `O27 (guarded_affine_array_element / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C6 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O11 (guarded_affine_array_element / op12)` |
+| `O31 (guarded_affine_array_element / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C8 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O15 (guarded_affine_array_element / op16)` |
+| `O29 (guarded_affine_array_element / V11)` | integer | 32 bits | whole value | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O25 (guarded_affine_array_element / V7)` | floating point | 32 bits | whole value | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O25 (guarded_affine_array_element / V7)` | integer | 32 bits | whole value | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
+| `O29 (guarded_affine_array_element / V11)` | floating point | 32 bits | whole value | upper requirement | none | may | C1 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O8 (guarded_affine_array_element / op9)` |
 
 ## Typed guard atoms
 

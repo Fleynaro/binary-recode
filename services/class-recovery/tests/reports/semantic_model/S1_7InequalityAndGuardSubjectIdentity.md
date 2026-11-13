@@ -199,48 +199,48 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
-| `O9 (s1_7_unrelated_guard_subject / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
-| `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (s1_7_unrelated_guard_subject / op4)` |
-| `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
-| `O31 (s1_7_not_equal_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
-| `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O24 (s1_7_not_equal_guard / op4)` |
-| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
-| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | lower alternative | none | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
-| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | upper requirement | none | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
-| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O21 (s1_7_not_equal_guard / op1)` |
-| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | lower alternative | none | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
-| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | lower alternative | none | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | none | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | none | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
-| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
-| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
+| `O9 (s1_7_unrelated_guard_subject / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
+| `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O3 (s1_7_unrelated_guard_subject / op4)` |
+| `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
+| `O31 (s1_7_not_equal_guard / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
+| `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O24 (s1_7_not_equal_guard / op4)` |
+| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
+| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
+| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
+| `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O21 (s1_7_not_equal_guard / op1)` |
+| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| `O19 (s1_7_unrelated_guard_subject / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (s1_7_unrelated_guard_subject / op6)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C9 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
+| `O36 (s1_7_not_equal_guard / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C10 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O26 (s1_7_not_equal_guard / op6)` |
 
 ## Typed guard atoms
 

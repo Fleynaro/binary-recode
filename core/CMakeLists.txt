@@ -1,5 +1,6 @@
 set(RECODE_CORE_MODULES
     core.cppm
+    domain/digest.cppm
     domain/domain.cppm
     domain/identifiers.cppm
     domain/diagnostics.cppm

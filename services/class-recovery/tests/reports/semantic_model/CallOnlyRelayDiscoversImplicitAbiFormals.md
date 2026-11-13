@@ -220,33 +220,33 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O17 (call_only_relay_caller / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (call_only_relay_caller / op3)` |
-| `O21 (call_only_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O19 (call_only_relay / op1)` |
-| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
-| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
-| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
-| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
-| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
-| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
-| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
-| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O8 (call_only_relay_caller / op1)` |
-| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O17 (call_only_relay_caller / V6)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O10 (call_only_relay_caller / op3)` |
+| `O21 (call_only_relay / V1)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O19 (call_only_relay / op1)` |
+| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
+| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O9 (call_only_relay_caller / op2)` |
+| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
+| `O23 (call_only_relay / V9223372036854775831)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O19 (call_only_relay / op1)` |
+| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C0 / `true` | `O1 (shared_guard_projection_callee / op2)` |
+| `O14 (call_only_relay_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O10 (call_only_relay_caller / op3)` |
+| `O3 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
+| `O12 (call_only_relay_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-497397bf9b49fecd39ddb2736a7b6e8b536387d4384153159faa4fcec7419515,op=3) && (true)` | `O8 (call_only_relay_caller / op1)` |
+| `O5 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-94c1aed94ee9b536b369e5aa95dbdf78de22177136e63e9509ef2eb95b748563,op=1) && (true)` | `O0 (shared_guard_projection_callee / op1)` |
 
 ## Invocation-context field views
 

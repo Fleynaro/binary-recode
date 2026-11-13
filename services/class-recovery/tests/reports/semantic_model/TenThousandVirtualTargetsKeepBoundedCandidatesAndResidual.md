@@ -312,10 +312,10 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O9249 (l3_virtual_dispatcher / V1)` | integer | 64 bits | lower alternative | none | must | - | `O9247 (l3_virtual_dispatcher / op2)` |
-| `O9250 (l3_virtual_dispatcher / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O9246 (l3_virtual_dispatcher / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O9249 (l3_virtual_dispatcher / V1)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O9247 (l3_virtual_dispatcher / op2)` |
+| `O9250 (l3_virtual_dispatcher / V2)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O9246 (l3_virtual_dispatcher / op1)` |
 
 ## Typed guard atoms
 

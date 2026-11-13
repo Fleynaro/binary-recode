@@ -406,24 +406,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O47 (F0 / V24)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O584 (F9 / V21)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O561 (F9 / op22)` |
-| `O1184 (l7_repeated_load_reader_000099 / V21)` | data pointer | 64 bits | upper requirement | none | must | C19 / `true` | `O1161 (l7_repeated_load_reader_000099 / op22)` |
-| `O1784 (F29 / V21)` | data pointer | 64 bits | upper requirement | none | must | C29 / `true` | `O1761 (F29 / op22)` |
-| `O2384 (F39 / V21)` | data pointer | 64 bits | upper requirement | none | must | C39 / `true` | `O2361 (F39 / op22)` |
-| `O2984 (l7_repeated_load_reader_000000 / V21)` | data pointer | 64 bits | upper requirement | none | must | C49 / `true` | `O2961 (l7_repeated_load_reader_000000 / op22)` |
-| `O3584 (F59 / V21)` | data pointer | 64 bits | upper requirement | none | must | C59 / `true` | `O3561 (F59 / op22)` |
-| `O4184 (F69 / V21)` | data pointer | 64 bits | upper requirement | none | must | C69 / `true` | `O4161 (F69 / op22)` |
-| `O4784 (F79 / V21)` | data pointer | 64 bits | upper requirement | none | must | C79 / `true` | `O4761 (F79 / op22)` |
-| `O5384 (F89 / V21)` | data pointer | 64 bits | upper requirement | none | must | C89 / `true` | `O5361 (F89 / op22)` |
-| `O5984 (F99 / V21)` | data pointer | 64 bits | upper requirement | none | must | C99 / `true` | `O5961 (F99 / op22)` |
-| `O2384 (F39 / V21)` | data pointer | 64 bits | upper requirement | read pointee | must | C39 / `true` | `O2361 (F39 / op22)` |
-| `O4784 (F79 / V21)` | data pointer | 64 bits | upper requirement | read pointee | must | C79 / `true` | `O4761 (F79 / op22)` |
-| `O1198 (l7_repeated_load_reader_000099 / V35)` | data pointer | 64 bits | upper requirement | read pointee | must | C19 / `true` | `O1161 (l7_repeated_load_reader_000099 / op22)` |
-| `O3598 (F59 / V35)` | data pointer | 64 bits | upper requirement | read pointee | must | C59 / `true` | `O3561 (F59 / op22)` |
-| `O5998 (F99 / V35)` | data pointer | 64 bits | upper requirement | read pointee | must | C99 / `true` | `O5961 (F99 / op22)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O47 (F0 / V24)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O584 (F9 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C9 / `true` | `O561 (F9 / op22)` |
+| `O1184 (l7_repeated_load_reader_000099 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C19 / `true` | `O1161 (l7_repeated_load_reader_000099 / op22)` |
+| `O1784 (F29 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C29 / `true` | `O1761 (F29 / op22)` |
+| `O2384 (F39 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C39 / `true` | `O2361 (F39 / op22)` |
+| `O2984 (l7_repeated_load_reader_000000 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C49 / `true` | `O2961 (l7_repeated_load_reader_000000 / op22)` |
+| `O3584 (F59 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C59 / `true` | `O3561 (F59 / op22)` |
+| `O4184 (F69 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C69 / `true` | `O4161 (F69 / op22)` |
+| `O4784 (F79 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C79 / `true` | `O4761 (F79 / op22)` |
+| `O5384 (F89 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C89 / `true` | `O5361 (F89 / op22)` |
+| `O5984 (F99 / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C99 / `true` | `O5961 (F99 / op22)` |
+| `O2384 (F39 / V21)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C39 / `true` | `O2361 (F39 / op22)` |
+| `O4784 (F79 / V21)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C79 / `true` | `O4761 (F79 / op22)` |
+| `O1198 (l7_repeated_load_reader_000099 / V35)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C19 / `true` | `O1161 (l7_repeated_load_reader_000099 / op22)` |
+| `O3598 (F59 / V35)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C59 / `true` | `O3561 (F59 / op22)` |
+| `O5998 (F99 / V35)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C99 / `true` | `O5961 (F99 / op22)` |
 
 _Showing 16 evenly sampled rows out of 6000; model counts and test assertions cover the complete result._
 

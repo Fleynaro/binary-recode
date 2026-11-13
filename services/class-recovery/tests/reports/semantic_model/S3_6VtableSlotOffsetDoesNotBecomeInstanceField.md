@@ -253,30 +253,30 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O7 (table_slot_offset_collision_method / V3)` | integer | 64 bits | lower alternative | none | must | - | `O2 (table_slot_offset_collision_method / op3)` |
-| `O6 (table_slot_offset_collision_method / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (table_slot_offset_collision_method / op3)` |
-| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O21 (table_slot_offset_collision_dispatcher / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O17 (table_slot_offset_collision_dispatcher / op5)` |
-| `O22 (table_slot_offset_collision_dispatcher / V4)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O17 (table_slot_offset_collision_dispatcher / op5)` |
-| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
-| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
-| `O24 (table_slot_offset_collision_dispatcher / V6)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O16 (table_slot_offset_collision_dispatcher / op4)` |
-| `O22 (table_slot_offset_collision_dispatcher / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O17 (table_slot_offset_collision_dispatcher / op5)` |
-| `O24 (table_slot_offset_collision_dispatcher / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O16 (table_slot_offset_collision_dispatcher / op4)` |
-| `O8 (table_slot_offset_collision_method / V4)` | integer | 64 bits | lower alternative | none | must | - | `O3 (table_slot_offset_collision_method / op4)` |
-| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O13 (table_slot_offset_collision_dispatcher / op1)` |
-| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O13 (table_slot_offset_collision_dispatcher / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O7 (table_slot_offset_collision_method / V3)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O2 (table_slot_offset_collision_method / op3)` |
+| `O6 (table_slot_offset_collision_method / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2 (table_slot_offset_collision_method / op3)` |
+| `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O20 (table_slot_offset_collision_dispatcher / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O21 (table_slot_offset_collision_dispatcher / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O17 (table_slot_offset_collision_dispatcher / op5)` |
+| `O22 (table_slot_offset_collision_dispatcher / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O17 (table_slot_offset_collision_dispatcher / op5)` |
+| `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O15 (table_slot_offset_collision_dispatcher / op3)` |
+| `O24 (table_slot_offset_collision_dispatcher / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O16 (table_slot_offset_collision_dispatcher / op4)` |
+| `O22 (table_slot_offset_collision_dispatcher / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O17 (table_slot_offset_collision_dispatcher / op5)` |
+| `O24 (table_slot_offset_collision_dispatcher / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O16 (table_slot_offset_collision_dispatcher / op4)` |
+| `O8 (table_slot_offset_collision_method / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O3 (table_slot_offset_collision_method / op4)` |
+| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O13 (table_slot_offset_collision_dispatcher / op1)` |
+| `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O13 (table_slot_offset_collision_dispatcher / op1)` |
 
 ## Invocation-context field views
 

@@ -57,7 +57,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| guarded_shared_writer_caller | ram:0x820000 | 6 | 13 | 19 | 2 | 2 | yes |
+| guarded_shared_writer_caller | ram:0x820000 | 6 | 17 | 24 | 2 | 3 | yes |
 | guarded_shared_writer_relay | ram:0x820800 | 2 | 2 | 2 | 1 | 0 | yes |
 | guarded_shared_writer_leaf | ram:0x821000 | 1 | 5 | 9 | 0 | 2 | yes |
 
@@ -75,7 +75,7 @@ These rows show demand-driven `resolve_call_input` results for ABI-selected regi
 
 ## Function guarded_shared_writer_caller
 
-Entry: ram:0x820000; local graph revision: 3; incomplete CFG: no.
+Entry: ram:0x820000; local graph revision: 3; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 
@@ -83,9 +83,13 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 
 ```c
 struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; };
-unsigned int read_after_unknown_target(GuardedRecord *p) {
+float read_after_unknown_target(GuardedRecord *p) {
     if (p->type == 1) relay_update(p); else relay_update(p);
-    return p->payload;
+    // The fixture retains a payload LOAD to inspect a separate memory range.
+    (void)p->payload;
+    union { unsigned int bits; float value; } type_as_float;
+    type_as_float.bits = p->type;
+    return type_as_float.value + 1.0f;
 }
 ```
 
@@ -105,7 +109,11 @@ unsigned int read_after_unknown_target(GuardedRecord *p) {
 | ram:0x820008 | 0 | INT_ADD | u_820110:8 | RDI, 0x10:8 |
 | ram:0x820008 | 1 | LOAD | u_820118:4 | 0x1:8, u_820110:8 |
 | ram:0x820008 | 2 | COPY | register:0x0:4 | u_820118:4 |
-| ram:0x820008 | 3 | RETURN | — | 0x0:8 |
+| ram:0x820008 | 3 | INT_ADD | u_820120:8 | RDI, 0x4:8 |
+| ram:0x820008 | 4 | LOAD | u_820128:4 | 0x1:8, u_820120:8 |
+| ram:0x820008 | 5 | FLOAT_ADD | u_82012c:4 | u_820128:4, 0x3f800000:4 |
+| ram:0x820008 | 6 | COPY | register:0x0:4 | u_82012c:4 |
+| ram:0x820008 | 7 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -117,7 +125,7 @@ F0_B2["B2\nram:0x820001 … ram:0x820001\nops=1"]
 F0_B3["B3\nram:0x820002 … ram:0x820002\nops=1"]
 F0_B4["B4\nram:0x820004 … ram:0x820004\nops=1"]
 F0_B5["B5\nram:0x820005 … ram:0x820005\nops=1"]
-F0_B6["B6\nram:0x820008 … ram:0x820008\nops=4"]
+F0_B6["B6\nram:0x820008 … ram:0x820008\nops=8"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 taken / in-slot 0| F0_B4
 F0_B1 -->|e3 fallthrough / in-slot 0| F0_B2
@@ -151,25 +159,28 @@ F0_V1["V1 call effect\nRDI"]
 F0_V2["V2 call effect\nRDI"]
 F0_V3["V3 SSA output\nRCX"]
 F0_V9["V9 SSA output\nregister:0x0:4"]
-F0_V10["V10 local entry\nRDI"]
-class F0_V10 entryPoint;
-F0_V11["V11 constant\n0x4:8\n0x4"]
-class F0_V11 constantValue;
-F0_V12["V12 constant\n0x1:8\n0x1"]
-class F0_V12 constantValue;
-F0_V13["V13 constant\n0x1:4\n0x1"]
-class F0_V13 constantValue;
-F0_V14["V14 constant\n0x820004:8\n0x820004"]
-class F0_V14 constantValue;
-F0_V15["V15 constant\n0x820800:8\n0x820800"]
+F0_V13["V13 SSA output\nregister:0x0:4"]
+F0_V14["V14 local entry\nRDI"]
+class F0_V14 entryPoint;
+F0_V15["V15 constant\n0x4:8\n0x4"]
 class F0_V15 constantValue;
-F0_V16["V16 constant\n0x820008:8\n0x820008"]
+F0_V16["V16 constant\n0x1:8\n0x1"]
 class F0_V16 constantValue;
-F0_V17["V17 PHI\nRDI"]
-F0_V18["V18 constant\n0x10:8\n0x10"]
+F0_V17["V17 constant\n0x1:4\n0x1"]
+class F0_V17 constantValue;
+F0_V18["V18 constant\n0x820004:8\n0x820004"]
 class F0_V18 constantValue;
-F0_V19["V19 constant\n0x0:8\n0x0"]
+F0_V19["V19 constant\n0x820800:8\n0x820800"]
 class F0_V19 constantValue;
+F0_V20["V20 constant\n0x820008:8\n0x820008"]
+class F0_V20 constantValue;
+F0_V21["V21 PHI\nRDI"]
+F0_V22["V22 constant\n0x10:8\n0x10"]
+class F0_V22 constantValue;
+F0_V23["V23 constant\n0x3f800000:4\n0x3f800000"]
+class F0_V23 constantValue;
+F0_V24["V24 constant\n0x0:8\n0x0"]
+class F0_V24 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 INT_ADD\nB1"]
 F0_O3["O3 LOAD\nB1"]
@@ -184,30 +195,43 @@ F0_O10["O10 INT_ADD\nB6"]
 F0_O11["O11 LOAD\nB6"]
 class F0_O11 loadStoreOperation;
 F0_O12["O12 COPY\nB6"]
-F0_O13["O13 RETURN\nB6"]
-F0_V10 -->|input 0| F0_O1
+F0_O13["O13 INT_ADD\nB6"]
+F0_O14["O14 LOAD\nB6"]
+class F0_O14 loadStoreOperation;
+F0_O15["O15 FLOAT_ADD\nB6"]
+F0_O16["O16 COPY\nB6"]
+F0_O17["O17 RETURN\nB6"]
+F0_V14 -->|input 0| F0_O1
 F0_O1 -->|writes RCX| F0_V3
-F0_V10 -->|input 0| F0_O2
-F0_V11 -->|input 1| F0_O2
-F0_V12 -->|input 0| F0_O3
+F0_V14 -->|input 0| F0_O2
+F0_V15 -->|input 1| F0_O2
+F0_V16 -->|input 0| F0_O3
 F0_O2 -->|writes u_820100:8 / input 1| F0_O3
 F0_O3 -->|writes u_820108:4 / input 0| F0_O4
-F0_V13 -->|input 1| F0_O4
-F0_V14 -->|input 0| F0_O5
+F0_V17 -->|input 1| F0_O4
+F0_V18 -->|input 0| F0_O5
 F0_O4 -->|writes u_82010c:1 / input 1| F0_O5
-F0_V15 -->|input 0| F0_O6
-F0_V16 -->|input 0| F0_O7
-F0_V15 -->|input 0| F0_O8
-F0_V16 -->|input 0| F0_O9
-F0_V17 -->|input 0| F0_O10
-F0_V18 -->|input 1| F0_O10
-F0_V12 -->|input 0| F0_O11
+F0_V19 -->|input 0| F0_O6
+F0_V20 -->|input 0| F0_O7
+F0_V19 -->|input 0| F0_O8
+F0_V20 -->|input 0| F0_O9
+F0_V21 -->|input 0| F0_O10
+F0_V22 -->|input 1| F0_O10
+F0_V16 -->|input 0| F0_O11
 F0_O10 -->|writes u_820110:8 / input 1| F0_O11
 F0_O11 -->|writes u_820118:4 / input 0| F0_O12
 F0_O12 -->|writes register:0x0:4| F0_V9
-F0_V19 -->|input 0| F0_O13
-F0_V1 -->|phi e5 slot 0| F0_V17
-F0_V2 -->|phi e7 slot 1| F0_V17
+F0_V21 -->|input 0| F0_O13
+F0_V15 -->|input 1| F0_O13
+F0_V16 -->|input 0| F0_O14
+F0_O13 -->|writes u_820120:8 / input 1| F0_O14
+F0_O14 -->|writes u_820128:4 / input 0| F0_O15
+F0_V23 -->|input 1| F0_O15
+F0_O15 -->|writes u_82012c:4 / input 0| F0_O16
+F0_O16 -->|writes register:0x0:4| F0_V13
+F0_V24 -->|input 0| F0_O17
+F0_V1 -->|phi e5 slot 0| F0_V21
+F0_V2 -->|phi e7 slot 1| F0_V21
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -218,19 +242,23 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x820000 + 0 | COPY | V10 | V3 | true | exact under CFG |
-| O2 | B1 | ram:0x820000 + 1 | INT_ADD | V10, V11 | V4 | true | exact under CFG |
-| O3 | B1 | ram:0x820000 + 2 | LOAD | V12, V4 | V5 | true | exact under CFG |
-| O4 | B1 | ram:0x820000 + 3 | INT_EQUAL | V5, V13 | V6 | true | exact under CFG |
-| O5 | B1 | ram:0x820000 + 4 | CBRANCH | V14, V6 | — | true | exact under CFG |
-| O6 | B2 | ram:0x820001 + 0 | CALL | V15 | — | (true && value:v5[u_820108:4] != 0x1:4) | exact under CFG |
-| O7 | B3 | ram:0x820002 + 0 | BRANCH | V16 | — | (true && value:v5[u_820108:4] != 0x1:4) | exact under CFG |
-| O8 | B4 | ram:0x820004 + 0 | CALL | V15 | — | (true && value:v5[u_820108:4] == 0x1:4) | exact under CFG |
-| O9 | B5 | ram:0x820005 + 0 | BRANCH | V16 | — | (true && value:v5[u_820108:4] == 0x1:4) | exact under CFG |
-| O10 | B6 | ram:0x820008 + 0 | INT_ADD | V17, V18 | V7 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
-| O11 | B6 | ram:0x820008 + 1 | LOAD | V12, V7 | V8 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O1 | B1 | ram:0x820000 + 0 | COPY | V14 | V3 | true | exact under CFG |
+| O2 | B1 | ram:0x820000 + 1 | INT_ADD | V14, V15 | V4 | true | exact under CFG |
+| O3 | B1 | ram:0x820000 + 2 | LOAD | V16, V4 | V5 | true | exact under CFG |
+| O4 | B1 | ram:0x820000 + 3 | INT_EQUAL | V5, V17 | V6 | true | exact under CFG |
+| O5 | B1 | ram:0x820000 + 4 | CBRANCH | V18, V6 | — | true | exact under CFG |
+| O6 | B2 | ram:0x820001 + 0 | CALL | V19 | — | (true && value:v5[u_820108:4] != 0x1:4) | exact under CFG |
+| O7 | B3 | ram:0x820002 + 0 | BRANCH | V20 | — | (true && value:v5[u_820108:4] != 0x1:4) | exact under CFG |
+| O8 | B4 | ram:0x820004 + 0 | CALL | V19 | — | (true && value:v5[u_820108:4] == 0x1:4) | exact under CFG |
+| O9 | B5 | ram:0x820005 + 0 | BRANCH | V20 | — | (true && value:v5[u_820108:4] == 0x1:4) | exact under CFG |
+| O10 | B6 | ram:0x820008 + 0 | INT_ADD | V21, V22 | V7 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O11 | B6 | ram:0x820008 + 1 | LOAD | V16, V7 | V8 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
 | O12 | B6 | ram:0x820008 + 2 | COPY | V8 | V9 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
-| O13 | B6 | ram:0x820008 + 3 | RETURN | V19 | — | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O13 | B6 | ram:0x820008 + 3 | INT_ADD | V21, V15 | V10 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O14 | B6 | ram:0x820008 + 4 | LOAD | V16, V10 | V11 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O15 | B6 | ram:0x820008 + 5 | FLOAT_ADD | V11, V23 | V12 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O16 | B6 | ram:0x820008 + 6 | COPY | V12 | V13 | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
+| O17 | B6 | ram:0x820008 + 7 | RETURN | V24 | — | ((true && value:v5[u_820108:4] != 0x1:4) \|\| (true && value:v5[u_820108:4] == 0x1:4)) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -249,16 +277,21 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | V7 | SSA output | u_820110:8 | O10 | — |  | yes |
 | V8 | SSA output | u_820118:4 | O11 | — |  | yes |
 | V9 | SSA output | register:0x0:4 | O12 | — |  | yes |
-| V10 | local entry | RDI | — | — |  | yes |
-| V11 | constant | 0x4:8 | — | 0x4 |  | yes |
-| V12 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V13 | constant | 0x1:4 | — | 0x1 |  | yes |
-| V14 | constant | 0x820004:8 | — | 0x820004 |  | yes |
-| V15 | constant | 0x820800:8 | — | 0x820800 |  | yes |
-| V16 | constant | 0x820008:8 | — | 0x820008 |  | yes |
-| V17 | PHI | RDI | — | — | V1 via e5[slot 0], V2 via e7[slot 1] | yes |
-| V18 | constant | 0x10:8 | — | 0x10 |  | yes |
-| V19 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V10 | SSA output | u_820120:8 | O13 | — |  | yes |
+| V11 | SSA output | u_820128:4 | O14 | — |  | yes |
+| V12 | SSA output | u_82012c:4 | O15 | — |  | yes |
+| V13 | SSA output | register:0x0:4 | O16 | — |  | yes |
+| V14 | local entry | RDI | — | — |  | yes |
+| V15 | constant | 0x4:8 | — | 0x4 |  | yes |
+| V16 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V17 | constant | 0x1:4 | — | 0x1 |  | yes |
+| V18 | constant | 0x820004:8 | — | 0x820004 |  | yes |
+| V19 | constant | 0x820800:8 | — | 0x820800 |  | yes |
+| V20 | constant | 0x820008:8 | — | 0x820008 |  | yes |
+| V21 | PHI | RDI | — | — | V1 via e5[slot 0], V2 via e7[slot 1] | yes |
+| V22 | constant | 0x10:8 | — | 0x10 |  | yes |
+| V23 | constant | 0x3f800000:4 | — | 0x3f800000 |  | yes |
+| V24 | constant | 0x0:8 | — | 0x0 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -269,8 +302,8 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RDI (register offset 0x38, 8 bytes) | O1 COPY input[0] | V10 | RDI (register offset 0x38, 8 bytes) |
-| RDI (register offset 0x38, 8 bytes) | O2 INT_ADD input[0] | V10 | RDI (register offset 0x38, 8 bytes) |
+| RDI (register offset 0x38, 8 bytes) | O1 COPY input[0] | V14 | RDI (register offset 0x38, 8 bytes) |
+| RDI (register offset 0x38, 8 bytes) | O2 INT_ADD input[0] | V14 | RDI (register offset 0x38, 8 bytes) |
 | RDI (register offset 0x38, 8 bytes) | O3 LOAD input[1] | V4 | u_820100:8 |
 | RDI (register offset 0x38, 8 bytes) | O4 INT_EQUAL input[0] | V5 | u_820108:4 |
 | RDI (register offset 0x38, 8 bytes) | O5 CBRANCH input[1] | V6 | u_82010c:1 |
@@ -289,8 +322,8 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| guarded_shared_writer_caller@ram:8519680/g:3/call:8519681:0 | 0 | O6 | V15 | 0x820800 | virtual target/effect relation resolved at query time |
-| guarded_shared_writer_caller@ram:8519680/g:3/call:8519684:0 | 0 | O8 | V15 | 0x820800 | virtual target/effect relation resolved at query time |
+| guarded_shared_writer_caller@ram:8519680/g:3/call:8519681:0 | 0 | O6 | V19 | 0x820800 | virtual target/effect relation resolved at query time |
+| guarded_shared_writer_caller@ram:8519680/g:3/call:8519684:0 | 0 | O8 | V19 | 0x820800 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
@@ -298,10 +331,11 @@ Local entry-read certainty asks whether the original value in each tracked funct
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O3 | LOAD | V4 | V5 | 4 | none observed | no |
 | M2 | O11 | LOAD | V7 | V8 | 4 | M1 | yes |
+| M3 | O14 | LOAD | V10 | V11 | 4 | M2 | yes |
 
 ## Function guarded_shared_writer_relay
 
-Entry: ram:0x820800; local graph revision: 2; incomplete CFG: no.
+Entry: ram:0x820800; local graph revision: 2; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 
@@ -404,7 +438,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 ## Function guarded_shared_writer_leaf
 
-Entry: ram:0x821000; local graph revision: 1; incomplete CFG: no.
+Entry: ram:0x821000; local graph revision: 1; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 
@@ -554,7 +588,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
 
-### Traversal 1: guarded_shared_writer_caller / V17 PHI / RDI
+### Traversal 1: guarded_shared_writer_caller / V21 PHI / RDI
 
 #### Backward traversal
 
@@ -564,45 +598,62 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 graph LR
 F0_V1(["guarded_shared_writer_caller / V1 call effect<br/>RDI<br/>def O6"])
 F0_V2(["guarded_shared_writer_caller / V2 call effect<br/>RDI<br/>def O8"])
-F0_V10(["guarded_shared_writer_caller / V10 local entry<br/>RDI"])
-class F0_V10 entryPoint;
-F0_V17(("guarded_shared_writer_caller / V17 PHI<br/>RDI<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
-class F0_V17 traversalOrigin;
-F0_V17 -.->|PHI alternative / may| F0_V1
-F0_V17 -.->|PHI alternative / may| F0_V2
-F0_V1 -.->|call effect / return state / may / value:v5&#91;u_820108:4&#93; != 0x1:4| F0_V10
-F0_V2 -.->|call effect / return state / may / value:v5&#91;u_820108:4&#93; == 0x1:4| F0_V10
+F0_V14(["guarded_shared_writer_caller / V14 local entry<br/>RDI"])
+class F0_V14 entryPoint;
+F0_V21(("guarded_shared_writer_caller / V21 PHI<br/>RDI<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V21 traversalOrigin;
+F0_V21 -.->|PHI alternative / may| F0_V1
+F0_V21 -.->|PHI alternative / may| F0_V2
+F0_V1 -.->|call effect / return state / may / value:v5&#91;u_820108:4&#93; != 0x1:4| F0_V14
+F0_V2 -.->|call effect / return state / may / value:v5&#91;u_820108:4&#93; == 0x1:4| F0_V14
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V17_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V21_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V17_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V21_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `residual_call_target`; traversed states: **15**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_call_target`; traversed states: **23**; nodes: **15**; edges: **14**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F0_V7(["guarded_shared_writer_caller / V7 SSA output<br/>u_820110:8<br/>def O10"])
 F0_V8(["guarded_shared_writer_caller / V8 SSA output<br/>u_820118:4<br/>def O11"])
 F0_V9(["guarded_shared_writer_caller / V9 SSA output<br/>register:0x0:4<br/>def O12"])
-F0_V17(("guarded_shared_writer_caller / V17 PHI<br/>RDI<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
-class F0_V17 traversalOrigin;
+F0_V10(["guarded_shared_writer_caller / V10 SSA output<br/>u_820120:8<br/>def O13"])
+F0_V11(["guarded_shared_writer_caller / V11 SSA output<br/>u_820128:4<br/>def O14"])
+F0_V12(["guarded_shared_writer_caller / V12 SSA output<br/>u_82012c:4<br/>def O15"])
+F0_V13(["guarded_shared_writer_caller / V13 SSA output<br/>register:0x0:4<br/>def O16"])
+F0_V21(("guarded_shared_writer_caller / V21 PHI<br/>RDI<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V21 traversalOrigin;
 F0_O10["guarded_shared_writer_caller / O10 INT_ADD<br/>ram:0x820008<br/>writes u_820110:8<br/>inputs RDI, 0x10:8"]
 F0_O11["guarded_shared_writer_caller / O11 LOAD<br/>ram:0x820008<br/>writes u_820118:4<br/>inputs 0x1:8, u_820110:8"]
 class F0_O11 loadStoreOperation;
 F0_O12["guarded_shared_writer_caller / O12 COPY<br/>ram:0x820008<br/>writes register:0x0:4<br/>inputs u_820118:4"]
+F0_O13["guarded_shared_writer_caller / O13 INT_ADD<br/>ram:0x820008<br/>writes u_820120:8<br/>inputs RDI, 0x4:8"]
+F0_O14["guarded_shared_writer_caller / O14 LOAD<br/>ram:0x820008<br/>writes u_820128:4<br/>inputs 0x1:8, u_820120:8"]
+class F0_O14 loadStoreOperation;
+F0_O15["guarded_shared_writer_caller / O15 FLOAT_ADD<br/>ram:0x820008<br/>writes u_82012c:4<br/>inputs u_820128:4, 0x3f800000:4"]
+F0_O16["guarded_shared_writer_caller / O16 COPY<br/>ram:0x820008<br/>writes register:0x0:4<br/>inputs u_82012c:4"]
 F0_V7 -->|address / must| F0_O11
 F0_V8 -->|value / def-use / must| F0_O12
-F0_V17 -->|value / def-use / must| F0_O10
+F0_V10 -->|address / must| F0_O14
+F0_V11 -->|value / def-use / must| F0_O15
+F0_V12 -->|value / def-use / must| F0_O16
+F0_V21 -->|value / def-use / must| F0_O10
+F0_V21 -->|value / def-use / must| F0_O13
 F0_O10 -->|value / def-use / must| F0_V7
 F0_O11 -->|value / def-use / must| F0_V8
 F0_O12 -->|value / def-use / must| F0_V9
+F0_O13 -->|value / def-use / must| F0_V10
+F0_O14 -->|value / def-use / must| F0_V11
+F0_O15 -->|value / def-use / must| F0_V12
+F0_O16 -->|value / def-use / must| F0_V13
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V17_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V21_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V17_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V21_FORWARD_FRONTIER_0 traversalFrontier;
 ```

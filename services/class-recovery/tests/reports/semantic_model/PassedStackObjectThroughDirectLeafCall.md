@@ -15,7 +15,7 @@ A caller passes the address of an exact stack-local object through the Microsoft
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 51 / 3 / 54 / 0 |
+| Relations / fields / type uses / frontiers | 52 / 3 / 54 / 0 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -197,62 +197,62 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O23 (stack_object_owner / V7)` | integer | 64 bits | lower alternative | none | must | - | `O15 (stack_object_owner / op7)` |
-| `O17 (stack_object_owner / V1)` | integer | 64 bits | upper requirement | none | must | - | `O15 (stack_object_owner / op7)` |
-| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O27 (stack_object_owner / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O12 (stack_object_owner / op4)` |
-| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O17 (stack_object_owner / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O12 (stack_object_owner / op4)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O11 (stack_object_owner / op3)` |
-| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
-| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O11 (stack_object_owner / op3)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
-| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
-| `O18 (stack_object_owner / V2)` | integer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O12 (stack_object_owner / op4)` |
-| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
-| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
-| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O13 (stack_object_owner / op5)` |
-| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O13 (stack_object_owner / op5)` |
-| `O23 (stack_object_owner / V7)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O15 (stack_object_owner / op7)` |
-| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O23 (stack_object_owner / V7)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O15 (stack_object_owner / op7)` |
+| `O17 (stack_object_owner / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O15 (stack_object_owner / op7)` |
+| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O27 (stack_object_owner / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O12 (stack_object_owner / op4)` |
+| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O17 (stack_object_owner / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O12 (stack_object_owner / op4)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O11 (stack_object_owner / op3)` |
+| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
+| `O20 (stack_object_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O11 (stack_object_owner / op3)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O11 (stack_object_owner / op3)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C0 / `true` | `O1 (stack_leaf_writer / op2)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
+| `O24 (stack_object_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O12 (stack_object_owner / op4)` |
+| `O18 (stack_object_owner / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O12 (stack_object_owner / op4)` |
+| `O3 (stack_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
+| `O4 (stack_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O0 (stack_leaf_writer / op1)` |
+| `O19 (stack_object_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O13 (stack_object_owner / op5)` |
+| `O21 (stack_object_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | `O13 (stack_object_owner / op5)` |
+| `O23 (stack_object_owner / V7)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | `O15 (stack_object_owner / op7)` |
+| `O18 (stack_object_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `true` | `O14 (stack_object_owner / op6)` |
 
 ## Invocation-context field views
 
@@ -290,6 +290,7 @@ flowchart LR
   O3["F0 / V1"]
   O4["F0 / V2"]
   O5["F0 / V3"]
+  O7["F0 / V5"]
   O17["F1 / V1"]
   O18["F1 / V2"]
   O19["F1 / V3"]
@@ -353,6 +354,7 @@ flowchart LR
   O19 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O13| O21
   O19 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O13| O21
   O17 -.->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c3 / boundary O15| O23
+  O7 -.->|exact bits / memory load / 0..32 to 0..32 / c2 / boundary O14| O22
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -408,6 +410,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O19 | unspecified | O21 | unspecified | 1 | `true` | must | 13 |
 | subobject / delta +8 bytes | address calculation | O19 | unspecified | O21 | unspecified | 2 | `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (true)` | may | 13 |
 | subobject / delta +56 bytes | address calculation | O17 | unspecified | O23 | unspecified | 3 | `callsite(psm-function-sha256-v1-ed084608c5f0c4be6b74d262e390f0beedca6c94460b6746b9679358c78f2702,op=4) && (target(stack_leaf_writer@ram:10619392) && true)` | may | 15 |
+| exact bits | memory load | O7 | [0,32) | O22 | [0,32) | 2 | `target(stack_leaf_writer@ram:10619392) && true` | may | 14 |
 
 ## Independent machine oracle
 

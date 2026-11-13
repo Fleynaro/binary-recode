@@ -1,6 +1,6 @@
 # PackedFieldSourceFragmentAcrossBigEndianDirectCall
 
-A big-endian callee writes a qword at object+0x10. The caller reads the upper dword at object+0x14 and extracts value bits [3,8), which occupy address-ordered container bits [27,32). The report must preserve all four reversed byte mappings from the wide source STORE.
+A big-endian callee writes a qword at object+0x10. The caller reads the dword at object+0x14, which is the low-significance half of that qword, and extracts value bits [3,8), occupying address-ordered container bits [27,32). The report must preserve all four reversed physical mappings and show their composition into an exact source [0,32) to LOAD [0,32) value transfer.
 
 ## Analysis manifest
 
@@ -15,7 +15,7 @@ A big-endian callee writes a qword at object+0x10. The caller reads the upper dw
 | Memory accesses / transparent queries | 2 / 4 |
 | Current memory-state facts | 2 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 30 / 4 / 24 / 0 |
+| Relations / fields / type uses / frontiers | 31 / 4 / 31 / 0 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -48,8 +48,8 @@ Entry: `ram:0x827000`; graph revision: 2; operations: 9; values: 16.
 ```c
 unsigned int read_flag(Record *p) {
     write_wide_word(p);
-    unsigned int upper = *(unsigned int *)((unsigned char *)p + 0x14);
-    return (upper >> 3) & 0x1f;
+    unsigned int low_significance = *(unsigned int *)((unsigned char *)p + 0x14);
+    return (low_significance >> 3) & 0x1f;
 }
 ```
 
@@ -150,10 +150,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 16 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 20 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G1 | 20 | 4 bytes | value[0,5) -> memory[27,32) |  | read | integer (5 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
-| G5 | 16 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O2 / actual O2 / delta 0 |
+| G0 | 16 | 8 bytes | whole access |  | write | integer (subject bits [0,32), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true))<br/>integer (subject bits [3,32), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true))<br/>integer (subject bits [3,8), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)) | `true` | must | machine observation |
+| G1 | 20 | 4 bytes | whole access |  | read | integer (32 bits, must)<br/>integer (subject bits [3,32), 32 bits, must)<br/>integer (subject bits [3,8), 32 bits, must) | `true` | must | machine observation |
+| G1 | 20 | 4 bytes | value[0,5) -> memory[27,32) |  | read | integer (5 logical bits, 32-bit carrier, must)<br/>integer (subject bits [0,5), 5 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
+| G5 | 16 | 8 bytes | whole access |  | write | integer (subject bits [0,32), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true))<br/>integer (subject bits [3,32), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true))<br/>integer (subject bits [3,8), 32 bits, may, C2: callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O2 / actual O2 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -207,32 +207,39 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | lower alternative | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
-| `O21 (packed_interprocedural_memory_reader / V4)` | integer | 32 bits | upper requirement | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
-| `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | lower alternative | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
-| `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | upper requirement | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
-| `O24 (packed_interprocedural_memory_reader / V7)` | integer | 32 bits | lower alternative | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
-| `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | upper requirement | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
-| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O27 (packed_interprocedural_memory_reader / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (packed_interprocedural_memory_reader / op2)` |
-| `O19 (packed_interprocedural_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O10 (packed_interprocedural_memory_reader / op2)` |
-| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
-| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O26 (packed_interprocedural_memory_reader / V9)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O9 (packed_interprocedural_memory_reader / op1)` |
-| `O19 (packed_interprocedural_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O10 (packed_interprocedural_memory_reader / op2)` |
-| `O26 (packed_interprocedural_memory_reader / V9)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O9 (packed_interprocedural_memory_reader / op1)` |
-| `O25 (packed_interprocedural_memory_reader / V8)` | integer | 32 bits | lower alternative | none | must | - | `O16 (packed_interprocedural_memory_reader / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
+| `O21 (packed_interprocedural_memory_reader / V4)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
+| `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
+| `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
+| `O24 (packed_interprocedural_memory_reader / V7)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
+| `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
+| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O27 (packed_interprocedural_memory_reader / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O10 (packed_interprocedural_memory_reader / op2)` |
+| `O19 (packed_interprocedural_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O10 (packed_interprocedural_memory_reader / op2)` |
+| `O4 (packed_interprocedural_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
+| `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O26 (packed_interprocedural_memory_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O9 (packed_interprocedural_memory_reader / op1)` |
+| `O19 (packed_interprocedural_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O10 (packed_interprocedural_memory_reader / op2)` |
+| `O26 (packed_interprocedural_memory_reader / V9)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O9 (packed_interprocedural_memory_reader / op1)` |
+| `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | [0,5); logical view `O22 (packed_interprocedural_memory_reader / V5)` [0,5) | lower alternative | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
+| `O21 (packed_interprocedural_memory_reader / V4)` | integer | 32 bits | [3,32); logical view `O22 (packed_interprocedural_memory_reader / V5)` [0,29) | upper requirement | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
+| `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | [0,5); logical view `O23 (packed_interprocedural_memory_reader / V6)` [0,5) | upper requirement | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
+| `O25 (packed_interprocedural_memory_reader / V8)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O16 (packed_interprocedural_memory_reader / op8)` |
+| `O21 (packed_interprocedural_memory_reader / V4)` | integer | 32 bits | [3,8); logical view `O23 (packed_interprocedural_memory_reader / V6)` [0,5) | upper requirement | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
+| `O7 (packed_interprocedural_memory_writer / V5)` | integer | 32 bits | [3,8); logical view `O23 (packed_interprocedural_memory_reader / V6)` [0,5) | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O7 (packed_interprocedural_memory_writer / V5)` | integer | 32 bits | [3,32); logical view `O22 (packed_interprocedural_memory_reader / V5)` [0,29) | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O12 (packed_interprocedural_memory_reader / op4)` |
+| `O7 (packed_interprocedural_memory_writer / V5)` | integer | 32 bits | [0,32) | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O12 (packed_interprocedural_memory_reader / op4)` |
 
 ## Invocation-context field views
 
@@ -269,6 +276,7 @@ flowchart LR
   O3["F0 / V1"]
   O4["F0 / V2"]
   O5["F0 / V3"]
+  O7["F0 / V5"]
   O18["F1 / V1"]
   O19["F1 / V2"]
   O20["F1 / V3"]
@@ -313,6 +321,7 @@ flowchart LR
   O18 -->|address expression / delta +20 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O20
   O4 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
   O18 -->|subobject / delta +20 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O20
+  O7 -.->|exact bits / memory load / 0..32 to 0..32 / c2 / boundary O12| O21
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -347,14 +356,16 @@ flowchart LR
 | address expression / delta +20 bytes | address calculation | O18 | unspecified | O20 | unspecified | 1 | `true` | must | 11 |
 | subobject / delta +16 bytes | address calculation | O4 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +20 bytes | address calculation | O18 | unspecified | O20 | unspecified | 1 | `true` | must | 11 |
+| exact bits | memory load | O7 | [0,32) | O21 | [0,32) | 2 | `target(packed_interprocedural_memory_writer@ram:8550400) && true` | may | 12 |
 
 ## Independent machine oracle
 
 ### MUST
 
-- The dword LOAD resolves to the correct upper-address fragment of the qword STORE.
+- The dword LOAD resolves to the higher-address, low-significance fragment of the qword STORE.
 - Big-endian source bytes map in reverse significance order while preserving the selected physical [27,32) bit lane.
 - The exact direct-call route remains complete alongside the four byte-level source mappings.
+- The STORE and LOAD endian maps compose into source bits [0,32) to LOAD bits [0,32); the caller's 32-bit integer requirement applies to only that low-significance source dword.
 
 ### MAY
 
@@ -362,7 +373,8 @@ flowchart LR
 
 ### MUST NOT
 
-- Logical source bit order is flattened into a false identity range.
+- Physical address-order mappings are mistaken for four unrelated logical source-to-LOAD fragments.
+- The caller's 32-bit upper requirement is attached to all 64 source bits rather than the selected [0,32) lane.
 - The selected five-bit field is assigned to the wrong address-ordered byte lane.
 
 ## Unresolved frontiers

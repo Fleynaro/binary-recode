@@ -1,6 +1,6 @@
 # Global DFG Integration Report: OrdinaryFieldStoreAcrossTransitiveCalls
 
-A reader calls a forwarding helper, which calls a leaf writer. The reader then loads the same 32-bit field that the leaf stored; the model must retain the complete two-hop route and exact bit mapping.
+A reader calls a forwarding helper, which calls a leaf writer. The reader then loads the same 32-bit field that the leaf stored and uses it as an f32 operand; the model must retain the complete two-hop route and exact bit mapping through the type-use constraint.
 
 ## Call graph
 
@@ -53,7 +53,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| ordinary_transitive_memory_reader | ram:0x824000 | 2 | 6 | 10 | 1 | 1 | yes |
+| ordinary_transitive_memory_reader | ram:0x824000 | 2 | 7 | 12 | 1 | 1 | yes |
 | ordinary_transitive_memory_relay | ram:0x824800 | 2 | 2 | 2 | 1 | 0 | yes |
 | ordinary_transitive_memory_writer | ram:0x825000 | 1 | 3 | 6 | 0 | 1 | yes |
 
@@ -77,9 +77,9 @@ Entry: ram:0x824000; local graph revision: 3; incomplete CFG: no; data byte orde
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-unsigned int read_after_update(Record *p) {
+float read_after_update(Record *p) {
     relay_update(p);
-    return p->payload;
+    return *(float *)((unsigned char *)p + 0x10) + 1.0f;
 }
 ```
 
@@ -91,8 +91,9 @@ unsigned int read_after_update(Record *p) {
 | ram:0x824001 | 0 | CALL | — | 0x824800:8 |
 | ram:0x824002 | 0 | INT_ADD | u_824100:8 | RDI, 0x10:8 |
 | ram:0x824002 | 1 | LOAD | u_824108:4 | 0x1:8, u_824100:8 |
-| ram:0x824002 | 2 | COPY | register:0x0:4 | u_824108:4 |
-| ram:0x824002 | 3 | RETURN | — | 0x0:8 |
+| ram:0x824002 | 2 | FLOAT_ADD | u_824110:4 | u_824108:4, 0x3f800000:4 |
+| ram:0x824002 | 3 | COPY | register:0x0:4 | u_824108:4 |
+| ram:0x824002 | 4 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -100,7 +101,7 @@ unsigned int read_after_update(Record *p) {
 flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x824000 … ram:0x824001\nops=2"]
-F0_B2["B2\nram:0x824002 … ram:0x824002\nops=4"]
+F0_B2["B2\nram:0x824002 … ram:0x824002\nops=5"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 class F0_ENTRY entryPoint;
@@ -122,34 +123,41 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 flowchart LR
 F0_V1["V1 call effect\nRDI"]
 F0_V2["V2 SSA output\nRCX"]
-F0_V5["V5 SSA output\nregister:0x0:4"]
-F0_V6["V6 local entry\nRDI"]
-class F0_V6 entryPoint;
-F0_V7["V7 constant\n0x824800:8\n0x824800"]
-class F0_V7 constantValue;
-F0_V8["V8 constant\n0x10:8\n0x10"]
+F0_V5["V5 SSA output\nu_824110:4"]
+F0_V6["V6 SSA output\nregister:0x0:4"]
+F0_V7["V7 local entry\nRDI"]
+class F0_V7 entryPoint;
+F0_V8["V8 constant\n0x824800:8\n0x824800"]
 class F0_V8 constantValue;
-F0_V9["V9 constant\n0x1:8\n0x1"]
+F0_V9["V9 constant\n0x10:8\n0x10"]
 class F0_V9 constantValue;
-F0_V10["V10 constant\n0x0:8\n0x0"]
+F0_V10["V10 constant\n0x1:8\n0x1"]
 class F0_V10 constantValue;
+F0_V11["V11 constant\n0x3f800000:4\n0x3f800000"]
+class F0_V11 constantValue;
+F0_V12["V12 constant\n0x0:8\n0x0"]
+class F0_V12 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 CALL\nB1"]
 F0_O3["O3 INT_ADD\nB2"]
 F0_O4["O4 LOAD\nB2"]
 class F0_O4 loadStoreOperation;
-F0_O5["O5 COPY\nB2"]
-F0_O6["O6 RETURN\nB2"]
-F0_V6 -->|input 0| F0_O1
+F0_O5["O5 FLOAT_ADD\nB2"]
+F0_O6["O6 COPY\nB2"]
+F0_O7["O7 RETURN\nB2"]
+F0_V7 -->|input 0| F0_O1
 F0_O1 -->|writes RCX| F0_V2
-F0_V7 -->|input 0| F0_O2
+F0_V8 -->|input 0| F0_O2
 F0_V1 -->|input 0| F0_O3
-F0_V8 -->|input 1| F0_O3
-F0_V9 -->|input 0| F0_O4
+F0_V9 -->|input 1| F0_O3
+F0_V10 -->|input 0| F0_O4
 F0_O3 -->|writes u_824100:8 / input 1| F0_O4
 F0_O4 -->|writes u_824108:4 / input 0| F0_O5
-F0_O5 -->|writes register:0x0:4| F0_V5
-F0_V10 -->|input 0| F0_O6
+F0_V11 -->|input 1| F0_O5
+F0_O5 -->|writes u_824110:4| F0_V5
+F0_O4 -->|writes u_824108:4 / input 0| F0_O6
+F0_O6 -->|writes register:0x0:4| F0_V6
+F0_V12 -->|input 0| F0_O7
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -160,12 +168,13 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x824000 + 0 | COPY | V6 | V2 | true | exact under CFG |
-| O2 | B1 | ram:0x824001 + 0 | CALL | V7 | — | true | exact under CFG |
-| O3 | B2 | ram:0x824002 + 0 | INT_ADD | V1, V8 | V3 | true | exact under CFG |
-| O4 | B2 | ram:0x824002 + 1 | LOAD | V9, V3 | V4 | true | exact under CFG |
-| O5 | B2 | ram:0x824002 + 2 | COPY | V4 | V5 | true | exact under CFG |
-| O6 | B2 | ram:0x824002 + 3 | RETURN | V10 | — | true | exact under CFG |
+| O1 | B1 | ram:0x824000 + 0 | COPY | V7 | V2 | true | exact under CFG |
+| O2 | B1 | ram:0x824001 + 0 | CALL | V8 | — | true | exact under CFG |
+| O3 | B2 | ram:0x824002 + 0 | INT_ADD | V1, V9 | V3 | true | exact under CFG |
+| O4 | B2 | ram:0x824002 + 1 | LOAD | V10, V3 | V4 | true | exact under CFG |
+| O5 | B2 | ram:0x824002 + 2 | FLOAT_ADD | V4, V11 | V5 | true | exact under CFG |
+| O6 | B2 | ram:0x824002 + 3 | COPY | V4 | V6 | true | exact under CFG |
+| O7 | B2 | ram:0x824002 + 4 | RETURN | V12 | — | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -179,12 +188,14 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | V2 | SSA output | RCX | O1 | — |  | yes |
 | V3 | SSA output | u_824100:8 | O3 | — |  | yes |
 | V4 | SSA output | u_824108:4 | O4 | — |  | yes |
-| V5 | SSA output | register:0x0:4 | O5 | — |  | yes |
-| V6 | local entry | RDI | — | — |  | yes |
-| V7 | constant | 0x824800:8 | — | 0x824800 |  | yes |
-| V8 | constant | 0x10:8 | — | 0x10 |  | yes |
-| V9 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V10 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V5 | SSA output | u_824110:4 | O5 | — |  | yes |
+| V6 | SSA output | register:0x0:4 | O6 | — |  | yes |
+| V7 | local entry | RDI | — | — |  | yes |
+| V8 | constant | 0x824800:8 | — | 0x824800 |  | yes |
+| V9 | constant | 0x10:8 | — | 0x10 |  | yes |
+| V10 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V11 | constant | 0x3f800000:4 | — | 0x3f800000 |  | yes |
+| V12 | constant | 0x0:8 | — | 0x0 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -195,7 +206,7 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RDI (register offset 0x38, 8 bytes) | O1 COPY input[0] | V6 | RDI (register offset 0x38, 8 bytes) |
+| RDI (register offset 0x38, 8 bytes) | O1 COPY input[0] | V7 | RDI (register offset 0x38, 8 bytes) |
 
 Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
 
@@ -211,7 +222,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 | 0 | O2 | V7 | 0x824800 | virtual target/effect relation resolved at query time |
+| ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 | 0 | O2 | V8 | 0x824800 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
@@ -463,14 +474,14 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 ```mermaid
 graph LR
 F0_V2(["ordinary_transitive_memory_reader / V2 SSA output<br/>RCX<br/>def O1"])
-F0_V6(["ordinary_transitive_memory_reader / V6 local entry<br/>RDI"])
-class F0_V6 entryPoint;
+F0_V7(["ordinary_transitive_memory_reader / V7 local entry<br/>RDI"])
+class F0_V7 entryPoint;
 F0_O1["ordinary_transitive_memory_reader / O1 COPY<br/>ram:0x824000<br/>writes RCX<br/>inputs RDI"]
 F1_O1["ordinary_transitive_memory_relay / O1 CALL<br/>ram:0x824800<br/>inputs 0x825000:8"]
 F2_V2(("ordinary_transitive_memory_writer / V2 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
 class F2_V2 entryPointOrigin;
 F1_O1 -.->|call input / may| F0_V2
-F0_O1 -->|value / def-use / must| F0_V6
+F0_O1 -->|value / def-use / must| F0_V7
 F0_V2 -->|value / def-use / must| F0_O1
 F2_V2 -.->|call input / may| F1_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -520,19 +531,21 @@ classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#33
 
 #### Forward value-flow traversal
 
-Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **3**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **4**; transitions: **4**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF0_F_N1(["ordinary_transitive_memory_reader / V4 SSA output<br/>u_824108:4<br/>def O4<br/>selected bits [0,32&#41;"])
-VF0_F_N0(["ordinary_transitive_memory_reader / V5 SSA output<br/>register:0x0:4<br/>def O5<br/>selected bits [0,32&#41;"])
-VF0_F_N3(["ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4<br/>selected bits [0,32&#41;"])
-VF0_F_N2(["ordinary_transitive_memory_writer / V5 constant<br/>0x4c3b2a19:4<br/>0x4c3b2a19<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O5 COPY<br/>ram:0x824002<br/>writes register:0x0:4<br/>inputs u_824108:4| VF0_F_N0
-VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Equal-width whole memory transfer preserves scalar value bits / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O4 LOAD<br/>ram:0x824002<br/>writes u_824108:4<br/>inputs 0x1:8, u_824100:8, ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4, ordinary_transitive_memory_reader / O2 CALL<br/>ram:0x824001<br/>inputs 0x824800:8, ordinary_transitive_memory_relay / O1 CALL<br/>ram:0x824800<br/>inputs 0x825000:8| VF0_F_N1
-VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4| VF0_F_N3
-class VF0_F_N2 constantValueOrigin;
-class VF0_F_N3 loadStoreOperation;
+VF0_F_N0(["ordinary_transitive_memory_reader / V5 SSA output<br/>u_824110:4<br/>def O5<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["ordinary_transitive_memory_reader / V6 SSA output<br/>register:0x0:4<br/>def O6<br/>selected bits [0,32&#41;"])
+VF0_F_N4(["ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4<br/>selected bits [0,32&#41;"])
+VF0_F_N3(["ordinary_transitive_memory_writer / V5 constant<br/>0x4c3b2a19:4<br/>0x4c3b2a19<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_ADD / role payload / FLOAT_ADD computes result bits from the selected input / conservative support / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O5 FLOAT_ADD<br/>ram:0x824002<br/>writes u_824110:4<br/>inputs u_824108:4, 0x3f800000:4| VF0_F_N0
+VF0_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O6 COPY<br/>ram:0x824002<br/>writes register:0x0:4<br/>inputs u_824108:4| VF0_F_N2
+VF0_F_N3 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Equal-width whole memory transfer preserves scalar value bits / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O4 LOAD<br/>ram:0x824002<br/>writes u_824108:4<br/>inputs 0x1:8, u_824100:8, ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4, ordinary_transitive_memory_reader / O2 CALL<br/>ram:0x824001<br/>inputs 0x824800:8, ordinary_transitive_memory_relay / O1 CALL<br/>ram:0x824800<br/>inputs 0x825000:8| VF0_F_N1
+VF0_F_N3 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4| VF0_F_N4
+class VF0_F_N3 constantValueOrigin;
+class VF0_F_N4 loadStoreOperation;
 classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

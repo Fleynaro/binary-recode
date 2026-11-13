@@ -15,7 +15,7 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 5 / 24 / 0 |
+| Relations / fields / type uses / frontiers | 42 / 5 / 26 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -114,10 +114,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 16 | 8 bytes | whole access |  | read | floating point (subject bits [0,32), 32 bits, must)<br/>integer (subject bits [32,64), 32 bits, must) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | memory[0,32) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | value[0,32) -> memory[32,64) |  | read | integer (32 logical bits, must) | `true` | must | machine observation |
-| G0 | 24 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 24 | 8 bytes | whole access |  | write | floating point (subject bits [0,32), 32 bits, must)<br/>integer (subject bits [32,64), 32 bits, must) | `true` | must | machine observation |
 | G0 | 28 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -152,32 +152,34 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O16 (wide_word_copy_and_subpiece / V5)` | floating point | 32 bits | lower alternative | none | must | - | `O4 (wide_word_copy_and_subpiece / op5)` |
-| `O14 (wide_word_copy_and_subpiece / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O4 (wide_word_copy_and_subpiece / op5)` |
-| `O17 (wide_word_copy_and_subpiece / V6)` | integer | 32 bits | lower alternative | none | must | - | `O5 (wide_word_copy_and_subpiece / op6)` |
-| `O15 (wide_word_copy_and_subpiece / V4)` | integer | 32 bits | upper requirement | none | must | - | `O5 (wide_word_copy_and_subpiece / op6)` |
-| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
-| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
-| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O16 (wide_word_copy_and_subpiece / V5)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O4 (wide_word_copy_and_subpiece / op5)` |
+| `O14 (wide_word_copy_and_subpiece / V3)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O4 (wide_word_copy_and_subpiece / op5)` |
+| `O17 (wide_word_copy_and_subpiece / V6)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O5 (wide_word_copy_and_subpiece / op6)` |
+| `O15 (wide_word_copy_and_subpiece / V4)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O5 (wide_word_copy_and_subpiece / op6)` |
+| `O12 (wide_word_copy_and_subpiece / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O18 (wide_word_copy_and_subpiece / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O20 (wide_word_copy_and_subpiece / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (wide_word_copy_and_subpiece / op2)` |
+| `O23 (wide_word_copy_and_subpiece / V12)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O7 (wide_word_copy_and_subpiece / op8)` |
+| `O19 (wide_word_copy_and_subpiece / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O10 (wide_word_copy_and_subpiece / op11)` |
+| `O13 (wide_word_copy_and_subpiece / V2)` | floating point | 32 bits | [0,32) | upper requirement | none | must | - | `O2 (wide_word_copy_and_subpiece / op3)` |
+| `O13 (wide_word_copy_and_subpiece / V2)` | integer | 32 bits | [32,64) | upper requirement | none | must | - | `O3 (wide_word_copy_and_subpiece / op4)` |
 
 ## Typed guard atoms
 

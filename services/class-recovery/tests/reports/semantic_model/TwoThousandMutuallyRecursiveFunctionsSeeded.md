@@ -320,24 +320,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O7 (F0 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (F0 / op3)` |
-| `O3464 (F266 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O3460 (F266 / op3)` |
-| `O6936 (F533 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O6931 (F533 / op3)` |
-| `O10407 (F800 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O10402 (F800 / op3)` |
-| `O13871 (F1067 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O13867 (F1067 / op3)` |
-| `O17343 (F1334 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O17338 (F1334 / op3)` |
-| `O20814 (F1601 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O20809 (F1601 / op3)` |
-| `O24271 (F1867 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O24267 (F1867 / op3)` |
-| `O3469 (F266 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O3461 (F266 / op4)` |
-| `O10411 (F800 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O10403 (F800 / op4)` |
-| `O17334 (F1333 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O17326 (F1333 / op4)` |
-| `O24263 (F1866 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O24255 (F1866 / op4)` |
-| `O5196 (F399 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O5188 (F399 / op2)` |
-| `O12132 (F933 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O12124 (F933 / op2)` |
-| `O19061 (F1466 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O19053 (F1466 / op2)` |
-| `O26003 (F2000 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O25995 (F2000 / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O7 (F0 / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O2 (F0 / op3)` |
+| `O3464 (F266 / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3460 (F266 / op3)` |
+| `O6936 (F533 / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O6931 (F533 / op3)` |
+| `O10407 (F800 / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O10402 (F800 / op3)` |
+| `O13871 (F1067 / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O13867 (F1067 / op3)` |
+| `O17343 (F1334 / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O17338 (F1334 / op3)` |
+| `O20814 (F1601 / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O20809 (F1601 / op3)` |
+| `O24271 (F1867 / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O24267 (F1867 / op3)` |
+| `O3469 (F266 / V7)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O3461 (F266 / op4)` |
+| `O10411 (F800 / V7)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O10403 (F800 / op4)` |
+| `O17334 (F1333 / V7)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O17326 (F1333 / op4)` |
+| `O24263 (F1866 / V7)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O24255 (F1866 / op4)` |
+| `O5196 (F399 / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O5188 (F399 / op2)` |
+| `O12132 (F933 / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O12124 (F933 / op2)` |
+| `O19061 (F1466 / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O19053 (F1466 / op2)` |
+| `O26003 (F2000 / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O25995 (F2000 / op2)` |
 
 _Showing 16 evenly sampled rows out of 8001; model counts and test assertions cover the complete result._
 

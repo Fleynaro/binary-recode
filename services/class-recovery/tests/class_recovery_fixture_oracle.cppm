@@ -122,7 +122,7 @@ struct FixtureExpectedRelation final {
     FixtureOracleCertainty certainty{FixtureOracleCertainty::must};
     /// Required strength for positive relations; ignored for prohibited relations.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
-    /// True when endpoint reversal preserves meaning, as with a symmetric type hypothesis.
+    /// True when endpoint reversal preserves meaning, as with a symmetric machine-derived type constraint.
     bool symmetric{};
     /// Optional transformation semantics required for a positive relation.
     std::optional<SemanticTransformationKind> transformation;

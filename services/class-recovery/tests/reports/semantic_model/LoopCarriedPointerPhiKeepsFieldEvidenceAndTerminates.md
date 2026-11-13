@@ -150,20 +150,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O10 (loop_carried_object / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O1 (loop_carried_object / op2)` |
-| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | none | must | - | `O1 (loop_carried_object / op2)` |
-| `O10 (loop_carried_object / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O2 (loop_carried_object / op3)` |
-| `O13 (loop_carried_object / V4)` | integer | 64 bits | lower alternative | none | must | - | `O5 (loop_carried_object / op6)` |
-| `O15 (loop_carried_object / V6)` | integer | 64 bits | lower alternative | none | must | - | `O7 (loop_carried_object / op8)` |
-| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | none | must | - | `O7 (loop_carried_object / op8)` |
-| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O14 (loop_carried_object / V5)` | integer | 64 bits | lower alternative | none | must | - | `O6 (loop_carried_object / op7)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O10 (loop_carried_object / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O1 (loop_carried_object / op2)` |
+| `O17 (loop_carried_object / V8)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O1 (loop_carried_object / op2)` |
+| `O10 (loop_carried_object / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O2 (loop_carried_object / op3)` |
+| `O13 (loop_carried_object / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O5 (loop_carried_object / op6)` |
+| `O15 (loop_carried_object / V6)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O7 (loop_carried_object / op8)` |
+| `O17 (loop_carried_object / V8)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O7 (loop_carried_object / op8)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O14 (loop_carried_object / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O6 (loop_carried_object / op7)` |
 
 ## Typed guard atoms
 

@@ -333,46 +333,46 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
-| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
-| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O20 (virtual_slot_dispatch_machine / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (virtual_slot_dispatch_machine / op6)` |
-| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
-| `O32 (ordinary_callback_dispatch_machine / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O28 (ordinary_callback_dispatch_machine / op4)` |
-| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O14 (virtual_slot_dispatch_machine / op6)` |
-| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O28 (ordinary_callback_dispatch_machine / op4)` |
-| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
-| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
-| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
-| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
-| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O9 (virtual_slot_dispatch_machine / op1)` |
-| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O25 (ordinary_callback_dispatch_machine / op1)` |
-| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O9 (virtual_slot_dispatch_machine / op1)` |
-| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O25 (ordinary_callback_dispatch_machine / op1)` |
-| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O14 (virtual_slot_dispatch_machine / op6)` |
-| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O28 (ordinary_callback_dispatch_machine / op4)` |
-| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O9 (virtual_slot_dispatch_machine / op1)` |
-| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O25 (ordinary_callback_dispatch_machine / op1)` |
-| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O9 (virtual_slot_dispatch_machine / op1)` |
-| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O25 (ordinary_callback_dispatch_machine / op1)` |
-| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
-| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
+| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
+| `O3 (shared_handler_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O17 (virtual_slot_dispatch_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O19 (virtual_slot_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O20 (virtual_slot_dispatch_machine / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O14 (virtual_slot_dispatch_machine / op6)` |
+| `O31 (ordinary_callback_dispatch_machine / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
+| `O32 (ordinary_callback_dispatch_machine / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O28 (ordinary_callback_dispatch_machine / op4)` |
+| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O14 (virtual_slot_dispatch_machine / op6)` |
+| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O28 (ordinary_callback_dispatch_machine / op4)` |
+| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
+| `O5 (shared_handler_machine / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (shared_handler_machine / op2)` |
+| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O13 (virtual_slot_dispatch_machine / op5)` |
+| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O27 (ordinary_callback_dispatch_machine / op3)` |
+| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O9 (virtual_slot_dispatch_machine / op1)` |
+| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O25 (ordinary_callback_dispatch_machine / op1)` |
+| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O9 (virtual_slot_dispatch_machine / op1)` |
+| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O25 (ordinary_callback_dispatch_machine / op1)` |
+| `O16 (virtual_slot_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O14 (virtual_slot_dispatch_machine / op6)` |
+| `O30 (ordinary_callback_dispatch_machine / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O28 (ordinary_callback_dispatch_machine / op4)` |
+| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O9 (virtual_slot_dispatch_machine / op1)` |
+| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O25 (ordinary_callback_dispatch_machine / op1)` |
+| `O21 (virtual_slot_dispatch_machine / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` | `O9 (virtual_slot_dispatch_machine / op1)` |
+| `O33 (ordinary_callback_dispatch_machine / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` | `O25 (ordinary_callback_dispatch_machine / op1)` |
+| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
+| `O18 (virtual_slot_dispatch_machine / V3)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O11 (virtual_slot_dispatch_machine / op3)` |
 
 ## Invocation-context field views
 

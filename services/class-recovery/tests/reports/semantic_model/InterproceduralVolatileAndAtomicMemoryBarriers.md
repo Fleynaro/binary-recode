@@ -298,68 +298,68 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O18 (volatile_memory_reader / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O3 (volatile_memory_reader / op4)` |
-| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O38 (atomic_memory_reader / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (atomic_memory_reader / op4)` |
-| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (volatile_memory_reader / op1)` |
-| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O20 (atomic_memory_reader / op1)` |
-| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
-| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
-| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
-| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
-| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
-| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
-| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O0 (volatile_memory_reader / op1)` |
-| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O20 (atomic_memory_reader / op1)` |
-| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
-| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
-| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
-| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
-| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O0 (volatile_memory_reader / op1)` |
-| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O20 (atomic_memory_reader / op1)` |
-| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O1 (volatile_memory_reader / op2)` |
-| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O21 (atomic_memory_reader / op2)` |
-| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
-| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
-| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
-| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O11 (volatile_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O18 (volatile_memory_reader / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O3 (volatile_memory_reader / op4)` |
+| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O31 (atomic_memory_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O38 (atomic_memory_reader / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O23 (atomic_memory_reader / op4)` |
+| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O0 (volatile_memory_reader / op1)` |
+| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O20 (atomic_memory_reader / op1)` |
+| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
+| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
+| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O2 (volatile_memory_reader / op3)` |
+| `O8 (volatile_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (volatile_memory_reader / op6)` |
+| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O22 (atomic_memory_reader / op3)` |
+| `O28 (atomic_memory_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O25 (atomic_memory_reader / op6)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
+| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O0 (volatile_memory_reader / op1)` |
+| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O20 (atomic_memory_reader / op1)` |
+| `O9 (volatile_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O3 (volatile_memory_reader / op4)` |
+| `O29 (atomic_memory_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O23 (atomic_memory_reader / op4)` |
+| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O41 (volatile_memory_writer / op2)` |
+| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `true` | `O50 (atomic_memory_writer / op2)` |
+| `O14 (volatile_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O0 (volatile_memory_reader / op1)` |
+| `O34 (atomic_memory_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O20 (atomic_memory_reader / op1)` |
+| `O10 (volatile_memory_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O1 (volatile_memory_reader / op2)` |
+| `O30 (atomic_memory_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O21 (atomic_memory_reader / op2)` |
+| `O43 (volatile_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
+| `O52 (atomic_memory_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
+| `O44 (volatile_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-1a1982f17cec187d20908ac9c21ceac9abaed9b4bf68b59119224a2d0b5ad2f2,op=4) && (true)` | `O40 (volatile_memory_writer / op1)` |
+| `O53 (atomic_memory_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-1e60f37df536bb621e538753ec756358cc3d373deb36fae11d3c715068ddd134,op=4) && (true)` | `O49 (atomic_memory_writer / op1)` |
 
 ## Invocation-context field views
 

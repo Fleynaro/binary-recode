@@ -414,3 +414,88 @@ classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#22
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
+
+### Transparent bit-range value flow
+
+The service keeps every P-code operation in the canonical graph, then returns these compact routes with operation witnesses, guards, and dependency roles. Bit ranges are half-open and numbered from bit zero at the least significant end, so `[3,10)` selects bits 3 through 9. Edge labels keep canonical source-to-destination ranges even when backward arrows run toward the source. Constant fill edges state whether the selected destination bits are zero or one. When an operation splits the selected interval, each connected origin subrange is highlighted separately. `computed dependency` means the bits can influence a result; it never means that the source and destination bits are equal.
+
+#### Value-flow selection 1: packed_interprocedural_memory_writer / V5 / 0x1122334455667788:8 / selected bits [32,64)
+
+#### Backward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **0**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF0_B_N0(["packed_interprocedural_memory_writer / V5 constant<br/>0x1122334455667788:8<br/>0x1122334455667788<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+class VF0_B_N0 constantValueOrigin;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Forward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **6**; transitions: **6**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF0_F_N6(["packed_interprocedural_memory_reader / V4 SSA output<br/>u_826108:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_F_N1(["packed_interprocedural_memory_reader / V4 SSA output<br/>u_826108:4<br/>def O4<br/>selected bits [3,32&#41;"])
+VF0_F_N0(["packed_interprocedural_memory_reader / V5 SSA output<br/>u_826110:4<br/>def O5<br/>selected bits [0,29&#41;"])
+VF0_F_N3(["packed_interprocedural_memory_reader / V5 SSA output<br/>u_826110:4<br/>def O5<br/>selected bits [0,5&#41;"])
+VF0_F_N2(["packed_interprocedural_memory_reader / V6 SSA output<br/>u_826118:4<br/>def O6<br/>selected bits [0,5&#41;"])
+VF0_F_N4(["packed_interprocedural_memory_reader / V7 SSA output<br/>u_826120:4<br/>def O7<br/>selected bits [0,32&#41;"])
+VF0_F_N5(["packed_interprocedural_memory_reader / V8 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF0_F_N8(["packed_interprocedural_memory_writer / O2 STORE<br/>ram:0x826800<br/>inputs 0x1:8, u_826900:8, 0x1122334455667788:8<br/>selected bits [32,64&#41;"])
+VF0_F_N7(["packed_interprocedural_memory_writer / V5 constant<br/>0x1122334455667788:8<br/>0x1122334455667788<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N1 -->|extract/compose / source bits &#91;3,32&#41; to destination bits &#91;0,29&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O5 INT_RIGHT<br/>ram:0x826002<br/>writes u_826110:4<br/>inputs u_826108:4, 0x3:4| VF0_F_N0
+VF0_F_N3 -->|exact identity / source bits &#91;0,5&#41; to destination bits &#91;0,5&#41; / INT_AND / role payload / INT_AND constant-bit mapping / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O6 INT_AND<br/>ram:0x826002<br/>writes u_826118:4<br/>inputs u_826110:4, 0x1f:4| VF0_F_N2
+VF0_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,5&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O7 INT_ADD<br/>ram:0x826002<br/>writes u_826120:4<br/>inputs u_826118:4, 0x1:4| VF0_F_N4
+VF0_F_N4 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O8 COPY<br/>ram:0x826002<br/>writes register:0x0:4<br/>inputs u_826120:4| VF0_F_N5
+VF0_F_N7 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O4 LOAD<br/>ram:0x826002<br/>writes u_826108:4<br/>inputs 0x1:8, u_826100:8, packed_interprocedural_memory_writer / O2 STORE<br/>ram:0x826800<br/>inputs 0x1:8, u_826900:8, 0x1122334455667788:8, packed_interprocedural_memory_reader / O2 CALL<br/>ram:0x826001<br/>inputs 0x826800:8| VF0_F_N6
+VF0_F_N7 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_interprocedural_memory_writer / O2 STORE<br/>ram:0x826800<br/>inputs 0x1:8, u_826900:8, 0x1122334455667788:8| VF0_F_N8
+class VF0_F_N7 constantValueOrigin;
+class VF0_F_N8 loadStoreOperation;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Value-flow selection 2: packed_interprocedural_memory_reader / V4 / u_826108:4 / selected bits [0,32)
+
+#### Backward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **2**; transitions: **1**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF1_B_N0(["packed_interprocedural_memory_reader / V4 SSA output<br/>u_826108:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N1(["packed_interprocedural_memory_writer / V5 constant<br/>0x1122334455667788:8<br/>0x1122334455667788<br/>selected bits [32,64&#41;"])
+VF1_B_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / guard target&#40;packed_interprocedural_memory_writer@ram:8546304&#41; &amp;&amp; true / calls packed_interprocedural_memory_reader@ram:8544256/g:2/call:8544257:0 / witnessed by packed_interprocedural_memory_reader / O4 LOAD<br/>ram:0x826002<br/>writes u_826108:4<br/>inputs 0x1:8, u_826100:8, packed_interprocedural_memory_writer / O2 STORE<br/>ram:0x826800<br/>inputs 0x1:8, u_826900:8, 0x1122334455667788:8, packed_interprocedural_memory_reader / O2 CALL<br/>ram:0x826001<br/>inputs 0x826800:8| VF1_B_N1
+class VF1_B_N0 valueFlowOrigin;
+class VF1_B_N1 constantValue;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Forward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **5**; transitions: **4**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF1_F_N1(["packed_interprocedural_memory_reader / V4 SSA output<br/>u_826108:4<br/>def O4<br/>selected bits [3,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF1_F_N0(["packed_interprocedural_memory_reader / V5 SSA output<br/>u_826110:4<br/>def O5<br/>selected bits [0,29&#41;"])
+VF1_F_N3(["packed_interprocedural_memory_reader / V5 SSA output<br/>u_826110:4<br/>def O5<br/>selected bits [0,5&#41;"])
+VF1_F_N2(["packed_interprocedural_memory_reader / V6 SSA output<br/>u_826118:4<br/>def O6<br/>selected bits [0,5&#41;"])
+VF1_F_N4(["packed_interprocedural_memory_reader / V7 SSA output<br/>u_826120:4<br/>def O7<br/>selected bits [0,32&#41;"])
+VF1_F_N5(["packed_interprocedural_memory_reader / V8 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF1_F_N1 -->|extract/compose / source bits &#91;3,32&#41; to destination bits &#91;0,29&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_interprocedural_memory_reader / O5 INT_RIGHT<br/>ram:0x826002<br/>writes u_826110:4<br/>inputs u_826108:4, 0x3:4| VF1_F_N0
+VF1_F_N3 -->|exact identity / source bits &#91;0,5&#41; to destination bits &#91;0,5&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_interprocedural_memory_reader / O6 INT_AND<br/>ram:0x826002<br/>writes u_826118:4<br/>inputs u_826110:4, 0x1f:4| VF1_F_N2
+VF1_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,5&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by packed_interprocedural_memory_reader / O7 INT_ADD<br/>ram:0x826002<br/>writes u_826120:4<br/>inputs u_826118:4, 0x1:4| VF1_F_N4
+VF1_F_N4 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by packed_interprocedural_memory_reader / O8 COPY<br/>ram:0x826002<br/>writes register:0x0:4<br/>inputs u_826120:4| VF1_F_N5
+class VF1_F_N1 valueFlowOrigin;
+classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```

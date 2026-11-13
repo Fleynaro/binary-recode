@@ -192,25 +192,25 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O12 (ordinary_memory_route_caller / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (ordinary_memory_route_caller / op2)` |
-| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O7 (ordinary_memory_route_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O1 (ordinary_memory_route_caller / op2)` |
-| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
-| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
-| `O11 (ordinary_memory_route_caller / V6)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O0 (ordinary_memory_route_caller / op1)` |
-| `O7 (ordinary_memory_route_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O1 (ordinary_memory_route_caller / op2)` |
-| `O11 (ordinary_memory_route_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O0 (ordinary_memory_route_caller / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O8 (ordinary_memory_route_caller / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O12 (ordinary_memory_route_caller / V7)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O1 (ordinary_memory_route_caller / op2)` |
+| `O19 (ordinary_memory_route_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O7 (ordinary_memory_route_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O1 (ordinary_memory_route_caller / op2)` |
+| `O6 (ordinary_memory_route_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (ordinary_memory_route_caller / op4)` |
+| `O20 (ordinary_memory_route_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O17 (ordinary_memory_route_writer / op2)` |
+| `O11 (ordinary_memory_route_caller / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O0 (ordinary_memory_route_caller / op1)` |
+| `O7 (ordinary_memory_route_caller / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O1 (ordinary_memory_route_caller / op2)` |
+| `O11 (ordinary_memory_route_caller / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-11314625c3c2e71755ea845f65fb1c0856aa6c06038cc6349e687ba679e357d0,op=2) && (true)` | `O0 (ordinary_memory_route_caller / op1)` |
 
 ## Invocation-context field views
 

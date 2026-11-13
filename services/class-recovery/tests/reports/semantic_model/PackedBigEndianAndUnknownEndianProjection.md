@@ -15,7 +15,7 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 66 / 5 / 34 / 1 |
+| Relations / fields / type uses / frontiers | 66 / 5 / 46 / 1 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -166,11 +166,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must)<br/>integer (subject bits [0,8), 8 bits, must)<br/>integer (subject bits [1,16), 16 bits, must)<br/>integer (subject bits [1,4), 16 bits, must)<br/>integer (subject bits [8,16), 8 bits, must) | `true` | must | machine observation |
 | G0 | 16 | 2 bytes | memory[0,8) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
 | G0 | 16 | 2 bytes | value[0,8) -> memory[8,16) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | value[0,3) -> memory[9,12) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G1 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | value[0,3) -> memory[9,12) |  | read | integer (3 logical bits, 16-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G1 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must)<br/>integer (subject bits [0,8), 8 bits, must)<br/>integer (subject bits [1,16), 16 bits, must)<br/>integer (subject bits [1,4), 16 bits, must)<br/>integer (subject bits [8,16), 8 bits, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -204,42 +204,54 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O15 (big_endian_packed_reader / V5)` | integer | 16 bits | lower alternative | none | must | - | `O4 (big_endian_packed_reader / op5)` |
-| `O12 (big_endian_packed_reader / V2)` | integer | 16 bits | upper requirement | none | must | - | `O4 (big_endian_packed_reader / op5)` |
-| `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | lower alternative | none | must | - | `O5 (big_endian_packed_reader / op6)` |
-| `O15 (big_endian_packed_reader / V5)` | integer | 16 bits | upper requirement | none | must | - | `O5 (big_endian_packed_reader / op6)` |
-| `O17 (big_endian_packed_reader / V7)` | integer | 8 bits | lower alternative | none | must | - | `O6 (big_endian_packed_reader / op7)` |
-| `O13 (big_endian_packed_reader / V3)` | integer | 8 bits | upper requirement | none | must | - | `O6 (big_endian_packed_reader / op7)` |
-| `O18 (big_endian_packed_reader / V8)` | integer | 8 bits | lower alternative | none | must | - | `O7 (big_endian_packed_reader / op8)` |
-| `O14 (big_endian_packed_reader / V4)` | integer | 8 bits | upper requirement | none | must | - | `O7 (big_endian_packed_reader / op8)` |
-| `O19 (big_endian_packed_reader / V9)` | integer | 16 bits | lower alternative | none | must | - | `O8 (big_endian_packed_reader / op9)` |
-| `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | upper requirement | none | must | - | `O8 (big_endian_packed_reader / op9)` |
-| `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | lower alternative | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
-| `O41 (unknown_endian_packed_reader / V2)` | integer | 16 bits | upper requirement | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
-| `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | lower alternative | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
-| `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | upper requirement | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
-| `O46 (unknown_endian_packed_reader / V7)` | integer | 8 bits | lower alternative | none | must | - | `O35 (unknown_endian_packed_reader / op7)` |
-| `O42 (unknown_endian_packed_reader / V3)` | integer | 8 bits | upper requirement | none | must | - | `O35 (unknown_endian_packed_reader / op7)` |
-| `O47 (unknown_endian_packed_reader / V8)` | integer | 8 bits | lower alternative | none | must | - | `O36 (unknown_endian_packed_reader / op8)` |
-| `O43 (unknown_endian_packed_reader / V4)` | integer | 8 bits | upper requirement | none | must | - | `O36 (unknown_endian_packed_reader / op8)` |
-| `O48 (unknown_endian_packed_reader / V9)` | integer | 16 bits | lower alternative | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
-| `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | upper requirement | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
-| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
-| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
-| `O20 (big_endian_packed_reader / V10)` | integer | 16 bits | lower alternative | none | must | - | `O9 (big_endian_packed_reader / op10)` |
-| `O49 (unknown_endian_packed_reader / V10)` | integer | 16 bits | lower alternative | none | must | - | `O38 (unknown_endian_packed_reader / op10)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O15 (big_endian_packed_reader / V5)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O4 (big_endian_packed_reader / op5)` |
+| `O12 (big_endian_packed_reader / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O4 (big_endian_packed_reader / op5)` |
+| `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O5 (big_endian_packed_reader / op6)` |
+| `O15 (big_endian_packed_reader / V5)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O5 (big_endian_packed_reader / op6)` |
+| `O17 (big_endian_packed_reader / V7)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O6 (big_endian_packed_reader / op7)` |
+| `O13 (big_endian_packed_reader / V3)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O6 (big_endian_packed_reader / op7)` |
+| `O18 (big_endian_packed_reader / V8)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O7 (big_endian_packed_reader / op8)` |
+| `O14 (big_endian_packed_reader / V4)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O7 (big_endian_packed_reader / op8)` |
+| `O19 (big_endian_packed_reader / V9)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O8 (big_endian_packed_reader / op9)` |
+| `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O8 (big_endian_packed_reader / op9)` |
+| `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
+| `O41 (unknown_endian_packed_reader / V2)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
+| `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
+| `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
+| `O46 (unknown_endian_packed_reader / V7)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O35 (unknown_endian_packed_reader / op7)` |
+| `O42 (unknown_endian_packed_reader / V3)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O35 (unknown_endian_packed_reader / op7)` |
+| `O47 (unknown_endian_packed_reader / V8)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O36 (unknown_endian_packed_reader / op8)` |
+| `O43 (unknown_endian_packed_reader / V4)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O36 (unknown_endian_packed_reader / op8)` |
+| `O48 (unknown_endian_packed_reader / V9)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
+| `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
+| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
+| `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
+| `O12 (big_endian_packed_reader / V2)` | integer | 8 bits | [0,8) | upper requirement | none | must | - | `O2 (big_endian_packed_reader / op3)` |
+| `O12 (big_endian_packed_reader / V2)` | integer | 8 bits | [8,16) | upper requirement | none | must | - | `O3 (big_endian_packed_reader / op4)` |
+| `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | [0,3); logical view `O15 (big_endian_packed_reader / V5)` [0,3) | lower alternative | none | must | - | `O5 (big_endian_packed_reader / op6)` |
+| `O12 (big_endian_packed_reader / V2)` | integer | 16 bits | [1,16); logical view `O15 (big_endian_packed_reader / V5)` [0,15) | upper requirement | none | must | - | `O4 (big_endian_packed_reader / op5)` |
+| `O15 (big_endian_packed_reader / V5)` | integer | 16 bits | [0,3); logical view `O16 (big_endian_packed_reader / V6)` [0,3) | upper requirement | none | must | - | `O5 (big_endian_packed_reader / op6)` |
+| `O20 (big_endian_packed_reader / V10)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O9 (big_endian_packed_reader / op10)` |
+| `O41 (unknown_endian_packed_reader / V2)` | integer | 8 bits | [0,8) | upper requirement | none | must | - | `O31 (unknown_endian_packed_reader / op3)` |
+| `O41 (unknown_endian_packed_reader / V2)` | integer | 8 bits | [8,16) | upper requirement | none | must | - | `O32 (unknown_endian_packed_reader / op4)` |
+| `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | [0,3); logical view `O44 (unknown_endian_packed_reader / V5)` [0,3) | lower alternative | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
+| `O41 (unknown_endian_packed_reader / V2)` | integer | 16 bits | [1,16); logical view `O44 (unknown_endian_packed_reader / V5)` [0,15) | upper requirement | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
+| `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | [0,3); logical view `O45 (unknown_endian_packed_reader / V6)` [0,3) | upper requirement | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
+| `O49 (unknown_endian_packed_reader / V10)` | integer | 16 bits | whole value | lower alternative | none | must | - | `O38 (unknown_endian_packed_reader / op10)` |
+| `O12 (big_endian_packed_reader / V2)` | integer | 16 bits | [1,4); logical view `O16 (big_endian_packed_reader / V6)` [0,3) | upper requirement | none | must | - | `O4 (big_endian_packed_reader / op5)` |
+| `O41 (unknown_endian_packed_reader / V2)` | integer | 16 bits | [1,4); logical view `O45 (unknown_endian_packed_reader / V6)` [0,3) | upper requirement | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
 
 ## Typed guard atoms
 

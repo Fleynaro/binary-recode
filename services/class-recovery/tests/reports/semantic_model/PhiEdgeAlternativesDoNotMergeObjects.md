@@ -149,20 +149,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | lower alternative | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O9 (phi_owner / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O0 (phi_owner / op1)` |
-| `O14 (phi_owner / V6)` | integer | 32 bits | upper requirement | none | must | - | `O0 (phi_owner / op1)` |
-| `O9 (phi_owner / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O1 (phi_owner / op2)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | lower alternative | none | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | none | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O9 (phi_owner / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O0 (phi_owner / op1)` |
+| `O14 (phi_owner / V6)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O0 (phi_owner / op1)` |
+| `O9 (phi_owner / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O1 (phi_owner / op2)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
 
 ## Typed guard atoms
 

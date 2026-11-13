@@ -52,12 +52,6 @@ Markdown golden snapshot comparison.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.
-- [Applied hypothesis snapshot](semantic_model/UserHypothesesAppliedToFieldAndType.md) shows the original machine field
-  alongside a client-proposed offset and a hypothesis-strength `SameType` relation; the paired raw graph report is
-  stored under [global_dfg/control_flow/](global_dfg/control_flow/).
-- [Removed hypothesis snapshot](semantic_model/UserHypothesesRemovedRestoreMachineOnlyModel.md) confirms that the
-  machine-only fields and relations return after the complete client input set is removed; its raw graph remains the
-  same source graph.
 - [Mid-build cancellation snapshot](semantic_model/MidBuildCancellationPreservesPreviousGeneration.md) documents a
   cancellation after one graph entered the staging node scan and shows the complete prior generation retained by
   its reader; the paired raw graph view is under [global_dfg/control_flow/](global_dfg/control_flow/).
@@ -65,8 +59,8 @@ Markdown golden snapshot comparison.
   restoration of the portable Global DFG and semantic model, stable-reference reuse for unchanged content, and the
   paired raw graph view under [global_dfg/control_flow/](global_dfg/control_flow/).
 - [Mutation-order replay snapshot](semantic_model/MutationOrderAndCacheReplayProduceSameFinalContent.md) compares two
-  caller/target installation orders after a temporary field-layout hypothesis, target removal, and source-snapshot
-  reload; the paired raw graph shows the final pending CALLIND and residual uncertainty.
+  caller/target installation orders after target removal and source-snapshot reload; the paired raw graph shows the
+  final pending CALLIND and residual uncertainty.
 - [Independent body-mutation snapshot](semantic_model/IndependentBodyMutationOrdersRemainCanonical.md) compares
   opposite replacement orders for two readers, verifies per-function support retraction, and compares both traces with
   a cold rebuild; the paired raw graphs show the final two machine bodies under `global_dfg/control_flow/`.

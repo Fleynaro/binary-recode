@@ -9,7 +9,7 @@ import recode.core.address;
 import recode.core.address_space;
 import recode.core.diagnostics;
 import recode.core.function;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
@@ -25,7 +25,7 @@ using recode::core::AddressSpaceId;
 using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::FunctionKey;
-using recode::core::hypothesis_digest_hex;
+using recode::core::sha256_digest_hex;
 using recode::core::PcodeOpcode;
 using recode::core::Result;
 using recode::core::StorageLocation;
@@ -103,7 +103,7 @@ public:
         append_machine_data_identity_component(final_material, state_);
         append_machine_data_identity_integer(final_material, chunk_count_);
         append_machine_data_identity_integer(final_material, byte_count_);
-        return hypothesis_digest_hex(final_material);
+        return sha256_digest_hex(final_material);
     }
 
 private:
@@ -112,12 +112,12 @@ private:
 
     /// Folds one full or final chunk into the rolling digest state.
     void flush_chunk() {
-        const auto chunk_digest = hypothesis_digest_hex(std::span<const std::uint8_t>{buffer_});
+        const auto chunk_digest = sha256_digest_hex(std::span<const std::uint8_t>{buffer_});
         std::string next_state{"recode.global_dfg.machine_data_normalized_step.v1"};
         append_machine_data_identity_component(next_state, state_);
         append_machine_data_identity_component(next_state, chunk_digest);
         append_machine_data_identity_integer(next_state, chunk_count_);
-        state_ = hypothesis_digest_hex(next_state);
+        state_ = sha256_digest_hex(next_state);
         ++chunk_count_;
         buffer_.clear();
     }
@@ -178,7 +178,7 @@ private:
                 : std::span<const GlobalDfgMachineDataRelocation>{relocation_group->second};
         for (const auto& region : space_regions) {
             const auto content_id = std::string{"gdf-machine-data-region-sha256-v1-"} +
-                hypothesis_digest_hex(std::span<const std::uint8_t>{region.bytes});
+                sha256_digest_hex(std::span<const std::uint8_t>{region.bytes});
             const auto relocation_normalized_content_id =
                 relocation_normalized_region_digest(region, space_relocations);
             const auto size_bytes = static_cast<std::uint64_t>(region.bytes.size());
@@ -215,7 +215,7 @@ private:
         }
     }
     manifest.content_id = std::string{"gdf-machine-data-inventory-sha256-v3-"} +
-                          hypothesis_digest_hex(identity_material);
+                          sha256_digest_hex(identity_material);
     return manifest;
 }
 
@@ -237,7 +237,7 @@ private:
     append_machine_data_identity_component(identity_material, function.entry.space.name());
     append_machine_data_identity_integer(identity_material, function.entry.offset);
     append_machine_data_identity_integer(identity_material, body_revision);
-    return hypothesis_digest_hex(identity_material);
+    return sha256_digest_hex(identity_material);
 }
 
 /// Produces an address-only lookup key for direct call targets without scanning installed functions.

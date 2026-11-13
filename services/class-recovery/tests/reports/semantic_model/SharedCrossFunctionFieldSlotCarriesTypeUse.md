@@ -236,42 +236,42 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O32 (read_shared_float_field / V3)` | floating point | 32 bits | lower alternative | none | must | - | `O27 (read_shared_float_field / op3)` |
-| `O31 (read_shared_float_field / V2)` | floating point | 32 bits | upper requirement | none | must | - | `O27 (read_shared_float_field / op3)` |
-| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O21 (use_shared_float_field / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O11 (use_shared_float_field / op3)` |
-| `O23 (use_shared_float_field / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (use_shared_float_field / op6)` |
-| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O18 (use_shared_float_field / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
-| `O17 (use_shared_float_field / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O11 (use_shared_float_field / op3)` |
-| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
-| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
-| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O12 (use_shared_float_field / op4)` |
-| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O10 (use_shared_float_field / op2)` |
-| `O18 (use_shared_float_field / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
-| `O17 (use_shared_float_field / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O11 (use_shared_float_field / op3)` |
-| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O9 (use_shared_float_field / op1)` |
-| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O9 (use_shared_float_field / op1)` |
-| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O12 (use_shared_float_field / op4)` |
-| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O10 (use_shared_float_field / op2)` |
-| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O9 (use_shared_float_field / op1)` |
-| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O9 (use_shared_float_field / op1)` |
-| `O33 (read_shared_float_field / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O28 (read_shared_float_field / op4)` |
-| `O7 (write_shared_float_field / V5)` | floating point | 32 bits | upper requirement | none | may | - | `O1 (write_shared_float_field / op2)` |
-| `O19 (use_shared_float_field / V4)` | floating point | 32 bits | upper requirement | none | may | - | `O19 (use_shared_float_field / V4)` |
-| `O19 (use_shared_float_field / V4)` | floating point | 32 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
-| `O22 (use_shared_float_field / V7)` | floating point | 32 bits | upper requirement | none | may | - | `O13 (use_shared_float_field / op5)` |
-| `O22 (use_shared_float_field / V7)` | floating point | 32 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O13 (use_shared_float_field / op5)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O32 (read_shared_float_field / V3)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O27 (read_shared_float_field / op3)` |
+| `O31 (read_shared_float_field / V2)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O27 (read_shared_float_field / op3)` |
+| `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O21 (use_shared_float_field / V6)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O11 (use_shared_float_field / op3)` |
+| `O23 (use_shared_float_field / V8)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O14 (use_shared_float_field / op6)` |
+| `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O18 (use_shared_float_field / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
+| `O17 (use_shared_float_field / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O11 (use_shared_float_field / op3)` |
+| `O4 (write_shared_float_field / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
+| `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O12 (use_shared_float_field / op4)` |
+| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O10 (use_shared_float_field / op2)` |
+| `O18 (use_shared_float_field / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
+| `O17 (use_shared_float_field / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O11 (use_shared_float_field / op3)` |
+| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O9 (use_shared_float_field / op1)` |
+| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O9 (use_shared_float_field / op1)` |
+| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O12 (use_shared_float_field / op4)` |
+| `O16 (use_shared_float_field / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O10 (use_shared_float_field / op2)` |
+| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O9 (use_shared_float_field / op1)` |
+| `O20 (use_shared_float_field / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O9 (use_shared_float_field / op1)` |
+| `O33 (read_shared_float_field / V4)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O28 (read_shared_float_field / op4)` |
+| `O7 (write_shared_float_field / V5)` | floating point | 32 bits | whole value | upper requirement | none | may | - | `O1 (write_shared_float_field / op2)` |
+| `O19 (use_shared_float_field / V4)` | floating point | 32 bits | whole value | upper requirement | none | may | - | `O19 (use_shared_float_field / V4)` |
+| `O19 (use_shared_float_field / V4)` | floating point | 32 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
+| `O22 (use_shared_float_field / V7)` | floating point | 32 bits | whole value | upper requirement | none | may | - | `O13 (use_shared_float_field / op5)` |
+| `O22 (use_shared_float_field / V7)` | floating point | 32 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O13 (use_shared_float_field / op5)` |
 
 ## Invocation-context field views
 

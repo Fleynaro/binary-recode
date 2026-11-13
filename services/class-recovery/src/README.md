@@ -42,8 +42,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   of the retained bytes. Both builders emit bounded span attributes and structured success/failure logs.
 - [class_recovery_service.cppm](class_recovery_service.cppm) implements automatic inventory scanning, stable
   provenance, conservative relation aggregation, function-scoped typed guard atoms, compact occurrence postings, and
-  paged node/group/field/relation explanation queries. Its `apply_user_hypotheses` projection API replaces the full
-  client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
+  paged node/group/field/relation explanation queries. The published model is derived from Global DFG and machine
+  metadata; no client-authored type or field proposal API is provided.
   Source-module lookup uses binary search over the validated address-sorted module manifest. Digest-only machine-data
   rows are associated with modules in linear passes using compact row-index ranges, avoiding per-module scans and
   temporary per-module pointer vectors. The published data manifest stores region, relocation, and module-coverage
@@ -334,12 +334,16 @@ not themselves the semantic evidence or the authority for a recovered type.
   ranges and byte-reversed ranges split across physical bytes. No mapping is flattened into an unrelated interval.
   Unknown byte order and malformed ranges remain explicit frontiers. The
   packed-projection span and structured stage log report unresolved endian accesses and fields that need coordinate maps.
+  For interprocedural type-use projection, the module also composes a reaching STORE's source-to-physical mapping with
+  the destination LOAD's logical-to-physical mapping. This permits byte-reversed physical segments to reduce to one
+  exact logical source-to-destination interval when both endian transforms cancel; genuinely piecewise mappings remain
+  piecewise and are not promoted to scalar type identity.
   The projection stage also maps a source sign bit back to its physical bit only when an actual downstream payload use
   intersects the replicated sign range. The field keeps the original one-bit extent while the canonical DFG relation
   remains conservative one-to-many sign support; an aggregate span/log counter reports these projections.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
-  matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed
+  matched call arguments/returns, explicit callback bindings, and explicit `SameType` constraints. Produced lower alternatives flow with the directed
   value transfer; upper consumer requirements flow backward. Facts retain invocation context and weakest transfer
   certainty; computed dependencies and partial bit lanes never establish identity. Legacy snapshots retain their
   pre-directional symmetric behavior, while new snapshots serialize the bound polarity explicitly. The bounded walk
@@ -435,7 +439,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   work cap. Exhaustion returns a partial graph with a named frontier; affine field coordinates remain unresolved for
   this structural decomposition. Aggregate span attributes and structured logs report closure work, retained map rows,
   dependencies, and all three SCC counts. The SCC labels and finite closure expose regular recursive constraints but
-  do not claim to solve the full scalar/polymorphic type lattice to a semantic fixed point. Graph edges retain
+  do not claim to solve the full scalar/polymorphic type lattice to a semantic fixed point. The query span and
+  structured summary log report separate read-covariant and write-contravariant totals, making the direction mix
+  visible without scanning query-local graph rows. Graph edges retain
   field, points-to, and context-compatible machine type-evidence row indexes. Type-use annotations refine how a
   field-content occurrence is consumed, but do not invent a source declaration or assert SameType or SameObject.
   Recursive edges remain finite shape/inclusion references, and exhausting the annotation budget leaves the structural
@@ -463,12 +469,18 @@ not themselves the semantic evidence or the authority for a recovered type.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts. The published three fact families use compact pageable rows and flat text
   arenas; canonical snapshot values and model identity remain storage-policy independent.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v52 value-only model
-  generations and reads schemas v2-v52 independently of source graph residency. Schema v49 merges exact-value/domain
+ - [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v57 value-only model
+   generations and reads schemas v2-v57 independently of source graph residency. Schema v49 merges exact-value/domain
   memberships into stable node identity rows and rebuilds a compact reverse occurrence map during bounded streaming
   decode; schema v50 adds the shared-field-slot compatibility rule without changing row layout. Schema v51 persists
   the distinct `type_assignability` relation kind for write-to-read constraints. Schema v52 persists the bounded
-  graph-projection policy field and its build-policy digest. Rule set v33 also matches packed
+   graph-projection policy field and its build-policy digest. Schema v57 stores each value occurrence's machine width
+   and a watermark separating machine-derived type evidence from replaceable SameType-overlay transfers; the width uses
+   prior node-row padding, keeping the fixed row at 64 bytes. Older schemas decode widths as unknown and cannot support
+   width-validated type transfer through a client overlay. Rule set v51 adds SameType type-use closure without
+   synthesizing exact-value or object identity. Rule set v52 transports field-slot type constraints across explicit
+   SameType owner roots only for matching offsets, widths, packed maps, affine strides, and guard partitions; it keeps
+   object groups separate and records ambiguous roots as an incomplete frontier. Rule set v33 also matches packed
   fields by exact logical-to-physical coordinate maps, keeping neighboring lanes in one access separate. Rule set v35
   also derives MAY compatible-type constraints between repeated unguarded reads or writes of the same owner-relative
   slot within one function; these relations retain operation provenance and never assert value or nominal-type

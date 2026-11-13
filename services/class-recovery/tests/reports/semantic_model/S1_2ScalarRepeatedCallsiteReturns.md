@@ -175,20 +175,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O1 (scalar_increment_callee / V1)` | integer | 64 bits | lower alternative | none | must | - | `O0 (scalar_increment_callee / op1)` |
-| `O2 (scalar_increment_callee / V2)` | integer | 64 bits | upper requirement | none | must | - | `O0 (scalar_increment_callee / op1)` |
-| `O17 (repeated_scalar_callsite_caller / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (repeated_scalar_callsite_caller / op2)` |
-| `O17 (repeated_scalar_callsite_caller / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O8 (repeated_scalar_callsite_caller / op5)` |
-| `O10 (repeated_scalar_callsite_caller / V1)` | integer | 64 bits | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (target(scalar_increment_callee@ram:8593664))` | `O5 (repeated_scalar_callsite_caller / op2)` |
-| `O11 (repeated_scalar_callsite_caller / V2)` | integer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (target(scalar_increment_callee@ram:8593664))` | `O8 (repeated_scalar_callsite_caller / op5)` |
-| `O12 (repeated_scalar_callsite_caller / V3)` | integer | 64 bits | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (true)` | `O5 (repeated_scalar_callsite_caller / op2)` |
-| `O14 (repeated_scalar_callsite_caller / V5)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (true)` | `O8 (repeated_scalar_callsite_caller / op5)` |
-| `O13 (repeated_scalar_callsite_caller / V4)` | integer | 64 bits | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (target(scalar_increment_callee@ram:8593664))` | `O6 (repeated_scalar_callsite_caller / op3)` |
-| `O15 (repeated_scalar_callsite_caller / V6)` | integer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (target(scalar_increment_callee@ram:8593664))` | `O9 (repeated_scalar_callsite_caller / op6)` |
-| `O16 (repeated_scalar_callsite_caller / V7)` | integer | 64 bits | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (true)` | `O4 (repeated_scalar_callsite_caller / op1)` |
-| `O18 (repeated_scalar_callsite_caller / V9)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (true)` | `O7 (repeated_scalar_callsite_caller / op4)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O1 (scalar_increment_callee / V1)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O0 (scalar_increment_callee / op1)` |
+| `O2 (scalar_increment_callee / V2)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O0 (scalar_increment_callee / op1)` |
+| `O17 (repeated_scalar_callsite_caller / V8)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O5 (repeated_scalar_callsite_caller / op2)` |
+| `O17 (repeated_scalar_callsite_caller / V8)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O8 (repeated_scalar_callsite_caller / op5)` |
+| `O10 (repeated_scalar_callsite_caller / V1)` | integer | 64 bits | whole value | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (target(scalar_increment_callee@ram:8593664))` | `O5 (repeated_scalar_callsite_caller / op2)` |
+| `O11 (repeated_scalar_callsite_caller / V2)` | integer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (target(scalar_increment_callee@ram:8593664))` | `O8 (repeated_scalar_callsite_caller / op5)` |
+| `O12 (repeated_scalar_callsite_caller / V3)` | integer | 64 bits | whole value | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (true)` | `O5 (repeated_scalar_callsite_caller / op2)` |
+| `O14 (repeated_scalar_callsite_caller / V5)` | integer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (true)` | `O8 (repeated_scalar_callsite_caller / op5)` |
+| `O13 (repeated_scalar_callsite_caller / V4)` | integer | 64 bits | whole value | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (target(scalar_increment_callee@ram:8593664))` | `O6 (repeated_scalar_callsite_caller / op3)` |
+| `O15 (repeated_scalar_callsite_caller / V6)` | integer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (target(scalar_increment_callee@ram:8593664))` | `O9 (repeated_scalar_callsite_caller / op6)` |
+| `O16 (repeated_scalar_callsite_caller / V7)` | integer | 64 bits | whole value | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=2) && (true)` | `O4 (repeated_scalar_callsite_caller / op1)` |
+| `O18 (repeated_scalar_callsite_caller / V9)` | integer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d5353d153cdfcf3ecc43a51af97a89d428941250091b485065679829ca811fac,op=5) && (true)` | `O7 (repeated_scalar_callsite_caller / op4)` |
 
 ## Typed guard atoms
 

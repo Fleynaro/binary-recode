@@ -492,49 +492,49 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O35 (image_method_B / V3)` | integer | 64 bits | lower alternative | none | must | - | `O30 (image_method_B / op3)` |
-| `O34 (image_method_B / V2)` | integer | 32 bits | upper requirement | none | must | - | `O30 (image_method_B / op3)` |
-| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O8 (image_callsite_A / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (image_callsite_A / op5)` |
-| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O22 (image_callsite_B / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O18 (image_callsite_B / op5)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
-| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
-| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
-| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
-| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
-| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
-| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
-| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
-| `O36 (image_method_B / V4)` | integer | 64 bits | lower alternative | none | must | - | `O31 (image_method_B / op4)` |
-| `O6 (image_callsite_A / V1)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
-| `O6 (image_callsite_A / V1)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
-| `O20 (image_callsite_B / V1)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
-| `O20 (image_callsite_B / V1)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O37 (image_method_B / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O37 (image_method_B / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O33 (image_method_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O33 (image_method_B / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O48 (image_method_A / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O48 (image_method_A / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O45 (image_method_A / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O45 (image_method_A / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O35 (image_method_B / V3)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O30 (image_method_B / op3)` |
+| `O34 (image_method_B / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O30 (image_method_B / op3)` |
+| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O8 (image_callsite_A / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O4 (image_callsite_A / op5)` |
+| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O22 (image_callsite_B / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O18 (image_callsite_B / op5)` |
+| `O33 (image_method_B / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O45 (image_method_A / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
+| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
+| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O37 (image_method_B / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O48 (image_method_A / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
+| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
+| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
+| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
+| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
+| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
+| `O36 (image_method_B / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O31 (image_method_B / op4)` |
+| `O6 (image_callsite_A / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
+| `O6 (image_callsite_A / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
+| `O20 (image_callsite_B / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
+| `O20 (image_callsite_B / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
 
 ## Invocation-context field views
 

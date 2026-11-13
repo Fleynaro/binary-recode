@@ -1,6 +1,6 @@
 # Global DFG Integration Report: InterproceduralMemoryFragmentsComposeOneRead
 
-The relay writes a dword, and the nested leaf overwrites its middle two bytes. The post-call dword LOAD is one path whose relay and leaf STORE fragments jointly supply all bytes.
+The relay writes a dword, and the nested leaf overwrites its middle two bytes. The post-call dword LOAD is one path whose relay and leaf STORE fragments jointly supply all bytes; an integer add consumes the loaded value so type-use traversal must preserve the three fragment-to-dword bit views.
 
 ## Call graph
 
@@ -53,7 +53,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| fragmented_memory_reader | ram:0x827000 | 2 | 7 | 12 | 1 | 1 | yes |
+| fragmented_memory_reader | ram:0x827000 | 2 | 8 | 14 | 1 | 1 | yes |
 | fragmented_memory_relay | ram:0x827800 | 2 | 6 | 10 | 1 | 1 | yes |
 | fragmented_memory_writer | ram:0x828000 | 1 | 3 | 6 | 0 | 1 | yes |
 
@@ -82,7 +82,8 @@ unsigned int read_after_partial_update(void) {
     Record local;
     Record *p = &local;
     relay_update(p);
-    return *(unsigned int *)((unsigned char *)p + 4);
+    unsigned int value = *(unsigned int *)((unsigned char *)p + 4);
+    return value + 1;
 }
 ```
 
@@ -95,8 +96,9 @@ unsigned int read_after_partial_update(void) {
 | ram:0x827001 | 0 | CALL | — | 0x827800:8, RCX |
 | ram:0x827002 | 0 | INT_ADD | u_827108:8 | RSP, 0x104:8 |
 | ram:0x827002 | 1 | LOAD | u_827110:4 | 0x1:8, u_827108:8 |
-| ram:0x827002 | 2 | COPY | register:0x0:4 | u_827110:4 |
-| ram:0x827002 | 3 | RETURN | — | 0x0:8 |
+| ram:0x827002 | 2 | INT_ADD | u_827118:4 | u_827110:4, 0x1:4 |
+| ram:0x827002 | 3 | COPY | register:0x0:4 | u_827118:4 |
+| ram:0x827002 | 4 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -104,7 +106,7 @@ unsigned int read_after_partial_update(void) {
 flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x827000 … ram:0x827001\nops=3"]
-F0_B2["B2\nram:0x827002 … ram:0x827002\nops=4"]
+F0_B2["B2\nram:0x827002 … ram:0x827002\nops=5"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 class F0_ENTRY entryPoint;
@@ -125,39 +127,44 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```mermaid
 flowchart LR
 F0_V1["V1 call effect\nRSP"]
-F0_V6["V6 SSA output\nregister:0x0:4"]
-F0_V7["V7 local entry\nRSP"]
-class F0_V7 entryPoint;
-F0_V8["V8 constant\n0x100:8\n0x100"]
-class F0_V8 constantValue;
-F0_V9["V9 constant\n0x827800:8\n0x827800"]
+F0_V7["V7 SSA output\nregister:0x0:4"]
+F0_V8["V8 local entry\nRSP"]
+class F0_V8 entryPoint;
+F0_V9["V9 constant\n0x100:8\n0x100"]
 class F0_V9 constantValue;
-F0_V10["V10 constant\n0x104:8\n0x104"]
+F0_V10["V10 constant\n0x827800:8\n0x827800"]
 class F0_V10 constantValue;
-F0_V11["V11 constant\n0x1:8\n0x1"]
+F0_V11["V11 constant\n0x104:8\n0x104"]
 class F0_V11 constantValue;
-F0_V12["V12 constant\n0x0:8\n0x0"]
+F0_V12["V12 constant\n0x1:8\n0x1"]
 class F0_V12 constantValue;
+F0_V13["V13 constant\n0x1:4\n0x1"]
+class F0_V13 constantValue;
+F0_V14["V14 constant\n0x0:8\n0x0"]
+class F0_V14 constantValue;
 F0_O1["O1 INT_ADD\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 CALL\nB1"]
 F0_O4["O4 INT_ADD\nB2"]
 F0_O5["O5 LOAD\nB2"]
 class F0_O5 loadStoreOperation;
-F0_O6["O6 COPY\nB2"]
-F0_O7["O7 RETURN\nB2"]
-F0_V7 -->|input 0| F0_O1
-F0_V8 -->|input 1| F0_O1
+F0_O6["O6 INT_ADD\nB2"]
+F0_O7["O7 COPY\nB2"]
+F0_O8["O8 RETURN\nB2"]
+F0_V8 -->|input 0| F0_O1
+F0_V9 -->|input 1| F0_O1
 F0_O1 -->|writes u_827120:8 / input 0| F0_O2
-F0_V9 -->|input 0| F0_O3
+F0_V10 -->|input 0| F0_O3
 F0_O2 -->|writes RCX / input 1| F0_O3
 F0_V1 -->|input 0| F0_O4
-F0_V10 -->|input 1| F0_O4
-F0_V11 -->|input 0| F0_O5
+F0_V11 -->|input 1| F0_O4
+F0_V12 -->|input 0| F0_O5
 F0_O4 -->|writes u_827108:8 / input 1| F0_O5
 F0_O5 -->|writes u_827110:4 / input 0| F0_O6
-F0_O6 -->|writes register:0x0:4| F0_V6
-F0_V12 -->|input 0| F0_O7
+F0_V13 -->|input 1| F0_O6
+F0_O6 -->|writes u_827118:4 / input 0| F0_O7
+F0_O7 -->|writes register:0x0:4| F0_V7
+F0_V14 -->|input 0| F0_O8
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -168,13 +175,14 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x827000 + 0 | INT_ADD | V7, V8 | V2 | true | exact under CFG |
+| O1 | B1 | ram:0x827000 + 0 | INT_ADD | V8, V9 | V2 | true | exact under CFG |
 | O2 | B1 | ram:0x827000 + 1 | COPY | V2 | V3 | true | exact under CFG |
-| O3 | B1 | ram:0x827001 + 0 | CALL | V9, V3 | — | true | exact under CFG |
-| O4 | B2 | ram:0x827002 + 0 | INT_ADD | V1, V10 | V4 | true | exact under CFG |
-| O5 | B2 | ram:0x827002 + 1 | LOAD | V11, V4 | V5 | true | exact under CFG |
-| O6 | B2 | ram:0x827002 + 2 | COPY | V5 | V6 | true | exact under CFG |
-| O7 | B2 | ram:0x827002 + 3 | RETURN | V12 | — | true | exact under CFG |
+| O3 | B1 | ram:0x827001 + 0 | CALL | V10, V3 | — | true | exact under CFG |
+| O4 | B2 | ram:0x827002 + 0 | INT_ADD | V1, V11 | V4 | true | exact under CFG |
+| O5 | B2 | ram:0x827002 + 1 | LOAD | V12, V4 | V5 | true | exact under CFG |
+| O6 | B2 | ram:0x827002 + 2 | INT_ADD | V5, V13 | V6 | true | exact under CFG |
+| O7 | B2 | ram:0x827002 + 3 | COPY | V6 | V7 | true | exact under CFG |
+| O8 | B2 | ram:0x827002 + 4 | RETURN | V14 | — | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -189,13 +197,15 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | V3 | SSA output | RCX | O2 | — |  | yes |
 | V4 | SSA output | u_827108:8 | O4 | — |  | yes |
 | V5 | SSA output | u_827110:4 | O5 | — |  | yes |
-| V6 | SSA output | register:0x0:4 | O6 | — |  | yes |
-| V7 | local entry | RSP | — | — |  | yes |
-| V8 | constant | 0x100:8 | — | 0x100 |  | yes |
-| V9 | constant | 0x827800:8 | — | 0x827800 |  | yes |
-| V10 | constant | 0x104:8 | — | 0x104 |  | yes |
-| V11 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V12 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V6 | SSA output | u_827118:4 | O6 | — |  | yes |
+| V7 | SSA output | register:0x0:4 | O7 | — |  | yes |
+| V8 | local entry | RSP | — | — |  | yes |
+| V9 | constant | 0x100:8 | — | 0x100 |  | yes |
+| V10 | constant | 0x827800:8 | — | 0x827800 |  | yes |
+| V11 | constant | 0x104:8 | — | 0x104 |  | yes |
+| V12 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V13 | constant | 0x1:4 | — | 0x1 |  | yes |
+| V14 | constant | 0x0:8 | — | 0x0 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -206,7 +216,7 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RSP (register offset 0x20, 8 bytes) | O1 INT_ADD input[0] | V7 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O1 INT_ADD input[0] | V8 | RSP (register offset 0x20, 8 bytes) |
 | RSP (register offset 0x20, 8 bytes) | O2 COPY input[0] | V2 | u_827120:8 |
 | RSP (register offset 0x20, 8 bytes) | O3 CALL input[1] | V3 | RCX (register offset 0x8, 8 bytes) |
 
@@ -224,7 +234,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| fragmented_memory_reader@ram:8548352/g:3/call:8548353:0 | 0 | O3 | V9 | 0x827800 | virtual target/effect relation resolved at query time |
+| fragmented_memory_reader@ram:8548352/g:3/call:8548353:0 | 0 | O3 | V10 | 0x827800 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
@@ -528,18 +538,18 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 graph LR
 F0_V2(["fragmented_memory_reader / V2 SSA output<br/>u_827120:8<br/>def O1"])
 F0_V3(["fragmented_memory_reader / V3 SSA output<br/>RCX<br/>def O2"])
-F0_V7(["fragmented_memory_reader / V7 local entry<br/>RSP"])
-class F0_V7 entryPoint;
-F0_V8(["fragmented_memory_reader / V8 constant<br/>0x100:8<br/>0x100"])
-class F0_V8 constantValue;
+F0_V8(["fragmented_memory_reader / V8 local entry<br/>RSP"])
+class F0_V8 entryPoint;
+F0_V9(["fragmented_memory_reader / V9 constant<br/>0x100:8<br/>0x100"])
+class F0_V9 constantValue;
 F0_O1["fragmented_memory_reader / O1 INT_ADD<br/>ram:0x827000<br/>writes u_827120:8<br/>inputs RSP, 0x100:8"]
 F0_O2["fragmented_memory_reader / O2 COPY<br/>ram:0x827000<br/>writes RCX<br/>inputs u_827120:8"]
 F1_V4(("fragmented_memory_relay / V4 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
 class F1_V4 entryPointOrigin;
 F0_O2 -->|value / def-use / must| F0_V2
 F1_V4 -.->|call input / may| F0_V3
-F0_O1 -->|value / def-use / must| F0_V7
 F0_O1 -->|value / def-use / must| F0_V8
+F0_O1 -->|value / def-use / must| F0_V9
 F0_V2 -->|value / def-use / must| F0_O1
 F0_V3 -->|value / def-use / must| F0_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;

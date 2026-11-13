@@ -247,48 +247,48 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O20 (canonical_vbtable_diamond_right_route_first / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O19 (canonical_vbtable_diamond_right_route_first / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O20 (canonical_vbtable_diamond_right_route_first / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
-| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
-| `O19 (canonical_vbtable_diamond_right_route_first / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
-| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
-| `O37 (canonical_vbtable_diamond_right_route_first / V19)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O0 (canonical_vbtable_diamond_right_route_first / op1)` |
-| `O37 (canonical_vbtable_diamond_right_route_first / V19)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O0 (canonical_vbtable_diamond_right_route_first / op1)` |
-| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
-| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
-| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O21 (canonical_vbtable_diamond_right_route_first / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O23 (canonical_vbtable_diamond_right_route_first / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O27 (canonical_vbtable_diamond_right_route_first / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O29 (canonical_vbtable_diamond_right_route_first / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O31 (canonical_vbtable_diamond_right_route_first / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O35 (canonical_vbtable_diamond_right_route_first / V17)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O20 (canonical_vbtable_diamond_right_route_first / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O19 (canonical_vbtable_diamond_right_route_first / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O20 (canonical_vbtable_diamond_right_route_first / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (canonical_vbtable_diamond_right_route_first / op6)` |
+| `O26 (canonical_vbtable_diamond_right_route_first / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O9 (canonical_vbtable_diamond_right_route_first / op10)` |
+| `O19 (canonical_vbtable_diamond_right_route_first / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O13 (canonical_vbtable_diamond_right_route_first / op14)` |
+| `O34 (canonical_vbtable_diamond_right_route_first / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O17 (canonical_vbtable_diamond_right_route_first / op18)` |
+| `O37 (canonical_vbtable_diamond_right_route_first / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O0 (canonical_vbtable_diamond_right_route_first / op1)` |
+| `O37 (canonical_vbtable_diamond_right_route_first / V19)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O0 (canonical_vbtable_diamond_right_route_first / op1)` |
+| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O22 (canonical_vbtable_diamond_right_route_first / V4)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O3 (canonical_vbtable_diamond_right_route_first / op4)` |
+| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
+| `O30 (canonical_vbtable_diamond_right_route_first / V12)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O11 (canonical_vbtable_diamond_right_route_first / op12)` |
 
 ## Typed guard atoms
 

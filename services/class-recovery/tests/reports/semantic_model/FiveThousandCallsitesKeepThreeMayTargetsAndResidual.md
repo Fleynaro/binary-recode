@@ -557,24 +557,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O8 (F0 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (F0 / op2)` |
-| `O3005 (F333 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2998 (F333 / op2)` |
-| `O6006 (F667 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O5999 (F667 / op2)` |
-| `O9003 (F1000 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O8996 (F1000 / op2)` |
-| `O12009 (F1334 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O12002 (F1334 / op2)` |
-| `O15006 (F1667 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O14999 (F1667 / op2)` |
-| `O18003 (F2000 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O17996 (F2000 / op2)` |
-| `O21000 (F2333 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O20993 (F2333 / op2)` |
-| `O24006 (F2667 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O23999 (F2667 / op2)` |
-| `O27011 (F3002 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O27004 (F3002 / op2)` |
-| `O30008 (F3335 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O30001 (F3335 / op2)` |
-| `O33005 (F3668 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O32998 (F3668 / op2)` |
-| `O36011 (F4002 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O36004 (F4002 / op2)` |
-| `O39008 (F4335 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O39001 (F4335 / op2)` |
-| `O42005 (F4668 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O41998 (F4668 / op2)` |
-| `O45011 (F5002 / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O45004 (F5002 / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O8 (F0 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O1 (F0 / op2)` |
+| `O3005 (F333 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O2998 (F333 / op2)` |
+| `O6006 (F667 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O5999 (F667 / op2)` |
+| `O9003 (F1000 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O8996 (F1000 / op2)` |
+| `O12009 (F1334 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O12002 (F1334 / op2)` |
+| `O15006 (F1667 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O14999 (F1667 / op2)` |
+| `O18003 (F2000 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O17996 (F2000 / op2)` |
+| `O21000 (F2333 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O20993 (F2333 / op2)` |
+| `O24006 (F2667 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O23999 (F2667 / op2)` |
+| `O27011 (F3002 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O27004 (F3002 / op2)` |
+| `O30008 (F3335 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O30001 (F3335 / op2)` |
+| `O33005 (F3668 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O32998 (F3668 / op2)` |
+| `O36011 (F4002 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O36004 (F4002 / op2)` |
+| `O39008 (F4335 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O39001 (F4335 / op2)` |
+| `O42005 (F4668 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O41998 (F4668 / op2)` |
+| `O45011 (F5002 / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O45004 (F5002 / op2)` |
 
 _Showing 16 evenly sampled rows out of 5000; model counts and test assertions cover the complete result._
 

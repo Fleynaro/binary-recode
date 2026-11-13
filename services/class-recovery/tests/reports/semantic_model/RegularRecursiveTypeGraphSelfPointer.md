@@ -141,35 +141,35 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
-| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
-| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
-| `O13 (self_linked_stack_node / V5)` | integer | 64 bits | lower alternative | none | must | - | `O5 (self_linked_stack_node / op6)` |
-| `O12 (self_linked_stack_node / V4)` | integer | 64 bits | upper requirement | none | must | - | `O5 (self_linked_stack_node / op6)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
-| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
-| `O10 (self_linked_stack_node / V2)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
-| `O10 (self_linked_stack_node / V2)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
+| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
+| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
+| `O13 (self_linked_stack_node / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O5 (self_linked_stack_node / op6)` |
+| `O12 (self_linked_stack_node / V4)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O5 (self_linked_stack_node / op6)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O9 (self_linked_stack_node / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O11 (self_linked_stack_node / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O14 (self_linked_stack_node / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O7 (self_linked_stack_node / op8)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O15 (self_linked_stack_node / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (self_linked_stack_node / op2)` |
+| `O10 (self_linked_stack_node / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O4 (self_linked_stack_node / op5)` |
+| `O10 (self_linked_stack_node / V2)` | data pointer | unspecified | whole value | lower alternative | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
+| `O10 (self_linked_stack_node / V2)` | data pointer | unspecified | whole value | upper requirement | none | must | C0 / `true` | `O2 (self_linked_stack_node / op3)` |
 
 ## Typed guard atoms
 

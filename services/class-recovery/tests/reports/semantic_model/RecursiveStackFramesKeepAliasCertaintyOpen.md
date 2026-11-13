@@ -334,104 +334,104 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
-| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
-| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
-| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
-| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
-| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
-| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
-| `O16 (mutual_stack_B / V8)` | integer | 64 bits | lower alternative | none | must | - | `O7 (mutual_stack_B / op8)` |
-| `O9 (mutual_stack_B / V1)` | integer | 64 bits | upper requirement | none | must | - | `O7 (mutual_stack_B / op8)` |
-| `O40 (mutual_stack_A / V8)` | integer | 64 bits | lower alternative | none | must | - | `O31 (mutual_stack_A / op8)` |
-| `O33 (mutual_stack_A / V1)` | integer | 64 bits | upper requirement | none | must | - | `O31 (mutual_stack_A / op8)` |
-| `O64 (acyclic_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O55 (acyclic_stack / op8)` |
-| `O87 (self_recursive_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O78 (self_recursive_stack / op8)` |
-| `O80 (self_recursive_stack / V1)` | integer | 64 bits | upper requirement | none | must | - | `O78 (self_recursive_stack / op8)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
-| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
-| `O21 (mutual_stack_B / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O3 (mutual_stack_B / op4)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
-| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
-| `O45 (mutual_stack_A / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (mutual_stack_A / op4)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
-| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
-| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
-| `O92 (self_recursive_stack / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O74 (self_recursive_stack / op4)` |
-| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O9 (mutual_stack_B / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O3 (mutual_stack_B / op4)` |
-| `O33 (mutual_stack_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O27 (mutual_stack_A / op4)` |
-| `O80 (self_recursive_stack / V1)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O74 (self_recursive_stack / op4)` |
-| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
-| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
-| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
-| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
-| `O10 (mutual_stack_B / V2)` | integer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O3 (mutual_stack_B / op4)` |
-| `O34 (mutual_stack_A / V2)` | integer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O27 (mutual_stack_A / op4)` |
-| `O81 (self_recursive_stack / V2)` | integer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O74 (self_recursive_stack / op4)` |
-| `O64 (acyclic_stack / V8)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O55 (acyclic_stack / op8)` |
-| `O16 (mutual_stack_B / V8)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O7 (mutual_stack_B / op8)` |
-| `O40 (mutual_stack_A / V8)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O31 (mutual_stack_A / op8)` |
-| `O87 (self_recursive_stack / V8)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O78 (self_recursive_stack / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
+| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
+| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
+| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
+| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
+| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
+| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
+| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
+| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
+| `O16 (mutual_stack_B / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O7 (mutual_stack_B / op8)` |
+| `O9 (mutual_stack_B / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O7 (mutual_stack_B / op8)` |
+| `O40 (mutual_stack_A / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O31 (mutual_stack_A / op8)` |
+| `O33 (mutual_stack_A / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O31 (mutual_stack_A / op8)` |
+| `O64 (acyclic_stack / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O55 (acyclic_stack / op8)` |
+| `O87 (self_recursive_stack / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O78 (self_recursive_stack / op8)` |
+| `O80 (self_recursive_stack / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O78 (self_recursive_stack / op8)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
+| `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
+| `O21 (mutual_stack_B / V13)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O3 (mutual_stack_B / op4)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
+| `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
+| `O45 (mutual_stack_A / V13)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O27 (mutual_stack_A / op4)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O58 (acyclic_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
+| `O62 (acyclic_stack / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
+| `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
+| `O92 (self_recursive_stack / V13)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O74 (self_recursive_stack / op4)` |
+| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O10 (mutual_stack_B / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O34 (mutual_stack_A / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O57 (acyclic_stack / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O81 (self_recursive_stack / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O9 (mutual_stack_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O3 (mutual_stack_B / op4)` |
+| `O33 (mutual_stack_A / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O27 (mutual_stack_A / op4)` |
+| `O80 (self_recursive_stack / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O74 (self_recursive_stack / op4)` |
+| `O17 (mutual_stack_B / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
+| `O41 (mutual_stack_A / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
+| `O65 (acyclic_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
+| `O88 (self_recursive_stack / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
+| `O10 (mutual_stack_B / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O3 (mutual_stack_B / op4)` |
+| `O34 (mutual_stack_A / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O27 (mutual_stack_A / op4)` |
+| `O81 (self_recursive_stack / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O74 (self_recursive_stack / op4)` |
+| `O64 (acyclic_stack / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O55 (acyclic_stack / op8)` |
+| `O16 (mutual_stack_B / V8)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-bd30a2b89142412f89e0546c81e1d85423122c936f42af6d3e4ed952f55fa0de,op=4) && (target(mutual_stack_A@ram:10622208) && true)` | `O7 (mutual_stack_B / op8)` |
+| `O40 (mutual_stack_A / V8)` | data pointer | 64 bits | whole value | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-dcfe0ca4dd838cb118bca7e35135f26d847a0f5258088557e8ba0a3c7ddb5c9f,op=4) && (target(mutual_stack_B@ram:10622464) && true)` | `O31 (mutual_stack_A / op8)` |
+| `O87 (self_recursive_stack / V8)` | data pointer | 64 bits | whole value | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | `O78 (self_recursive_stack / op8)` |
 
 ## Typed guard atoms
 

@@ -134,26 +134,26 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
-| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
-| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
-| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
-| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
-| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
-| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
-| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
-| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
-| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
-| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
+| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
+| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
+| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
+| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
+| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
+| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
+| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
 
 ## Typed guard atoms
 

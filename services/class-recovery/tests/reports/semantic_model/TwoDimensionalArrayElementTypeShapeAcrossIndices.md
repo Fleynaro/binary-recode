@@ -139,24 +139,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
-| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
-| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
-| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
-| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
-| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
-| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
-| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
-| `O12 (read_two_dimensional_grid / V4)` | integer | 32 bits | lower alternative | none | must | - | `O3 (read_two_dimensional_grid / op4)` |
-| `O11 (read_two_dimensional_grid / V3)` | integer | 32 bits | upper requirement | none | must | - | `O3 (read_two_dimensional_grid / op4)` |
-| `O16 (read_two_dimensional_grid / V8)` | floating point | 32 bits | lower alternative | none | must | - | `O7 (read_two_dimensional_grid / op8)` |
-| `O15 (read_two_dimensional_grid / V7)` | floating point | 32 bits | upper requirement | none | must | - | `O7 (read_two_dimensional_grid / op8)` |
-| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
-| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
-| `O15 (read_two_dimensional_grid / V7)` | integer | 32 bits | upper requirement | none | may | - | `O2 (read_two_dimensional_grid / op3)` |
-| `O11 (read_two_dimensional_grid / V3)` | floating point | 32 bits | upper requirement | none | may | - | `O2 (read_two_dimensional_grid / op3)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
+| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
+| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
+| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
+| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
+| `O17 (read_two_dimensional_grid / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
+| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
+| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
+| `O12 (read_two_dimensional_grid / V4)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O3 (read_two_dimensional_grid / op4)` |
+| `O11 (read_two_dimensional_grid / V3)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O3 (read_two_dimensional_grid / op4)` |
+| `O16 (read_two_dimensional_grid / V8)` | floating point | 32 bits | whole value | lower alternative | none | must | - | `O7 (read_two_dimensional_grid / op8)` |
+| `O15 (read_two_dimensional_grid / V7)` | floating point | 32 bits | whole value | upper requirement | none | must | - | `O7 (read_two_dimensional_grid / op8)` |
+| `O10 (read_two_dimensional_grid / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O2 (read_two_dimensional_grid / op3)` |
+| `O14 (read_two_dimensional_grid / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O6 (read_two_dimensional_grid / op7)` |
+| `O15 (read_two_dimensional_grid / V7)` | integer | 32 bits | whole value | upper requirement | none | may | - | `O2 (read_two_dimensional_grid / op3)` |
+| `O11 (read_two_dimensional_grid / V3)` | floating point | 32 bits | whole value | upper requirement | none | may | - | `O2 (read_two_dimensional_grid / op3)` |
 
 ## Typed guard atoms
 

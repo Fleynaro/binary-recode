@@ -236,48 +236,48 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O39 (counted_loop_memory_driver / V23)` | data pointer | 64 bits | lower alternative | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
-| `O39 (counted_loop_memory_driver / V23)` | data pointer | 64 bits | upper requirement | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
-| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | lower alternative | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
-| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | upper requirement | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
-| `O22 (counted_loop_memory_driver / V6)` | boolean | 8 bits | lower alternative | none | must | - | `O4 (counted_loop_memory_driver / op5)` |
-| `O20 (counted_loop_memory_driver / V4)` | integer | 64 bits | upper requirement | none | must | - | `O4 (counted_loop_memory_driver / op5)` |
-| `O22 (counted_loop_memory_driver / V6)` | boolean | 8 bits | upper requirement | none | must | - | `O5 (counted_loop_memory_driver / op6)` |
-| `O24 (counted_loop_memory_driver / V8)` | integer | 64 bits | lower alternative | none | must | - | `O9 (counted_loop_memory_driver / op10)` |
-| `O17 (counted_loop_memory_driver / V1)` | integer | 64 bits | upper requirement | none | must | - | `O9 (counted_loop_memory_driver / op10)` |
-| `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
-| `O24 (counted_loop_memory_driver / V8)` | integer | 64 bits | upper requirement | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
-| `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O11 (counted_loop_memory_driver / op12)` |
-| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | lower alternative | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
-| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | upper requirement | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
-| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
-| `O38 (counted_loop_memory_driver / V22)` | code pointer | unspecified | upper requirement | none | must | - | `O8 (counted_loop_memory_driver / op9)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
-| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
-| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
-| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
-| `O30 (counted_loop_memory_driver / V14)` | integer | 64 bits | upper requirement | none | must | - | `O1 (counted_loop_memory_driver / op2)` |
-| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | upper requirement | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
-| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | lower alternative | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O39 (counted_loop_memory_driver / V23)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
+| `O39 (counted_loop_memory_driver / V23)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
+| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
+| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
+| `O22 (counted_loop_memory_driver / V6)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O4 (counted_loop_memory_driver / op5)` |
+| `O20 (counted_loop_memory_driver / V4)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O4 (counted_loop_memory_driver / op5)` |
+| `O22 (counted_loop_memory_driver / V6)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O5 (counted_loop_memory_driver / op6)` |
+| `O24 (counted_loop_memory_driver / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O9 (counted_loop_memory_driver / op10)` |
+| `O17 (counted_loop_memory_driver / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O9 (counted_loop_memory_driver / op10)` |
+| `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
+| `O24 (counted_loop_memory_driver / V8)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
+| `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O11 (counted_loop_memory_driver / op12)` |
+| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
+| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
+| `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | whole value | upper requirement | read pointee | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
+| `O38 (counted_loop_memory_driver / V22)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O8 (counted_loop_memory_driver / op9)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
+| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
+| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
+| `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
+| `O30 (counted_loop_memory_driver / V14)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O1 (counted_loop_memory_driver / op2)` |
+| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | whole value | upper requirement | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
+| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | whole value | lower alternative | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
 
 ## Invocation-context field views
 
@@ -285,8 +285,8 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O2 / constant address / original guard C2 `true` | вЂ” | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
-| field #3 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O4 / constant address / original guard C2 `true` | вЂ” | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
+| field #2 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O2 / constant address / original guard C2 `true` | — | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
+| field #3 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O4 / constant address / original guard C2 `true` | — | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
 
 ## Typed guard atoms
 

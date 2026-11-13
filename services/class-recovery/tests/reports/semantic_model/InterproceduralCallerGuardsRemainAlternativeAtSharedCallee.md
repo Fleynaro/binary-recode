@@ -240,49 +240,49 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
-| `O8 (guarded_pedestrian_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
-| `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (guarded_pedestrian_caller / op4)` |
-| `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
-| `O25 (guarded_vehicle_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
-| `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O20 (guarded_vehicle_caller / op4)` |
-| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O16 (guarded_pedestrian_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guarded_pedestrian_caller / op6)` |
-| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O33 (guarded_vehicle_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (guarded_vehicle_caller / op6)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
-| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
-| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
-| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
-| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
-| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
-| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O0 (guarded_pedestrian_caller / op1)` |
-| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guarded_vehicle_caller / op1)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
-| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
-| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
+| `O8 (guarded_pedestrian_caller / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
+| `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O3 (guarded_pedestrian_caller / op4)` |
+| `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
+| `O25 (guarded_vehicle_caller / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
+| `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O20 (guarded_vehicle_caller / op4)` |
+| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O16 (guarded_pedestrian_caller / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O5 (guarded_pedestrian_caller / op6)` |
+| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O33 (guarded_vehicle_caller / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O22 (guarded_vehicle_caller / op6)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
+| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
+| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
+| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |
+| `O10 (guarded_pedestrian_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O5 (guarded_pedestrian_caller / op6)` |
+| `O27 (guarded_vehicle_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O22 (guarded_vehicle_caller / op6)` |
+| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O0 (guarded_pedestrian_caller / op1)` |
+| `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guarded_vehicle_caller / op1)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-57d52484f974701de5f3e72f880dc956d7288be446e916bf39c9aa306c3c7311,op=6) && (value:v2[unique:slot1:4] == const:2:4)` | `O34 (shared_guard_projection_callee / op1)` |
+| `O39 (shared_guard_projection_callee / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b9c2a202e083963a5bd2bf40e26f7370fd4380dad98a93d638e3906069fed0ea,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O34 (shared_guard_projection_callee / op1)` |
 
 ## Invocation-context field views
 

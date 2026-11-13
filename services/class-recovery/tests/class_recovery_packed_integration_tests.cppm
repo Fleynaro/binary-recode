@@ -515,12 +515,16 @@ TEST(ClassRecoveryPackedIntegration, PreservesWideWordCopyAndReportsSubpieceFiel
     };
     const auto low_occurrence = occurrence_for(*low_value);
     const auto high_occurrence = occurrence_for(*high_value);
+    const auto loaded_occurrence = occurrence_for(*loaded_value);
     ASSERT_NE(low_occurrence, model.occurrences.end());
     ASSERT_NE(high_occurrence, model.occurrences.end());
+    ASSERT_NE(loaded_occurrence, model.occurrences.end());
     const auto low_index = static_cast<std::uint32_t>(
         std::ranges::distance(model.occurrences.cbegin(), low_occurrence));
     const auto high_index = static_cast<std::uint32_t>(
         std::ranges::distance(model.occurrences.cbegin(), high_occurrence));
+    const auto loaded_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.occurrences.cbegin(), loaded_occurrence));
 
     EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
         return !field.is_write && field.byte_offset == 0x10 && field.access_width_bytes == 8U &&
@@ -595,6 +599,29 @@ TEST(ClassRecoveryPackedIntegration, PreservesWideWordCopyAndReportsSubpieceFiel
         return evidence.subject_occurrence == high_index && evidence.kind == SemanticTypeKind::integer &&
                evidence.bit_width == 32U;
     }));
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == loaded_index && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.subject_bits == SemanticBitRange{0U, 32U};
+    })) << "The low-lane floating-point requirement reaches only bits [0,32) of the loaded 64-bit word.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == loaded_index && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bit_width == 32U && evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.subject_bits == SemanticBitRange{32U, 64U};
+    })) << "The high-lane integer requirement reaches only bits [32,64) of the loaded 64-bit word.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == loaded_index && evidence.kind == SemanticTypeKind::floating_point &&
+               !evidence.has_explicit_subject_bits();
+    })) << "A lane interpretation must not be widened to the entire source word.";
+    const auto ranged_snapshot = class_recovery->encode_snapshot(model);
+    ASSERT_TRUE(ranged_snapshot) << ranged_snapshot.error().message;
+    const auto restored_ranged_model = class_recovery->decode_snapshot(*ranged_snapshot);
+    ASSERT_TRUE(restored_ranged_model) << restored_ranged_model.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*restored_ranged_model)->type_evidence,
+                                    [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == loaded_index && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.subject_bits == SemanticBitRange{0U, 32U};
+    })) << "Snapshot round trips must retain lane coordinates instead of persisting them as whole-value types.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.query.forward_value_flow";
     }));
@@ -1407,7 +1434,7 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianScatteredReadAndWriteRange
 
     const auto encoded = class_recovery->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":54"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
     const auto decoded = class_recovery->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*decoded)->fields, [&](const SemanticFieldObservation& field) {
@@ -1898,6 +1925,19 @@ TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEviden
             return evidence.subject_occurrence == subject && evidence.kind == kind;
         });
     };
+    /// Checks a scalar interpretation attached to an exact subrange of a wider value occurrence.
+    /// @param subject Wide carrier occurrence receiving the mapped type use.
+    /// @param kind Scalar interpretation established by a lane consumer.
+    /// @param bits Exact half-open bit range represented by this interpretation.
+    /// @return True when at least one non-unknown evidence row retains that exact range.
+    const auto has_ranged_type_use = [&](std::uint32_t subject, SemanticTypeKind kind,
+                                         SemanticBitRange bits) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == subject && evidence.kind == kind &&
+                   evidence.bit_width == bits.end_bit - bits.begin_bit && evidence.has_explicit_subject_bits() &&
+                   evidence.subject_bits == bits && evidence.strength != SemanticEvidenceStrength::unknown;
+        });
+    };
 
     const auto flags_load = find_local_graph_operation(
         *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x108U, 4U});
@@ -2140,10 +2180,12 @@ TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEviden
     EXPECT_TRUE(has_type_use(*integer_lane_occurrence, SemanticTypeKind::integer, 32U,
                              *simd_integer_use_occurrence));
     EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::data_pointer));
-    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::floating_point))
-        << "The 32-bit floating lane must not reinterpret its full 128-bit LOAD carrier.";
-    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::integer))
-        << "The 32-bit integer lane must not reinterpret its full 128-bit LOAD carrier.";
+    EXPECT_TRUE(has_ranged_type_use(*simd_occurrence, SemanticTypeKind::floating_point,
+                                    SemanticBitRange{0U, 32U}))
+        << "The 32-bit floating lane reaches the wide LOAD only as source bits [0,32).";
+    EXPECT_TRUE(has_ranged_type_use(*simd_occurrence, SemanticTypeKind::integer,
+                                    SemanticBitRange{32U, 64U}))
+        << "The 32-bit integer lane reaches the wide LOAD only as source bits [32,64).";
     EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
         return evidence.subject_occurrence == *simd_occurrence &&
                evidence.kind == SemanticTypeKind::vector_value && evidence.bit_width == 128U;

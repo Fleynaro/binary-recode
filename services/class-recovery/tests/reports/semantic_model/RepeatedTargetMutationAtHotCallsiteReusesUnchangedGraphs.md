@@ -443,24 +443,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O50 (l10_target_C / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
-| `O50 (l10_target_C / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
-| `O48 (l10_target_C / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
-| `O146 (l10_target_B / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
-| `O146 (l10_target_B / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
-| `O144 (l10_target_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
-| `O295 (l10_target_A / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
-| `O295 (l10_target_A / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
-| `O293 (l10_target_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
-| `O48 (l10_target_C / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O46 (l10_target_C / op2)` |
-| `O99 (l10_hot_indirect_dispatcher / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O95 (l10_hot_indirect_dispatcher / op2)` |
-| `O144 (l10_target_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O142 (l10_target_B / op2)` |
-| `O98 (l10_hot_indirect_dispatcher / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` | `O95 (l10_hot_indirect_dispatcher / op2)` |
-| `O50 (l10_target_C / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O46 (l10_target_C / op2)` |
-| `O146 (l10_target_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O142 (l10_target_B / op2)` |
-| `O98 (l10_hot_indirect_dispatcher / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` | `O95 (l10_hot_indirect_dispatcher / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O50 (l10_target_C / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
+| `O50 (l10_target_C / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
+| `O48 (l10_target_C / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O46 (l10_target_C / op2)` |
+| `O146 (l10_target_B / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
+| `O146 (l10_target_B / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
+| `O144 (l10_target_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O142 (l10_target_B / op2)` |
+| `O295 (l10_target_A / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
+| `O295 (l10_target_A / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
+| `O293 (l10_target_A / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O291 (l10_target_A / op2)` |
+| `O48 (l10_target_C / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O46 (l10_target_C / op2)` |
+| `O99 (l10_hot_indirect_dispatcher / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O95 (l10_hot_indirect_dispatcher / op2)` |
+| `O144 (l10_target_B / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O142 (l10_target_B / op2)` |
+| `O98 (l10_hot_indirect_dispatcher / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` | `O95 (l10_hot_indirect_dispatcher / op2)` |
+| `O50 (l10_target_C / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O46 (l10_target_C / op2)` |
+| `O146 (l10_target_B / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O142 (l10_target_B / op2)` |
+| `O98 (l10_hot_indirect_dispatcher / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-3aa6a0799735d020aadce3ae1723177ab192f43499bc8ab5f18b2a25cc442ea1,op=2) && (true)` | `O95 (l10_hot_indirect_dispatcher / op2)` |
 
 _Showing 16 evenly sampled rows out of 21; model counts and test assertions cover the complete result._
 

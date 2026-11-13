@@ -798,122 +798,122 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O24 (release_object_wrapper / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (release_object_wrapper / op1)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O40 (release_object_adapter / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O38 (release_object_adapter / op1)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
-| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O105 (construct_destroy_reuse_image / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O70 (construct_destroy_reuse_image / op6)` |
-| `O110 (construct_destroy_reuse_image / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O77 (construct_destroy_reuse_image / op13)` |
-| `O114 (construct_destroy_reuse_image / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O83 (construct_destroy_reuse_image / op19)` |
-| `O118 (construct_destroy_reuse_image / V16)` | code pointer | unspecified | upper requirement | none | must | - | `O89 (construct_destroy_reuse_image / op25)` |
-| `O136 (construct_destroy_reuse_image / V34)` | code pointer | unspecified | upper requirement | none | must | - | `O93 (construct_destroy_reuse_image / op29)` |
-| `O127 (construct_destroy_reuse_image / V25)` | code pointer | unspecified | upper requirement | none | must | - | `O101 (construct_destroy_reuse_image / op37)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | upper requirement | none | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | upper requirement | none | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | upper requirement | read pointee | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
+| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O24 (release_object_wrapper / V1)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O22 (release_object_wrapper / op1)` |
+| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O40 (release_object_adapter / V1)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O38 (release_object_adapter / op1)` |
+| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
+| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O105 (construct_destroy_reuse_image / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O70 (construct_destroy_reuse_image / op6)` |
+| `O110 (construct_destroy_reuse_image / V8)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O77 (construct_destroy_reuse_image / op13)` |
+| `O114 (construct_destroy_reuse_image / V12)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O83 (construct_destroy_reuse_image / op19)` |
+| `O118 (construct_destroy_reuse_image / V16)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O89 (construct_destroy_reuse_image / op25)` |
+| `O136 (construct_destroy_reuse_image / V34)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O93 (construct_destroy_reuse_image / op29)` |
+| `O127 (construct_destroy_reuse_image / V25)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O101 (construct_destroy_reuse_image / op37)` |
+| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | whole value | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
+| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | whole value | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
+| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | whole value | upper requirement | none | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
+| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | whole value | upper requirement | none | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
+| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
+| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
+| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
+| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
+| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
+| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
+| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | whole value | lower alternative | none | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | whole value | upper requirement | none | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | whole value | lower alternative | none | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | whole value | upper requirement | none | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | whole value | lower alternative | none | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | whole value | upper requirement | none | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | whole value | lower alternative | none | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | whole value | upper requirement | none | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | whole value | lower alternative | none | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | whole value | upper requirement | none | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
 
 ## Invocation-context field views
 

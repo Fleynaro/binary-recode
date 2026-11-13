@@ -16,7 +16,7 @@ import recode.core.contracts.class_recovery;
 import recode.core.contracts.global_dfg;
 import recode.core.diagnostics;
 import recode.core.function;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
@@ -643,7 +643,7 @@ inline constexpr std::size_t compact_snapshot_header_size{48U};
 /// Container encoding version; semantic table schema version remains an independent field.
 inline constexpr std::uint32_t compact_snapshot_format_version{2U};
 /// Current semantic table schema carried by compact binary snapshots.
-inline constexpr std::uint32_t compact_snapshot_schema_version{54U};
+inline constexpr std::uint32_t compact_snapshot_schema_version{57U};
 
 /// Extends one IEEE CRC-32 state with a contiguous encoded byte range.
 /// @param crc Unfinalized checksum state initialized to all one bits.
@@ -1086,7 +1086,7 @@ private:
     const auto digest = value.substr(prefix.size());
     return std::ranges::all_of(digest, [](char character) {
                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
-           }) && recode::core::hypothesis_digest_hex(canonical_material) == digest;
+           }) && recode::core::sha256_digest_hex(canonical_material) == digest;
 }
 
 /// Checks a versioned digest label whose raw source bytes are intentionally not retained in the semantic snapshot.
@@ -1123,8 +1123,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// @param function Function key and provider mapping facts retained by the snapshot.
 /// @param source_manifest Canonical image mappings that determine whether this function uses an RVA anchor.
 /// @return Exact v1 absolute or v2 module-relative function-anchor preimage.
-[[nodiscard]] std::string expected_function_anchor_material(
-    const SemanticFunctionManifest& function, const SemanticProgramSourceManifest& source_manifest) {
+[[nodiscard]] std::string expected_function_anchor_material(const SemanticFunctionManifest& function, const SemanticProgramSourceManifest& source_manifest) {
     const auto* module = semantic_module_for_address(source_manifest, function.function.entry);
     if (!module) {
         std::string canonical{"recode.class_recovery.function_anchor.v1"};
@@ -1207,8 +1206,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     const auto decode_slots = [](const Json& encoded,
                                  std::vector<recode::core::AbiRegisterSlot>& destination) -> Result<void> {
         if (!encoded.is_array() || encoded.size() > recode::core::maximum_abi_register_slots)
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Function ABI profile exceeds the slot limit"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Function ABI profile exceeds the slot limit"));
         for (const auto& slot_row : encoded) {
             const auto value_class = slot_row.at("value_class").get<std::uint64_t>();
             if (value_class > std::to_underlying(recode::core::AbiValueClass::vector))
@@ -1217,9 +1216,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             auto storage = decode_storage(slot_row.at("storage"));
             if (!storage)
                 return std::unexpected(storage.error());
-            destination.push_back(recode::core::AbiRegisterSlot{
-                slot_row.at("ordinal").get<std::uint32_t>(),
-                static_cast<recode::core::AbiValueClass>(value_class), std::move(*storage)});
+            destination.push_back(recode::core::AbiRegisterSlot{slot_row.at("ordinal").get<std::uint32_t>(),
+                                                                static_cast<recode::core::AbiValueClass>(value_class), std::move(*storage)});
         }
         return {};
     };
@@ -1229,8 +1227,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         return std::unexpected(decoded.error());
     const auto& preserved = row.at("callee_preserved_registers");
     if (!preserved.is_array() || preserved.size() > recode::core::maximum_abi_register_slots)
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Function ABI profile exceeds the preserved-register limit"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Function ABI profile exceeds the preserved-register limit"));
     for (const auto& encoded : preserved) {
         auto storage = decode_storage(encoded);
         if (!storage)
@@ -1262,7 +1260,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         write_rules.push_back(Json{{"written_storage", encode_storage(rule.written_storage)},
                                    {"full_storage", encode_storage(rule.full_storage)},
                                    {"mode", std::to_underlying(rule.mode)}});
-    return Json{{"id", profile.id},
+    return Json{
+        {"id", profile.id},
                 {"return_address_size", profile.return_address_size ? Json(*profile.return_address_size) : Json(nullptr)},
                 {"stack_pointer", profile.stack_pointer ? encode_storage(*profile.stack_pointer) : Json(nullptr)},
                 {"preserved_storage", std::move(preserved)}, {"volatile_storage", std::move(volatile_storage)},
@@ -1277,8 +1276,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     GlobalDfgMachineEffectProfile profile;
     profile.id = row.at("id").get<std::string>();
     if (profile.id.empty() || profile.id.size() > 256U)
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Function effect profile has an invalid identity"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Function effect profile has an invalid identity"));
     if (!row.at("return_address_size").is_null()) {
         const auto size = row.at("return_address_size").get<std::uint32_t>();
         if (size == 0U)
@@ -1435,11 +1434,10 @@ template <std::ranges::input_range MappingRange>
 /// @param encoded JSON array from a schema-v35-or-newer memory-state alternative.
 /// @return Ordered bit-coordinate pairs; access-width validation is performed with the owning state fact.
 /// @errors Returns invalid_argument when an interval is empty or source and memory widths differ.
-[[nodiscard]] Result<std::vector<SemanticMemoryValueBitMapping>> decode_memory_bit_mappings(
-    const Json& encoded) {
+[[nodiscard]] Result<std::vector<SemanticMemoryValueBitMapping>> decode_memory_bit_mappings(const Json& encoded) {
     if (!encoded.is_array())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic memory source-bit mappings are not an array"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic memory source-bit mappings are not an array"));
     std::vector<SemanticMemoryValueBitMapping> mappings;
     mappings.reserve(encoded.size());
     for (const auto& row : encoded) {
@@ -1451,8 +1449,7 @@ template <std::ranges::input_range MappingRange>
             source_end - source_begin != memory_end - memory_begin)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic memory source-bit mapping is empty or width-changing"));
-        mappings.push_back(SemanticMemoryValueBitMapping{
-            SemanticBitRange{source_begin, source_end}, SemanticBitRange{memory_begin, memory_end}});
+        mappings.push_back(SemanticMemoryValueBitMapping{SemanticBitRange{source_begin, source_end}, SemanticBitRange{memory_begin, memory_end}});
     }
     return mappings;
 }
@@ -1502,8 +1499,7 @@ template <std::ranges::input_range MappingRange>
 /// @param owner Human-readable row category included in safe diagnostics.
 /// @return Ordered range mappings; global ordering and container bounds are checked by model validation.
 /// @errors Returns invalid_argument when the persisted arrays or range coordinates are malformed.
-[[nodiscard]] Result<std::vector<SemanticBitRangeMapping>> decode_bit_mappings(
-    const Json& encoded, std::string_view owner) {
+[[nodiscard]] Result<std::vector<SemanticBitRangeMapping>> decode_bit_mappings(const Json& encoded, std::string_view owner) {
     if (!encoded.is_array())
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic " + std::string{owner} + " mappings are not an array"));
@@ -1515,11 +1511,11 @@ template <std::ranges::input_range MappingRange>
         const auto memory_begin = row.at("memory_bits").at("begin").get<std::uint32_t>();
         const auto memory_end = row.at("memory_bits").at("end").get<std::uint32_t>();
         if (value_begin >= value_end || memory_begin >= memory_end || value_end - value_begin != memory_end - memory_begin)
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic " + std::string{owner} +
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
+                            "Semantic " + std::string{owner} +
                                                    " mapping has empty ranges or mismatched widths"));
-        mappings.push_back(SemanticBitRangeMapping{
-            SemanticBitRange{value_begin, value_end}, SemanticBitRange{memory_begin, memory_end}});
+        mappings.push_back(SemanticBitRangeMapping{SemanticBitRange{value_begin, value_end}, SemanticBitRange{memory_begin, memory_end}});
     }
     return mappings;
 }
@@ -1619,8 +1615,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                  {"addend", relocation.addend}, {"kind", std::to_underlying(relocation.kind)}});
     }
     for (const auto& module : cancellable_rows(model.data_manifest.modules, cancellation))
-        data_manifest["modules"].push_back(
-            Json{{"module_identity", module.module_identity}, {"image_size", module.image_size},
+        data_manifest["modules"].push_back(Json{
+            {"module_identity", module.module_identity}, {"image_size", module.image_size},
                  {"covered_byte_count", module.covered_byte_count}, {"region_count", module.region_count},
                  {"relocation_count", module.relocation_count},
                  {"complete_image_coverage", module.complete_image_coverage},
@@ -1685,10 +1681,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         Json source_body_ranges = Json::array();
         const auto range_count = model.source_body_range_count(function_index);
-        for (const auto range_index : cancellable_rows(
-                 std::views::iota(std::size_t{0U}, range_count), cancellation)) {
+        for (const auto range_index : cancellable_rows(std::views::iota(std::size_t{0U}, range_count), cancellation)) {
             const auto range = model.source_body_range(function_index, range_index);
-            source_body_ranges.push_back(Json{{"space", std::string{range.address_space}},
+            source_body_ranges.push_back(
+                Json{{"space", std::string{range.address_space}},
                                               {"absolute_start", range.absolute_start},
                                               {"module_identity", range.has_module_identity
                                                    ? Json(std::string{range.module_identity}) : Json(nullptr)},
@@ -1699,7 +1695,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                               {"content_id", std::string{range.content_id}},
                                               {"stability", std::to_underlying(range.stability)}});
         }
-        writer.write_array_row(Json{{"key", encode_function_key(function.function)},
+        writer.write_array_row(Json{
+            {"key", encode_function_key(function.function)},
                                     {"anchor", function.function_anchor},
                                     {"anchor_material", function.function_anchor_material},
                                     {"content", function.function_content_id},
@@ -1739,7 +1736,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"canonical_identity", std::string{entry.canonical_identity}},
                                     {"stability", std::to_underlying(entry.stability)},
                                     {"exact_group", entry.exact_value_group},
-                                    {"semantic_domain", entry.semantic_domain}});
+                                    {"semantic_domain", entry.semantic_domain},
+                                    {"value_width_bits", entry.value_width_bits}});
     }
     writer.end_array();
 
@@ -1774,9 +1772,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.begin_array("global_storage_identities");
     for (const auto index : cancellable_indexes(model.global_storage_identities.size(), cancellation)) {
         const auto storage = model.global_storage_identities.view(index);
-        std::vector<std::uint32_t> access_occurrences{
-            storage.access_operation_occurrences.begin(), storage.access_operation_occurrences.end()};
-        writer.write_array_row(Json{{"stable_anchor", storage.stable_anchor},
+        std::vector<std::uint32_t> access_occurrences{storage.access_operation_occurrences.begin(),
+                                                      storage.access_operation_occurrences.end()};
+        writer.write_array_row(Json{
+            {"stable_anchor", storage.stable_anchor},
                                     {"canonical_identity", storage.canonical_identity},
                                     {"memory_space", storage.memory_space},
                                     {"module_identity", storage.module_identity
@@ -1838,8 +1837,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                           ? Json(*object.observed_layout_shape) : Json(nullptr)},
                      {"origin", nullptr}};
         if (object.origin) {
-            encoded["origin"] = Json{
-                {"kind", std::to_underlying(object.origin->kind)},
+            encoded["origin"] =
+                Json{{"kind", std::to_underlying(object.origin->kind)},
                 {"address", object.origin->address
                      ? Json{{"space", object.origin->address->space.name()},
                             {"offset", object.origin->address->offset}}
@@ -1854,7 +1853,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
 
     writer.begin_array("abstract_regions");
     for (const auto& region : cancellable_rows(model.abstract_regions, cancellation))
-        writer.write_array_row(Json{{"id", region.id},
+        writer.write_array_row(
+            Json{{"id", region.id},
                                     {"kind", std::to_underlying(region.kind)},
                                     {"stable_identity", region.stable_identity},
                                     {"address", region.address
@@ -1907,7 +1907,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         Json terms = Json::array();
         for (const auto& term : cancellable_rows(field.address_terms, cancellation))
             terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
-        writer.write_array_row(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
+        writer.write_array_row(
+            Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
                                     {"width", field.access_width_bytes},
                                     {"bits", encode_bit_range(field.logical_bits)},
                                     {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
@@ -1920,7 +1921,6 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"guard", std::string{field.guard}},
                                     {"strength", std::to_underlying(field.strength)},
                                     {"context", field.context_id}, {"write", field.is_write},
-                                    {"user_hypothesis_id", std::string{field.user_hypothesis_id}},
                                     {"projection_source_field", field.projection_source_field
                                          ? Json(*field.projection_source_field) : Json(nullptr)},
                                     {"projection_call_occurrence", field.projection_call_occurrence
@@ -1941,7 +1941,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 Json contexts = Json::array();
                 for (const auto context_id : cancellable_rows(source.context_ids, cancellation))
                     contexts.push_back(context_id);
-                sources.push_back(Json{{"operation", source.source_operation_occurrence},
+                sources.push_back(
+                    Json{{"operation", source.source_operation_occurrence},
                                        {"value", source.value_occurrence},
                                        {"contexts", std::move(contexts)},
                                        {"source_bit_mappings",
@@ -1949,7 +1950,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             }
             Json invocation_routes = Json::array();
             for (const auto& route : cancellable_rows(alternative.invocation_routes, cancellation))
-                invocation_routes.push_back(Json{{"call", route.call_occurrence
+                invocation_routes.push_back(Json{
+                    {"call", route.call_occurrence
                                                        ? Json(*route.call_occurrence) : Json(nullptr)},
                                                   {"guard", route.guard},
                                                   {"caller_context", route.caller_context_id
@@ -1966,8 +1968,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                   {"guard_field_bindings", [&] {
                                                       Json bindings = Json::array();
                                                       for (const auto& binding : cancellable_rows(route.caller_guard_field_bindings, cancellation))
-                                                          bindings.push_back(Json{
-                                                              {"alternative", binding.guard_alternative_index},
+                             bindings.push_back(Json{{"alternative", binding.guard_alternative_index},
                                                               {"predicate", binding.predicate_index},
                                                               {"left", binding.is_left_operand},
                                                               {"field", binding.field_observation_index},
@@ -1978,7 +1979,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                       return bindings;
                                                   }()},
                                                   {"complete", route.binding_complete}});
-            alternatives.push_back(Json{{"sources", std::move(sources)},
+            alternatives.push_back(
+                Json{{"sources", std::move(sources)},
                                         {"constant", alternative.constant_value
                                              ? Json(*alternative.constant_value) : Json(nullptr)},
                                         {"guard", alternative.guard},
@@ -2004,7 +2006,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         std::vector<std::uint32_t> supports;
         for (const auto support : cancellable_rows(semantic_points_to_supports(model, fact), cancellation))
             supports.push_back(support);
-        writer.write_array_row(Json{{"pointer", fact.pointer_occurrence},
+        writer.write_array_row(
+            Json{{"pointer", fact.pointer_occurrence},
                                     {"region", fact.region_id},
                                     {"target_group", fact.target_object_group
                                          ? Json(*fact.target_object_group) : Json(nullptr)},
@@ -2019,7 +2022,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
 
     writer.begin_array("pending_dependencies");
     for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation))
-        writer.write_array_row(Json{{"source_pointer", dependency.source_pointer_occurrence},
+        writer.write_array_row(Json{
+            {"source_pointer", dependency.source_pointer_occurrence},
                                     {"source_region", dependency.source_region_id},
                                     {"source_target_group", dependency.source_target_object_group
                                          ? Json(*dependency.source_target_object_group) : Json(nullptr)},
@@ -2041,7 +2045,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
 
     writer.begin_array("escape_facts");
     for (const auto& fact : cancellable_rows(model.escape_facts, cancellation))
-        writer.write_array_row(Json{{"region", fact.region_id},
+        writer.write_array_row(
+            Json{{"region", fact.region_id},
                                     {"pointer", fact.pointer_occurrence},
                                     {"sink", std::to_underlying(fact.sink)},
                                     {"boundary", fact.boundary_occurrence
@@ -2074,7 +2079,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 {"occurrences", std::move(occurrences)},
                 {"premises", std::move(premises)}});
         }
-        writer.write_array_row(Json{{"kind", std::to_underlying(relation.kind)},
+        writer.write_array_row(Json{
+            {"kind", std::to_underlying(relation.kind)},
                                     {"source", relation.source_occurrence},
                                     {"destination", relation.destination_occurrence},
                                     {"source_bits", encode_bit_range(relation.source_bits)},
@@ -2088,7 +2094,6 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"strength", std::to_underlying(relation.strength)},
                                     {"guard", std::string{relation.guard}},
                                     {"transformation", std::to_underlying(relation.transformation)},
-                                    {"user_hypothesis_id", std::string{relation.user_hypothesis_id}},
                                     {"environment_contract_id", std::string{relation.environment_contract_id}},
                                     {"byte_displacement", relation.byte_displacement
                                          ? Json(*relation.byte_displacement) : Json(nullptr)}});
@@ -2137,7 +2142,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     for (const auto& fact : cancellable_rows(model.virtual_table_metadata, cancellation)) {
         Json reads = Json::array();
         for (const auto& read : cancellable_rows(fact.reads, cancellation))
-            reads.push_back(Json{{"space", read.address.space.name()}, {"address", read.address.offset},
+            reads.push_back(
+                Json{{"space", read.address.space.name()}, {"address", read.address.offset},
                                  {"width", read.width_bytes}, {"mapped_bytes", read.mapped_byte_count},
                                  {"read_only", read.read_only}, {"executable", read.executable},
                                  {"relocation_kind", read.relocation_kind
@@ -2167,19 +2173,27 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
 
     writer.begin_array("type_evidence");
     for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation))
-        writer.write_array_row(Json{{"subject", evidence.subject_occurrence},
+        writer.write_array_row(Json{
+            {"subject", evidence.subject_occurrence},
                                     {"kind", std::to_underlying(evidence.kind)},
                                     {"width", evidence.bit_width},
                                     {"provenance", evidence.provenance_occurrence},
                                     {"strength", std::to_underlying(evidence.strength)},
                                     {"context", evidence.context_id},
                                     {"bound", std::to_underlying(evidence.bound_kind)},
-                                    {"pointer_capability", std::to_underlying(evidence.pointer_capability)}});
+                                    {"pointer_capability", std::to_underlying(evidence.pointer_capability)},
+            {"subject_bits", evidence.has_explicit_subject_bits() ? Json{{"begin", evidence.subject_bits.begin_bit},
+                                                                         {"end", evidence.subject_bits.end_bit}}
+                                                                  : Json(nullptr)},
+            {"logical_view_anchor",
+             evidence.has_logical_view_anchor() ? Json(evidence.logical_view_anchor_occurrence) : Json(nullptr)},
+            {"logical_view_begin", evidence.logical_view_begin_bit}});
     writer.end_array();
 
     writer.begin_array("use_observations");
     for (const auto& use : cancellable_rows(model.use_observations, cancellation))
-        writer.write_array_row(Json{{"subject", use.subject_occurrence},
+        writer.write_array_row(
+            Json{{"subject", use.subject_occurrence},
                                     {"provenance", use.provenance_occurrence},
                                     {"role", std::to_underlying(use.role)},
                                     {"operation_input_ordinal", use.operation_input_ordinal
@@ -2200,7 +2214,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.begin_array("contexts");
     for (const auto& context : cancellable_rows(model.contexts, cancellation)) {
         const auto encode_predicate = [](const SemanticGuardPredicate& predicate) {
-            return Json{{"left", predicate.left_occurrence},
+            return Json{
+                {"left", predicate.left_occurrence},
                         {"right", predicate.right_occurrence ? Json(*predicate.right_occurrence) : Json(nullptr)},
                         {"branch", predicate.branch_condition_occurrence},
                         {"comparison", predicate.comparison_operation_occurrence
@@ -2224,10 +2239,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             Json predicates = Json::array();
             for (const auto& predicate : cancellable_rows(alternative.predicates, cancellation))
                 predicates.push_back(encode_predicate(predicate));
-            guard_alternatives.push_back(Json{{"complete", alternative.complete},
+            guard_alternatives.push_back(
+                Json{{"complete", alternative.complete},
                                               {"predicates", std::move(predicates)}});
         }
-        writer.write_array_row(Json{{"id", context.id},
+        writer.write_array_row(
+            Json{{"id", context.id},
                                     {"subject", context.subject_occurrence
                                                     ? Json(*context.subject_occurrence) : Json(nullptr)},
                                     {"predicate", context.predicate},
@@ -2272,8 +2289,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     if (value.is_null())
         return std::optional<std::uint32_t>{};
     if (!value.is_number_unsigned() && !value.is_number_integer())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot contains a non-integer " + std::string{field} +
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot contains a non-integer " + std::string{field} +
                                                " (received " + value.dump() + ")"));
     const auto raw = value.get<std::int64_t>();
     if (raw < 0 || static_cast<std::uint64_t>(raw) > std::numeric_limits<std::uint32_t>::max())
@@ -2308,8 +2325,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     if (value.is_null())
         return std::optional<std::int64_t>{};
     if (!value.is_number_integer() && !value.is_number_unsigned())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot contains a non-integer " + std::string{field} +
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot contains a non-integer " + std::string{field} +
                                                " (received " + value.dump() + ")"));
     if (value.is_number_unsigned()) {
         const auto raw = value.get<std::uint64_t>();
@@ -2342,8 +2359,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
     if (model.source_body_ranges.function_count() != 0U &&
         model.source_body_ranges.function_count() != model.functions.size())
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
             "Semantic source-body range membership rows do not match the function manifest table"));
     std::map<std::string, std::string, std::less<>> function_material_by_anchor;
     std::size_t function_index{};
@@ -2357,10 +2374,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     : std::string_view{"psm-function-sha256-v1-"};
             if (function.function_anchor_material != expected_function_anchor_material(function, model.source_manifest) ||
                 !valid_identity_digest(function.function_anchor, prefix, function.function_anchor_material))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic function anchor fails source-map or canonical digest validation"));
-            const auto [previous, inserted] = function_material_by_anchor.emplace(
-                function.function_anchor, function.function_anchor_material);
+            const auto [previous, inserted] =
+                function_material_by_anchor.emplace(function.function_anchor, function.function_anchor_material);
             if (!inserted && previous->second != function.function_anchor_material)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic function anchor digest collision is present in snapshot"));
@@ -2371,15 +2389,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
               *function.module_relative_entry != function.function.entry.offset - mapped_module->load_base.offset)) ||
             (!mapped_module && (function.module_identity || function.module_relative_entry)) ||
             function.module_identity.has_value() != function.module_relative_entry.has_value())
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Semantic function module identity does not match its source manifest mapping"));
         if (function.source_body_manifest_id.empty()) {
             if (function.source_body_content_id || function.source_instruction_count != 0U ||
                 function.source_exact_instruction_count != 0U || function.source_observed_byte_count != 0U ||
                 function.source_body_bytes_complete || model.source_body_range_count(function_index) != 0U)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "A legacy function manifest contains partial schema-v21 source-body fields"));
         } else {
             if (!valid_digest_label(function.source_body_manifest_id,
@@ -2392,16 +2410,16 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 function.source_body_content_id.has_value() != function.source_body_bytes_complete ||
                 (function.source_body_content_id &&
                  !valid_digest_label(*function.source_body_content_id, "gdf-source-body-sha256-v1-")))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic function source-body digest or byte-coverage counts are inconsistent"));
 
             std::uint64_t covered_instruction_count{};
             std::uint64_t covered_byte_count{};
             std::optional<std::tuple<std::string, std::uint64_t>> previous_range_key;
             const auto range_count = model.source_body_range_count(function_index);
-            for (const auto range_index : cancellable_rows(
-                     std::views::iota(std::size_t{0U}, range_count), cancellation)) {
+            for (const auto range_index :
+                 cancellable_rows(std::views::iota(std::size_t{0U}, range_count), cancellation)) {
                 const auto range = model.source_body_range(function_index, range_index);
                 const auto range_space = std::string{range.address_space};
                 const auto range_key = std::tuple{range_space, range.absolute_start};
@@ -2412,12 +2430,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     (previous_range_key && *previous_range_key >= range_key) ||
                     range.instruction_count > std::numeric_limits<std::uint64_t>::max() - covered_instruction_count ||
                     range.size_bytes > std::numeric_limits<std::uint64_t>::max() - covered_byte_count)
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Semantic source-body range is invalid, duplicated, or non-canonical"));
 
-                const recode::core::Address range_address{
-                    recode::core::AddressSpaceId{range_space}, range.absolute_start};
+                const recode::core::Address range_address{recode::core::AddressSpaceId{range_space},
+                                                          range.absolute_start};
                 const auto* range_module = semantic_module_for_address(model.source_manifest, range_address);
                 const bool fully_mapped = range_module &&
                     range.absolute_start - range_module->load_base.offset <= range_module->image_size &&
@@ -2428,13 +2446,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     if (!range.has_module_identity || range.module_identity != range_module->module_identity ||
                         range.module_relative_start != rva ||
                         range.stability != SemanticIdentityStability::canonical)
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Mapped source-body range disagrees with its module-relative coordinates"));
                 } else if (range.has_module_identity || range.module_relative_start ||
                            range.stability != SemanticIdentityStability::absolute_fallback) {
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Unmapped source-body range must retain only its explicit absolute fallback"));
                 }
                 covered_instruction_count += range.instruction_count;
@@ -2443,14 +2461,14 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             }
             if (covered_instruction_count != function.source_exact_instruction_count ||
                 covered_byte_count > function.source_observed_byte_count)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic source-body ranges do not match exact decoded-byte coverage"));
         }
         if (function.calling_convention_profile &&
             !decode_abi_profile(encode_abi_profile(*function.calling_convention_profile)))
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic function manifest has an invalid ABI profile"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic function manifest has an invalid ABI profile"));
         if (function.machine_effect_profile &&
             !decode_effect_profile(encode_effect_profile(*function.machine_effect_profile)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2467,17 +2485,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             contract.target_entry.space.name().empty() ||
             (previous_lifetime_contract && *previous_lifetime_contract >= current) ||
             !lifetime_contract_ids.insert(contract.contract_id).second ||
-            !lifetime_contract_targets.emplace(contract.target_entry.space.name(), contract.target_entry.offset)
-                 .second)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            !lifetime_contract_targets.emplace(contract.target_entry.space.name(), contract.target_entry.offset).second)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Semantic snapshot contains duplicate, invalid, or non-canonical lifetime contracts"));
         previous_lifetime_contract = current;
     }
     if (model.external_memory_no_write_contracts.size() >
         semantic_external_memory_no_write_contract_limit)
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
             "Semantic snapshot exceeds the external memory no-write contract limit"));
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_memory_no_write_contract;
     std::set<std::string, std::less<>> memory_no_write_contract_ids;
@@ -2489,8 +2505,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             contract.target_entry.space.name().empty() ||
             (previous_memory_no_write_contract && *previous_memory_no_write_contract >= current) ||
             !memory_no_write_contract_ids.insert(contract.contract_id).second ||
-            !memory_no_write_contract_targets.emplace(contract.target_entry.space.name(),
-                                                      contract.target_entry.offset).second)
+            !memory_no_write_contract_targets.emplace(contract.target_entry.space.name(), contract.target_entry.offset)
+                 .second)
             return std::unexpected(Error::make(
                 DiagnosticCode::invalid_argument,
                 "Semantic snapshot contains duplicate, invalid, or non-canonical memory no-write contracts"));
@@ -2498,8 +2514,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     }
     for (const auto& occurrence : cancellable_rows(model.occurrences, cancellation)) {
         if (occurrence.function_index >= model.functions.size())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic occurrence references a missing function"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic occurrence references a missing function"));
         if (occurrence.exact_value_group != std::numeric_limits<std::uint32_t>::max() &&
             occurrence.exact_value_group >= model.exact_value_groups.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2508,13 +2524,20 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             occurrence.semantic_domain >= model.semantic_domains.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic occurrence references a missing semantic domain"));
+        if (occurrence.value_width_bits != 0U &&
+            (!is_semantic_value_node_kind(occurrence.kind) ||
+             (model.rule_set_version != "program-semantic-model.rules.v51" &&
+              model.rule_set_version != "program-semantic-model.rules.v52")))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Durable SSA widths require the v51 or newer semantic rule set and a value occurrence"));
     }
     std::map<std::string, std::string, std::less<>> node_material_by_anchor;
     for (const auto index : cancellable_indexes(model.occurrences.size(), cancellation)) {
         const auto entry = model.occurrences.view(index);
         if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic node index contains an out-of-range handle"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic node index contains an out-of-range handle"));
         const auto& occurrence = model.occurrences[entry.occurrence_index];
         if ((entry.kind != SemanticNodeKind::value && entry.kind != SemanticNodeKind::operation &&
              entry.kind != SemanticNodeKind::implicit_entry_port) ||
@@ -2523,7 +2546,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic node identity directory disagrees with its occurrence row"));
         if (entry.stable_anchor.empty() != entry.canonical_identity.empty())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic node anchor and verification material must be present together"));
         if (!entry.stable_anchor.empty()) {
             std::string expected_node_material{"recode.class_recovery.node_identity.v1"};
@@ -2542,11 +2566,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     std::to_underlying(SemanticIdentityStability::absolute_fallback))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic node anchor fails canonical digest validation"));
-            const auto [previous, inserted] = node_material_by_anchor.emplace(
-                entry.stable_anchor, expected_node_material);
+            const auto [previous, inserted] =
+                node_material_by_anchor.emplace(entry.stable_anchor, expected_node_material);
             if (!inserted)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     previous->second == expected_node_material
                         ? "Semantic node identity directory contains a duplicate canonical anchor"
                         : "Semantic node identity directory contains a digest collision"));
@@ -2555,11 +2579,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             const auto previous = model.occurrences.view(index - 1U);
             if (std::tie(previous.function_index, previous.kind, previous.local_id) >=
                 std::tie(entry.function_index, entry.kind, entry.local_id))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic node index is not strictly sorted"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic node index is not strictly sorted"));
         }
     }
-    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v48" ||
+    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v52" ||
+                                           model.rule_set_version == "program-semantic-model.rules.v51" ||
+                                           model.rule_set_version == "program-semantic-model.rules.v50" ||
+                                           model.rule_set_version == "program-semantic-model.rules.v49" ||
+                                           model.rule_set_version == "program-semantic-model.rules.v48" ||
                                           model.rule_set_version == "program-semantic-model.rules.v47" ||
                                           model.rule_set_version == "program-semantic-model.rules.v46" ||
                                           model.rule_set_version == "program-semantic-model.rules.v45" ||
@@ -2573,15 +2601,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                           model.rule_set_version == "program-semantic-model.rules.v37";
     if (!uses_implicit_entry_ports &&
         (!model.implicit_entry_ports.empty() || !model.implicit_entry_port_address_spaces.empty()))
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
             "Implicit-entry port facts require the semantic rule set that defines symbolic entry ports"));
     for (std::size_t index = 0U; index < model.implicit_entry_port_address_spaces.size(); ++index) {
         const auto& address_space = model.implicit_entry_port_address_spaces[index];
         if (address_space.empty() ||
             (index > 0U && model.implicit_entry_port_address_spaces[index - 1U] >= address_space))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Implicit-entry address-space names must be nonempty, unique, and canonically sorted"));
     }
     std::size_t implicit_entry_port_index{};
@@ -2590,8 +2618,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (occurrence.kind != SemanticNodeKind::implicit_entry_port)
             continue;
         if (!uses_implicit_entry_ports || implicit_entry_port_index >= model.implicit_entry_ports.size())
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                 "A symbolic entry-port occurrence is missing its exact storage fact"));
         const auto port_result = model.implicit_entry_ports.read(implicit_entry_port_index++);
         if (!port_result)
@@ -2610,13 +2637,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         append_identity_integer(expected_port_identity, port.storage_size);
         if (occurrence.kind != SemanticNodeKind::implicit_entry_port ||
             occurrence.occurrence_index != occurrence_index || occurrence.canonical_identity != expected_port_identity)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Implicit-entry storage fact disagrees with its stable semantic node identity"));
     }
     if (implicit_entry_port_index != model.implicit_entry_ports.size())
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
             "Implicit-entry storage table contains an orphan or unordered fact"));
     std::set<std::pair<std::uint32_t, GlobalDfgId>> cfg_edge_keys;
     struct CfgEdgeAnchorProbe final {
@@ -2636,8 +2662,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             std::to_underlying(edge.stability) > std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
             !cfg_edge_keys.emplace(edge.function_index, edge.local_id).second ||
             !edge.canonical_identity.starts_with("edge"))
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic CFG edge identity is invalid or duplicated"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic CFG edge identity is invalid or duplicated"));
         std::string expected_edge_material{"recode.class_recovery.cfg_edge.v1"};
         append_identity_component(expected_edge_material,
                                   model.functions[edge.function_index].function_anchor);
@@ -2645,8 +2671,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (!valid_identity_digest(edge.stable_anchor, "psm-cfg-edge-sha256-v1-", expected_edge_material))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic CFG edge anchor fails canonical digest validation"));
-        cfg_edge_anchor_probes.push_back(CfgEdgeAnchorProbe{
-            std::hash<std::string_view>{}(edge.stable_anchor), edge_index});
+        cfg_edge_anchor_probes.push_back(
+            CfgEdgeAnchorProbe{std::hash<std::string_view>{}(edge.stable_anchor), edge_index});
     }
     // Page-backed text views own their selected strings, so no view-backed string_view may outlive the loop
     // iteration that produced it. Sort compact row handles, then reacquire both owning views for exact comparison.
@@ -2665,12 +2691,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             ++group_end;
         for (auto current_index = group_begin; current_index < group_end; ++current_index) {
             cancellation.observe_row();
-            const auto current = model.cfg_edge_identities.view(
-                cfg_edge_anchor_probes[current_index].edge_index);
+            const auto current = model.cfg_edge_identities.view(cfg_edge_anchor_probes[current_index].edge_index);
             for (auto previous_index = group_begin; previous_index < current_index; ++previous_index) {
                 cancellation.observe_row();
-                const auto previous = model.cfg_edge_identities.view(
-                    cfg_edge_anchor_probes[previous_index].edge_index);
+                const auto previous = model.cfg_edge_identities.view(cfg_edge_anchor_probes[previous_index].edge_index);
                 if (current.stable_anchor != previous.stable_anchor)
                     continue;
                 const bool same_canonical_material =
@@ -2743,14 +2767,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (occurrence_index >= model.occurrences.size() ||
                 model.occurrences[occurrence_index].kind != SemanticNodeKind::operation ||
                 (access_index > 0U && storage.access_operation_occurrences[access_index - 1U] >= occurrence_index))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic global-storage source operations are invalid or unsorted"));
         }
         const auto [previous, inserted] = global_storage_material_by_anchor.emplace(
             std::string{storage.stable_anchor}, std::string{storage.canonical_identity});
         if (!inserted)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 previous->second == storage.canonical_identity
                     ? "Semantic global-storage directory contains a duplicate canonical anchor"
                     : "Semantic global-storage directory contains a digest collision"));
@@ -2770,19 +2795,19 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                "Exact-value group IDs or member ranges are not canonical"));
         const auto members = semantic_exact_value_group_members(model, group);
         if (!std::ranges::is_sorted(members) || std::ranges::adjacent_find(members) != members.end())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Exact-value group members are not sorted and unique"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Exact-value group members are not sorted and unique"));
         for (const auto member : cancellable_rows(members, cancellation)) {
             if (member >= model.occurrences.size() ||
                 model.occurrences[member].exact_value_group != group.id)
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Exact-value group contains an invalid member"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Exact-value group contains an invalid member"));
         }
         expected_exact_group_member_offset += group.member_count;
     }
     if (expected_exact_group_member_offset != exact_group_member_count)
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Exact-value member arena contains unreferenced rows"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Exact-value member arena contains unreferenced rows"));
     const auto semantic_domain_member_count = static_cast<std::uint64_t>(model.semantic_domain_members.size());
     const auto semantic_domain_rule_count = static_cast<std::uint64_t>(model.semantic_domain_rules.size());
     std::uint64_t expected_semantic_domain_member_offset{};
@@ -2811,8 +2836,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                "Semantic-domain members or rule codes are not canonical"));
         for (const auto member : cancellable_rows(members, cancellation)) {
             if (member >= model.occurrences.size() || model.occurrences[member].semantic_domain != domain.id)
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic domain contains an invalid member"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic domain contains an invalid member"));
         }
         expected_semantic_domain_member_offset += domain.member_count;
         expected_semantic_domain_rule_offset += domain.rule_count;
@@ -2848,13 +2873,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                "Object-group IDs are not dense"));
         for (const auto root : cancellable_rows(object.root_occurrences, cancellation)) {
             if (root >= model.occurrences.size())
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Object group contains an invalid root"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Object group contains an invalid root"));
         }
         for (const auto field : cancellable_rows(object.field_indexes, cancellation)) {
             if (field >= model.fields.size() || model.fields[field].owner_group != object.id)
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Object group contains an invalid field reference"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Object group contains an invalid field reference"));
         }
         for (const auto state_fact : cancellable_rows(object.memory_state_fact_indexes, cancellation)) {
             if (state_fact >= model.memory_state_facts.size() ||
@@ -2864,8 +2889,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         }
         for (const auto related : cancellable_rows(object.related_object_groups, cancellation)) {
             if (related >= model.object_groups.size())
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Object group contains an invalid related group"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Object group contains an invalid related group"));
         }
         if (object.observed_layout_shape && *object.observed_layout_shape >= model.observed_layout_shapes.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2885,13 +2910,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (!valid_coordinates ||
                 std::to_underlying(origin.kind) > std::to_underlying(SemanticObjectOriginKind::stack_frame) ||
                 std::to_underlying(origin.strength) > std::to_underlying(SemanticEvidenceStrength::unknown))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Object group contains an invalid storage origin"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Object group contains an invalid storage origin"));
         }
         if (object.stack_activation_ambiguous &&
             (!object.origin || object.origin->kind != SemanticObjectOriginKind::stack_frame))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Recursive activation ambiguity is valid only for a stack-frame object view"));
     }
     const auto points_to_support_count = static_cast<std::uint64_t>(model.points_to_support_occurrences.size());
@@ -2900,8 +2925,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (fact.support_occurrence_offset != expected_points_to_support_offset ||
             fact.support_occurrence_offset > points_to_support_count ||
             fact.support_occurrence_count > points_to_support_count - fact.support_occurrence_offset)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Points-to support ranges must form a contiguous, in-bounds canonical arena"));
         const auto supports = semantic_points_to_supports(model, fact);
         if (fact.pointer_occurrence >= model.occurrences.size() ||
@@ -2926,18 +2951,17 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         expected_points_to_support_offset += fact.support_occurrence_count;
     }
     if (expected_points_to_support_offset != points_to_support_count)
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
             "Points-to support arena contains unreferenced trailing provenance rows"));
     if (model.pending_dependencies.empty()) {
         if (!model.pending_dependency_session_identity.empty() ||
             model.pending_dependency_drain_restores_completeness)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "An empty dependency worklist cannot retain a session or a completion-restoration claim"));
     } else if (model.pending_dependency_session_identity.empty()) {
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
             "A pending dependency worklist must retain its pinned query-session identity"));
     }
     if (model.pending_use_observation_relation_index) {
@@ -2945,15 +2969,14 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             std::ranges::none_of(model.frontiers, [](const SemanticFrontier& frontier) {
                 return frontier.reason == "use_observation_relation_budget";
             }))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Relation-use continuation cursor is outside its source table or has no frontier"));
     } else if (model.pending_use_observation_drain_restores_completeness ||
                std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
                    return frontier.reason == "use_observation_relation_budget";
                })) {
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
             "Relation-use continuation metadata is present without a pending cursor"));
     }
     for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation)) {
@@ -2977,8 +3000,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 std::to_underlying(SemanticEvidenceStrength::unknown) ||
             std::to_underlying(dependency.role) > std::to_underlying(SemanticUseRole::callback_event) ||
             (dependency.bit_demand && dependency.bit_demand->begin_bit >= dependency.bit_demand->end_bit))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Pending dependency contains an invalid source, destination, relation, context, or range"));
 
         const auto relation = model.relations.view(dependency.relation_index);
@@ -3012,8 +3035,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                        fact.target_set_open == dependency.source_target_set_open &&
                        fact.byte_displacement == dependency.source_byte_displacement;
             }))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Pending dependency does not resolve to its source membership and directed relation"));
         if (dependency.memory_epoch_fact_index) {
             const auto& epoch = model.memory_state_facts[*dependency.memory_epoch_fact_index];
@@ -3022,8 +3045,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 (dependency.context_id != std::numeric_limits<std::uint32_t>::max() &&
                  epoch.context_id != std::numeric_limits<std::uint32_t>::max() &&
                  epoch.context_id != dependency.context_id))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Pending dependency memory epoch does not match its memory-value relation"));
         }
     }
@@ -3108,7 +3131,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 descriptor.write_observed = descriptor.write_observed || source.is_write;
                 if (source.content_occurrence) {
                     for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation))
-                        if (evidence.subject_occurrence == *source.content_occurrence)
+                        if (evidence.subject_occurrence == *source.content_occurrence &&
+                            !evidence.has_explicit_subject_bits())
                             descriptor.value_kinds.push_back(evidence.kind);
                 }
                 expected_support_fields.push_back(field_index);
@@ -3159,7 +3183,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Observed-layout shape contains an invalid field descriptor"));
             if (field_index > 0U &&
                 !(observed_slot_key(shape.field(field_index - 1U).to_value()) < observed_slot_key(field)))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Observed-layout shape fields are duplicated or not canonically ordered"));
         }
     }
@@ -3171,16 +3196,14 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
             !valid_bit_range_mappings(field.bit_mappings, field.logical_bits,
                                       field.access_width_bytes) ||
-            field.user_hypothesis_id.size() > 256U ||
-            (!field.user_hypothesis_id.empty() && field.strength != SemanticEvidenceStrength::hypothesis) ||
             (field.context_id != std::numeric_limits<std::uint32_t>::max() &&
              field.context_id >= model.contexts.size()))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic field contains an invalid relation handle or range"));
         for (const auto& term : cancellable_rows(field.address_terms, cancellation)) {
             if (term.index_occurrence >= model.occurrences.size())
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic field contains an invalid address index"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic field contains an invalid address index"));
         }
         const bool has_projection_source = field.projection_source_field.has_value();
         const bool has_projection_call = field.projection_call_occurrence.has_value();
@@ -3223,11 +3246,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                        relation.source_occurrence == *field.projection_actual_occurrence &&
                        relation.source_occurrence < model.occurrences.size() &&
                        relation.destination_occurrence < model.occurrences.size() &&
-                       std::ranges::any_of(caller_roots, [&](std::uint32_t root) {
+                       std::ranges::any_of(
+                           caller_roots,
+                           [&](std::uint32_t root) {
                            return model.occurrences[root].function_index == caller_function &&
                                   model.occurrences[relation.source_occurrence].function_index == caller_function;
                        }) &&
-                       std::ranges::any_of(source_roots, [&](std::uint32_t root) {
+                       std::ranges::any_of(
+                           source_roots,
+                           [&](std::uint32_t root) {
                            return root == relation.destination_occurrence &&
                                   model.occurrences[root].function_index ==
                                       model.occurrences[relation.destination_occurrence].function_index;
@@ -3239,9 +3266,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 field.is_write != source.is_write || overflows ||
                 field.byte_offset != source.byte_offset + displacement || matching_binding == model.relations.end() ||
                 !projected_context_includes(field.context_id, source.context_id) ||
-                field.strength != static_cast<SemanticEvidenceStrength>(std::max(
-                    std::to_underlying(source.strength), std::to_underlying(matching_binding->strength))))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                field.strength !=
+                    static_cast<SemanticEvidenceStrength>(
+                        std::max(std::to_underlying(source.strength), std::to_underlying(matching_binding->strength))))
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Projected field does not match its source observation and call route"));
         }
     }
@@ -3256,8 +3285,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
              fact.logical_bits->end_bit <= fact.access_width_bytes * 8U);
         bool has_matching_access_field{};
         if (fact.owner_group < model.object_groups.size()) {
-            has_matching_access_field = std::ranges::any_of(
-                model.object_groups[fact.owner_group].field_indexes, [&](std::uint32_t field) {
+            has_matching_access_field =
+                std::ranges::any_of(model.object_groups[fact.owner_group].field_indexes, [&](std::uint32_t field) {
                     if (field >= model.fields.size())
                         return false;
                     const auto& observation = model.fields[field];
@@ -3307,8 +3336,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     }) &&
                 model.occurrences[*alternative.invocation_routes.front().call_occurrence].function_index ==
                     access_function &&
-                std::ranges::all_of(std::views::iota(
-                    std::size_t{0U}, alternative.invocation_routes.size()), [&](std::size_t route_index) {
+                std::ranges::all_of(std::views::iota(std::size_t{0U}, alternative.invocation_routes.size()), [&](std::size_t route_index) {
                     const auto& route = alternative.invocation_routes[route_index];
                     const bool exact_base_binding = route.caller_memory_base && route.callee_memory_base &&
                         route.caller_memory_base->size != 0U &&
@@ -3350,8 +3378,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         model.occurrences[*relation.boundary_occurrence].local_id >=
                             model.occurrences[fact.access_operation_occurrence].local_id)
                         return false;
-                    const auto selected_targets = std::ranges::find(
-                        model.indirect_call_targets, *relation.boundary_occurrence,
+                    const auto selected_targets =
+                             std::ranges::find(model.indirect_call_targets, *relation.boundary_occurrence,
                         &SemanticIndirectCallTargetFact::call_occurrence);
                     // Direct-call argument relations have no indirect target row. If this is a CALLIND, however,
                     // the source function must be one of the candidates retained for that exact callsite.
@@ -3372,8 +3400,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             std::set<std::uint32_t> route_caller_functions;
             for (const auto& route : cancellable_rows(alternative.invocation_routes, cancellation))
                 if (route.call_occurrence && *route.call_occurrence < model.occurrences.size())
-                    route_caller_functions.insert(
-                        model.occurrences[*route.call_occurrence].function_index);
+                    route_caller_functions.insert(model.occurrences[*route.call_occurrence].function_index);
             std::set<std::uint32_t> terminal_source_candidates;
             for (const auto source_function : cancellable_rows(remote_source_functions, cancellation))
                 if (!route_caller_functions.contains(source_function))
@@ -3382,8 +3409,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 ? *terminal_source_candidates.begin()
                 : remote_source_functions.size() == 1U ? *remote_source_functions.begin()
                                                        : std::numeric_limits<std::uint32_t>::max();
-            const bool remote_sources_follow_route = std::ranges::all_of(
-                remote_source_functions, [&](std::uint32_t source_function) {
+            const bool remote_sources_follow_route =
+                std::ranges::all_of(remote_source_functions, [&](std::uint32_t source_function) {
                     return route_caller_functions.contains(source_function) ||
                            source_function == terminal_source_function;
                 });
@@ -3453,7 +3480,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v48" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v52" ||
+                        model.rule_set_version == "program-semantic-model.rules.v51" ||
+                        model.rule_set_version == "program-semantic-model.rules.v50" ||
+                        model.rule_set_version == "program-semantic-model.rules.v49" ||
+                        model.rule_set_version == "program-semantic-model.rules.v48" ||
                         model.rule_set_version == "program-semantic-model.rules.v47" ||
                         model.rule_set_version == "program-semantic-model.rules.v46" ||
                         model.rule_set_version == "program-semantic-model.rules.v45" ||
@@ -3503,8 +3534,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                             "callsite(" +
                                 model.functions[model.occurrences[*route.call_occurrence].function_index]
                                     .function_anchor +
-                                ",op=" + std::to_string(
-                                    model.occurrences[*route.call_occurrence].local_id) + ") && (true)";
+                                ",op=" + std::to_string(model.occurrences[*route.call_occurrence].local_id) + ") && (true)";
                     if (!context_is_bound_to_this_call)
                         invocation_bindings_valid = false;
                 }
@@ -3579,8 +3609,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                       [](const SemanticMemoryInvocationRoute& route) {
                                           return !route.binding_complete;
                                       }))))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic memory-state invocation route is invalid"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic memory-state invocation route is invalid"));
             std::vector<SemanticBitRange> supplied_memory_ranges;
             for (const auto& source : cancellable_rows(alternative.sources, cancellation))
                 for (const auto& mapping : cancellable_rows(source.source_bit_mappings, cancellation))
@@ -3601,8 +3631,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 covered_through = supplied.end_bit;
             }
             if (!non_overlapping_ranges)
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Composed memory-state source fragments overlap"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Composed memory-state source fragments overlap"));
             if (!packed_field_state) {
                 // Whole-byte facts may describe different exact values on separate CFG routes. Require each route to
                 // cover the complete memory container instead of requiring all alternatives to collapse to one
@@ -3669,9 +3699,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             (relation.source_bits && relation.source_bits->begin_bit >= relation.source_bits->end_bit) ||
             (relation.destination_bits &&
              relation.destination_bits->begin_bit >= relation.destination_bits->end_bit) ||
-            relation.user_hypothesis_id.size() > 256U || relation.environment_contract_id.size() > 256U ||
-            (!relation.user_hypothesis_id.empty() &&
-             relation.strength != SemanticEvidenceStrength::hypothesis) ||
+            relation.environment_contract_id.size() > 256U ||
             std::to_underlying(relation.kind) >
                 std::to_underlying(SemanticRelationKind::type_assignability) ||
             std::to_underlying(relation.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
@@ -3701,20 +3729,29 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         std::vector<std::uint32_t> bundled_support_union;
         if (relation.kind == SemanticRelationKind::type_assignability &&
             (!relation.support_bundles_complete || relation.support_bundle_rows.empty()))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Directed type assignability requires complete producer-rule provenance"));
         for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
             const auto bundle = relation.support_bundle(bundle_index);
             const auto rule_id = relation.support_bundle_rule_id(bundle_index);
             const auto rule_version = relation.support_bundle_rule_version(bundle_index);
             const auto premise_composition = relation.support_bundle_premise_composition(bundle_index);
+            const bool same_type_field_transport_rule =
+                rule_id == SemanticRelationRuleId::same_type_field_slot_type_transport;
             if (std::to_underlying(rule_id) >
-                    std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) ||
+                    std::to_underlying(SemanticRelationRuleId::same_type_field_slot_type_transport) ||
                 std::to_underlying(premise_composition) >
                     std::to_underlying(SemanticPremiseComposition::all_of) ||
-                ((relation.kind == SemanticRelationKind::type_assignability) !=
-                 (rule_id == SemanticRelationRuleId::field_slot_type_assignability)) ||
+                (relation.kind == SemanticRelationKind::type_assignability &&
+                 rule_id != SemanticRelationRuleId::field_slot_type_assignability &&
+                 !same_type_field_transport_rule) ||
+                (rule_id == SemanticRelationRuleId::field_slot_type_assignability &&
+                 relation.kind != SemanticRelationKind::type_assignability) ||
+                (same_type_field_transport_rule &&
+                 relation.kind != SemanticRelationKind::compatible_type &&
+                 relation.kind != SemanticRelationKind::type_assignability) ||
+                (same_type_field_transport_rule && model.rule_set_version != "program-semantic-model.rules.v52") ||
                 (rule_id == SemanticRelationRuleId::unclassified &&
                  (rule_version != 0U || premise_composition != SemanticPremiseComposition::unknown)) ||
                 (rule_id != SemanticRelationRuleId::unclassified && rule_version == 0U) ||
@@ -3722,28 +3759,28 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                  !relation.support_bundle_premises(bundle_index).empty()) ||
                 (premise_composition == SemanticPremiseComposition::all_of &&
                  relation.support_bundle_premises(bundle_index).empty()))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic relation derivation contains an unknown rule or invalid premise contract"));
             if (!std::ranges::is_sorted(bundle) || std::ranges::adjacent_find(bundle) != bundle.end())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic relation support bundles must use sorted unique occurrence handles"));
             const auto premises = relation.support_bundle_premises(bundle_index);
             if (!std::ranges::is_sorted(premises) || std::ranges::adjacent_find(premises) != premises.end())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                     "Semantic relation premise handles must be sorted and unique"));
             for (const auto support : cancellable_rows(bundle, cancellation)) {
                 if (support >= model.occurrences.size())
-                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic relation bundle contains an invalid support occurrence"));
                 bundled_support_union.push_back(support);
             }
             for (const auto premise : cancellable_rows(premises, cancellation)) {
                 if (premise >= model.occurrences.size())
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Semantic relation derivation contains an invalid premise occurrence"));
             }
         }
@@ -3754,15 +3791,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (!std::ranges::is_sorted(relation.support_occurrences) ||
                 std::ranges::adjacent_find(relation.support_occurrences) != relation.support_occurrences.end() ||
                 !std::ranges::equal(bundled_support_union, relation.support_occurrences))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Complete relation support bundles must exactly cover the canonical support union"));
         } else if (std::ranges::any_of(bundled_support_union, [&](std::uint32_t support) {
                        return std::ranges::find(relation.support_occurrences, support) ==
                               relation.support_occurrences.end();
                    })) {
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Known relation support bundles must be contained in the legacy support union"));
         }
     }
@@ -3820,7 +3857,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     std::to_underlying(SemanticIndirectCallFlowKind::target_to_call) ||
                 std::to_underlying(edge.strength) >
                     std::to_underlying(SemanticEvidenceStrength::unknown))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Indirect-call value-flow edge contains an invalid local occurrence"));
         }
         for (const auto function_index : cancellable_rows(target.candidate_function_indexes, cancellation)) {
@@ -3831,7 +3869,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (std::ranges::none_of(target.candidate_entries, [&](const recode::core::Address& entry) {
                     return entry == candidate;
                 }))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                                                    "Candidate function is absent from the target address alternatives"));
         }
     }
@@ -3860,24 +3899,22 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated) {
             if (fact.schema == SemanticVirtualTableMetadataSchema::unknown || !fact.metadata_record ||
                 !fact.object_offset || !fact.encoded_type_name || !fact.unresolved_reason.empty())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-validated virtual-table metadata is missing required format evidence"));
             if (fact.schema == SemanticVirtualTableMetadataSchema::itanium_type_info &&
                 (fact.hierarchy_attributes || fact.base_class_count))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                     "Itanium type_info metadata contains MSVC-only hierarchy fields"));
             if (fact.schema == SemanticVirtualTableMetadataSchema::msvc_complete_object_locator &&
                 (!fact.hierarchy_attributes || !fact.base_class_count || *fact.base_class_count == 0U))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                     "MSVC locator metadata is missing its validated hierarchy summary"));
         } else if (fact.schema != SemanticVirtualTableMetadataSchema::unknown ||
                    fact.unresolved_reason.empty() || fact.encoded_type_name || fact.hierarchy_attributes ||
                    fact.base_class_count) {
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Unresolved virtual-table metadata must not publish an ABI schema or type name"));
         }
         for (const auto& read : cancellable_rows(fact.reads, cancellation)) {
@@ -3894,29 +3931,41 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             if (read.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
                 (read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable ||
                  read.relocation_kind))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                     "Virtual-table raw-byte evidence lacks a complete read-only range"));
             if (read.resolution == SemanticMachineDataReadResolution::absolute_relocation &&
                 (read.relocation_kind != GlobalDfgRelocationKind::absolute ||
                  read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Virtual-table pointer evidence lacks a complete absolute relocation"));
             if (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated &&
                 !read.image_content_id)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                     "Schema-validated metadata read is missing its content digest"));
         }
     }
     for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation)) {
+        const auto subject_range_width = evidence.has_explicit_subject_bits()
+                                             ? evidence.subject_bits.end_bit - evidence.subject_bits.begin_bit
+                                             : evidence.bit_width;
+        const auto logical_view_end = static_cast<std::uint64_t>(evidence.logical_view_begin_bit) + subject_range_width;
         if (evidence.subject_occurrence >= model.occurrences.size() ||
             evidence.provenance_occurrence >= model.occurrences.size() ||
             std::to_underlying(evidence.bound_kind) >
                 std::to_underlying(SemanticTypeBoundKind::upper_requirement) ||
             std::to_underlying(evidence.pointer_capability) >
                 std::to_underlying(SemanticPointerAccessCapability::write_pointee) ||
+            (evidence.has_explicit_subject_bits() &&
+             (evidence.subject_bits.begin_bit >= evidence.subject_bits.end_bit ||
+              (!evidence.has_logical_view_anchor() && evidence.bit_width != 0U &&
+               evidence.subject_bits.end_bit - evidence.subject_bits.begin_bit != evidence.bit_width))) ||
+            (evidence.has_logical_view_anchor() &&
+             (!evidence.has_explicit_subject_bits() || evidence.bit_width == 0U ||
+              evidence.logical_view_anchor_occurrence >= model.occurrences.size() ||
+              model.occurrences[evidence.logical_view_anchor_occurrence].kind != SemanticNodeKind::value ||
+              logical_view_end > evidence.bit_width)) ||
+            (!evidence.has_logical_view_anchor() && evidence.logical_view_begin_bit != 0U) ||
             (evidence.pointer_capability != SemanticPointerAccessCapability::none &&
              (evidence.kind != SemanticTypeKind::data_pointer ||
               evidence.bound_kind != SemanticTypeBoundKind::upper_requirement)) ||
@@ -3963,8 +4012,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 }
             }();
             if (relation.source_occurrence != use.subject_occurrence ||
-                relation.destination_occurrence != use.related_occurrence.value_or(
-                    std::numeric_limits<std::uint32_t>::max()) ||
+                relation.destination_occurrence !=
+                    use.related_occurrence.value_or(std::numeric_limits<std::uint32_t>::max()) ||
                 relation.context_id != use.context_id || relation.strength != use.strength ||
                 relation.boundary_occurrence.value_or(relation.destination_occurrence) !=
                     use.provenance_occurrence || relation.source_bits != use.subject_bits ||
@@ -3980,12 +4029,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Context IDs are not dense"));
         if (context.subject_occurrence && *context.subject_occurrence >= model.occurrences.size())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Context references a missing subject"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Context references a missing subject"));
         if (context.function_index != std::numeric_limits<std::uint32_t>::max() &&
             context.function_index >= model.functions.size())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Context references a missing function manifest"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Context references a missing function manifest"));
         const auto valid_guard_atom = [&](const SemanticGuardPredicate& predicate) {
             if (predicate.left_occurrence >= model.occurrences.size() ||
                 (predicate.right_occurrence && *predicate.right_occurrence >= model.occurrences.size()) ||
@@ -4009,7 +4058,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         };
         for (const auto& predicate : cancellable_rows(context.typed_predicates, cancellation)) {
             if (!valid_guard_atom(predicate))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
                     std::format("Context {} scoped to function {} contains an invalid or mis-scoped typed guard atom",
                                 context.id, context.function_index)));
         }
@@ -4017,20 +4067,20 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             const auto alternative = context.guard_alternative(route_index);
             for (const auto& predicate : cancellable_rows(alternative.predicates, cancellation)) {
                 if (!valid_guard_atom(predicate))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Context contains an invalid or mis-scoped predicate alternative"));
             }
         }
         for (const auto alternative : cancellable_rows(context.alternative_contexts, cancellation)) {
             if (alternative >= model.contexts.size())
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Context references a missing alternative"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Context references a missing alternative"));
         }
         for (const auto child : cancellable_rows(context.conjunctive_contexts, cancellation)) {
             if (child >= context.id)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Conjunctive context references must point to an earlier context row"));
         }
     }
@@ -4039,8 +4089,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (tag.tag.empty() || tag.semantic_domain >= model.semantic_domains.size() ||
             (tag.context_id != std::numeric_limits<std::uint32_t>::max() &&
              tag.context_id >= model.contexts.size()))
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic tag assignment contains an invalid handle"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic tag assignment contains an invalid handle"));
     }
     for (const auto& frontier : cancellable_rows(model.frontiers, cancellation)) {
         if ((frontier.occurrence && *frontier.occurrence >= model.occurrences.size()) ||
@@ -4048,16 +4098,16 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             (frontier.context_id != std::numeric_limits<std::uint32_t>::max() &&
              frontier.context_id >= model.contexts.size()) ||
             (frontier.bit_range && frontier.bit_range->begin_bit >= frontier.bit_range->end_bit))
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic frontier contains an invalid handle"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic frontier contains an invalid handle"));
     }
     return {};
 }
 
 /// Names one independently streamed top-level or metadata-owned array in the snapshot schema.
 /// The depth value is the JSON depth at which the array itself begins; its direct children are decoded as rows.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 32U> snapshot_table_paths{{
-    {"external_lifetime_effect_contracts", ""}, {"external_memory_no_write_contracts", ""},
+constexpr std::array<std::pair<std::string_view, std::string_view>, 32U> snapshot_table_paths{
+    {{"external_lifetime_effect_contracts", ""}, {"external_memory_no_write_contracts", ""},
     {"functions", ""}, {"occurrences", ""}, {"node_index", ""},
     {"implicit_entry_port_address_spaces", ""}, {"implicit_entry_ports", ""},
     {"cfg_edge_identities", ""},
@@ -4191,8 +4241,7 @@ struct SnapshotDecodeMetrics final {
     Json root{Json::value_t::discarded};
     auto adapter = nlohmann::detail::input_adapter(bytes.begin(), bytes.end());
     using InputAdapter = decltype(adapter);
-    nlohmann::detail::json_sax_dom_callback_parser<Json, InputAdapter> sax_parser{
-        root, std::move(callback), true};
+    nlohmann::detail::json_sax_dom_callback_parser<Json, InputAdapter> sax_parser{root, std::move(callback), true};
     const bool parsed = Json::sax_parse(bytes.begin(), bytes.end(), &sax_parser, format, true, false);
     return parsed ? root : Json{Json::value_t::discarded};
 }
@@ -4267,8 +4316,8 @@ template <std::unsigned_integral Integer>
 /// @errors Returns invalid_argument for malformed versions, offsets, overlaps, names, or checksums.
 [[nodiscard]] Result<CompactSnapshotView> validate_compact_snapshot(std::string_view encoded_snapshot) {
     const auto invalid = [] {
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Compact semantic snapshot has a malformed table directory"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Compact semantic snapshot has a malformed table directory"));
     };
     if (!encoded_snapshot.starts_with(compact_snapshot_magic) ||
         encoded_snapshot.size() < compact_snapshot_header_size)
@@ -4285,7 +4334,7 @@ template <std::unsigned_integral Integer>
     if (!format_version || !schema_version || !payload_offset || !payload_length || !directory_offset ||
         !table_count || !directory_checksum || *format_version != compact_snapshot_format_version ||
         (*schema_version != 49U && *schema_version != 50U && *schema_version != 51U && *schema_version != 52U &&
-         *schema_version != 53U &&
+         *schema_version != 53U && *schema_version != 54U && *schema_version != 56U &&
          *schema_version != compact_snapshot_schema_version) ||
         *payload_offset != compact_snapshot_header_size ||
         *payload_length == 0U || *table_count > 256U ||
@@ -4469,8 +4518,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         break;
     case 3U: break; // Legacy occurrence facts are staged as compact memberships beside the node-index batches.
     case 4U: destination.occurrences.append_from(source.occurrences); break;
-    case 5U: destination.implicit_entry_port_address_spaces.append_from(
-                 source.implicit_entry_port_address_spaces); break;
+    case 5U:
+            destination.implicit_entry_port_address_spaces.append_from(source.implicit_entry_port_address_spaces);
+            break;
     case 6U: destination.implicit_entry_ports.append_from(source.implicit_entry_ports); break;
     case 7U: destination.cfg_edge_identities.append_from(source.cfg_edge_identities); break;
     case 8U: destination.global_storage_identities.append_from(source.global_storage_identities); break;
@@ -4543,9 +4593,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   root.value("schema", 0U) != 50U && root.value("schema", 0U) != 51U &&
                                   root.value("schema", 0U) != 52U &&
                                   root.value("schema", 0U) != 53U &&
+                                  root.value("schema", 0U) != 54U &&
+                                  root.value("schema", 0U) != 56U &&
                                   root.value("schema", 0U) != compact_snapshot_schema_version))
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot schema is missing or unsupported"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot schema is missing or unsupported"));
     try {
         const auto schema = root.value("schema", 0U);
         ProgramSemanticModel model;
@@ -4553,13 +4605,13 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         if (schema >= 43U) {
             if (!root.contains("memory_state_epoch_identity") ||
                 !root.at("memory_state_epoch_identity").is_string())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v43 semantic snapshots require a whole-program memory-state epoch identity"));
             model.memory_state_epoch_identity = root.at("memory_state_epoch_identity").get<std::string>();
             if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic snapshot memory-state epoch does not match its immutable model generation"));
         } else {
             // Older snapshots had only the content-addressed model ID; lift it into the explicit epoch contract.
@@ -4571,8 +4623,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 (!root.at("pending_use_observation_relation_index").is_null() &&
                  !root.at("pending_use_observation_relation_index").is_number_unsigned()) ||
                 !root.at("pending_use_observation_drain_restores_completeness").is_boolean())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v44 semantic snapshots require a valid relation-use continuation cursor"));
             if (!root.at("pending_use_observation_relation_index").is_null())
                 model.pending_use_observation_relation_index =
@@ -4587,8 +4639,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 !root.at("source_manifest").contains("image_set_content_id") ||
                 !root.at("source_manifest").contains("modules") ||
                 (schema >= 26U && !root.at("source_manifest").contains("module_mapping_is_complete")))
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v19 semantic snapshots require an explicit source-manifest section"));
             const auto& source = root.at("source_manifest");
             if (!source.at("target_architecture_identity").is_null())
@@ -4612,8 +4664,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             model.machine_data_snapshot_version = root.at("machine_data_snapshot_version").get<std::uint64_t>();
         if (schema >= 22U) {
             if (!root.contains("data_manifest") || !root.at("data_manifest").is_object())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v22 semantic snapshots require a digest-only machine-data manifest"));
             const auto& data = root.at("data_manifest");
             model.data_manifest.manifest_version = data.at("manifest_version").get<std::uint32_t>();
@@ -4624,8 +4676,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 data.at("relocation_normalized_content_id").get<std::string>();
             if (schema >= 23U) {
                 if (!data.contains("derived_image_set_content_id"))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v23 machine-data manifests require a derived image-set identity field"));
                 if (!data.at("derived_image_set_content_id").is_null())
                     model.data_manifest.derived_image_set_content_id =
@@ -4639,8 +4691,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();
             for (const auto& row : cancellable_rows(data.at("regions"), cancellation)) {
                 SemanticMachineDataRegionIdentity region;
-                region.absolute_start = recode::core::Address{
-                    recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                region.absolute_start =
+                    recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
                     row.at("absolute_start").get<std::uint64_t>()};
                 if (!row.at("module_identity").is_null())
                     region.module_identity = row.at("module_identity").get<std::string>();
@@ -4696,8 +4748,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         }
         model.rule_set_version = root.at("rule_set_version").get<std::string>();
         if (model.model_id.empty() || model.program_identity.empty() || model.rule_set_version.empty())
-            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic snapshot identities must not be empty"));
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot identities must not be empty"));
         if (schema >= 15U) {
             // Earlier generations had no trusted external lifetime input table and therefore migrate it as empty.
             for (const auto& row : cancellable_rows(root.at("external_lifetime_effect_contracts"), cancellation)) {
@@ -4711,8 +4763,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         if (schema >= 45U) {
             if (!root.contains("external_memory_no_write_contracts") ||
                 !root.at("external_memory_no_write_contracts").is_array())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v45 semantic snapshots require the external memory no-write contract table"));
             for (const auto& row : cancellable_rows(root.at("external_memory_no_write_contracts"), cancellation)) {
                 model.external_memory_no_write_contracts.push_back(SemanticExternalMemoryNoWriteContract{
@@ -4743,16 +4795,16 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             for (const auto& row : cancellable_rows(root.at("abstract_regions"), cancellation)) {
                 const auto kind = row.at("kind").get<std::uint8_t>();
                 if (kind > std::to_underlying(SemanticAbstractRegionKind::stack_frame))
-                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                       "Abstract region has an unknown storage kind"));
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument, "Abstract region has an unknown storage kind"));
                 SemanticAbstractRegion region;
                 region.id = row.at("id").get<std::uint32_t>();
                 region.kind = static_cast<SemanticAbstractRegionKind>(kind);
                 region.stable_identity = row.at("stable_identity").get<std::string>();
                 if (!row.at("address").is_null()) {
                     const auto& address = row.at("address");
-                    region.address = recode::core::Address{
-                        recode::core::AddressSpaceId{address.at("space").get<std::string>()},
+                    region.address =
+                        recode::core::Address{recode::core::AddressSpaceId{address.at("space").get<std::string>()},
                         address.at("offset").get<std::uint64_t>()};
                 }
                 if (!row.at("function_scope").is_null())
@@ -4780,15 +4832,15 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             function_manifest.function_content_id = row.at("content").get<std::string>();
             if (schema >= 20U) {
                 if (!row.contains("anchor_material"))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v20 function manifests require anchor collision-verification material"));
                 function_manifest.function_anchor_material = row.at("anchor_material").get<std::string>();
             }
             if (schema >= 19U) {
                 if (!row.contains("module_identity") || !row.contains("module_relative_entry"))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v19 function manifests require explicit module mapping fields"));
                 if (!row.at("module_identity").is_null())
                     function_manifest.module_identity = row.at("module_identity").get<std::string>();
@@ -4801,8 +4853,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     !row.contains("source_exact_instruction_count") ||
                     !row.contains("source_observed_byte_count") || !row.contains("source_body_bytes_complete") ||
                     !row.contains("source_body_ranges") || !row.at("source_body_ranges").is_array())
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v21 function manifests require explicit source-body coverage fields"));
                 function_manifest.source_body_manifest_id = row.at("source_body_manifest_id").get<std::string>();
                 if (!row.at("source_body_content_id").is_null())
@@ -4817,12 +4869,12 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 for (const auto& range_row : cancellable_rows(row.at("source_body_ranges"), cancellation)) {
                     const auto stability = range_row.at("stability").get<std::uint8_t>();
                     if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Semantic source-body range has an unknown stability value"));
                     SemanticSourceBodyRange range;
-                    range.absolute_start = recode::core::Address{
-                        recode::core::AddressSpaceId{range_row.at("space").get<std::string>()},
+                    range.absolute_start =
+                        recode::core::Address{recode::core::AddressSpaceId{range_row.at("space").get<std::string>()},
                         range_row.at("absolute_start").get<std::uint64_t>()};
                     if (!range_row.at("module_identity").is_null())
                         range.module_identity = range_row.at("module_identity").get<std::string>();
@@ -4840,8 +4892,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             if (schema >= 18U) {
                 if (!row.contains("calling_convention_profile") || !row.contains("machine_effect_profile") ||
                     !row.contains("memory_big_endian"))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v18 function manifests require explicit machine-profile fields"));
                 if (!row.at("calling_convention_profile").is_null()) {
                     auto profile = decode_abi_profile(row.at("calling_convention_profile"));
@@ -4867,8 +4919,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         effect_profile_interner.release_index();
         if (schema >= 20U &&
             (!root.contains("node_index") || !root.at("node_index").is_array()))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Schema-v20 and newer snapshots require a canonical node identity directory"));
         if (schema >= 20U && root.contains("node_index")) {
             for (const auto& row : cancellable_rows(root.at("node_index"), cancellation)) {
@@ -4876,38 +4928,47 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 if (kind > std::to_underlying(SemanticNodeKind::implicit_entry_port))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic node index contains an unknown node kind"));
-                SemanticNodeIndexEntry entry{
-                    row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
+                SemanticNodeIndexEntry entry{row.at("function").get<std::uint32_t>(),
+                                             static_cast<SemanticNodeKind>(kind),
                     row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()};
                 if (schema >= 20U) {
                     if (!row.contains("stable_anchor") || !row.contains("canonical_identity") ||
                         !row.contains("stability"))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Schema-v20 node-index rows require canonical identity records"));
                     const auto stability = row.at("stability").get<std::uint8_t>();
                     if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                             "Semantic node identity has an unknown stability value"));
                     entry.stable_anchor = row.at("stable_anchor").get<std::string>();
                     entry.canonical_identity = row.at("canonical_identity").get<std::string>();
                     entry.stability = static_cast<SemanticIdentityStability>(stability);
                 }
                 if (schema >= 49U && (!row.contains("exact_group") || !row.contains("semantic_domain")))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v49 node-index rows require exact-value and semantic-domain membership"));
                 if (row.contains("exact_group") && row.contains("semantic_domain")) {
                     // Optional newer membership fields also let a version-downgraded fixture preserve the exact
                     // unified row contents while exercising unrelated legacy migration boundaries.
                     if (!row.at("exact_group").is_number_unsigned() ||
                         !row.at("semantic_domain").is_number_unsigned())
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                             "Semantic node membership IDs must be unsigned integers"));
                     entry.exact_value_group = row.at("exact_group").get<std::uint32_t>();
                     entry.semantic_domain = row.at("semantic_domain").get<std::uint32_t>();
+                }
+                if (schema >= 57U || row.contains("value_width_bits")) {
+                    if (!row.contains("value_width_bits") || !row.at("value_width_bits").is_number_unsigned())
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Schema-v57 node-index rows require a value width in bits"));
+                    entry.value_width_bits = row.at("value_width_bits").get<std::uint32_t>();
+                    if (!is_semantic_value_node_kind(entry.kind) && entry.value_width_bits != 0U)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Non-value semantic nodes cannot carry an SSA storage width"));
                 }
                 model.occurrences.push_back(std::move(entry));
             }
@@ -4927,18 +4988,18 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         }
         const bool has_identity_directory = !model.occurrences.empty();
         if (has_identity_directory && validate_handles && !model.occurrences.rebuild_occurrence_index())
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Semantic node identity rows do not map one-to-one to dense occurrence handles"));
         if (schema >= 49U && root.contains("occurrences"))
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Schema-v49 snapshots store occurrence facts only in the canonical node-index directory"));
         if (schema < 49U && root.contains("occurrences")) {
             const auto& occurrence_rows = root.at("occurrences");
             if (!occurrence_rows.is_array())
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Legacy semantic occurrence facts must be an array"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Legacy semantic occurrence facts must be an array"));
             std::size_t occurrence_ordinal{};
             for (const auto& row : cancellable_rows(occurrence_rows, cancellation)) {
                 const auto kind = row.at("kind").get<std::uint8_t>();
@@ -4951,15 +5012,15 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     row.at("semantic_domain").get<std::uint32_t>()};
                 if (validate_handles && has_identity_directory) {
                     if (occurrence_ordinal >= model.occurrences.size())
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Semantic occurrence facts outnumber the node identity directory"));
                     const auto identity = model.occurrences[occurrence_ordinal];
                     if (identity.occurrence_index != occurrence_ordinal ||
                         identity.function_index != occurrence.function_index || identity.kind != occurrence.kind ||
                         identity.local_id != occurrence.local_id)
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Semantic occurrence facts disagree with their canonical node identity"));
                     model.occurrences.modify(occurrence_ordinal, [&](SemanticOccurrence& current) {
                         current.exact_value_group = occurrence.exact_value_group;
@@ -4976,23 +5037,23 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 ++occurrence_ordinal;
             }
             if (validate_handles && has_identity_directory && occurrence_rows.size() != model.occurrences.size())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic occurrence facts and node identity rows have different counts"));
         }
         if (validate_handles) {
             if (!has_identity_directory && schema < 20U)
                 model.occurrences.sort();
             if (!model.occurrences.rebuild_occurrence_index())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Semantic occurrence identities do not form a dense, one-to-one directory"));
         }
         if (schema >= 20U) {
             if (!root.contains("cfg_edge_identities") || !root.at("cfg_edge_identities").is_array() ||
                 !root.contains("global_storage_identities") || !root.at("global_storage_identities").is_array())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v20 snapshots require CFG edge and global-storage identity directories"));
             for (const auto& row : cancellable_rows(root.at("cfg_edge_identities"), cancellation)) {
                 const auto stability = row.at("stability").get<std::uint8_t>();
@@ -5017,7 +5078,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 storage.size_bytes = row.at("size_bytes").get<std::uint64_t>();
                 const auto stability = row.at("stability").get<std::uint8_t>();
                 if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
-                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic global-storage identity has an unknown stability value"));
                 storage.stability = static_cast<SemanticIdentityStability>(stability);
                 storage.access_operation_occurrences =
@@ -5036,15 +5098,15 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         for (const auto& row : cancellable_rows(root.at("tag_assignments"), cancellation)) {
             const auto strength = row.at("strength").get<std::uint8_t>();
             if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic tag has an unknown evidence strength"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic tag has an unknown evidence strength"));
             model.tag_assignments.push_back(SemanticTagAssignment{
                 row.at("tag").get<std::string>(), row.at("domain").get<std::uint32_t>(),
                 row.at("context").get<std::uint32_t>(), static_cast<SemanticEvidenceStrength>(strength)});
         }
         for (const auto& row : cancellable_rows(root.at("object_groups"), cancellation)) {
-            SemanticObjectGroup object{row.at("id").get<std::uint32_t>(),
-                                       row.at("roots").get<std::vector<std::uint32_t>>(),
+            SemanticObjectGroup object{
+                row.at("id").get<std::uint32_t>(), row.at("roots").get<std::vector<std::uint32_t>>(),
                                        row.at("fields").get<std::vector<std::uint32_t>>(),
                                        row.at("related").get<std::vector<std::uint32_t>>(),
                                        row.at("incomplete").get<bool>()};
@@ -5065,8 +5127,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 std::optional<recode::core::Address> address;
                 if (!origin_row.at("address").is_null()) {
                     const auto& location = origin_row.at("address");
-                    address = recode::core::Address{
-                        recode::core::AddressSpaceId{location.at("space").get<std::string>()},
+                    address =
+                        recode::core::Address{recode::core::AddressSpaceId{location.at("space").get<std::string>()},
                         location.at("offset").get<std::uint64_t>()};
                 }
                 std::optional<std::uint32_t> function_scope;
@@ -5083,7 +5145,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                      (address || !function_scope ||
                       (validate_handles && *function_scope >= model.functions.size()))) ||
                     (origin_kind == SemanticObjectOriginKind::unknown && (address || function_scope)))
-                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic object origin has incompatible scope and location fields"));
                 object.origin = SemanticObjectOrigin{origin_kind, std::move(address), function_scope,
                                                     static_cast<SemanticEvidenceStrength>(strength)};
@@ -5125,8 +5188,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                                          term.at("stride").get<std::int64_t>()});
             const auto strength = row.at("strength").get<std::uint8_t>();
             if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic field has an unknown evidence strength"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic field has an unknown evidence strength"));
             const auto stride = optional_signed_integer(row.at("array_stride"), "array stride");
             if (!stride)
                 return std::unexpected(stride.error());
@@ -5159,7 +5222,6 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 row.at("operation").get<std::uint32_t>(), *content, row.at("guard").get<std::string>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
                 row.at("write").get<bool>(),
-                schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
                 *projection_source, *projection_call, *projection_actual, *projection_displacement});
         }
         if (schema >= 14U) {
@@ -5174,8 +5236,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         const auto begin = row.at("logical_bits").at("begin").get<std::uint32_t>();
                         const auto end = row.at("logical_bits").at("end").get<std::uint32_t>();
                         if (begin >= end)
-                            return std::unexpected(Error::make(
-                                DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                 "Semantic memory-state field bit range is empty or reversed"));
                         logical_bits = SemanticBitRange{begin, end};
                     }
@@ -5196,8 +5258,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 for (const auto& alternative_row : cancellable_rows(row.at("alternatives"), cancellation)) {
                     const auto alternative_strength = alternative_row.at("strength").get<std::uint8_t>();
                     if (alternative_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Semantic memory-state alternative has an unknown strength"));
                     std::optional<std::uint64_t> constant;
                     if (!alternative_row.at("constant").is_null())
@@ -5212,8 +5274,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                             source.source_operation_occurrence = source_row.at("operation").get<std::uint32_t>();
                             source.value_occurrence = source_row.at("value").get<std::uint32_t>();
                             source.context_ids = source_row.at("contexts").get<std::vector<std::uint32_t>>();
-                            auto source_bit_mappings = decode_memory_bit_mappings(
-                                source_row.at("source_bit_mappings"));
+                            auto source_bit_mappings = decode_memory_bit_mappings(source_row.at("source_bit_mappings"));
                             if (!source_bit_mappings)
                                 return std::unexpected(source_bit_mappings.error());
                             source.source_bit_mappings = std::move(*source_bit_mappings);
@@ -5232,8 +5293,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         if (context_id != std::numeric_limits<std::uint32_t>::max())
                             source.context_ids.push_back(context_id);
                         if (schema >= 35U) {
-                            auto source_bit_mappings = decode_memory_bit_mappings(
-                                alternative_row.at("source_bit_mappings"));
+                            auto source_bit_mappings =
+                                decode_memory_bit_mappings(alternative_row.at("source_bit_mappings"));
                             if (!source_bit_mappings)
                                 return std::unexpected(source_bit_mappings.error());
                             source.source_bit_mappings = std::move(*source_bit_mappings);
@@ -5242,8 +5303,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     }
                     if (schema >= 34U) {
                         for (const auto& route_row : cancellable_rows(alternative_row.at("invocation_routes"), cancellation)) {
-                            const auto call_occurrence = optional_handle(
-                                route_row.at("call"), "memory-state invocation call occurrence");
+                            const auto call_occurrence =
+                                optional_handle(route_row.at("call"), "memory-state invocation call occurrence");
                             if (!call_occurrence)
                                 return std::unexpected(call_occurrence.error());
                             const auto relation_indexes =
@@ -5274,8 +5335,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                             route.call_occurrence = *call_occurrence;
                             route.guard = route_row.at("guard").get<std::string>();
                             if (schema >= 37U) {
-                                const auto caller_context = optional_handle(
-                                    route_row.at("caller_context"),
+                                const auto caller_context = optional_handle(route_row.at("caller_context"),
                                     "memory-state invocation caller context");
                                 if (!caller_context)
                                     return std::unexpected(caller_context.error());
@@ -5320,7 +5380,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Points-to fact has an unknown evidence strength"));
-                append_semantic_points_to_fact(model, SemanticPointsToFact{
+                append_semantic_points_to_fact(
+                    model,
+                    SemanticPointsToFact{
                     row.at("pointer").get<std::uint32_t>(), row.at("region").get<std::uint32_t>(),
                     *target_group, row.at("context").get<std::uint32_t>(),
                     row.at("supports").get<std::vector<std::uint32_t>>(),
@@ -5334,8 +5396,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 if (!root.contains("pending_dependencies") || !root.at("pending_dependencies").is_array() ||
                     !root.contains("pending_dependency_session_identity") ||
                     !root.contains("pending_dependency_drain_restores_completeness"))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Schema-v41 semantic snapshots require an explicit resumable dependency worklist"));
                 model.pending_dependency_session_identity =
                     root.at("pending_dependency_session_identity").get<std::string>();
@@ -5349,8 +5411,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         const auto begin = row.at("bit_demand").at("begin").get<std::uint32_t>();
                         const auto end = row.at("bit_demand").at("end").get<std::uint32_t>();
                         if (begin >= end)
-                            return std::unexpected(Error::make(
-                                DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                 "Pending dependency contains an empty or reversed bit demand"));
                         bit_demand = SemanticBitRange{begin, end};
                     }
@@ -5370,8 +5432,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         displacement = row.at("source_byte_displacement").get<std::int64_t>();
                     std::optional<std::uint64_t> transfer_ordinal;
                     if (schema >= 42U && !row.contains("transfer_ordinal"))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Schema-v42 pending dependency is missing its transfer cursor ordinal"));
                     if (row.contains("transfer_ordinal") && !row.at("transfer_ordinal").is_null())
                         transfer_ordinal = row.at("transfer_ordinal").get<std::uint64_t>();
@@ -5473,8 +5535,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             if (kind > maximum_relation_kind ||
                 strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 transformation > std::to_underlying(SemanticTransformationKind::unresolved))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic relation contains an unknown enum value"));
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Semantic relation contains an unknown enum value"));
             const auto source_bits = decode_bit_range(row.at("source_bits"), "source bit");
             const auto destination_bits = decode_bit_range(row.at("destination_bits"), "destination bit");
             const auto boundary = optional_handle(row.at("boundary"), "relation boundary");
@@ -5500,11 +5562,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 for (const auto& encoded_bundle : cancellable_rows(row.at("support_bundles"), cancellation)) {
                     if (schema == 46U) {
                         if (!encoded_bundle.is_array())
-                            return std::unexpected(Error::make(
-                                DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                 "Schema-v46 relation support bundles must be occurrence arrays"));
-                        support_bundles.push_back(SemanticRelationSupportBundle{
-                            encoded_bundle.get<std::vector<std::uint32_t>>()});
+                        support_bundles.push_back(
+                            SemanticRelationSupportBundle{encoded_bundle.get<std::vector<std::uint32_t>>()});
                         continue;
                     }
                     if (!encoded_bundle.is_object() || !encoded_bundle.contains("rule_id") ||
@@ -5514,13 +5576,13 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         !encoded_bundle.at("rule_version").is_number_unsigned() ||
                         !encoded_bundle.at("premise_composition").is_number_unsigned() ||
                         !encoded_bundle.at("occurrences").is_array())
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
-                            "Schema-v47+ relation derivations require rule, version, composition, and occurrence fields"));
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                           "Schema-v47+ relation derivations require rule, version, "
+                                                           "composition, and occurrence fields"));
                     if (schema >= 48U &&
                         (!encoded_bundle.contains("premises") || !encoded_bundle.at("premises").is_array()))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Schema-v48 relation derivations require explicit premise-occurrence arrays"));
                     const auto rule_id = encoded_bundle.at("rule_id").get<std::uint16_t>();
                     const auto rule_version = encoded_bundle.at("rule_version").get<std::uint16_t>();
@@ -5538,8 +5600,10 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                          schema < 50U) ||
                         (rule_id == std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) &&
                          schema < 51U) ||
+                        (rule_id == std::to_underlying(SemanticRelationRuleId::same_type_field_slot_type_transport) &&
+                         (schema < 57U || model.rule_set_version != "program-semantic-model.rules.v52")) ||
                         rule_id >
-                            std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) ||
+                            std::to_underlying(SemanticRelationRuleId::same_type_field_slot_type_transport) ||
                         encoded_premise_composition >
                             std::to_underlying(SemanticPremiseComposition::all_of) ||
                         premise_composition > std::to_underlying(SemanticPremiseComposition::all_of) ||
@@ -5562,7 +5626,6 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 row.at("context").get<std::uint32_t>(), row.at("supports").get<std::vector<std::uint32_t>>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("guard").get<std::string>(),
                 static_cast<SemanticTransformationKind>(transformation),
-                schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
                 byte_displacement,
                 schema >= 25U ? row.value("environment_contract_id", std::string{}) : std::string{},
                 std::move(support_bundles), support_bundles_complete});
@@ -5598,8 +5661,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 }
                 model.machine_data_reads.push_back(SemanticMachineDataReadFact{
                     row.at("load_occurrence").get<std::uint32_t>(),
-                    recode::core::Address{
-                        recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                    recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
                         row.at("address").get<std::uint64_t>()},
                     row.at("width").get<std::uint32_t>(),
                     row.at("mapped_bytes").get<std::uint32_t>(),
@@ -5619,7 +5681,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         const auto strength = edge_row.at("strength").get<std::uint8_t>();
                         if (kind > std::to_underlying(SemanticIndirectCallFlowKind::target_to_call) ||
                             strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                                                "Indirect-call value-flow edge has an unknown category"));
                         target.value_flow_edges.push_back(SemanticIndirectCallFlowEdge{
                             edge_row.at("source").get<std::uint32_t>(),
@@ -5641,16 +5704,16 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         }
         if (schema >= 24U) {
             if (!root.contains("virtual_table_metadata") || !root.at("virtual_table_metadata").is_array())
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Schema-v24 semantic snapshots require the virtual-table metadata evidence array"));
             for (const auto& row : cancellable_rows(root.at("virtual_table_metadata"), cancellation)) {
                 const auto schema_kind = row.at("schema").get<std::uint8_t>();
                 const auto resolution = row.at("resolution").get<std::uint8_t>();
                 if (schema_kind > std::to_underlying(SemanticVirtualTableMetadataSchema::msvc_complete_object_locator) ||
                     resolution > std::to_underlying(SemanticVirtualTableMetadataResolution::schema_validated))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Virtual-table metadata fact contains an unknown schema or resolution category"));
                 SemanticVirtualTableMetadataFact fact;
                 fact.call_occurrences = row.at("call_occurrences").get<std::vector<std::uint32_t>>();
@@ -5679,21 +5742,21 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     const auto read_resolution = read_row.at("resolution").get<std::uint8_t>();
                     if (read_resolution >
                         std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(
+                            Error::make(DiagnosticCode::invalid_argument,
                             "Virtual-table metadata read contains an unknown resolution category"));
                     std::optional<GlobalDfgRelocationKind> relocation_kind;
                     if (!read_row.at("relocation_kind").is_null()) {
                         const auto raw_kind = read_row.at("relocation_kind").get<std::uint8_t>();
                         if (raw_kind > std::to_underlying(GlobalDfgRelocationKind::unknown))
-                            return std::unexpected(Error::make(
-                                DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                 "Virtual-table metadata read contains an unknown relocation formula"));
                         relocation_kind = static_cast<GlobalDfgRelocationKind>(raw_kind);
                     }
                     SemanticVirtualTableMetadataRead read;
-                    read.address = recode::core::Address{
-                        recode::core::AddressSpaceId{read_row.at("space").get<std::string>()},
+                    read.address =
+                        recode::core::Address{recode::core::AddressSpaceId{read_row.at("space").get<std::string>()},
                         read_row.at("address").get<std::uint64_t>()};
                     read.width_bytes = read_row.at("width").get<std::uint32_t>();
                     read.mapped_byte_count = read_row.at("mapped_bytes").get<std::uint32_t>();
@@ -5726,12 +5789,22 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                   bound != std::to_underlying(SemanticTypeBoundKind::upper_requirement))))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic type evidence contains an unknown enum value"));
-            model.type_evidence.push_back(SemanticTypeEvidence{
-                row.at("subject").get<std::uint32_t>(), static_cast<SemanticTypeKind>(kind),
+            SemanticTypeEvidence evidence{row.at("subject").get<std::uint32_t>(),
+                                          static_cast<SemanticTypeKind>(kind),
                 row.at("width").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
                 static_cast<SemanticTypeBoundKind>(bound),
-                static_cast<SemanticPointerAccessCapability>(pointer_capability)});
+                                          static_cast<SemanticPointerAccessCapability>(pointer_capability)};
+            if (schema >= 55U && !row.at("subject_bits").is_null()) {
+                evidence.subject_bits = SemanticBitRange{row.at("subject_bits").at("begin").get<std::uint32_t>(),
+                                                         row.at("subject_bits").at("end").get<std::uint32_t>()};
+            }
+            if (schema >= 56U) {
+                if (!row.at("logical_view_anchor").is_null())
+                    evidence.logical_view_anchor_occurrence = row.at("logical_view_anchor").get<std::uint32_t>();
+                evidence.logical_view_begin_bit = row.at("logical_view_begin").get<std::uint32_t>();
+            }
+            model.type_evidence.push_back(std::move(evidence));
         }
         if (schema >= 27U) {
             for (const auto& row : cancellable_rows(root.at("use_observations"), cancellation)) {
@@ -5739,8 +5812,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 const auto strength = row.at("strength").get<std::uint8_t>();
                 if (role > std::to_underlying(SemanticUseRole::callback_event) ||
                     strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::invalid_argument,
+                    return std::unexpected(
+                        Error::make(DiagnosticCode::invalid_argument,
                         "Semantic use observation contains an unknown role or evidence-strength value"));
                 const auto optional_u32 = [](const Json& value) -> std::optional<std::uint32_t> {
                     return value.is_null() ? std::nullopt
@@ -5823,24 +5896,20 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                         const auto predicate_strength = atom.at("strength").get<std::uint8_t>();
                         if (predicate > std::to_underlying(GlobalDfgPredicateOperator::zero) ||
                             predicate_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
-                            return std::unexpected(Error::make(
-                                DiagnosticCode::invalid_argument,
+                            return std::unexpected(
+                                Error::make(DiagnosticCode::invalid_argument,
                                 "Semantic snapshot contains an unknown path predicate enum"));
                         const auto right = optional_handle(atom.at("right"), "path predicate right operand");
                         const auto comparison = optional_handle(atom.at("comparison"),
                                                                 "path predicate comparison operation");
                         const auto left_mask = schema >= 9U
-                                                   ? optional_unsigned_mask(
-                                                         atom.value("left_operand_mask", Json(nullptr)),
+                                                   ? optional_unsigned_mask(atom.value("left_operand_mask", Json(nullptr)),
                                                          "path predicate left operand mask")
-                                                   : Result<std::optional<std::uint64_t>>{
-                                                         std::optional<std::uint64_t>{}};
+                                                   : Result<std::optional<std::uint64_t>>{std::optional<std::uint64_t>{}};
                         const auto right_mask = schema >= 9U
-                                                    ? optional_unsigned_mask(
-                                                          atom.value("right_operand_mask", Json(nullptr)),
+                                                    ? optional_unsigned_mask(atom.value("right_operand_mask", Json(nullptr)),
                                                           "path predicate right operand mask")
-                                                    : Result<std::optional<std::uint64_t>>{
-                                                          std::optional<std::uint64_t>{}};
+                                                    : Result<std::optional<std::uint64_t>>{std::optional<std::uint64_t>{}};
                         if (!right)
                             return std::unexpected(right.error());
                         if (!comparison)
@@ -5879,8 +5948,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     const auto begin = row.at("bits").at("begin").get<std::uint32_t>();
                     const auto end = row.at("bits").at("end").get<std::uint32_t>();
                     if (begin >= end)
-                        return std::unexpected(Error::make(
-                            DiagnosticCode::invalid_argument,
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                             "Semantic frontier has an empty or reversed bit range"));
                     bit_range = SemanticBitRange{begin, end};
                 }
@@ -5894,8 +5962,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         const auto pointer_depth = schema >= 5U
                                        ? stats.at("pointer_propagation_depth").get<std::uint64_t>()
                                        : stats.at("fixed_point_rounds").get<std::uint64_t>();
-        model.statistics = SemanticModelStatistics{
-            stats.at("functions").get<std::uint64_t>(), stats.at("operations").get<std::uint64_t>(),
+        model.statistics = SemanticModelStatistics{stats.at("functions").get<std::uint64_t>(),
+                                                   stats.at("operations").get<std::uint64_t>(),
             stats.at("values").get<std::uint64_t>(), stats.at("memory_accesses").get<std::uint64_t>(),
             stats.at("value_flow_transitions").get<std::uint64_t>(),
             stats.at("value_flow_queries").get<std::uint64_t>(),
@@ -5910,9 +5978,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         // The public service rebuilds derived postings once, after it has migrated and refreshed model identity.
         return model;
     } catch (const std::exception& exception) {
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           std::format(
-                                               "Semantic snapshot is malformed or contains a value of the wrong type: {}",
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            std::format("Semantic snapshot is malformed or contains a value of the wrong type: {}",
                                                exception.what())));
     }
 }
@@ -5950,7 +6018,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         return value.is_string() ? value.get_ref<const std::string&>().size() : 0U;
     };
     const auto budget_error = [] {
-        return Error::make(DiagnosticCode::resource_unavailable,
+        return Error::make(
+            DiagnosticCode::resource_unavailable,
                            "Semantic snapshot contains a row that exceeds the bounded decode budget",
                            "Split oversized semantic fact rows at the producer or use a compact table-oriented snapshot format.");
     };
@@ -6133,28 +6202,28 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 
     Json header_root = parse_callback_document(encoded_snapshot, header_callback, input_format);
     if (duplicate_known_property)
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot contains a duplicate schema property"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot contains a duplicate schema property"));
     if (unexpected_known_property_type)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot contains a schema property with the wrong value type"));
     if (!header_root.is_object())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot root must be an object"));
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic snapshot root must be an object"));
     if (expected_container_schema) {
         const auto schema = header_root.find("schema");
         if (schema == header_root.end() || !schema->is_number_unsigned() ||
             schema->get<std::uint32_t>() != *expected_container_schema)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Compact snapshot manifest schema does not match its encoded semantic model"));
         auto observed_tables = metrics.root_table_names;
         auto manifest_tables = std::vector<std::string>{container_table_names.begin(), container_table_names.end()};
         std::ranges::sort(observed_tables);
         std::ranges::sort(manifest_tables);
         if (observed_tables != manifest_tables)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Compact snapshot table directory does not match its encoded root arrays"));
     }
 
@@ -6192,8 +6261,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 if (expand_compact_map_keys(row, compact_key_names, 0U,
                                             static_cast<std::size_t>(maximum_snapshot_depth)))
                     continue;
-                row_decode_error = Error::make(
-                    DiagnosticCode::invalid_argument,
+                row_decode_error =
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Compact semantic snapshot contains an invalid or duplicate row map-key token");
                 batch_rows = Json::array();
                 batch_estimate = 0U;
@@ -6209,8 +6278,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         SemanticRowTable<std::array<std::uint32_t, 2U>> batch_occurrence_memberships;
         SemanticRowTable<SemanticOccurrence> batch_legacy_occurrences;
         const auto schema = header_root.value("schema", 0U);
-        auto decoded = decode_model_value(
-            batch_root, cancellation, false,
+        auto decoded =
+            decode_model_value(batch_root, cancellation, false,
             table == 3U && schema >= 20U && schema < 49U ? &batch_occurrence_memberships : nullptr,
             table == 3U && schema < 20U ? &batch_legacy_occurrences : nullptr);
         if (!decoded) {
@@ -6366,24 +6435,23 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         model.occurrences.sort();
     } else if (schema < 49U && legacy_occurrence_table_present) {
         if (legacy_occurrence_memberships.size() != model.occurrences.size())
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
                 "Legacy occurrence memberships and canonical node rows have different counts"));
     } else if (!legacy_occurrence_memberships.empty() || !pre_identity_legacy_occurrences.empty()) {
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
             "Schema-v49 snapshots must not contain a duplicate legacy occurrence table"));
     }
     if (!model.occurrences.rebuild_occurrence_index())
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
             "Decoded semantic node rows do not form a dense occurrence directory"));
     if (schema >= 20U && schema < 49U && legacy_occurrence_table_present) {
         for (std::size_t ordinal = 0U; ordinal < legacy_occurrence_memberships.size(); ++ordinal) {
             const auto identity = model.occurrences[ordinal];
             if (identity.occurrence_index != ordinal)
-                return std::unexpected(Error::make(
-                    DiagnosticCode::invalid_argument,
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument,
                     "Legacy node identity rows contain a duplicate or invalid occurrence ordinal"));
             const auto membership = legacy_occurrence_memberships[ordinal];
             model.occurrences.modify(ordinal, [&](SemanticOccurrence& occurrence) {
@@ -6406,8 +6474,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param model Model whose dense tables and source provenance are being persisted.
 /// @param is_cancelled Optional nonblocking cancellation probe polled at bounded validation, table, and output steps.
 /// @return Deterministic schema-versioned JSON string, or a typed error for cancellation, invalid handles, or limits.
-[[nodiscard]] Result<std::string> encode_semantic_snapshot(
-    const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
+[[nodiscard]] Result<std::string> encode_semantic_snapshot(const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
     telemetry::Span span{"class_recovery.snapshot_codec.encode", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
@@ -6436,8 +6503,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                     "Semantic snapshot requires stable model, program, and rule-set identities"),
                         "invalid_identity");
         if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
-            return fail(Error::make(
-                            DiagnosticCode::invalid_argument,
+            return fail(
+                Error::make(DiagnosticCode::invalid_argument,
                             "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
                         "invalid_memory_epoch");
         auto valid = snapshot_detail::validate_model_handles(model, cancellation);
@@ -6479,7 +6546,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                        static_cast<std::int64_t>(writer.largest_table_payload_bytes()));
         record_progress();
         span.result("ok");
-        telemetry::log(telemetry::Severity::debug, "class_recovery",
+        telemetry::log(
+            telemetry::Severity::debug, "class_recovery",
                        "Encoded semantic snapshot with table-scoped JSON staging",
                        std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded.size())},
                                   telemetry::Field{"streamed_tables",
@@ -6494,8 +6562,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     } catch (const snapshot_detail::SnapshotCodecAbort&) {
         return fail(cancellation.abort_error(), cancellation.stage());
     } catch (const std::exception&) {
-        return fail(Error::make(DiagnosticCode::invalid_argument,
-                                "Semantic model cannot be serialized as strict UTF-8 JSON"),
+        return fail(
+            Error::make(DiagnosticCode::invalid_argument, "Semantic model cannot be serialized as strict UTF-8 JSON"),
                     "json_serialization_failure");
     }
 }
@@ -6505,8 +6573,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param is_cancelled Optional nonblocking cancellation probe polled during validation, row traversal, and output.
 /// @return Binary bytes with a fixed manifest and checksummed top-level table ranges.
 /// @errors Returns cancelled, invalid_argument for invalid model facts/UTF-8, or resource_unavailable for limits.
-[[nodiscard]] Result<std::string> encode_compact_semantic_snapshot(
-    const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
+[[nodiscard]] Result<std::string> encode_compact_semantic_snapshot(const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
     telemetry::Span span{"class_recovery.snapshot_codec.encode_compact", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
@@ -6536,8 +6603,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                     "Semantic snapshot requires stable model, program, and rule-set identities"),
                         "invalid_identity");
         if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
-            return fail(Error::make(
-                            DiagnosticCode::invalid_argument,
+            return fail(
+                Error::make(DiagnosticCode::invalid_argument,
                             "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
                         "invalid_memory_epoch");
         auto valid = snapshot_detail::validate_model_handles(model, cancellation);
@@ -6580,7 +6647,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                        static_cast<std::int64_t>(writer.compact_key_dictionary_entries()));
         record_progress();
         span.result("ok");
-        telemetry::log(telemetry::Severity::debug, "class_recovery",
+        telemetry::log(
+            telemetry::Severity::debug, "class_recovery",
                        "Encoded compact semantic snapshot with checksummed table sections",
                        std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded.size())},
                                   telemetry::Field{"snapshot_format", std::string{"compact_cbor_tables"}},
@@ -6589,8 +6657,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   telemetry::Field{"streamed_rows",
                                                    static_cast<std::int64_t>(writer.array_row_count())},
                                   telemetry::Field{"compact_key_dictionary_entries",
-                                                   static_cast<std::int64_t>(
-                                                       writer.compact_key_dictionary_entries())}});
+                                        static_cast<std::int64_t>(writer.compact_key_dictionary_entries())}});
         return encoded;
     } catch (const snapshot_detail::SnapshotRowReadFailure& row_failure) {
         return fail(row_failure.error, "implicit_entry_ports_read_failure");
@@ -6609,8 +6676,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param is_cancelled Optional nonblocking probe polled during validation, row traversal, and buffered writes.
 /// @return Success after the complete CBOR container has been emitted and its fixed header finalized.
 /// @errors Returns cancelled, invalid_argument for malformed model facts/UTF-8, or resource_unavailable for limits/I/O.
-[[nodiscard]] Result<void> encode_compact_semantic_snapshot_to(
-    const ProgramSemanticModel& model, ISemanticSnapshotOutput& sink,
+[[nodiscard]] Result<void> encode_compact_semantic_snapshot_to(const ProgramSemanticModel& model, ISemanticSnapshotOutput& sink,
     const std::function<bool()>& is_cancelled = {}) {
     telemetry::Span span{"class_recovery.snapshot_codec.encode_compact_stream", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
@@ -6642,8 +6708,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                     "Semantic snapshot requires stable model, program, and rule-set identities"),
                         "invalid_identity");
         if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
-            return fail(Error::make(
-                            DiagnosticCode::invalid_argument,
+            return fail(
+                Error::make(DiagnosticCode::invalid_argument,
                             "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
                         "invalid_memory_epoch");
         auto valid = snapshot_detail::validate_model_handles(model, cancellation);
@@ -6692,7 +6758,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                        static_cast<std::int64_t>(writer.compact_key_dictionary_entries()));
         record_progress();
         span.result("ok");
-        telemetry::log(telemetry::Severity::debug, "class_recovery",
+        telemetry::log(
+            telemetry::Severity::debug, "class_recovery",
                        "Streamed compact semantic snapshot into the bounded store sink",
                        std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded_bytes)},
                                   telemetry::Field{"snapshot_format", std::string{"compact_cbor_tables"}},
@@ -6719,8 +6786,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 ///         result to rebuild query indexes and apply row spilling before exposing it as immutable.
 /// @errors Returns cancelled for a requested stop, invalid_argument for malformed content or a throwing callback,
 ///         and resource_unavailable when the input is empty or exceeds the configured decoding limit.
-[[nodiscard]] Result<std::shared_ptr<ProgramSemanticModel>> decode_semantic_snapshot(
-    std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) {
+[[nodiscard]] Result<std::shared_ptr<ProgramSemanticModel>>
+decode_semantic_snapshot(std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) {
     telemetry::Span span{"class_recovery.snapshot_codec.decode", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
@@ -6813,9 +6880,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                        static_cast<std::int64_t>(result->fields.size()));
         record_progress();
         span.result("ok");
-        telemetry::log(telemetry::Severity::debug, "class_recovery",
+        telemetry::log(
+            telemetry::Severity::debug, "class_recovery",
                        "Decoded semantic snapshot with bounded table-row staging",
-                       std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size())},
+            std::array{
+                telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size())},
                                   telemetry::Field{"streaming_decode_tables",
                                                    static_cast<std::int64_t>(decode_metrics.tables_seen)},
                                   telemetry::Field{"streaming_decode_rows",
@@ -6823,11 +6892,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   telemetry::Field{"streaming_decode_batches",
                                                    static_cast<std::int64_t>(decode_metrics.batches_decoded)},
                                   telemetry::Field{"streaming_decode_split_tables",
-                                                   static_cast<std::int64_t>(
-                                                       decode_metrics.tables_split_across_batches)},
+                                 static_cast<std::int64_t>(decode_metrics.tables_split_across_batches)},
                                   telemetry::Field{"largest_decode_batch_estimate_bytes",
-                                                   bounded_integer_attribute(
-                                                       decode_metrics.largest_batch_estimate_bytes)}});
+                                 bounded_integer_attribute(decode_metrics.largest_batch_estimate_bytes)}});
         return result;
     } catch (const snapshot_detail::SnapshotCodecAbort&) {
         return fail(cancellation.abort_error(), cancellation.stage());

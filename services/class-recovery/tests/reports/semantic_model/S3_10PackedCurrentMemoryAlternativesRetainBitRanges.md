@@ -15,7 +15,7 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Memory accesses / transparent queries | 5 / 13 |
 | Current memory-state facts | 2 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 52 / 20 / 39 / 8 |
+| Relations / fields / type uses / frontiers | 52 / 20 / 82 / 8 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -130,26 +130,26 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
-| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
-| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must) | `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[0,3) |  | read | integer (3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[0,3) |  | read | integer (3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | value[0,3) -> memory[3,6) |  | read | integer (3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[6,8) |  | read | integer (2 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[6,8) |  | read | integer (2 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | whole access |  | write | integer (8 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
-| G0 | 0 | 1 bytes | whole access |  | write | integer (8 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[0,3) |  | write | integer (3 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[0,3) |  | write | integer (3 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[3,4) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[3,4) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[4,5) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[4,5) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[5,6) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[5,6) |  | write | integer (1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[6,8) |  | write | integer (2 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G0 | 0 | 1 bytes | memory[6,8) |  | write | integer (2 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must)<br/>integer (subject bits [0,3), 8 bits, may)<br/>integer (subject bits [0,3), 8 bits, must)<br/>integer (subject bits [6,8), 8 bits, may)<br/>integer (subject bits [6,8), 8 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
+| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must)<br/>integer (subject bits [0,3), 8 bits, may)<br/>integer (subject bits [0,3), 8 bits, must)<br/>integer (subject bits [6,8), 8 bits, may)<br/>integer (subject bits [6,8), 8 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
+| G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must)<br/>integer (subject bits [0,3), 8 bits, may)<br/>integer (subject bits [3,6), 8 bits, must)<br/>integer (subject bits [3,8), 8 bits, must)<br/>integer (subject bits [6,8), 8 bits, may) | `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[0,3) |  | read | integer (3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[0,3) |  | read | integer (3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | value[0,3) -> memory[3,6) |  | read | integer (3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[6,8) |  | read | integer (2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[6,8) |  | read | integer (2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | whole access |  | write | integer (8 bits, must)<br/>integer (subject bits [0,3), 8 bits, may)<br/>integer (subject bits [0,3), 8 bits, must)<br/>integer (subject bits [6,8), 8 bits, may)<br/>integer (subject bits [6,8), 8 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
+| G0 | 0 | 1 bytes | whole access |  | write | integer (8 bits, must)<br/>integer (subject bits [0,3), 8 bits, may)<br/>integer (subject bits [0,3), 8 bits, must)<br/>integer (subject bits [6,8), 8 bits, may)<br/>integer (subject bits [6,8), 8 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[0,3) |  | write | integer (3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[0,3) |  | write | integer (3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 3 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[3,4) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[3,4) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[4,5) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[4,5) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[5,6) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[5,6) |  | write | integer (1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 1 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 1 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[6,8) |  | write | integer (2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G0 | 0 | 1 bytes | memory[6,8) |  | write | integer (2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [0,3), 2 logical bits, 8-bit carrier, must)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, may)<br/>integer (subject bits [6,8), 2 logical bits, 8-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -190,47 +190,90 @@ Each source row intersects selected field bits with that STORE's exact value-to-
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | lower alternative | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
-| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
-| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
-| `O20 (packed_memory_epoch_rmw / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O0 (packed_memory_epoch_rmw / op1)` |
-| `O34 (packed_memory_epoch_rmw / V15)` | integer | 64 bits | upper requirement | none | must | - | `O0 (packed_memory_epoch_rmw / op1)` |
-| `O20 (packed_memory_epoch_rmw / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O1 (packed_memory_epoch_rmw / op2)` |
-| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | lower alternative | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
-| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | upper requirement | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
-| `O23 (packed_memory_epoch_rmw / V4)` | integer | 8 bits | lower alternative | none | must | - | `O4 (packed_memory_epoch_rmw / op5)` |
-| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | lower alternative | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
-| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | upper requirement | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
-| `O23 (packed_memory_epoch_rmw / V4)` | integer | 8 bits | upper requirement | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
-| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | lower alternative | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
-| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | upper requirement | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
-| `O27 (packed_memory_epoch_rmw / V8)` | integer | 8 bits | lower alternative | none | must | - | `O10 (packed_memory_epoch_rmw / op11)` |
-| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | lower alternative | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
-| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | upper requirement | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
-| `O27 (packed_memory_epoch_rmw / V8)` | integer | 8 bits | upper requirement | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
-| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | lower alternative | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
-| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | upper requirement | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
-| `O31 (packed_memory_epoch_rmw / V12)` | integer | 8 bits | lower alternative | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
-| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | upper requirement | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
-| `O32 (packed_memory_epoch_rmw / V13)` | integer | 8 bits | lower alternative | none | must | - | `O17 (packed_memory_epoch_rmw / op18)` |
-| `O31 (packed_memory_epoch_rmw / V12)` | integer | 8 bits | upper requirement | none | must | - | `O17 (packed_memory_epoch_rmw / op18)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
-| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
-| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
-| `O33 (packed_memory_epoch_rmw / V14)` | integer | 8 bits | lower alternative | none | must | - | `O18 (packed_memory_epoch_rmw / op19)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O20 (packed_memory_epoch_rmw / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O0 (packed_memory_epoch_rmw / op1)` |
+| `O34 (packed_memory_epoch_rmw / V15)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O0 (packed_memory_epoch_rmw / op1)` |
+| `O20 (packed_memory_epoch_rmw / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O1 (packed_memory_epoch_rmw / op2)` |
+| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O23 (packed_memory_epoch_rmw / V4)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O4 (packed_memory_epoch_rmw / op5)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O23 (packed_memory_epoch_rmw / V4)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O27 (packed_memory_epoch_rmw / V8)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O10 (packed_memory_epoch_rmw / op11)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O27 (packed_memory_epoch_rmw / V8)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O31 (packed_memory_epoch_rmw / V12)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
+| `O32 (packed_memory_epoch_rmw / V13)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O17 (packed_memory_epoch_rmw / op18)` |
+| `O31 (packed_memory_epoch_rmw / V12)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O17 (packed_memory_epoch_rmw / op18)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `(true && register:16:8 == const:0:8)` | `O2 (packed_memory_epoch_rmw / op3)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `(true && register:16:8 == const:0:8)` | `O6 (packed_memory_epoch_rmw / op7)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && register:16:8 != const:0:8)` | `O8 (packed_memory_epoch_rmw / op9)` |
+| `O38 (packed_memory_epoch_rmw / V19)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `(true && register:16:8 != const:0:8)` | `O12 (packed_memory_epoch_rmw / op13)` |
+| `O44 (packed_memory_epoch_rmw / V25)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | [0,3); logical view `O22 (packed_memory_epoch_rmw / V3)` [0,3) | lower alternative | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | [6,8); logical view `O22 (packed_memory_epoch_rmw / V3)` [6,8) | lower alternative | none | must | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | [0,3); logical view `O22 (packed_memory_epoch_rmw / V3)` [0,3) | upper requirement | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | [6,8); logical view `O22 (packed_memory_epoch_rmw / V3)` [6,8) | upper requirement | none | must | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [0,3); logical view `O24 (packed_memory_epoch_rmw / V5)` [0,3) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [6,8); logical view `O24 (packed_memory_epoch_rmw / V5)` [6,8) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | [0,3); logical view `O26 (packed_memory_epoch_rmw / V7)` [0,3) | lower alternative | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | [6,8); logical view `O26 (packed_memory_epoch_rmw / V7)` [6,8) | lower alternative | none | must | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | [0,3); logical view `O26 (packed_memory_epoch_rmw / V7)` [0,3) | upper requirement | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | [6,8); logical view `O26 (packed_memory_epoch_rmw / V7)` [6,8) | upper requirement | none | must | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [0,3); logical view `O28 (packed_memory_epoch_rmw / V9)` [0,3) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [6,8); logical view `O28 (packed_memory_epoch_rmw / V9)` [6,8) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O31 (packed_memory_epoch_rmw / V12)` | integer | 8 bits | [0,3); logical view `O30 (packed_memory_epoch_rmw / V11)` [0,3) | lower alternative | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [3,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [0,5) | upper requirement | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | [0,3); logical view `O31 (packed_memory_epoch_rmw / V12)` [0,3) | upper requirement | none | must | - | `O16 (packed_memory_epoch_rmw / op17)` |
+| `O33 (packed_memory_epoch_rmw / V14)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O18 (packed_memory_epoch_rmw / op19)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [0,3); logical view `O22 (packed_memory_epoch_rmw / V3)` [0,3) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [6,8); logical view `O22 (packed_memory_epoch_rmw / V3)` [6,8) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | [3,5); logical view `O24 (packed_memory_epoch_rmw / V5)` [6,8) | lower alternative | none | may | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [0,3); logical view `O26 (packed_memory_epoch_rmw / V7)` [0,3) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [6,8); logical view `O26 (packed_memory_epoch_rmw / V7)` [6,8) | lower alternative | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | [3,5); logical view `O28 (packed_memory_epoch_rmw / V9)` [6,8) | lower alternative | none | may | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O24 (packed_memory_epoch_rmw / V5)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O28 (packed_memory_epoch_rmw / V9)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O14 (packed_memory_epoch_rmw / op15)` |
+| `O29 (packed_memory_epoch_rmw / V10)` | integer | 8 bits | [3,6); logical view `O31 (packed_memory_epoch_rmw / V12)` [0,3) | upper requirement | none | must | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | [3,5); logical view `O22 (packed_memory_epoch_rmw / V3)` [6,8) | lower alternative | none | may | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O30 (packed_memory_epoch_rmw / V11)` | integer | 8 bits | [3,5); logical view `O26 (packed_memory_epoch_rmw / V7)` [6,8) | lower alternative | none | may | - | `O15 (packed_memory_epoch_rmw / op16)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | [0,3); logical view `O29 (packed_memory_epoch_rmw / V10)` [0,3) | upper requirement | none | may | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | [6,8); logical view `O29 (packed_memory_epoch_rmw / V10)` [6,8) | upper requirement | none | may | - | `O9 (packed_memory_epoch_rmw / op10)` |
+| `O22 (packed_memory_epoch_rmw / V3)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O5 (packed_memory_epoch_rmw / op6)` |
+| `O26 (packed_memory_epoch_rmw / V7)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O11 (packed_memory_epoch_rmw / op12)` |
+| `O21 (packed_memory_epoch_rmw / V2)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O3 (packed_memory_epoch_rmw / op4)` |
+| `O25 (packed_memory_epoch_rmw / V6)` | integer | 8 bits | [6,8); logical view `O30 (packed_memory_epoch_rmw / V11)` [3,5) | upper requirement | none | may | - | `O9 (packed_memory_epoch_rmw / op10)` |
 
 ## Typed guard atoms
 
@@ -398,7 +441,7 @@ flowchart LR
 ### MUST
 
 - The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.
-- The packed state fact selects container bits [3,6) and survives schema-v54 round-trip.
+- The packed state fact selects container bits [3,6) and survives schema-v57 round-trip.
 - Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits.
 
 ### MAY

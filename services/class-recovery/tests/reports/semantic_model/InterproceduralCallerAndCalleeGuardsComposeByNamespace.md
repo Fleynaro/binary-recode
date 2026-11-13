@@ -202,55 +202,55 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O9 (guard_composition_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (guard_composition_caller / op3)` |
-| `O8 (guard_composition_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (guard_composition_caller / op3)` |
-| `O9 (guard_composition_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (guard_composition_caller / op4)` |
-| `O28 (guard_composition_callee / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O19 (guard_composition_callee / op3)` |
-| `O27 (guard_composition_callee / V2)` | integer | 32 bits | upper requirement | none | must | - | `O19 (guard_composition_callee / op3)` |
-| `O28 (guard_composition_callee / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O20 (guard_composition_callee / op4)` |
-| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O16 (guard_composition_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guard_composition_caller / op6)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
-| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
-| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O18 (guard_composition_callee / op2)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
-| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
-| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O0 (guard_composition_caller / op1)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O17 (guard_composition_callee / op1)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | none | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
-| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O17 (guard_composition_callee / op1)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | may | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
-| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | lower alternative | none | may | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O9 (guard_composition_caller / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O2 (guard_composition_caller / op3)` |
+| `O8 (guard_composition_caller / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2 (guard_composition_caller / op3)` |
+| `O9 (guard_composition_caller / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O3 (guard_composition_caller / op4)` |
+| `O28 (guard_composition_callee / V3)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O19 (guard_composition_callee / op3)` |
+| `O27 (guard_composition_callee / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O19 (guard_composition_callee / op3)` |
+| `O28 (guard_composition_callee / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O20 (guard_composition_callee / op4)` |
+| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O16 (guard_composition_caller / V10)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O5 (guard_composition_caller / op6)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
+| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
+| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (guard_composition_caller / op2)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O18 (guard_composition_callee / op2)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O23 (guard_composition_callee / op7)` |
+| `O10 (guard_composition_caller / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O5 (guard_composition_caller / op6)` |
+| `O7 (guard_composition_caller / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O0 (guard_composition_caller / op1)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O17 (guard_composition_callee / op1)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | none | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:slot1:4] == const:1:4)` | `O17 (guard_composition_callee / op1)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O32 (guard_composition_callee / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C9 / `(callsite(psm-function-sha256-v1-ca54b97409be66c61dff3c7831a4d46ed2bb08038fa28f5c37b36daeedb70b2c,op=6) && (value:v2[unique:14176520:4] == const:1:4)) && ((true && value:v2[unique:14180616:4] != const:0:4))` | `O22 (guard_composition_callee / op6)` |
+| `O26 (guard_composition_callee / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O17 (guard_composition_callee / op1)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C7 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
+| `O29 (guard_composition_callee / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C8 / `(true && value:v2[unique:slot1:4] != const:0:4)` | `O22 (guard_composition_callee / op6)` |
 
 ## Invocation-context field views
 

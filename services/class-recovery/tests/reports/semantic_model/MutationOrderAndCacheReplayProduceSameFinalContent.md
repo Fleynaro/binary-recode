@@ -1,6 +1,6 @@
 # MutationOrderAndCacheReplayProduceSameFinalContent
 
-Two valid traces installed the same caller and target in different orders, temporarily applied and removed the same client field-layout hypothesis, removed the target body, and rebuilt from a portable source snapshot. Their final content-addressed semantic models agree.
+Two valid traces installed the same caller and target in different orders, removed the target body, and rebuilt from a portable source snapshot. Their final content-addressed semantic models agree.
 
 ## Analysis manifest
 
@@ -149,10 +149,10 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
-| `O4 (late_body_dispatch_caller / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (late_body_dispatch_caller / op1)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| `O4 (late_body_dispatch_caller / V2)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O0 (late_body_dispatch_caller / op1)` |
 
 ## Typed guard atoms
 
@@ -198,7 +198,7 @@ flowchart LR
 
 ### MUST NOT
 
-- The removed target continues to contribute its +0x20 field or client layout hypothesis.
+- The removed target continues to contribute its +0x20 field.
 - A target address with no body is reported as an exhaustive resolved call.
 
 ## Unresolved frontiers

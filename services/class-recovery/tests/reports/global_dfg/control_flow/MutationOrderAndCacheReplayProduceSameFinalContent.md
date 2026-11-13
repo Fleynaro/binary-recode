@@ -1,6 +1,6 @@
 # Global DFG Integration Report: MutationOrderAndCacheReplayProduceSameFinalContent
 
-Two valid traces installed the same caller and target in different orders, temporarily applied and removed the same client field-layout hypothesis, removed the target body, and rebuilt from a portable source snapshot. Their final content-addressed semantic models agree.
+Two valid traces installed the same caller and target in different orders, removed the target body, and rebuilt from a portable source snapshot. Their final content-addressed semantic models agree.
 
 ## Call graph
 

@@ -307,24 +307,24 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O7 (F0 / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O1093 (F99 / V1)` | data pointer | 64 bits | upper requirement | none | must | C99 / `true` | `O1090 (F99 / op2)` |
-| `O2193 (F199 / V1)` | data pointer | 64 bits | upper requirement | none | must | C199 / `true` | `O2190 (F199 / op2)` |
-| `O3293 (F299 / V1)` | data pointer | 64 bits | upper requirement | none | must | C299 / `true` | `O3290 (F299 / op2)` |
-| `O4393 (F399 / V1)` | data pointer | 64 bits | upper requirement | none | must | C399 / `true` | `O4390 (F399 / op2)` |
-| `O5493 (F499 / V1)` | data pointer | 64 bits | upper requirement | none | must | C499 / `true` | `O5490 (F499 / op2)` |
-| `O6593 (F599 / V1)` | data pointer | 64 bits | upper requirement | none | must | C599 / `true` | `O6590 (F599 / op2)` |
-| `O7693 (F699 / V1)` | data pointer | 64 bits | upper requirement | none | must | C699 / `true` | `O7690 (F699 / op2)` |
-| `O8793 (F799 / V1)` | data pointer | 64 bits | upper requirement | none | must | C799 / `true` | `O8790 (F799 / op2)` |
-| `O9893 (F899 / V1)` | data pointer | 64 bits | upper requirement | none | must | C899 / `true` | `O9890 (F899 / op2)` |
-| `O10993 (F999 / V1)` | data pointer | 64 bits | upper requirement | none | must | C999 / `true` | `O10990 (F999 / op2)` |
-| `O4393 (F399 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C399 / `true` | `O4390 (F399 / op2)` |
-| `O8793 (F799 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C799 / `true` | `O8790 (F799 / op2)` |
-| `O2196 (F199 / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C199 / `true` | `O2190 (F199 / op2)` |
-| `O6596 (F599 / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C599 / `true` | `O6590 (F599 / op2)` |
-| `O10996 (F999 / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C999 / `true` | `O10990 (F999 / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O7 (F0 / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O1093 (F99 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C99 / `true` | `O1090 (F99 / op2)` |
+| `O2193 (F199 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C199 / `true` | `O2190 (F199 / op2)` |
+| `O3293 (F299 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C299 / `true` | `O3290 (F299 / op2)` |
+| `O4393 (F399 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C399 / `true` | `O4390 (F399 / op2)` |
+| `O5493 (F499 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C499 / `true` | `O5490 (F499 / op2)` |
+| `O6593 (F599 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C599 / `true` | `O6590 (F599 / op2)` |
+| `O7693 (F699 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C699 / `true` | `O7690 (F699 / op2)` |
+| `O8793 (F799 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C799 / `true` | `O8790 (F799 / op2)` |
+| `O9893 (F899 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C899 / `true` | `O9890 (F899 / op2)` |
+| `O10993 (F999 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C999 / `true` | `O10990 (F999 / op2)` |
+| `O4393 (F399 / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C399 / `true` | `O4390 (F399 / op2)` |
+| `O8793 (F799 / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C799 / `true` | `O8790 (F799 / op2)` |
+| `O2196 (F199 / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C199 / `true` | `O2190 (F199 / op2)` |
+| `O6596 (F599 / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C599 / `true` | `O6590 (F599 / op2)` |
+| `O10996 (F999 / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C999 / `true` | `O10990 (F999 / op2)` |
 
 _Showing 16 evenly sampled rows out of 6000; model counts and test assertions cover the complete result._
 

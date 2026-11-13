@@ -8,7 +8,7 @@ import recode.core.contracts.global_dfg;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pe_loader;
 import recode.core.diagnostics;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.memory_region;
 import recode.core.relocation;
 import recode.runtime.telemetry;
@@ -17,7 +17,7 @@ namespace recode::services::class_recovery::semantic_source_manifest_detail {
 
 using recode::core::DiagnosticCode;
 using recode::core::Error;
-using recode::core::HypothesisDigestBuilder;
+using recode::core::Sha256DigestBuilder;
 using recode::core::Result;
 using recode::core::contracts::PeLoadResult;
 using recode::core::contracts::GlobalDfgMachineDataRegion;
@@ -32,7 +32,7 @@ namespace telemetry = recode::runtime::telemetry;
 /// Hashes one canonical field using decimal byte length and a delimiter before its raw bytes.
 /// @param digest Incremental digest currently collecting one canonical identity.
 /// @param value Exact field text; length framing prevents ambiguity across adjacent fields.
-void append_digest_component(HypothesisDigestBuilder& digest, std::string_view value) {
+void append_digest_component(Sha256DigestBuilder& digest, std::string_view value) {
     digest.update(std::to_string(value.size()));
     digest.update(":");
     digest.update(value);
@@ -41,7 +41,7 @@ void append_digest_component(HypothesisDigestBuilder& digest, std::string_view v
 /// Encodes one unsigned integer with the same unambiguous component framing as string fields.
 /// @param digest Incremental digest currently collecting one canonical identity.
 /// @param value Unsigned source fact to add.
-void append_digest_integer(HypothesisDigestBuilder& digest, std::uint64_t value) {
+void append_digest_integer(Sha256DigestBuilder& digest, std::uint64_t value) {
     append_digest_component(digest, std::to_string(value));
 }
 
@@ -58,7 +58,7 @@ void append_digest_integer(HypothesisDigestBuilder& digest, std::uint64_t value)
 /// @param loaded Validated loader result whose architecture facts identify this module.
 /// @return Versioned SHA-256 identity independent of load address and process state.
 [[nodiscard]] std::string pe_architecture_identity(const PeLoadResult& loaded) {
-    HypothesisDigestBuilder digest;
+    Sha256DigestBuilder digest;
     digest.update("recode.psm.pe_architecture_identity.v1");
     append_digest_component(digest, loaded.details.machine);
     append_digest_component(digest, loaded.architecture.language_id);
@@ -82,7 +82,7 @@ void append_digest_integer(HypothesisDigestBuilder& digest, std::uint64_t value)
         return module->module_identity;
     });
 
-    HypothesisDigestBuilder digest;
+    Sha256DigestBuilder digest;
     digest.update("recode.psm.pe_image_set_identity.v1");
     append_digest_component(digest, *manifest.target_architecture_identity);
     append_digest_integer(digest, modules.size());

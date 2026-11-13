@@ -475,80 +475,80 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
-| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
-| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
-| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
-| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
-| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
-| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O47 (vbptr_construction_phase_dispatch / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (vbptr_construction_phase_dispatch / op15)` |
-| `O56 (vbptr_construction_phase_dispatch / V20)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (vbptr_construction_phase_dispatch / op27)` |
-| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
-| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (vbptr_construction_phase_dispatch / op14)` |
-| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O34 (vbptr_construction_phase_dispatch / op26)` |
-| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
-| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
-| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
-| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O22 (vbptr_construction_phase_dispatch / op14)` |
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
-| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O34 (vbptr_construction_phase_dispatch / op26)` |
-| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
-| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
-| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
-| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
-| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O22 (vbptr_construction_phase_dispatch / op14)` |
-| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O34 (vbptr_construction_phase_dispatch / op26)` |
-| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
-| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
-| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
-| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
-| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O13 (vbptr_construction_phase_dispatch / op5)` |
-| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O13 (vbptr_construction_phase_dispatch / op5)` |
-| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
-| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
-| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O25 (vbptr_construction_phase_dispatch / op17)` |
-| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O25 (vbptr_construction_phase_dispatch / op17)` |
-| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
-| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
+| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
+| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
+| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
+| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O41 (vbptr_construction_phase_dispatch / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
+| `O46 (vbptr_construction_phase_dispatch / V10)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O50 (vbptr_construction_phase_dispatch / V14)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
+| `O55 (vbptr_construction_phase_dispatch / V19)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O47 (vbptr_construction_phase_dispatch / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O23 (vbptr_construction_phase_dispatch / op15)` |
+| `O56 (vbptr_construction_phase_dispatch / V20)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O35 (vbptr_construction_phase_dispatch / op27)` |
+| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
+| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O22 (vbptr_construction_phase_dispatch / op14)` |
+| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O34 (vbptr_construction_phase_dispatch / op26)` |
+| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O15 (vbptr_construction_phase_dispatch / op7)` |
+| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O21 (vbptr_construction_phase_dispatch / op13)` |
+| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O27 (vbptr_construction_phase_dispatch / op19)` |
+| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O33 (vbptr_construction_phase_dispatch / op25)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O22 (vbptr_construction_phase_dispatch / op14)` |
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
+| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O34 (vbptr_construction_phase_dispatch / op26)` |
+| `O48 (vbptr_construction_phase_dispatch / V12)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O23 (vbptr_construction_phase_dispatch / op15)` |
+| `O57 (vbptr_construction_phase_dispatch / V21)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O35 (vbptr_construction_phase_dispatch / op27)` |
+| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C0 / `true` | `O1 (vbase_base_constructor_query / op2)` |
+| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O68 (vbase_derived_constructor_query / op2)` |
+| `O44 (vbptr_construction_phase_dispatch / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O22 (vbptr_construction_phase_dispatch / op14)` |
+| `O53 (vbptr_construction_phase_dispatch / V17)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O34 (vbptr_construction_phase_dispatch / op26)` |
+| `O3 (vbase_base_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
+| `O70 (vbase_derived_constructor_query / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
+| `O5 (vbase_base_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` | `O0 (vbase_base_constructor_query / op1)` |
+| `O72 (vbase_derived_constructor_query / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` | `O67 (vbase_derived_constructor_query / op1)` |
+| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O13 (vbptr_construction_phase_dispatch / op5)` |
+| `O40 (vbptr_construction_phase_dispatch / V4)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O13 (vbptr_construction_phase_dispatch / op5)` |
+| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
+| `O45 (vbptr_construction_phase_dispatch / V9)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O19 (vbptr_construction_phase_dispatch / op11)` |
+| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O25 (vbptr_construction_phase_dispatch / op17)` |
+| `O49 (vbptr_construction_phase_dispatch / V13)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O25 (vbptr_construction_phase_dispatch / op17)` |
+| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | unspecified | whole value | lower alternative | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
+| `O54 (vbptr_construction_phase_dispatch / V18)` | data pointer | unspecified | whole value | upper requirement | none | must | C1 / `true` | `O31 (vbptr_construction_phase_dispatch / op23)` |
 
 ## Invocation-context field views
 

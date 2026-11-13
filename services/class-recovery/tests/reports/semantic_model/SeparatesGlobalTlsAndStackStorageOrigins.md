@@ -491,59 +491,59 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
-| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | lower alternative | none | must | - | `O9 (stack_frame_flags_writer / op4)` |
-| `O45 (stack_frame_call_boundary_reader / V5)` | integer | 64 bits | lower alternative | none | must | - | `O39 (stack_frame_call_boundary_reader / op6)` |
-| `O41 (stack_frame_call_boundary_reader / V1)` | integer | 64 bits | upper requirement | none | must | - | `O39 (stack_frame_call_boundary_reader / op6)` |
-| `O61 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O56 (stack_frame_flags_reader / op4)` |
-| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O24 (tls_template_call_reader / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O20 (tls_template_call_reader / op1)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
-| `O51 (stack_frame_call_boundary_reader / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O37 (stack_frame_call_boundary_reader / op4)` |
-| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
-| `O41 (stack_frame_call_boundary_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O37 (stack_frame_call_boundary_reader / op4)` |
-| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
-| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
-| `O42 (stack_frame_call_boundary_reader / V2)` | integer | 64 bits | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O37 (stack_frame_call_boundary_reader / op4)` |
-| `O13 (stack_frame_flags_writer / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O9 (stack_frame_flags_writer / op4)` |
-| `O61 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O56 (stack_frame_flags_reader / op4)` |
-| `O45 (stack_frame_call_boundary_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O39 (stack_frame_call_boundary_reader / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
+| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O9 (stack_frame_flags_writer / op4)` |
+| `O45 (stack_frame_call_boundary_reader / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O39 (stack_frame_call_boundary_reader / op6)` |
+| `O41 (stack_frame_call_boundary_reader / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O39 (stack_frame_call_boundary_reader / op6)` |
+| `O61 (stack_frame_flags_reader / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O56 (stack_frame_flags_reader / op4)` |
+| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O24 (tls_template_call_reader / V2)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O20 (tls_template_call_reader / op1)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O43 (stack_frame_call_boundary_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `true` | `O38 (stack_frame_call_boundary_reader / op5)` |
+| `O51 (stack_frame_call_boundary_reader / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O37 (stack_frame_call_boundary_reader / op4)` |
+| `O59 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O83 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O42 (stack_frame_call_boundary_reader / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O58 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O82 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C7 / `true` | `O77 (dynamically_realigned_stack_reader / op5)` |
+| `O41 (stack_frame_call_boundary_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O37 (stack_frame_call_boundary_reader / op4)` |
+| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O46 (stack_frame_call_boundary_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_call_boundary_reader / op3)` |
+| `O62 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `true` | `O55 (stack_frame_flags_reader / op3)` |
+| `O42 (stack_frame_call_boundary_reader / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O37 (stack_frame_call_boundary_reader / op4)` |
+| `O13 (stack_frame_flags_writer / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O9 (stack_frame_flags_writer / op4)` |
+| `O61 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `true` | `O56 (stack_frame_flags_reader / op4)` |
+| `O45 (stack_frame_call_boundary_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C9 / `callsite(psm-function-sha256-v1-4e55c31cb6f4e62c846823595c3b4ba429b8f46f085f9fcb80145fab9490ff5c,op=4) && (target(stack_frame_flags_writer@ram:10617856) && true)` | `O39 (stack_frame_call_boundary_reader / op6)` |
 
 ## Typed guard atoms
 

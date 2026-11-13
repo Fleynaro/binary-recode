@@ -802,6 +802,7 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                     }
                     const auto& evidence = *evidence_result;
                     if (evidence.subject_occurrence != relation.destination_occurrence ||
+                        evidence.has_explicit_subject_bits() ||
                         evidence.kind != SemanticTypeKind::data_pointer ||
                         evidence.bound_kind != SemanticTypeBoundKind::upper_requirement ||
                         evidence.pointer_capability == SemanticPointerAccessCapability::none)
@@ -1099,6 +1100,7 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                         }
                         const auto& evidence = *evidence_result;
                         if (evidence.subject_occurrence != destination_route.pointee.content_occurrence ||
+                            evidence.has_explicit_subject_bits() ||
                             evidence.kind != SemanticTypeKind::data_pointer ||
                             evidence.bound_kind != SemanticTypeBoundKind::upper_requirement ||
                             evidence.pointer_capability == SemanticPointerAccessCapability::none ||
@@ -1177,6 +1179,12 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
     identify_recursive_type_graph_components(graph);
     identify_recursive_type_constraint_components(graph);
     identify_recursive_constraint_equation_components(graph);
+    const auto read_covariant_constraint_count = std::ranges::count(
+        graph.type_constraints, SemanticRegularTypeGraphVarianceKind::read_covariant,
+        &SemanticRegularTypeGraphTypeConstraint::variance);
+    const auto write_contravariant_constraint_count = std::ranges::count(
+        graph.type_constraints, SemanticRegularTypeGraphVarianceKind::write_contravariant,
+        &SemanticRegularTypeGraphTypeConstraint::variance);
     span.attribute("class_recovery.regular_type_graph_node_count",
                    static_cast<std::int64_t>(graph.nodes.size()));
     span.attribute("class_recovery.regular_type_graph_edge_count",
@@ -1188,6 +1196,10 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
         static_cast<std::uint32_t>(recursive_field_mapping_arena.size());
     span.attribute("class_recovery.regular_type_graph_type_constraint_count",
                    static_cast<std::int64_t>(graph.type_constraint_count));
+    span.attribute("class_recovery.regular_type_graph_read_covariant_constraint_count",
+                   static_cast<std::int64_t>(read_covariant_constraint_count));
+    span.attribute("class_recovery.regular_type_graph_write_contravariant_constraint_count",
+                   static_cast<std::int64_t>(write_contravariant_constraint_count));
     span.attribute("class_recovery.regular_type_graph_type_constraint_work_count",
                    static_cast<std::int64_t>(type_constraint_work_count));
     span.attribute("class_recovery.regular_type_graph_type_constraint_relation_scan_count",
@@ -1221,6 +1233,10 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                                         static_cast<std::int64_t>(graph.attached_type_evidence_count)},
                        telemetry::Field{"type_constraint_count",
                                         static_cast<std::int64_t>(graph.type_constraint_count)},
+                       telemetry::Field{"read_covariant_constraint_count",
+                                        static_cast<std::int64_t>(read_covariant_constraint_count)},
+                       telemetry::Field{"write_contravariant_constraint_count",
+                                        static_cast<std::int64_t>(write_contravariant_constraint_count)},
                        telemetry::Field{"type_constraint_work_count",
                                         static_cast<std::int64_t>(type_constraint_work_count)},
                        telemetry::Field{"type_constraint_relation_scan_count",

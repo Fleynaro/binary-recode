@@ -38,6 +38,13 @@ inline constexpr std::uint32_t semantic_field_slot_type_call_binding_row_budget{
 /// This keeps scattered-bit mapping validation and candidate ordering under a deterministic work bound.
 inline constexpr std::uint64_t semantic_field_slot_type_mapping_scan_budget{2'000'000U};
 
+/// Maximum owner-root memberships retained while resolving SameType endpoints to candidate owner views.
+/// At eight bytes per row, this bounds the temporary root index to eight MiB of fixed payload.
+inline constexpr std::uint32_t semantic_field_slot_type_owner_root_index_budget{1'000'000U};
+
+/// Maximum relation rows inspected while looking for explicit SameType premises for field-slot transport.
+inline constexpr std::uint64_t semantic_field_slot_type_same_type_relation_scan_budget{2'000'000U};
+
 /// Maximum affine address-index terms copied into the transient field-slot shape index (8 MiB of payload).
 inline constexpr std::uint32_t semantic_field_slot_type_affine_term_budget{1'000'000U};
 
@@ -143,6 +150,16 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t relation_count{};
     /// Directional STORE-to-LOAD assignability edges among the emitted constraints.
     std::uint64_t assignability_relation_count{};
+    /// Explicit SameType owner-view edges that matched at least one exact field slot.
+    std::uint64_t same_type_owner_link_count{};
+    /// Cross-owner field-slot constraints justified by an explicit SameType premise.
+    std::uint64_t same_type_field_relation_count{};
+    /// SameType relation rows rejected because their owner endpoints were ambiguous or malformed.
+    std::uint64_t same_type_owner_rejection_count{};
+    /// Candidate owner-root memberships copied into the bounded endpoint lookup.
+    std::uint64_t same_type_owner_root_index_row_count{};
+    /// SameType relation rows inspected before the relation-scan cap stopped the pass.
+    std::uint64_t same_type_relation_rows_scanned{};
     /// Field rows inspected before a deterministic working-set cap ended the scan.
     std::uint64_t scanned_field_count{};
     /// Value-to-memory bit-coordinate pairs inspected under the packed-mapping work cap.
@@ -199,6 +216,8 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     bool call_binding_index_truncated{};
     /// True when the candidate or relation bound left unprocessed slots.
     bool budget_exhausted{};
+    /// True when SameType relation scanning or owner-root lookup stopped at its explicit cap.
+    bool same_type_index_truncated{};
 };
 
 /// One exact-width symbolic value fact used only to canonicalize scalar guard predicates.
@@ -240,16 +259,15 @@ struct SemanticPointerAccessContextIndexRow final {
 /// Builds the one-time compact lookup used when memory accesses seed pointer capabilities.
 /// @param model Staging model whose field rows have already been materialized.
 /// @return Sorted, deduplicated operation/context rows; payload grows linearly with field observations.
-[[nodiscard]] std::vector<SemanticPointerAccessContextIndexRow> build_pointer_access_context_index(
-    const ProgramSemanticModel& model) {
+[[nodiscard]] std::vector<SemanticPointerAccessContextIndexRow>
+build_pointer_access_context_index(const ProgramSemanticModel& model) {
     telemetry::Span span{"class_recovery.pointer_access_context_index", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     std::vector<SemanticPointerAccessContextIndexRow> rows;
     rows.reserve(model.fields.size());
     for (std::size_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
         const auto field = model.fields.view(field_index);
-        rows.push_back(SemanticPointerAccessContextIndexRow{
-            field.operation_occurrence, field.is_write, field.context_id, field.strength});
+        rows.push_back(SemanticPointerAccessContextIndexRow{field.operation_occurrence, field.is_write, field.context_id, field.strength});
     }
     const auto row_less = [](const SemanticPointerAccessContextIndexRow& left,
                              const SemanticPointerAccessContextIndexRow& right) {
@@ -259,8 +277,8 @@ struct SemanticPointerAccessContextIndexRow final {
     std::ranges::sort(rows, row_less);
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
     const auto telemetry_count = [](std::size_t count) {
-        return static_cast<std::int64_t>(std::min<std::size_t>(
-            count, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
+        return static_cast<std::int64_t>(
+            std::min<std::size_t>(count, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
     };
     span.attribute("class_recovery.pointer_access_context_index.row_count", telemetry_count(rows.size()));
     span.attribute("class_recovery.pointer_access_context_index.payload_bytes",
@@ -284,8 +302,7 @@ struct SemanticPointerAccessContextIndexRow final {
 /// @sideeffects Adds data-pointer evidence; does not claim absent read/write capabilities are forbidden.
 /// @invariants Constant addresses are not treated as object pointers, and access width comes from the address value.
 template <typename Graph, typename ValueOccurrenceIndex, typename OperationOccurrenceIndex>
-void seed_pointer_access_requirements(
-    ProgramSemanticModel& model, const Graph& graph,
+void seed_pointer_access_requirements(ProgramSemanticModel& model, const Graph& graph,
     const ValueOccurrenceIndex& value_occurrences,
     const OperationOccurrenceIndex& operation_occurrences,
     std::span<const SemanticPointerAccessContextIndexRow> field_context_index,
@@ -306,8 +323,7 @@ void seed_pointer_access_requirements(
         if (dense_position < graph.values.size() && graph.values[dense_position].id == *access.address_value) {
             value = &graph.values[dense_position];
         } else {
-            const auto fallback = std::ranges::find(
-                graph.values, *access.address_value, [](const auto& candidate) { return candidate.id; });
+            const auto fallback = std::ranges::find(graph.values, *access.address_value, [](const auto& candidate) { return candidate.id; });
             if (fallback != graph.values.end())
                 value = &*fallback;
         }
@@ -385,23 +401,30 @@ void seed_pointer_access_requirements(
     span.attribute("class_recovery.field_slot_type_candidate_budget",
                    static_cast<std::int64_t>(semantic_field_slot_type_candidate_budget));
     span.attribute("class_recovery.field_slot_type_relation_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       maximum_relations, semantic_field_slot_type_relation_budget)));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(maximum_relations, semantic_field_slot_type_relation_budget)));
     span.attribute("class_recovery.field_slot_type_scan_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       maximum_fields_scanned, semantic_field_slot_type_scan_budget)));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(maximum_fields_scanned, semantic_field_slot_type_scan_budget)));
     span.attribute("class_recovery.field_slot_type_mapping_scan_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       maximum_bit_mappings_scanned, semantic_field_slot_type_mapping_scan_budget)));
+                   static_cast<std::int64_t>(std::min<std::uint64_t>(maximum_bit_mappings_scanned,
+                                                                     semantic_field_slot_type_mapping_scan_budget)));
     span.attribute("class_recovery.field_slot_type_affine_term_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       maximum_affine_terms_scanned, semantic_field_slot_type_affine_term_budget)));
+                   static_cast<std::int64_t>(std::min<std::uint64_t>(maximum_affine_terms_scanned,
+                                                                     semantic_field_slot_type_affine_term_budget)));
     span.attribute("class_recovery.field_slot_type_guard_formula_token_budget",
                    static_cast<std::int64_t>(std::min<std::uint64_t>(
                        maximum_guard_formula_tokens, semantic_field_slot_type_guard_formula_token_budget)));
     span.attribute("class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted", false);
     span.attribute("class_recovery.field_slot_type_scalar_guard_affine_depth_budget",
                    static_cast<std::int64_t>(semantic_scalar_guard_affine_depth_budget));
+    const auto same_type_relation_scan_budget = std::min<std::uint64_t>(
+        std::max<std::uint64_t>(semantic_field_slot_type_same_type_relation_scan_budget, model.relations.size()),
+        semantic_type_transfer_relation_row_hard_cap);
+    span.attribute("class_recovery.field_slot_type_same_type_relation_scan_budget",
+                   static_cast<std::int64_t>(same_type_relation_scan_budget));
+    span.attribute("class_recovery.field_slot_type_same_type_owner_root_index_budget",
+                   static_cast<std::int64_t>(semantic_field_slot_type_owner_root_index_budget));
 
     struct Candidate final {
         /// Exact field displacement from that object view.
@@ -441,8 +464,8 @@ void seed_pointer_access_requirements(
                                                      semantic_field_slot_type_scan_budget);
     const auto mapping_scan_budget = std::min(maximum_bit_mappings_scanned,
                                               semantic_field_slot_type_mapping_scan_budget);
-    const auto affine_term_budget = std::min<std::uint64_t>(
-        maximum_affine_terms_scanned, semantic_field_slot_type_affine_term_budget);
+    const auto affine_term_budget =
+        std::min<std::uint64_t>(maximum_affine_terms_scanned, semantic_field_slot_type_affine_term_budget);
     /// Charges canonical formula construction and exact context-alias lookup to one shared deterministic budget.
     const auto consume_guard_formula_work = [&](std::uint64_t token_count) {
         const auto token_budget = std::min(maximum_guard_formula_tokens,
@@ -478,15 +501,16 @@ void seed_pointer_access_requirements(
                                       binding.actual_occurrence, binding.formal_occurrence};
     };
     std::vector<ExactCallArgumentBinding> exact_call_argument_bindings;
-    const bool has_projected_field = std::ranges::any_of(model.fields.views(), [](const auto& field) {
+    const bool has_projected_field = std::ranges::any_of(
+        model.fields.views(), [](const auto& field) {
         return field.projection_source_field.has_value();
     });
     // Exact call bindings are only needed to validate call-projected field rows. Scanning all semantic relations
     // for a model with no projected fields wastes work and can incorrectly mark an unrelated large local model
     // incomplete after the bounded call-binding scan limit.
     if (has_projected_field) {
-        exact_call_argument_bindings.reserve(std::min<std::size_t>(
-            semantic_field_slot_type_call_binding_row_budget, model.relations.size()));
+        exact_call_argument_bindings.reserve(
+            std::min<std::size_t>(semantic_field_slot_type_call_binding_row_budget, model.relations.size()));
         for (const auto& relation : model.relations.views()) {
             if (summary.scanned_call_binding_relation_count >=
                 semantic_field_slot_type_call_binding_scan_budget) {
@@ -867,8 +891,8 @@ void seed_pointer_access_requirements(
         std::uint32_t count{};
     };
     std::vector<std::int64_t> affine_stride_arena;
-    affine_stride_arena.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(
-        semantic_field_slot_type_affine_term_budget, model.fields.size())));
+    affine_stride_arena.reserve(static_cast<std::size_t>(
+        std::min<std::uint64_t>(semantic_field_slot_type_affine_term_budget, model.fields.size())));
 
     std::uint32_t field_index{};
     for (const auto& field : model.fields.views()) {
@@ -1141,8 +1165,7 @@ void seed_pointer_access_requirements(
     const auto find_local_guard_field = [&](std::uint32_t owner_group, std::uint32_t occurrence,
                                             std::uint32_t function_index) -> std::optional<std::uint32_t> {
         const auto target = std::pair{owner_group, occurrence};
-        const auto first = std::lower_bound(
-            owner_field_value_rows.begin(), owner_field_value_rows.end(), target,
+        const auto first = std::lower_bound(owner_field_value_rows.begin(), owner_field_value_rows.end(), target,
             [&](std::uint32_t field_index, const auto& key) {
                 const auto field = model.fields.view(field_index);
                 return std::pair{field.owner_group, field.content_occurrence.value_or(no_context)} < key;
@@ -1428,8 +1451,8 @@ void seed_pointer_access_requirements(
             (context.strength == SemanticEvidenceStrength::must ||
              context.strength == SemanticEvidenceStrength::may ||
              context.strength == SemanticEvidenceStrength::unknown);
-        const bool has_only_complete_empty_guard_routes = std::ranges::all_of(
-            context.guard_routes, [&](const SemanticGuardAlternativeRow& route) {
+        const bool has_only_complete_empty_guard_routes =
+            std::ranges::all_of(context.guard_routes, [&](const SemanticGuardAlternativeRow& route) {
                 return route.complete != 0U && route.predicate_count == 0U &&
                     route.predicate_offset <= context.guard_predicate_arena.size();
             });
@@ -1671,13 +1694,13 @@ void seed_pointer_access_requirements(
                     candidate_guard_projection_supports.push_back(affine_operations[index]);
                 }
                 summary.scalar_guard_affine_expression_step_count += affine_step_count;
-                summary.scalar_guard_affine_expression_max_depth = std::max<std::uint64_t>(
-                    summary.scalar_guard_affine_expression_max_depth, affine_step_count);
+                summary.scalar_guard_affine_expression_max_depth =
+                    std::max<std::uint64_t>(summary.scalar_guard_affine_expression_max_depth, affine_step_count);
             }
 
             if (affine_proof_valid && constant_root) {
-                auto normalized_constant = make_constant_operand(
-                    constant_root->first, operand_width_bits, constant_root->second);
+                auto normalized_constant =
+                    make_constant_operand(constant_root->first, operand_width_bits, constant_root->second);
                 if (!normalized_constant)
                     return std::nullopt;
                 if (affine_delta != 0U) {
@@ -1731,8 +1754,8 @@ void seed_pointer_access_requirements(
             GuardRouteKey route_key;
             route_key.reserve(route.predicate_count);
             bool route_tests_owner_field{};
-            for (const auto& predicate : context.guard_predicate_arena.subspan(
-                     route.predicate_offset, route.predicate_count)) {
+            for (const auto& predicate :
+                 context.guard_predicate_arena.subspan(route.predicate_offset, route.predicate_count)) {
                 const auto valid_value = [&](std::uint32_t occurrence) {
                     return occurrence < model.occurrences.size() &&
                         is_semantic_value_node_kind(model.occurrences[occurrence].kind) &&
@@ -1802,8 +1825,8 @@ void seed_pointer_access_requirements(
                         right_operand->adjustable_constant) {
                         left_operand->key = left_operand->scalar_root_key;
                         right_operand->key.clear();
-                        right_operand->constant_bits = modular_subtract(right_operand->constant_bits,
-                                                                        left_operand->affine_delta,
+                        right_operand->constant_bits = modular_subtract(
+                            right_operand->constant_bits, left_operand->affine_delta,
                                                                         left_operand->bit_width);
                         if (!make_numeric_constant_key(right_operand->bit_width, right_operand->constant_bits,
                                                        right_operand->key))
@@ -1813,8 +1836,8 @@ void seed_pointer_access_requirements(
                                left_operand->adjustable_constant) {
                         right_operand->key = right_operand->scalar_root_key;
                         left_operand->key.clear();
-                        left_operand->constant_bits = modular_subtract(left_operand->constant_bits,
-                                                                       right_operand->affine_delta,
+                        left_operand->constant_bits = modular_subtract(
+                            left_operand->constant_bits, right_operand->affine_delta,
                                                                        right_operand->bit_width);
                         if (!make_numeric_constant_key(left_operand->bit_width, left_operand->constant_bits,
                                                        left_operand->key))
@@ -2166,8 +2189,7 @@ void seed_pointer_access_requirements(
             "call-boundary provenance remain available, but field-slot type compatibility is withheld.";
         if (!first_guarded_projection_failure_reason.empty())
             explanation += " Guard normalization detail: " + first_guarded_projection_failure_reason + ".";
-        model.frontiers.push_back(SemanticFrontier{
-            "guarded_interprocedural_field_slot_type_constraint_unsupported",
+        model.frontiers.push_back(SemanticFrontier{"guarded_interprocedural_field_slot_type_constraint_unsupported",
             first_guarded_projection_occurrence, first_guarded_projection_group,
             std::move(explanation)});
     }
@@ -2176,8 +2198,8 @@ void seed_pointer_access_requirements(
         return model.fields.view(candidate.field_index);
     };
     const auto candidate_affine_strides = [&](const Candidate& candidate) {
-        return std::span<const std::int64_t>{affine_stride_arena}.subspan(
-            candidate.affine_stride_offset, candidate.affine_stride_count);
+        return std::span<const std::int64_t>{affine_stride_arena}.subspan(candidate.affine_stride_offset,
+                                                                          candidate.affine_stride_count);
     };
     const auto range_shape_less = [](const std::optional<SemanticBitRange>& left,
                                      const std::optional<SemanticBitRange>& right) {
@@ -2219,7 +2241,8 @@ void seed_pointer_access_requirements(
 
     const auto relation_budget = std::min<std::uint64_t>(maximum_relations,
                                                          semantic_field_slot_type_relation_budget);
-    const auto append_compatibility = [&](const Candidate& left, const Candidate& right) {
+    const auto append_compatibility = [&](const Candidate& left, const Candidate& right,
+                                          std::optional<std::uint32_t> same_type_relation_index = std::nullopt) {
         if (left.value_occurrence == right.value_occurrence)
             return true;
         if (summary.relation_count >= relation_budget) {
@@ -2237,8 +2260,8 @@ void seed_pointer_access_requirements(
         const auto destination = assignability
             ? (left.is_write ? right.value_occurrence : left.value_occurrence)
             : std::max(left.value_occurrence, right.value_occurrence);
-        std::vector<std::uint32_t> supports{
-            candidate_field(left).operation_occurrence, candidate_field(right).operation_occurrence,
+        std::vector<std::uint32_t> supports{candidate_field(left).operation_occurrence,
+                                            candidate_field(right).operation_occurrence,
             source, destination};
         for (const auto& term : candidate_field(left).address_terms)
             supports.push_back(term.index_occurrence);
@@ -2282,30 +2305,77 @@ void seed_pointer_access_requirements(
         };
         append_guard_projection_support(left);
         append_guard_projection_support(right);
+        std::vector<std::uint32_t> premise_occurrences = supports;
+        auto derived_rule = assignability ? SemanticRelationRuleId::field_slot_type_assignability
+                                          : SemanticRelationRuleId::field_slot_type_compatibility;
+        auto relation_strength = SemanticEvidenceStrength::may;
+        relation_strength = static_cast<SemanticEvidenceStrength>(std::max(
+            std::to_underlying(relation_strength),
+            std::max(std::to_underlying(candidate_field(left).strength),
+                     std::to_underlying(candidate_field(right).strength))));
+        if (same_type_relation_index) {
+            const auto same_type = model.relations.view(*same_type_relation_index);
+            derived_rule = SemanticRelationRuleId::same_type_field_slot_type_transport;
+            relation_strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(relation_strength), std::to_underlying(same_type.strength)));
+            supports.push_back(same_type.source_occurrence);
+            supports.push_back(same_type.destination_occurrence);
+            supports.insert(supports.end(), same_type.support_occurrences.begin(),
+                            same_type.support_occurrences.end());
+            premise_occurrences.push_back(same_type.source_occurrence);
+            premise_occurrences.push_back(same_type.destination_occurrence);
+            for (std::size_t bundle_index = 0U; bundle_index < same_type.support_bundle_rows.size(); ++bundle_index) {
+                const auto anchors = same_type.support_bundle(bundle_index);
+                supports.insert(supports.end(), anchors.begin(), anchors.end());
+                const auto premises = same_type.support_bundle_premises(bundle_index);
+                premise_occurrences.insert(premise_occurrences.end(), premises.begin(), premises.end());
+            }
+            if (same_type.support_bundle_rows.empty()) {
+                // Legacy SameType facts may lack producer bundles; the explicit endpoint pair is still the premise
+                // stated by the relation itself and is retained alongside both field observations.
+                premise_occurrences.push_back(same_type.source_occurrence);
+                premise_occurrences.push_back(same_type.destination_occurrence);
+            }
+        }
         std::ranges::sort(supports);
         supports.erase(std::unique(supports.begin(), supports.end()), supports.end());
+        std::ranges::sort(premise_occurrences);
+        premise_occurrences.erase(std::unique(premise_occurrences.begin(), premise_occurrences.end()),
+                                   premise_occurrences.end());
         auto guard = std::string{"true"};
         if (left.context_id != no_context) {
             const auto context = model.contexts.view(left.context_id);
             guard = context.predicate.empty() ? "typed guard context" : std::string{context.predicate};
         }
-        SemanticRelationFact relation{
-            assignability ? SemanticRelationKind::type_assignability : SemanticRelationKind::compatible_type,
+        if (same_type_relation_index) {
+            const auto same_type = model.relations.view(*same_type_relation_index);
+            if (same_type.context_id != no_context && same_type.guard != "true") {
+                if (guard == "true") {
+                    guard = std::string{same_type.guard};
+                } else {
+                    guard += " & ";
+                    guard.append(same_type.guard.data(), same_type.guard.size());
+                }
+            }
+        }
+        SemanticRelationFact relation{assignability ? SemanticRelationKind::type_assignability : SemanticRelationKind::compatible_type,
             source, destination, std::nullopt, std::nullopt,
-            std::nullopt, left.context_id, supports, SemanticEvidenceStrength::may, std::move(guard),
+            std::nullopt, left.context_id, supports, relation_strength, std::move(guard),
             SemanticTransformationKind::unspecified};
-        relation.support_bundles.push_back(SemanticRelationSupportBundle{
-            supports, assignability ? SemanticRelationRuleId::field_slot_type_assignability
-                                    : SemanticRelationRuleId::field_slot_type_compatibility, 1U,
-            SemanticPremiseComposition::all_of, supports});
+        relation.support_bundles.push_back(
+            SemanticRelationSupportBundle{supports, derived_rule, 1U,
+                                          SemanticPremiseComposition::all_of, premise_occurrences});
         model.relations.push_back(std::move(relation));
         ++summary.relation_count;
         if (assignability)
             ++summary.assignability_relation_count;
+        if (same_type_relation_index)
+            ++summary.same_type_field_relation_count;
         return true;
     };
 
-    for (std::size_t slot_begin = 0U; slot_begin < candidates.size() && !summary.budget_exhausted;) {
+    for (std::size_t slot_begin = 0U; slot_begin < candidates.size() &&
+                                       !summary.budget_exhausted;) {
         std::size_t slot_end = slot_begin + 1U;
         const auto same_slot = [&](const Candidate& left, const Candidate& right) {
             if (std::tie(left.owner_group, left.byte_offset, left.width_bits,
@@ -2382,12 +2452,257 @@ void seed_pointer_access_requirements(
         slot_begin = slot_end;
     }
 
+    // SameType relates interpretations, not runtime objects. Build a temporary root-to-owner lookup and use each
+    // explicit relation only to connect matching field-slot observations; the canonical object groups stay intact.
+    struct OwnerRootMembership final {
+        std::uint32_t occurrence{};
+        std::uint32_t owner_group{};
+        bool operator==(const OwnerRootMembership&) const = default;
+    };
+    struct SameTypeOwnerLink final {
+        std::uint32_t left_owner_group{};
+        std::uint32_t right_owner_group{};
+        std::uint32_t relation_index{};
+        std::uint32_t context_id{};
+        SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    };
+    std::vector<std::uint32_t> candidate_owner_groups;
+    candidate_owner_groups.reserve(candidates.size());
+    for (const auto& candidate : candidates)
+        candidate_owner_groups.push_back(candidate.owner_group);
+    std::ranges::sort(candidate_owner_groups);
+    candidate_owner_groups.erase(std::unique(candidate_owner_groups.begin(), candidate_owner_groups.end()),
+                                 candidate_owner_groups.end());
+
+    std::vector<OwnerRootMembership> owner_root_memberships;
+    owner_root_memberships.reserve(std::min<std::size_t>(
+        candidate_owner_groups.size(), semantic_field_slot_type_owner_root_index_budget));
+    for (const auto owner_group : candidate_owner_groups) {
+        if (owner_group >= model.object_groups.size())
+            continue;
+        const auto& roots = model.object_groups[owner_group].root_occurrences;
+        if (roots.size() > semantic_field_slot_type_owner_root_index_budget - owner_root_memberships.size()) {
+            summary.same_type_index_truncated = true;
+            summary.budget_exhausted = true;
+            break;
+        }
+        for (const auto root : roots)
+            owner_root_memberships.push_back(OwnerRootMembership{root, owner_group});
+    }
+    std::ranges::sort(owner_root_memberships, [](const OwnerRootMembership& left,
+                                                 const OwnerRootMembership& right) {
+        return std::tie(left.occurrence, left.owner_group) < std::tie(right.occurrence, right.owner_group);
+    });
+    owner_root_memberships.erase(std::unique(owner_root_memberships.begin(), owner_root_memberships.end()),
+                                 owner_root_memberships.end());
+    summary.same_type_owner_root_index_row_count = owner_root_memberships.size();
+
+    struct OwnerLookup final {
+        std::optional<std::uint32_t> owner_group;
+        bool ambiguous{};
+    };
+    const auto find_unique_owner = [&](std::uint32_t occurrence) {
+        const auto first = std::lower_bound(owner_root_memberships.begin(), owner_root_memberships.end(), occurrence,
+            [](const OwnerRootMembership& row, std::uint32_t key) { return row.occurrence < key; });
+        if (first == owner_root_memberships.end() || first->occurrence != occurrence)
+            return OwnerLookup{};
+        const auto next = std::next(first);
+        if (next != owner_root_memberships.end() && next->occurrence == occurrence &&
+            next->owner_group != first->owner_group)
+            return OwnerLookup{std::nullopt, true};
+        return OwnerLookup{first->owner_group, false};
+    };
+
+    std::vector<SameTypeOwnerLink> same_type_owner_links;
+    same_type_owner_links.reserve(std::min<std::size_t>(model.relations.size(), relation_budget));
+    for (std::uint32_t relation_index = 0U;
+         relation_index < model.relations.size() && !summary.same_type_index_truncated; ++relation_index) {
+        if (summary.same_type_relation_rows_scanned >= same_type_relation_scan_budget) {
+            summary.same_type_index_truncated = true;
+            break;
+        }
+        ++summary.same_type_relation_rows_scanned;
+        const auto relation = model.relations.view(relation_index);
+        if (relation.kind != SemanticRelationKind::same_type ||
+            relation.strength == SemanticEvidenceStrength::unknown ||
+            relation.source_bits || relation.destination_bits || relation.source_occurrence >= value_widths.size() ||
+            relation.destination_occurrence >= value_widths.size() ||
+            relation.source_occurrence >= model.occurrences.size() ||
+            relation.destination_occurrence >= model.occurrences.size() ||
+            (relation.context_id != no_context && relation.context_id >= model.contexts.size()) ||
+            value_widths[relation.source_occurrence] == 0U ||
+            value_widths[relation.source_occurrence] != value_widths[relation.destination_occurrence] ||
+            !is_semantic_value_node_kind(model.occurrences[relation.source_occurrence].kind) ||
+            !is_semantic_value_node_kind(model.occurrences[relation.destination_occurrence].kind))
+            continue;
+
+        const auto source_owner = find_unique_owner(relation.source_occurrence);
+        const auto destination_owner = find_unique_owner(relation.destination_occurrence);
+        if (source_owner.ambiguous || destination_owner.ambiguous) {
+            ++summary.same_type_owner_rejection_count;
+            continue;
+        }
+        if (!source_owner.owner_group || !destination_owner.owner_group ||
+            *source_owner.owner_group == *destination_owner.owner_group)
+            continue;
+        if (same_type_owner_links.size() >= relation_budget) {
+            summary.same_type_index_truncated = true;
+            break;
+        }
+        auto left_owner_group = *source_owner.owner_group;
+        auto right_owner_group = *destination_owner.owner_group;
+        if (left_owner_group > right_owner_group)
+            std::swap(left_owner_group, right_owner_group);
+        same_type_owner_links.push_back(SameTypeOwnerLink{
+            left_owner_group, right_owner_group, relation_index, relation.context_id, relation.strength});
+    }
+    if (summary.same_type_index_truncated)
+        summary.budget_exhausted = true;
+    std::ranges::sort(same_type_owner_links, [](const SameTypeOwnerLink& left, const SameTypeOwnerLink& right) {
+        return std::tie(left.left_owner_group, left.right_owner_group, left.context_id, left.strength,
+                        left.relation_index) <
+               std::tie(right.left_owner_group, right.right_owner_group, right.context_id, right.strength,
+                        right.relation_index);
+    });
+    // Prefer the strongest deterministic proof for the same owner pair and context. SameType remains a premise;
+    // this deduplication does not merge the groups or claim that their runtime instances alias.
+    same_type_owner_links.erase(std::unique(same_type_owner_links.begin(), same_type_owner_links.end(),
+        [](const SameTypeOwnerLink& left, const SameTypeOwnerLink& right) {
+            return left.left_owner_group == right.left_owner_group &&
+                   left.right_owner_group == right.right_owner_group && left.context_id == right.context_id;
+        }), same_type_owner_links.end());
+
+    const auto candidate_range_for_owner = [&](std::uint32_t owner_group) {
+        const auto first = std::lower_bound(candidates.begin(), candidates.end(), owner_group,
+            [](const Candidate& candidate, std::uint32_t group) { return candidate.owner_group < group; });
+        const auto last = std::upper_bound(first, candidates.end(), owner_group,
+            [](std::uint32_t group, const Candidate& candidate) { return group < candidate.owner_group; });
+        return std::pair{first, last};
+    };
+    const auto same_slot_shape = [&](const Candidate& left, const Candidate& right) {
+        if (std::tie(left.byte_offset, left.width_bits, left.context_partition_id) !=
+            std::tie(right.byte_offset, right.width_bits, right.context_partition_id))
+            return false;
+        const auto left_field = candidate_field(left);
+        const auto right_field = candidate_field(right);
+        return left_field.logical_bits == right_field.logical_bits &&
+               std::ranges::equal(left_field.bit_mappings, right_field.bit_mappings) &&
+               std::ranges::equal(candidate_affine_strides(left), candidate_affine_strides(right));
+    };
+    const auto slot_shape_less = [&](const Candidate& left, const Candidate& right) {
+        const auto left_key = std::tie(left.byte_offset, left.width_bits, left.context_partition_id);
+        const auto right_key = std::tie(right.byte_offset, right.width_bits, right.context_partition_id);
+        if (left_key != right_key)
+            return left_key < right_key;
+        const auto left_field = candidate_field(left);
+        const auto right_field = candidate_field(right);
+        if (left_field.logical_bits != right_field.logical_bits)
+            return range_shape_less(left_field.logical_bits, right_field.logical_bits);
+        if (!std::ranges::equal(left_field.bit_mappings, right_field.bit_mappings))
+            return std::ranges::lexicographical_compare(
+                left_field.bit_mappings, right_field.bit_mappings,
+                [](const SemanticBitRangeMapping& left_mapping, const SemanticBitRangeMapping& right_mapping) {
+                    return left_mapping < right_mapping;
+                });
+        return std::ranges::lexicographical_compare(candidate_affine_strides(left),
+                                                     candidate_affine_strides(right));
+    };
+    for (const auto& link : same_type_owner_links) {
+        if (summary.budget_exhausted)
+            break;
+        const auto [left_begin, left_end] = candidate_range_for_owner(link.left_owner_group);
+        const auto [right_begin, right_end] = candidate_range_for_owner(link.right_owner_group);
+        auto left = left_begin;
+        auto right = right_begin;
+        bool linked_owner_pair{};
+        while (left != left_end && right != right_end && !summary.budget_exhausted) {
+            if (slot_shape_less(*left, *right)) {
+                auto next = std::next(left);
+                while (next != left_end && same_slot_shape(*left, *next))
+                    ++next;
+                left = next;
+                continue;
+            }
+            if (slot_shape_less(*right, *left)) {
+                auto next = std::next(right);
+                while (next != right_end && same_slot_shape(*right, *next))
+                    ++next;
+                right = next;
+                continue;
+            }
+
+            auto left_slot_end = std::next(left);
+            while (left_slot_end != left_end && same_slot_shape(*left, *left_slot_end))
+                ++left_slot_end;
+            auto right_slot_end = std::next(right);
+            while (right_slot_end != right_end && same_slot_shape(*right, *right_slot_end))
+                ++right_slot_end;
+            const auto context_matches = [&](const Candidate& candidate) {
+                return link.context_id == no_context || candidate.context_id == link.context_id;
+            };
+            if (context_matches(*left) && context_matches(*right)) {
+                const Candidate* selected_left{};
+                const Candidate* selected_right{};
+                const auto& first_left = *left;
+                for (auto right_candidate = right; right_candidate != right_slot_end; ++right_candidate) {
+                    if (first_left.value_occurrence == right_candidate->value_occurrence)
+                        continue;
+                    selected_left = &first_left;
+                    selected_right = &*right_candidate;
+                    break;
+                }
+                if (!selected_left) {
+                    const auto& first_right = *right;
+                    for (auto left_candidate = std::next(left); left_candidate != left_slot_end; ++left_candidate) {
+                        if (first_right.value_occurrence == left_candidate->value_occurrence)
+                            continue;
+                        selected_left = &*left_candidate;
+                        selected_right = &first_right;
+                        break;
+                    }
+                }
+                if (selected_left && selected_right) {
+                    if (!linked_owner_pair) {
+                        ++summary.same_type_owner_link_count;
+                        linked_owner_pair = true;
+                    }
+                    if (!append_compatibility(*selected_left, *selected_right, link.relation_index))
+                        break;
+                }
+            }
+            left = left_slot_end;
+            right = right_slot_end;
+        }
+    }
+
     if (summary.budget_exhausted) {
         model.complete = false;
         model.frontiers.push_back(SemanticFrontier{
             "field_slot_type_constraint_budget", first_omitted_occurrence, std::nullopt,
             "The bounded cross-function field-slot type-constraint pass stopped before every candidate slot was "
             "represented."});
+    }
+    if (summary.same_type_index_truncated) {
+        model.complete = false;
+        const auto already_present = std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+            return frontier.reason == "same_type_field_slot_index_budget";
+        });
+        if (!already_present)
+            model.frontiers.push_back(SemanticFrontier{
+                "same_type_field_slot_index_budget", std::nullopt, std::nullopt,
+                "SameType field-slot transport stopped at its relation, owner-root, or derived-edge budget; "
+                "candidate owner groups remain separate."});
+    }
+    if (summary.same_type_owner_rejection_count != 0U) {
+        model.complete = false;
+        const auto already_present = std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+            return frontier.reason == "same_type_field_owner_ambiguous";
+        });
+        if (!already_present)
+            model.frontiers.push_back(SemanticFrontier{
+                "same_type_field_owner_ambiguous", std::nullopt, std::nullopt,
+                "A SameType endpoint belongs to multiple candidate object views; field constraints were withheld "
+                "instead of joining those runtime-object views."});
     }
 
     span.attribute("class_recovery.field_slot_type_candidate_count",
@@ -2468,19 +2783,32 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(summary.relation_count));
     span.attribute("class_recovery.field_slot_type_assignability_relation_count",
                    static_cast<std::int64_t>(summary.assignability_relation_count));
+    span.attribute("class_recovery.field_slot_type_same_type_owner_link_count",
+                   static_cast<std::int64_t>(summary.same_type_owner_link_count));
+    span.attribute("class_recovery.field_slot_type_same_type_field_relation_count",
+                   static_cast<std::int64_t>(summary.same_type_field_relation_count));
+    span.attribute("class_recovery.field_slot_type_same_type_owner_rejection_count",
+                   static_cast<std::int64_t>(summary.same_type_owner_rejection_count));
+    span.attribute("class_recovery.field_slot_type_same_type_owner_root_index_row_count",
+                   static_cast<std::int64_t>(summary.same_type_owner_root_index_row_count));
+    span.attribute("class_recovery.field_slot_type_same_type_relation_rows_scanned",
+                   static_cast<std::int64_t>(summary.same_type_relation_rows_scanned));
+    span.attribute("class_recovery.field_slot_type_same_type_index_truncated", summary.same_type_index_truncated);
     span.attribute("class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted",
                    summary.guarded_projection_chain_frontier_emitted);
     span.attribute("class_recovery.field_slot_type_budget_exhausted",
                    summary.budget_exhausted || summary.call_binding_index_truncated);
-    span.result(summary.budget_exhausted || summary.call_binding_index_truncated ||
+    span.result(summary.budget_exhausted || summary.call_binding_index_truncated || summary.same_type_index_truncated ||
                         summary.guarded_projection_chain_frontier_emitted
                     ? "partial" : summary.relation_count == 0U ? "no_shared_slots" : "ok");
     if (summary.relation_count != 0U || summary.budget_exhausted || summary.call_binding_index_truncated ||
+        summary.same_type_index_truncated || summary.same_type_owner_rejection_count != 0U ||
         summary.guarded_projection_chain_frontier_emitted) {
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery",
             "Derived context-safe type constraints for shared memory field slots",
-            std::array{telemetry::Field{"candidate_count", static_cast<std::int64_t>(summary.candidate_count)},
+            std::array{
+                telemetry::Field{"candidate_count", static_cast<std::int64_t>(summary.candidate_count)},
                        telemetry::Field{"scanned_field_count",
                                         static_cast<std::int64_t>(summary.scanned_field_count)},
                        telemetry::Field{"scanned_bit_mapping_count",
@@ -2518,23 +2846,17 @@ void seed_pointer_access_requirements(
                        telemetry::Field{"scalar_guard_call_binding_key_miss_count",
                                         static_cast<std::int64_t>(summary.scalar_guard_call_binding_key_miss_count)},
                        telemetry::Field{"scalar_guard_call_binding_lookup_scan_row_count",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_call_binding_lookup_scan_row_count)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_call_binding_lookup_scan_row_count)},
                        telemetry::Field{"scalar_guard_call_binding_equivalent_context_count",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_call_binding_equivalent_context_count)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_call_binding_equivalent_context_count)},
                        telemetry::Field{"scalar_guard_exact_value_group_normalization_count",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_exact_value_group_normalization_count)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_exact_value_group_normalization_count)},
                        telemetry::Field{"scalar_guard_affine_expression_step_count",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_affine_expression_step_count)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_affine_expression_step_count)},
                        telemetry::Field{"scalar_guard_affine_expression_max_depth",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_affine_expression_max_depth)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_affine_expression_max_depth)},
                        telemetry::Field{"scalar_guard_ordered_affine_predicate_rebase_count",
-                                        static_cast<std::int64_t>(
-                                            summary.scalar_guard_ordered_affine_predicate_rebase_count)},
+                                 static_cast<std::int64_t>(summary.scalar_guard_ordered_affine_predicate_rebase_count)},
                        telemetry::Field{"unsigned_guard_range_implication_count",
                                         static_cast<std::int64_t>(summary.unsigned_guard_range_implication_count)},
                        telemetry::Field{"guard_projection_support_occurrence_count",
@@ -2553,6 +2875,17 @@ void seed_pointer_access_requirements(
                        telemetry::Field{"relation_count", static_cast<std::int64_t>(summary.relation_count)},
                        telemetry::Field{"assignability_relation_count",
                                         static_cast<std::int64_t>(summary.assignability_relation_count)},
+                       telemetry::Field{"same_type_owner_link_count",
+                                        static_cast<std::int64_t>(summary.same_type_owner_link_count)},
+                       telemetry::Field{"same_type_field_relation_count",
+                                        static_cast<std::int64_t>(summary.same_type_field_relation_count)},
+                       telemetry::Field{"same_type_owner_rejection_count",
+                                        static_cast<std::int64_t>(summary.same_type_owner_rejection_count)},
+                       telemetry::Field{"same_type_owner_root_index_row_count",
+                                        static_cast<std::int64_t>(summary.same_type_owner_root_index_row_count)},
+                       telemetry::Field{"same_type_relation_rows_scanned",
+                                        static_cast<std::int64_t>(summary.same_type_relation_rows_scanned)},
+                       telemetry::Field{"same_type_index_truncated", summary.same_type_index_truncated},
                        telemetry::Field{"budget_exhausted",
                                         summary.budget_exhausted || summary.call_binding_index_truncated}});
     }
@@ -2577,29 +2910,29 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     span.attribute("class_recovery.maximum_type_transfer_depth",
                    static_cast<std::int64_t>(maximum_transfer_depth));
     span.attribute("class_recovery.type_transfer_relation_row_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.relation_rows, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(work_budget.relation_rows, std::numeric_limits<std::int64_t>::max())));
     span.attribute("class_recovery.type_transfer_relation_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.relations, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(work_budget.relations, std::numeric_limits<std::int64_t>::max())));
     span.attribute("class_recovery.type_transfer_seed_row_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.seed_rows, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(work_budget.seed_rows, std::numeric_limits<std::int64_t>::max())));
     span.attribute("class_recovery.type_transfer_state_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.states, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(work_budget.states, std::numeric_limits<std::int64_t>::max())));
     span.attribute("class_recovery.type_transfer_transition_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.transitions, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(
+                       std::min<std::uint64_t>(work_budget.transitions, std::numeric_limits<std::int64_t>::max())));
     span.attribute("class_recovery.type_transfer_seed_pruning_transition_budget",
-                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       work_budget.seed_pruning_transitions, std::numeric_limits<std::int64_t>::max())));
+                   static_cast<std::int64_t>(std::min<std::uint64_t>(work_budget.seed_pruning_transitions,
+                                                                     std::numeric_limits<std::int64_t>::max())));
     using TypeState = std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t, std::uint32_t,
-                                 SemanticEvidenceStrength, SemanticTypeBoundKind,
-                                 SemanticPointerAccessCapability>;
+                                 SemanticEvidenceStrength, SemanticTypeBoundKind, SemanticPointerAccessCapability,
+                                 std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
     using TypeStateIdentity = std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
                                          std::uint32_t, SemanticTypeBoundKind,
-                                         SemanticPointerAccessCapability>;
+                   SemanticPointerAccessCapability, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
     struct TypeStateIdentityHash final {
         [[nodiscard]] std::size_t operator()(const TypeStateIdentity& identity) const noexcept {
             std::size_t result{};
@@ -2614,6 +2947,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             combine(std::get<4>(identity));
             combine(std::to_underlying(std::get<5>(identity)));
             combine(std::to_underlying(std::get<6>(identity)));
+            combine(std::get<7>(identity));
+            combine(std::get<8>(identity));
+            combine(std::get<9>(identity));
+            combine(std::get<10>(identity));
             return result;
         }
     };
@@ -2625,9 +2962,11 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     /// @param state Value, interpretation, route, polarity, and capability currently being propagated.
     /// @return The canonical state identity independent of its certainty strength.
     const auto state_identity = [](const TypeState& state) {
-        const auto& [occurrence, kind, evidence_width, machine_width, context, strength, bound, capability] = state;
+        const auto& [occurrence, kind, evidence_width, machine_width, context, strength, bound, capability, range_begin,
+                     range_end, logical_view_anchor, logical_view_begin] = state;
         static_cast<void>(strength);
-        return TypeStateIdentity{occurrence, kind, evidence_width, machine_width, context, bound, capability};
+        return TypeStateIdentity{occurrence, kind, evidence_width, machine_width, context, bound,
+                                 capability, range_begin, range_end,      logical_view_anchor, logical_view_begin};
     };
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     struct TypeTransitionCandidate final {
@@ -2640,22 +2979,80 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     /// @return Candidate destination, or no destination when the relation cannot carry this interpretation.
     const auto derive_type_transition = [&](const TypeState& source_state, const auto& relation) {
         const auto& [source, kind, evidence_width, machine_width, source_context, source_strength,
-                    bound_kind, pointer_capability] = source_state;
+                    bound_kind,
+                     pointer_capability, source_range_begin, source_range_end, logical_view_anchor,
+                     logical_view_begin] = source_state;
         const bool shared_slot_constraint = relation.kind == SemanticRelationKind::compatible_type ||
-                                            relation.kind == SemanticRelationKind::type_assignability;
+                                            relation.kind == SemanticRelationKind::type_assignability ||
+                                            relation.kind == SemanticRelationKind::same_type;
         const bool directional_slot_assignability = relation.kind == SemanticRelationKind::type_assignability;
+        const SemanticBitRange subject_bits{source_range_begin, source_range_end};
         if (shared_slot_constraint) {
             if (source >= value_widths.size() || relation.destination_occurrence >= value_widths.size() ||
-                value_widths[source] != machine_width ||
+                subject_bits != SemanticBitRange{0U, machine_width} || logical_view_anchor != no_context ||
+                logical_view_begin != 0U || machine_width != evidence_width || value_widths[source] != machine_width ||
                 value_widths[relation.destination_occurrence] != machine_width)
                 return TypeTransitionCandidate{};
-        } else if (!relation.source_bits || relation.source_bits->end_bit != machine_width) {
+        } else {
+            if (!relation.source_bits || !relation.destination_bits ||
+                relation.source_bits->begin_bit >= relation.source_bits->end_bit ||
+                relation.destination_bits->begin_bit >= relation.destination_bits->end_bit ||
+                relation.source_bits->end_bit > value_widths[relation.source_occurrence] ||
+                relation.destination_bits->end_bit > value_widths[relation.destination_occurrence] ||
+                relation.source_bits->end_bit - relation.source_bits->begin_bit !=
+                    relation.destination_bits->end_bit - relation.destination_bits->begin_bit)
             return TypeTransitionCandidate{};
         }
 
         // Assignability is directional: produced alternatives flow with the value, while consumer requirements
         // flow against it. Historical symmetric compatibility rows keep their original bidirectional behavior.
         const bool forward = relation.source_occurrence == source;
+        if ((!shared_slot_constraint || directional_slot_assignability) &&
+            ((bound_kind == SemanticTypeBoundKind::lower_alternative && !forward) ||
+             (bound_kind == SemanticTypeBoundKind::upper_requirement && forward)))
+            return TypeTransitionCandidate{};
+        SemanticBitRange destination_range = subject_bits;
+        if (!shared_slot_constraint) {
+            const auto& expected_range = forward ? relation.source_bits : relation.destination_bits;
+            const auto& mapped_range = forward ? relation.destination_bits : relation.source_bits;
+            if (!expected_range || !mapped_range)
+                return TypeTransitionCandidate{};
+            const auto overlap_begin = std::max(subject_bits.begin_bit, expected_range->begin_bit);
+            const auto overlap_end = std::min(subject_bits.end_bit, expected_range->end_bit);
+            if (overlap_begin >= overlap_end)
+                return TypeTransitionCandidate{};
+            const auto mapped_begin = mapped_range->begin_bit + (overlap_begin - expected_range->begin_bit);
+            destination_range = SemanticBitRange{mapped_begin, mapped_begin + (overlap_end - overlap_begin)};
+
+            auto next_logical_begin =
+                logical_view_anchor == no_context ? 0U : logical_view_begin + (overlap_begin - subject_bits.begin_bit);
+            auto next_logical_anchor = logical_view_anchor;
+            const auto overlap_width = overlap_end - overlap_begin;
+            if (next_logical_anchor == no_context && overlap_width < machine_width) {
+                // One edge may carry only a fragment of a wider typed value. Anchor that fragment to the
+                // occurrence being split so adjacent source fragments retain their distinct logical coordinates.
+                next_logical_anchor = source;
+                next_logical_begin = overlap_begin - subject_bits.begin_bit;
+            }
+            if (next_logical_anchor != no_context &&
+                (evidence_width == 0U ||
+                 static_cast<std::uint64_t>(next_logical_begin) + overlap_width > evidence_width))
+                return TypeTransitionCandidate{};
+
+            const auto context = relation.context_id == no_context ? source_context : relation.context_id;
+            auto strength = static_cast<SemanticEvidenceStrength>(
+                std::max(std::to_underlying(source_strength), std::to_underlying(relation.strength)));
+            if (relation.kind == SemanticRelationKind::phi_alternative && relation.context_id == no_context)
+                strength = static_cast<SemanticEvidenceStrength>(
+                    std::max(std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
+            const auto destination =
+                relation.source_occurrence == source ? relation.destination_occurrence : relation.source_occurrence;
+            return TypeTransitionCandidate{TypeState{destination, kind, evidence_width, overlap_width, context,
+                                                     strength, bound_kind, pointer_capability,
+                                                     destination_range.begin_bit, destination_range.end_bit,
+                                                     next_logical_anchor, next_logical_begin},
+                                           false};
+        }
         if ((!shared_slot_constraint || directional_slot_assignability) &&
             ((bound_kind == SemanticTypeBoundKind::lower_alternative && !forward) ||
              (bound_kind == SemanticTypeBoundKind::upper_requirement && forward)))
@@ -2670,14 +3067,13 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         const auto destination = relation.source_occurrence == source ? relation.destination_occurrence
                                                                        : relation.source_occurrence;
         const auto context = relation.context_id == no_context ? source_context : relation.context_id;
-        auto strength = static_cast<SemanticEvidenceStrength>(std::max(
-            std::to_underlying(source_strength), std::to_underlying(relation.strength)));
+        auto strength = static_cast<SemanticEvidenceStrength>(
+            std::max(std::to_underlying(source_strength), std::to_underlying(relation.strength)));
         if (relation.kind == SemanticRelationKind::phi_alternative && relation.context_id == no_context)
-            strength = static_cast<SemanticEvidenceStrength>(std::max(
-                std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
-        return TypeTransitionCandidate{
-            TypeState{destination, kind, evidence_width, machine_width, context, strength, bound_kind,
-                      pointer_capability},
+            strength = static_cast<SemanticEvidenceStrength>(
+                std::max(std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
+        return TypeTransitionCandidate{TypeState{destination, kind, evidence_width, machine_width, context, strength, bound_kind, pointer_capability, destination_range.begin_bit,
+                                                 destination_range.end_bit, logical_view_anchor, logical_view_begin},
             false};
     };
     // Occurrence IDs are dense, so one CSR directory avoids a tree node and a separately allocated vector for
@@ -2685,6 +3081,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     std::vector<std::uint32_t> transfer_relation_ids;
     std::vector<std::uint32_t> transfer_adjacency_offsets(value_widths.size() + 1U, 0U);
     std::uint64_t transfer_relation_count{};
+    std::uint64_t same_type_transfer_relation_count{};
     std::uint64_t scanned_relation_row_count{};
     bool relation_row_budget_reached{};
     bool transfer_relation_budget_reached{};
@@ -2711,18 +3108,20 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         const bool carries_interpretation = relation.kind == SemanticRelationKind::exact_bits ||
                                             relation.kind == SemanticRelationKind::compatible_type ||
                                             relation.kind == SemanticRelationKind::type_assignability ||
+                                            relation.kind == SemanticRelationKind::same_type ||
                                             relation.kind == SemanticRelationKind::call_argument ||
                                             relation.kind == SemanticRelationKind::call_return ||
                                             relation.kind == SemanticRelationKind::phi_alternative ||
                                             relation.kind == SemanticRelationKind::external_callback_capture ||
                                             relation.kind == SemanticRelationKind::external_callback_event;
         const bool shared_slot_constraint = relation.kind == SemanticRelationKind::compatible_type ||
-                                            relation.kind == SemanticRelationKind::type_assignability;
+                                            relation.kind == SemanticRelationKind::type_assignability ||
+                                            relation.kind == SemanticRelationKind::same_type;
         const bool directional_slot_assignability = relation.kind == SemanticRelationKind::type_assignability;
         const bool exact_range_constraint = relation.source_bits && relation.destination_bits &&
-            relation.source_bits->begin_bit == 0U && relation.destination_bits->begin_bit == 0U &&
-            relation.source_bits->end_bit != 0U &&
-            relation.source_bits->end_bit == relation.destination_bits->end_bit;
+            relation.source_bits->begin_bit < relation.source_bits->end_bit && relation.destination_bits->begin_bit < relation.destination_bits->end_bit &&
+            relation.source_bits->end_bit - relation.source_bits->begin_bit ==
+                relation.destination_bits->end_bit - relation.destination_bits->begin_bit;
         if (!carries_interpretation || relation.strength == SemanticEvidenceStrength::unknown ||
             (shared_slot_constraint && (relation.source_bits || relation.destination_bits)) ||
             (!shared_slot_constraint && !exact_range_constraint) ||
@@ -2734,8 +3133,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
              (value_widths[relation.source_occurrence] == 0U ||
               value_widths[relation.source_occurrence] != value_widths[relation.destination_occurrence])) ||
             (!shared_slot_constraint &&
-             (value_widths[relation.source_occurrence] != relation.source_bits->end_bit ||
-              value_widths[relation.destination_occurrence] != relation.destination_bits->end_bit)) ||
+             (relation.source_bits->end_bit > value_widths[relation.source_occurrence] ||
+              relation.destination_bits->end_bit > value_widths[relation.destination_occurrence])) ||
             model.occurrences[relation.source_occurrence].kind != SemanticNodeKind::value ||
             model.occurrences[relation.destination_occurrence].kind != SemanticNodeKind::value)
             continue;
@@ -2757,6 +3156,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         ++transfer_adjacency_offsets[static_cast<std::size_t>(relation.source_occurrence) + 1U];
         ++transfer_adjacency_offsets[static_cast<std::size_t>(relation.destination_occurrence) + 1U];
         ++transfer_relation_count;
+        if (relation.kind == SemanticRelationKind::same_type)
+            ++same_type_transfer_relation_count;
     }
 
     for (std::size_t occurrence = 1U; occurrence < transfer_adjacency_offsets.size(); ++occurrence)
@@ -2765,10 +3166,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     auto transfer_adjacency_cursor = transfer_adjacency_offsets;
     for (const auto relation_index : transfer_relation_ids) {
         const auto relation = model.relations.view(relation_index);
-        transfer_adjacency_relation_indexes[
-            transfer_adjacency_cursor[relation.source_occurrence]++] = relation_index;
-        transfer_adjacency_relation_indexes[
-            transfer_adjacency_cursor[relation.destination_occurrence]++] = relation_index;
+        transfer_adjacency_relation_indexes[transfer_adjacency_cursor[relation.source_occurrence]++] = relation_index;
+        transfer_adjacency_relation_indexes[transfer_adjacency_cursor[relation.destination_occurrence]++] = relation_index;
     }
     std::vector<std::uint32_t>{}.swap(transfer_relation_ids);
     std::vector<std::uint32_t>{}.swap(transfer_adjacency_cursor);
@@ -2778,21 +3177,43 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             evidence.strength == SemanticEvidenceStrength::unknown ||
             evidence.subject_occurrence >= model.occurrences.size() ||
             evidence.subject_occurrence >= value_widths.size() ||
-            (evidence.bit_width != 0U && evidence.bit_width != value_widths[evidence.subject_occurrence]) ||
             model.occurrences[evidence.subject_occurrence].kind != SemanticNodeKind::value)
             return std::nullopt;
+        const auto storage_width = value_widths[evidence.subject_occurrence];
+        const auto subject_bits =
+            evidence.has_explicit_subject_bits() ? evidence.subject_bits : SemanticBitRange{0U, storage_width};
+        if (subject_bits.begin_bit >= subject_bits.end_bit || subject_bits.end_bit > storage_width)
+            return std::nullopt;
+        const auto subject_width = subject_bits.end_bit - subject_bits.begin_bit;
+        if (evidence.has_logical_view_anchor()) {
+            if (!evidence.has_explicit_subject_bits() ||
+                evidence.logical_view_anchor_occurrence >= value_widths.size() ||
+                evidence.logical_view_anchor_occurrence >= model.occurrences.size() || evidence.bit_width == 0U ||
+                model.occurrences[evidence.logical_view_anchor_occurrence].kind != SemanticNodeKind::value ||
+                static_cast<std::uint64_t>(evidence.logical_view_begin_bit) + subject_width > evidence.bit_width)
+                return std::nullopt;
+        } else if (evidence.logical_view_begin_bit != 0U ||
+                   (evidence.bit_width != 0U && evidence.bit_width != subject_width)) {
+            return std::nullopt;
+        }
         // A code-pointer use describes the role of an address, not pointee width. Preserve its unsized evidence
-        // while using the known storage width only to match exact machine-transfer ranges.
-        const auto machine_width = evidence.bit_width != 0U
+        // while using the selected storage range only to match exact machine-transfer ranges.
+        const auto machine_width = evidence.has_logical_view_anchor()                ? subject_width
+                                   : evidence.bit_width != 0U
             ? evidence.bit_width
             : evidence.kind == SemanticTypeKind::code_pointer
-                ? value_widths[evidence.subject_occurrence]
+                ? subject_width
                 : 0U;
-        if (machine_width == 0U || machine_width != value_widths[evidence.subject_occurrence])
+        if (machine_width == 0U ||
+            (evidence.has_logical_view_anchor() ? subject_width == 0U : machine_width != subject_width))
             return std::nullopt;
         return TypeState{evidence.subject_occurrence, evidence.kind, evidence.bit_width, machine_width,
                          evidence.context_id, evidence.strength, evidence.bound_kind,
-                         evidence.pointer_capability};
+                         evidence.pointer_capability,
+                         subject_bits.begin_bit,
+                         subject_bits.end_bit,
+                         evidence.logical_view_anchor_occurrence,
+                         evidence.logical_view_begin_bit};
     };
 
     // Direct evidence is already present in the canonical model. Index it by dense occurrence and exact state key so
@@ -2899,7 +3320,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         const auto end = direct_seed_row_offsets[static_cast<std::size_t>(occurrence) + 1U];
         auto first = direct_seed_rows.begin() + begin;
         auto last = direct_seed_rows.begin() + end;
-        const auto found = std::lower_bound(first, last, identity, [&](const std::uint32_t row_index,
+        const auto found = std::lower_bound(
+            first, last, identity, [&](const std::uint32_t row_index,
                                                                        const TypeStateIdentity& sought) {
             const auto state = type_state_from_evidence(model.type_evidence[row_index]);
             return state && state_identity(*state) < sought;
@@ -2993,6 +3415,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
 
     std::vector<SemanticTypeEvidence> derived;
     std::set<std::uint32_t> depth_limited;
+    std::uint64_t range_qualified_derived_evidence_count{};
+    std::uint64_t logical_view_derived_evidence_count{};
     std::uint64_t context_mismatch_count{};
     std::uint64_t lower_alternative_evidence_count{};
     std::uint64_t upper_requirement_evidence_count{};
@@ -3008,8 +3432,12 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     while (!pending.empty() && !transfer_state_budget_reached && !transfer_transition_budget_reached) {
         const auto state = pending.front();
         pending.pop_front();
-        const auto [source, kind, evidence_width, machine_width, source_context, source_strength,
-                    bound_kind, pointer_capability] = state;
+        const auto source = std::get<0>(state);
+        const auto kind = std::get<1>(state);
+        const auto evidence_width = std::get<2>(state);
+        const auto source_strength = std::get<5>(state);
+        const auto bound_kind = std::get<6>(state);
+        const auto pointer_capability = std::get<7>(state);
         const auto source_identity = state_identity(state);
         const auto strongest_source = state_by_identity.find(source_identity);
         if (strongest_source == state_by_identity.end() || strongest_source->second.strength != source_strength) {
@@ -3072,8 +3500,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             if (next_depth > maximum_transfer_depth) {
                 if (depth_limited.insert(destination).second) {
                     model.complete = false;
-                    model.frontiers.push_back(SemanticFrontier{
-                        "type_transfer_depth", destination, std::nullopt,
+                    model.frontiers.push_back(
+                        SemanticFrontier{"type_transfer_depth", destination, std::nullopt,
                         "Type-use propagation reached the configured exact-transfer depth limit."});
                 }
                 continue;
@@ -3081,9 +3509,26 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             state_by_identity.insert_or_assign(destination_identity, TypeStateRecord{strength, next_depth});
             const auto provenance = relation.boundary_occurrence.value_or(
                 relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
-            derived.push_back(
-                SemanticTypeEvidence{destination, kind, evidence_width, provenance, strength, context, bound_kind,
-                                     pointer_capability});
+            SemanticTypeEvidence derived_evidence{destination, kind, evidence_width, provenance, strength, context, bound_kind,     pointer_capability};
+            const SemanticBitRange destination_bits{std::get<8>(destination_state), std::get<9>(destination_state)};
+            const SemanticBitRange full_destination{0U, value_widths[destination]};
+            const auto derived_view_anchor = std::get<10>(destination_state);
+            const auto derived_view_begin = std::get<11>(destination_state);
+            if (destination_bits != full_destination ||
+                (derived_view_anchor != no_context &&
+                 (derived_view_anchor != destination || derived_view_begin != 0U ||
+                  destination_bits.end_bit - destination_bits.begin_bit != evidence_width))) {
+                derived_evidence.subject_bits = destination_bits;
+                ++range_qualified_derived_evidence_count;
+            }
+            if (derived_view_anchor != no_context &&
+                (derived_view_anchor != destination || derived_view_begin != 0U ||
+                 destination_bits.end_bit - destination_bits.begin_bit != evidence_width)) {
+                derived_evidence.logical_view_anchor_occurrence = derived_view_anchor;
+                derived_evidence.logical_view_begin_bit = derived_view_begin;
+                ++logical_view_derived_evidence_count;
+            }
+            derived.push_back(std::move(derived_evidence));
             switch (bound_kind) {
                 case SemanticTypeBoundKind::lower_alternative:
                     ++lower_alternative_evidence_count;
@@ -3112,7 +3557,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             return frontier.reason == reason && frontier.occurrence == occurrence;
         });
         if (!already_present)
-            model.frontiers.push_back(SemanticFrontier{std::move(reason), occurrence, std::nullopt,
+            model.frontiers.push_back(
+                SemanticFrontier{std::move(reason), occurrence, std::nullopt,
                                                        std::move(explanation)});
         model.complete = false;
     };
@@ -3133,6 +3579,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                                "Type-use propagation reached its seed-subsumption or adjacency-transition work limit.");
 
     span.attribute("class_recovery.type_transfer_relation_count", static_cast<std::int64_t>(transfer_relation_count));
+    span.attribute("class_recovery.type_transfer_same_type_relation_count",
+                   static_cast<std::int64_t>(same_type_transfer_relation_count));
     span.attribute("class_recovery.type_transfer_relation_rows_scanned",
                    static_cast<std::int64_t>(scanned_relation_row_count));
     span.attribute("class_recovery.type_transfer_relation_row_budget_exhausted", relation_row_budget_reached);
@@ -3160,6 +3608,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     span.attribute("class_recovery.type_transfer_seed_count",
                    static_cast<std::int64_t>(initial_seed_state_count));
     span.attribute("class_recovery.type_transfer_evidence_added", static_cast<std::int64_t>(derived.size()));
+    span.attribute("class_recovery.type_transfer_range_qualified_evidence_count",
+                   static_cast<std::int64_t>(range_qualified_derived_evidence_count));
+    span.attribute("class_recovery.type_transfer_logical_view_derived_evidence_count",
+                   static_cast<std::int64_t>(logical_view_derived_evidence_count));
     span.attribute("class_recovery.type_transfer_context_mismatch_count",
                    static_cast<std::int64_t>(context_mismatch_count));
     span.attribute("class_recovery.type_transfer_lower_alternative_count",
@@ -3191,7 +3643,12 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery",
             "Propagated machine type uses through exact value and call alternatives",
-            std::array{telemetry::Field{"derived_evidence_count", static_cast<std::int64_t>(derived.size())},
+            std::array{
+                telemetry::Field{"derived_evidence_count", static_cast<std::int64_t>(derived.size())},
+                telemetry::Field{"range_qualified_derived_evidence_count",
+                                 static_cast<std::int64_t>(range_qualified_derived_evidence_count)},
+                telemetry::Field{"logical_view_derived_evidence_count",
+                                 static_cast<std::int64_t>(logical_view_derived_evidence_count)},
                        telemetry::Field{"direct_seed_evidence_row_count",
                                         static_cast<std::int64_t>(direct_seed_evidence_row_count)},
                        telemetry::Field{"direct_seed_state_count",

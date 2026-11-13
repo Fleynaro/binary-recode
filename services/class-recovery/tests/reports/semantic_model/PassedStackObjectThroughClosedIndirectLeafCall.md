@@ -15,7 +15,7 @@ A caller passes the address of an exact stack-local object through RCX to a CALL
 | Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 58 / 4 / 61 / 0 |
+| Relations / fields / type uses / frontiers | 59 / 4 / 61 / 0 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -228,69 +228,69 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (F0 / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O4 (F0 / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O3 (F0 / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O3 (F0 / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O34 (stack_object_closed_indirect_owner / V8)` | integer | 64 bits | lower alternative | none | must | - | `O25 (stack_object_closed_indirect_owner / op8)` |
-| `O27 (stack_object_closed_indirect_owner / V1)` | integer | 64 bits | upper requirement | none | must | - | `O25 (stack_object_closed_indirect_owner / op8)` |
-| `O3 (F0 / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O31 (stack_object_closed_indirect_owner / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O4 (F0 / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O27 (stack_object_closed_indirect_owner / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O20 (stack_object_closed_indirect_owner / op3)` |
-| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
-| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O20 (stack_object_closed_indirect_owner / op3)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
-| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | integer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
-| `O38 (stack_object_closed_indirect_owner / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (stack_object_closed_indirect_owner / op4)` |
-| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
-| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
-| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O23 (stack_object_closed_indirect_owner / op6)` |
-| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O23 (stack_object_closed_indirect_owner / op6)` |
-| `O34 (stack_object_closed_indirect_owner / V8)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O25 (stack_object_closed_indirect_owner / op8)` |
-| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (F0 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O4 (F0 / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O3 (F0 / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O3 (F0 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O34 (stack_object_closed_indirect_owner / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O25 (stack_object_closed_indirect_owner / op8)` |
+| `O27 (stack_object_closed_indirect_owner / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O25 (stack_object_closed_indirect_owner / op8)` |
+| `O3 (F0 / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O31 (stack_object_closed_indirect_owner / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O4 (F0 / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O27 (stack_object_closed_indirect_owner / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O20 (stack_object_closed_indirect_owner / op3)` |
+| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
+| `O30 (stack_object_closed_indirect_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `true` | `O20 (stack_object_closed_indirect_owner / op3)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O20 (stack_object_closed_indirect_owner / op3)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O10 (stack_indirect_leaf_writer / op2)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
+| `O35 (stack_object_closed_indirect_owner / V9)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O22 (stack_object_closed_indirect_owner / op5)` |
+| `O38 (stack_object_closed_indirect_owner / V12)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O21 (stack_object_closed_indirect_owner / op4)` |
+| `O12 (stack_indirect_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
+| `O13 (stack_indirect_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O9 (stack_indirect_leaf_writer / op1)` |
+| `O29 (stack_object_closed_indirect_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O23 (stack_object_closed_indirect_owner / op6)` |
+| `O32 (stack_object_closed_indirect_owner / V6)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | `O23 (stack_object_closed_indirect_owner / op6)` |
+| `O34 (stack_object_closed_indirect_owner / V8)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | `O25 (stack_object_closed_indirect_owner / op8)` |
+| `O28 (stack_object_closed_indirect_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C2 / `true` | `O24 (stack_object_closed_indirect_owner / op7)` |
 
 ## Invocation-context field views
 
@@ -331,6 +331,7 @@ flowchart LR
   O12["F1 / V1"]
   O13["F1 / V2"]
   O14["F1 / V3"]
+  O16["F1 / V5"]
   O27["F2 / V1"]
   O28["F2 / V2"]
   O29["F2 / V3"]
@@ -403,6 +404,7 @@ flowchart LR
   O29 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O23| O32
   O29 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O23| O32
   O27 -.->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O25| O34
+  O16 -.->|exact bits / memory load / 0..32 to 0..32 / c3 / boundary O24| O33
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -465,6 +467,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O29 | unspecified | O32 | unspecified | 2 | `true` | must | 23 |
 | subobject / delta +8 bytes | address calculation | O29 | unspecified | O32 | unspecified | 3 | `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (true)` | may | 23 |
 | subobject / delta +56 bytes | address calculation | O27 | unspecified | O34 | unspecified | 4 | `callsite(psm-function-sha256-v1-e28a586981bcf70a38b2f263498a253f042a199f66b174a11866ac85d5cd90b3,op=5) && (target(stack_indirect_leaf_writer@ram:10620672) && true)` | may | 25 |
+| exact bits | memory load | O16 | [0,32) | O33 | [0,32) | 3 | `target(stack_indirect_leaf_writer@ram:10620672) && true` | may | 24 |
 
 ## Independent machine oracle
 

@@ -338,23 +338,23 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
-| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
-| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
-| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
-| `O28 (s1_14_partial_register_caller / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O9 (s1_14_partial_register_caller / op2)` |
-| `O29 (s1_14_partial_register_caller / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O12 (s1_14_partial_register_caller / op5)` |
-| `O30 (s1_14_partial_register_caller / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O15 (s1_14_partial_register_caller / op8)` |
-| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
-| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
-| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| `O28 (s1_14_partial_register_caller / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O9 (s1_14_partial_register_caller / op2)` |
+| `O29 (s1_14_partial_register_caller / V12)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O12 (s1_14_partial_register_caller / op5)` |
+| `O30 (s1_14_partial_register_caller / V13)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O15 (s1_14_partial_register_caller / op8)` |
+| `O39 (s1_14_truncated_pointer_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O43 (s1_14_truncated_pointer_reader / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
+| `O45 (s1_14_truncated_pointer_reader / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O33 (s1_14_truncated_pointer_reader / op2)` |
+| `O42 (s1_14_truncated_pointer_reader / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O37 (s1_14_truncated_pointer_reader / op6)` |
 
 ## Typed guard atoms
 

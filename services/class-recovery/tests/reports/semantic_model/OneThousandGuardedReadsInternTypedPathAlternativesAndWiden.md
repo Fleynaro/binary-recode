@@ -3272,40 +3272,40 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O16 (F0 / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
-| `O2912 (F106 / V1)` | data pointer | 64 bits | upper requirement | none | must | C212 / `true` | `O2903 (F106 / op2)` |
-| `O5566 (F212 / V5)` | data pointer | 64 bits | upper requirement | none | must | C425 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O5560 (F212 / op9)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | upper requirement | none | unknown | C443 / `unknown(join_budget)` | `O6104 (sixty_four_way_discriminator_guard / op328)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6317 (sixty_four_way_discriminator_guard / op541)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6530 (sixty_four_way_discriminator_guard / op754)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6743 (sixty_four_way_discriminator_guard / op967)` |
-| `O8646 (F245 / V14)` | data pointer | 64 bits | upper requirement | none | must | C491 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O8631 (F245 / op9)` |
-| `O11314 (F352 / V7)` | data pointer | 64 bits | upper requirement | none | must | C704 / `true` | `O11299 (F352 / op2)` |
-| `O13971 (F458 / V14)` | data pointer | 64 bits | upper requirement | none | must | C917 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O13956 (F458 / op9)` |
-| `O16639 (F565 / V7)` | data pointer | 64 bits | upper requirement | none | must | C1130 / `true` | `O16624 (F565 / op2)` |
-| `O19296 (F671 / V14)` | data pointer | 64 bits | lower alternative | none | must | C1343 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O19281 (F671 / op9)` |
-| `O21964 (F778 / V7)` | data pointer | 64 bits | lower alternative | none | must | C1556 / `true` | `O21949 (F778 / op2)` |
-| `O24621 (F884 / V14)` | data pointer | 64 bits | lower alternative | none | must | C1769 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O24606 (F884 / op9)` |
-| `O27262 (F990 / V5)` | data pointer | 64 bits | upper requirement | none | must | C1981 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O27256 (F990 / op9)` |
-| `O2638 (F95 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2631 (F95 / op5)` |
-| `O6911 (sixty_four_way_discriminator_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O5845 (sixty_four_way_discriminator_guard / op69)` |
-| `O11209 (F348 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O11202 (F348 / op5)` |
-| `O14761 (F490 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O14752 (F490 / op5)` |
-| `O18311 (F632 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O18302 (F632 / op5)` |
-| `O21861 (F774 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O21852 (F774 / op5)` |
-| `O25410 (F916 / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O25401 (F916 / op4)` |
-| `O4487 (F169 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C338 / `true` | `O4478 (F169 / op2)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C443 / `unknown(join_budget)` | `O6656 (sixty_four_way_discriminator_guard / op880)` |
-| `O15537 (F521 / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1043 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O15531 (F521 / op9)` |
-| `O26183 (F947 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1894 / `true` | `O26174 (F947 / op2)` |
-| `O11814 (F372 / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C744 / `true` | `O11799 (F372 / op2)` |
-| `O22464 (F798 / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C1596 / `true` | `O22449 (F798 / op2)` |
-| `O8096 (F223 / V14)` | data pointer | 64 bits | upper requirement | none | must | C4800 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O8080 (F223 / op8)` |
-| `O18746 (F649 / V14)` | data pointer | 64 bits | upper requirement | none | must | C6078 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O18730 (F649 / op8)` |
-| `O3975 (F148 / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C4577 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O3959 (F148 / op8)` |
-| `O27546 (F1001 / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C7134 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O27530 (F1001 / op8)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O16 (F0 / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (F0 / op2)` |
+| `O2912 (F106 / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C212 / `true` | `O2903 (F106 / op2)` |
+| `O5566 (F212 / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C425 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O5560 (F212 / op9)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C443 / `unknown(join_budget)` | `O6104 (sixty_four_way_discriminator_guard / op328)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6317 (sixty_four_way_discriminator_guard / op541)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6530 (sixty_four_way_discriminator_guard / op754)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C443 / `unknown(join_budget)` | `O6743 (sixty_four_way_discriminator_guard / op967)` |
+| `O8646 (F245 / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C491 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O8631 (F245 / op9)` |
+| `O11314 (F352 / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C704 / `true` | `O11299 (F352 / op2)` |
+| `O13971 (F458 / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C917 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O13956 (F458 / op9)` |
+| `O16639 (F565 / V7)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1130 / `true` | `O16624 (F565 / op2)` |
+| `O19296 (F671 / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1343 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O19281 (F671 / op9)` |
+| `O21964 (F778 / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1556 / `true` | `O21949 (F778 / op2)` |
+| `O24621 (F884 / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1769 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O24606 (F884 / op9)` |
+| `O27262 (F990 / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1981 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O27256 (F990 / op9)` |
+| `O2638 (F95 / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2631 (F95 / op5)` |
+| `O6911 (sixty_four_way_discriminator_guard / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O5845 (sixty_four_way_discriminator_guard / op69)` |
+| `O11209 (F348 / V2)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O11202 (F348 / op5)` |
+| `O14761 (F490 / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O14752 (F490 / op5)` |
+| `O18311 (F632 / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O18302 (F632 / op5)` |
+| `O21861 (F774 / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O21852 (F774 / op5)` |
+| `O25410 (F916 / V3)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O25401 (F916 / op4)` |
+| `O4487 (F169 / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C338 / `true` | `O4478 (F169 / op2)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | whole value | upper requirement | read pointee | unknown | C443 / `unknown(join_budget)` | `O6656 (sixty_four_way_discriminator_guard / op880)` |
+| `O15537 (F521 / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1043 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O15531 (F521 / op9)` |
+| `O26183 (F947 / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1894 / `true` | `O26174 (F947 / op2)` |
+| `O11814 (F372 / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C744 / `true` | `O11799 (F372 / op2)` |
+| `O22464 (F798 / V7)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1596 / `true` | `O22449 (F798 / op2)` |
+| `O8096 (F223 / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4800 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O8080 (F223 / op8)` |
+| `O18746 (F649 / V14)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6078 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O18730 (F649 / op8)` |
+| `O3975 (F148 / V14)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C4577 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O3959 (F148 / op8)` |
+| `O27546 (F1001 / V14)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C7134 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O27530 (F1001 / op8)` |
 
 _Showing 32 evenly sampled rows out of 26404; model counts and test assertions cover the complete result._
 

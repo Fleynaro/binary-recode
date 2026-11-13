@@ -15,7 +15,7 @@ A runtime shift selector can choose different source bits on different execution
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 16 / 1 / 12 / 0 |
+| Relations / fields / type uses / frontiers | 16 / 1 / 15 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -131,20 +131,23 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O8 (dynamic_shift_packed_reader / V3)` | integer | 64 bits | lower alternative | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
-| `O7 (dynamic_shift_packed_reader / V2)` | integer | 64 bits | upper requirement | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
-| `O14 (dynamic_shift_packed_reader / V9)` | integer | 64 bits | upper requirement | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
-| `O9 (dynamic_shift_packed_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O3 (dynamic_shift_packed_reader / op4)` |
-| `O8 (dynamic_shift_packed_reader / V3)` | integer | 64 bits | upper requirement | none | must | - | `O3 (dynamic_shift_packed_reader / op4)` |
-| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
-| `O10 (dynamic_shift_packed_reader / V5)` | integer | 64 bits | lower alternative | none | must | - | `O4 (dynamic_shift_packed_reader / op5)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O8 (dynamic_shift_packed_reader / V3)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
+| `O7 (dynamic_shift_packed_reader / V2)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
+| `O14 (dynamic_shift_packed_reader / V9)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O2 (dynamic_shift_packed_reader / op3)` |
+| `O9 (dynamic_shift_packed_reader / V4)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O3 (dynamic_shift_packed_reader / op4)` |
+| `O8 (dynamic_shift_packed_reader / V3)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O3 (dynamic_shift_packed_reader / op4)` |
+| `O6 (dynamic_shift_packed_reader / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O11 (dynamic_shift_packed_reader / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (dynamic_shift_packed_reader / op2)` |
+| `O9 (dynamic_shift_packed_reader / V4)` | integer | 64 bits | [0,5); logical view `O8 (dynamic_shift_packed_reader / V3)` [0,5) | lower alternative | none | must | - | `O3 (dynamic_shift_packed_reader / op4)` |
+| `O10 (dynamic_shift_packed_reader / V5)` | integer | 64 bits | [0,5); logical view `O9 (dynamic_shift_packed_reader / V4)` [0,5) | lower alternative | none | must | - | `O4 (dynamic_shift_packed_reader / op5)` |
+| `O10 (dynamic_shift_packed_reader / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O4 (dynamic_shift_packed_reader / op5)` |
+| `O10 (dynamic_shift_packed_reader / V5)` | integer | 64 bits | [0,5); logical view `O8 (dynamic_shift_packed_reader / V3)` [0,5) | lower alternative | none | must | - | `O4 (dynamic_shift_packed_reader / op5)` |
 
 ## Typed guard atoms
 

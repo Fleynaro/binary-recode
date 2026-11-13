@@ -211,26 +211,26 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
 
 ## Typed guard atoms
 

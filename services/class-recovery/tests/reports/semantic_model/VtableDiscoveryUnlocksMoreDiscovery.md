@@ -306,25 +306,25 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O26 (feedback_dispatch_driver / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O19 (feedback_dispatch_driver / op3)` |
-| `O28 (feedback_dispatch_driver / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (feedback_dispatch_driver / op6)` |
-| `O27 (feedback_dispatch_driver / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O22 (feedback_dispatch_driver / op6)` |
-| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
-| `O24 (feedback_dispatch_driver / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O20 (feedback_dispatch_driver / op4)` |
-| `O27 (feedback_dispatch_driver / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O22 (feedback_dispatch_driver / op6)` |
-| `O25 (feedback_dispatch_driver / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O19 (feedback_dispatch_driver / op3)` |
-| `O24 (feedback_dispatch_driver / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O20 (feedback_dispatch_driver / op4)` |
-| `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
-| `O25 (feedback_dispatch_driver / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O19 (feedback_dispatch_driver / op3)` |
-| `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
-| `O4 (feedback_target_writer_A / V3)` | code pointer | unspecified | upper requirement | none | may | - | `O21 (feedback_dispatch_driver / op5)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O10 (feedback_field_reader_B / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O26 (feedback_dispatch_driver / V3)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O19 (feedback_dispatch_driver / op3)` |
+| `O28 (feedback_dispatch_driver / V5)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O22 (feedback_dispatch_driver / op6)` |
+| `O27 (feedback_dispatch_driver / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O22 (feedback_dispatch_driver / op6)` |
+| `O13 (feedback_field_reader_B / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O7 (feedback_field_reader_B / op2)` |
+| `O24 (feedback_dispatch_driver / V1)` | data pointer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O20 (feedback_dispatch_driver / op4)` |
+| `O27 (feedback_dispatch_driver / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O22 (feedback_dispatch_driver / op6)` |
+| `O25 (feedback_dispatch_driver / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O19 (feedback_dispatch_driver / op3)` |
+| `O24 (feedback_dispatch_driver / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` | `O20 (feedback_dispatch_driver / op4)` |
+| `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
+| `O25 (feedback_dispatch_driver / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O19 (feedback_dispatch_driver / op3)` |
+| `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
+| `O4 (feedback_target_writer_A / V3)` | code pointer | unspecified | whole value | upper requirement | none | may | - | `O21 (feedback_dispatch_driver / op5)` |
 
 ## Invocation-context field views
 

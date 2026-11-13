@@ -163,58 +163,58 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O19 (memory_epoch_guard / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (memory_epoch_guard / op3)` |
-| `O18 (memory_epoch_guard / V3)` | integer | 32 bits | upper requirement | none | must | - | `O2 (memory_epoch_guard / op3)` |
-| `O19 (memory_epoch_guard / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (memory_epoch_guard / op4)` |
-| `O23 (memory_epoch_guard / V8)` | boolean | 8 bits | lower alternative | none | must | - | `O10 (memory_epoch_guard / op11)` |
-| `O22 (memory_epoch_guard / V7)` | integer | 32 bits | upper requirement | none | must | - | `O10 (memory_epoch_guard / op11)` |
-| `O23 (memory_epoch_guard / V8)` | boolean | 8 bits | upper requirement | none | must | - | `O11 (memory_epoch_guard / op12)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
-| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O32 (memory_epoch_guard / V17)` | code pointer | unspecified | upper requirement | none | must | - | `O6 (memory_epoch_guard / op7)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
-| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
-| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
-| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | lower alternative | none | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
-| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | lower alternative | none | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
-| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | lower alternative | none | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
-| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O19 (memory_epoch_guard / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O2 (memory_epoch_guard / op3)` |
+| `O18 (memory_epoch_guard / V3)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O2 (memory_epoch_guard / op3)` |
+| `O19 (memory_epoch_guard / V4)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O3 (memory_epoch_guard / op4)` |
+| `O23 (memory_epoch_guard / V8)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O10 (memory_epoch_guard / op11)` |
+| `O22 (memory_epoch_guard / V7)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O10 (memory_epoch_guard / op11)` |
+| `O23 (memory_epoch_guard / V8)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O11 (memory_epoch_guard / op12)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O17 (memory_epoch_guard / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O9 (memory_epoch_guard / op10)` |
+| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O32 (memory_epoch_guard / V17)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O6 (memory_epoch_guard / op7)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (memory_epoch_guard / op2)` |
+| `O26 (memory_epoch_guard / V11)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O5 (memory_epoch_guard / op6)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O8 (memory_epoch_guard / op9)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O14 (memory_epoch_guard / op15)` |
+| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
+| `O20 (memory_epoch_guard / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
+| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
+| `O24 (memory_epoch_guard / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O7 (memory_epoch_guard / op8)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C6 / `(((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)) && ((true && value:v3[unique:slot1:4] == const:1:4))` | `O7 (memory_epoch_guard / op8)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C8 / `((true && value:v3[unique:slot1:4] == const:1:4)) && (((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4))` | `O13 (memory_epoch_guard / op14)` |
+| `O16 (memory_epoch_guard / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C9 / `((true && value:v3[unique:slot1:4] == const:1:4) && value:v7[unique:slot5:4] == const:2:4)` | `O13 (memory_epoch_guard / op14)` |
 
 ## Typed guard atoms
 

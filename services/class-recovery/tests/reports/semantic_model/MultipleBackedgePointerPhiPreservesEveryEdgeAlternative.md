@@ -166,27 +166,27 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O31 (multiple_backedge_object / V16)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
-| `O31 (multiple_backedge_object / V16)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
-| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
-| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
-| `O16 (multiple_backedge_object / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O1 (multiple_backedge_object / op2)` |
-| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | upper requirement | none | must | - | `O1 (multiple_backedge_object / op2)` |
-| `O16 (multiple_backedge_object / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O2 (multiple_backedge_object / op3)` |
-| `O19 (multiple_backedge_object / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O5 (multiple_backedge_object / op6)` |
-| `O37 (multiple_backedge_object / V22)` | integer | 64 bits | upper requirement | none | must | - | `O5 (multiple_backedge_object / op6)` |
-| `O19 (multiple_backedge_object / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O6 (multiple_backedge_object / op7)` |
-| `O20 (multiple_backedge_object / V5)` | integer | 64 bits | lower alternative | none | must | - | `O7 (multiple_backedge_object / op8)` |
-| `O22 (multiple_backedge_object / V7)` | integer | 64 bits | lower alternative | none | must | - | `O9 (multiple_backedge_object / op10)` |
-| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | upper requirement | none | must | - | `O9 (multiple_backedge_object / op10)` |
-| `O23 (multiple_backedge_object / V8)` | integer | 64 bits | lower alternative | none | must | - | `O11 (multiple_backedge_object / op12)` |
-| `O25 (multiple_backedge_object / V10)` | integer | 64 bits | lower alternative | none | must | - | `O13 (multiple_backedge_object / op14)` |
-| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | upper requirement | none | must | - | `O13 (multiple_backedge_object / op14)` |
-| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
-| `O21 (multiple_backedge_object / V6)` | integer | 64 bits | lower alternative | none | must | - | `O8 (multiple_backedge_object / op9)` |
-| `O24 (multiple_backedge_object / V9)` | integer | 64 bits | lower alternative | none | must | - | `O12 (multiple_backedge_object / op13)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O31 (multiple_backedge_object / V16)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
+| `O31 (multiple_backedge_object / V16)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
+| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | whole value | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
+| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | whole value | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
+| `O16 (multiple_backedge_object / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O1 (multiple_backedge_object / op2)` |
+| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O1 (multiple_backedge_object / op2)` |
+| `O16 (multiple_backedge_object / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O2 (multiple_backedge_object / op3)` |
+| `O19 (multiple_backedge_object / V4)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O5 (multiple_backedge_object / op6)` |
+| `O37 (multiple_backedge_object / V22)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O5 (multiple_backedge_object / op6)` |
+| `O19 (multiple_backedge_object / V4)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O6 (multiple_backedge_object / op7)` |
+| `O20 (multiple_backedge_object / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O7 (multiple_backedge_object / op8)` |
+| `O22 (multiple_backedge_object / V7)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O9 (multiple_backedge_object / op10)` |
+| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O9 (multiple_backedge_object / op10)` |
+| `O23 (multiple_backedge_object / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O11 (multiple_backedge_object / op12)` |
+| `O25 (multiple_backedge_object / V10)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O13 (multiple_backedge_object / op14)` |
+| `O27 (multiple_backedge_object / V12)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O13 (multiple_backedge_object / op14)` |
+| `O17 (multiple_backedge_object / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O4 (multiple_backedge_object / op5)` |
+| `O21 (multiple_backedge_object / V6)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O8 (multiple_backedge_object / op9)` |
+| `O24 (multiple_backedge_object / V9)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O12 (multiple_backedge_object / op13)` |
 
 ## Typed guard atoms
 

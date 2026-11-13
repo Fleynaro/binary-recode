@@ -1120,136 +1120,136 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O98 (F0 / V49)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (F0 / op3)` |
-| `O57881 (F561 / V49)` | data pointer | 64 bits | lower alternative | none | must | C561 / `true` | `O57785 (F561 / op3)` |
-| `O115664 (F1122 / V49)` | data pointer | 64 bits | lower alternative | none | must | C1122 / `true` | `O115568 (F1122 / op3)` |
-| `O173447 (F1683 / V49)` | data pointer | 64 bits | lower alternative | none | must | C1683 / `true` | `O173351 (F1683 / op3)` |
-| `O231230 (F2244 / V49)` | data pointer | 64 bits | lower alternative | none | must | C2244 / `true` | `O231134 (F2244 / op3)` |
-| `O289013 (F2805 / V49)` | data pointer | 64 bits | lower alternative | none | must | C2805 / `true` | `O288917 (F2805 / op3)` |
-| `O346796 (F3366 / V49)` | data pointer | 64 bits | upper requirement | none | must | C3366 / `true` | `O346700 (F3366 / op3)` |
-| `O404579 (F3927 / V49)` | data pointer | 64 bits | upper requirement | none | must | C3927 / `true` | `O404483 (F3927 / op3)` |
-| `O462362 (F4488 / V49)` | data pointer | 64 bits | upper requirement | none | must | C4488 / `true` | `O462266 (F4488 / op3)` |
-| `O520145 (F5049 / V49)` | data pointer | 64 bits | upper requirement | none | must | C5049 / `true` | `O520049 (F5049 / op3)` |
-| `O577928 (F5610 / V49)` | data pointer | 64 bits | upper requirement | none | must | C5610 / `true` | `O577832 (F5610 / op3)` |
-| `O635711 (F6171 / V49)` | data pointer | 64 bits | upper requirement | none | must | C6171 / `true` | `O635615 (F6171 / op3)` |
-| `O693447 (F6732 / V2)` | data pointer | 64 bits | lower alternative | none | must | C6732 / `true` | `O693398 (F6732 / op3)` |
-| `O751230 (F7293 / V2)` | data pointer | 64 bits | lower alternative | none | must | C7293 / `true` | `O751181 (F7293 / op3)` |
-| `O809013 (F7854 / V2)` | data pointer | 64 bits | lower alternative | none | must | C7854 / `true` | `O808964 (F7854 / op3)` |
-| `O866796 (F8415 / V2)` | data pointer | 64 bits | lower alternative | none | must | C8415 / `true` | `O866747 (F8415 / op3)` |
-| `O924579 (F8976 / V2)` | data pointer | 64 bits | lower alternative | none | must | C8976 / `true` | `O924530 (F8976 / op3)` |
-| `O982362 (F9537 / V2)` | data pointer | 64 bits | upper requirement | none | must | C9537 / `true` | `O982313 (F9537 / op3)` |
-| `O40532 (F393 / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C393 / `true` | `O40483 (F393 / op5)` |
-| `O271664 (F2637 / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C2637 / `true` | `O271615 (F2637 / op5)` |
-| `O502796 (F4881 / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C4881 / `true` | `O502747 (F4881 / op5)` |
-| `O733928 (F7125 / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C7125 / `true` | `O733879 (F7125 / op5)` |
-| `O965060 (F9369 / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C9369 / `true` | `O965011 (F9369 / op5)` |
-| `O332534 (F3228 / V1)` | data pointer | 64 bits | lower alternative | none | must | C3228 / `true` | `O332484 (F3228 / op1)` |
-| `O794798 (F7716 / V1)` | data pointer | 64 bits | lower alternative | none | must | C7716 / `true` | `O794748 (F7716 / op1)` |
-| `O113604 (F1102 / V49)` | data pointer | 64 bits | upper requirement | read pointee | must | C1102 / `true` | `O113508 (F1102 / op3)` |
-| `O344736 (F3346 / V49)` | data pointer | 64 bits | upper requirement | read pointee | must | C3346 / `true` | `O344640 (F3346 / op3)` |
-| `O575868 (F5590 / V49)` | data pointer | 64 bits | upper requirement | read pointee | must | C5590 / `true` | `O575772 (F5590 / op3)` |
-| `O807000 (F7834 / V49)` | data pointer | 64 bits | upper requirement | write pointee | must | C7834 / `true` | `O806906 (F7834 / op5)` |
-| `O16225 (F157 / V5)` | data pointer | 64 bits | lower alternative | none | must | C157 / `true` | `O16176 (F157 / op6)` |
-| `O478489 (F4645 / V5)` | data pointer | 64 bits | lower alternative | none | must | C4645 / `true` | `O478440 (F4645 / op6)` |
-| `O940753 (F9133 / V5)` | data pointer | 64 bits | lower alternative | none | must | C9133 / `true` | `O940704 (F9133 / op6)` |
-| `O373018 (F3621 / V6)` | data pointer | 64 bits | lower alternative | none | must | C3621 / `true` | `O372969 (F3621 / op7)` |
-| `O835282 (F8109 / V6)` | data pointer | 64 bits | lower alternative | none | must | C8109 / `true` | `O835233 (F8109 / op7)` |
-| `O267650 (F2598 / V7)` | data pointer | 64 bits | lower alternative | none | must | C2598 / `true` | `O267601 (F2598 / op8)` |
-| `O729914 (F7086 / V7)` | data pointer | 64 bits | lower alternative | none | must | C7086 / `true` | `O729865 (F7086 / op8)` |
-| `O162179 (F1574 / V8)` | data pointer | 64 bits | lower alternative | none | must | C1574 / `true` | `O162130 (F1574 / op9)` |
-| `O624443 (F6062 / V8)` | data pointer | 64 bits | lower alternative | none | must | C6062 / `true` | `O624394 (F6062 / op9)` |
-| `O56708 (F550 / V9)` | data pointer | 64 bits | lower alternative | none | must | C550 / `true` | `O56659 (F550 / op10)` |
-| `O519075 (F5039 / V9)` | data pointer | 64 bits | lower alternative | none | must | C5039 / `true` | `O519026 (F5039 / op10)` |
-| `O981339 (F9527 / V9)` | data pointer | 64 bits | lower alternative | none | must | C9527 / `true` | `O981290 (F9527 / op10)` |
-| `O413604 (F4015 / V10)` | data pointer | 64 bits | lower alternative | none | must | C4015 / `true` | `O413555 (F4015 / op11)` |
-| `O875868 (F8503 / V10)` | data pointer | 64 bits | lower alternative | none | must | C8503 / `true` | `O875819 (F8503 / op11)` |
-| `O308133 (F2991 / V11)` | data pointer | 64 bits | lower alternative | none | must | C2991 / `true` | `O308084 (F2991 / op12)` |
-| `O770397 (F7479 / V11)` | data pointer | 64 bits | lower alternative | none | must | C7479 / `true` | `O770348 (F7479 / op12)` |
-| `O202765 (F1968 / V12)` | data pointer | 64 bits | lower alternative | none | must | C1968 / `true` | `O202716 (F1968 / op13)` |
-| `O665029 (F6456 / V12)` | data pointer | 64 bits | lower alternative | none | must | C6456 / `true` | `O664980 (F6456 / op13)` |
-| `O97294 (F944 / V13)` | data pointer | 64 bits | lower alternative | none | must | C944 / `true` | `O97245 (F944 / op14)` |
-| `O559558 (F5432 / V13)` | data pointer | 64 bits | lower alternative | none | must | C5432 / `true` | `O559509 (F5432 / op14)` |
-| `O1021822 (F9920 / V13)` | data pointer | 64 bits | lower alternative | none | must | C9920 / `true` | `O1021773 (F9920 / op14)` |
-| `O454190 (F4409 / V14)` | data pointer | 64 bits | lower alternative | none | must | C4409 / `true` | `O454141 (F4409 / op15)` |
-| `O916454 (F8897 / V14)` | data pointer | 64 bits | lower alternative | none | must | C8897 / `true` | `O916405 (F8897 / op15)` |
-| `O348719 (F3385 / V15)` | data pointer | 64 bits | lower alternative | none | must | C3385 / `true` | `O348670 (F3385 / op16)` |
-| `O810983 (F7873 / V15)` | data pointer | 64 bits | lower alternative | none | must | C7873 / `true` | `O810934 (F7873 / op16)` |
-| `O243248 (F2361 / V16)` | data pointer | 64 bits | lower alternative | none | must | C2361 / `true` | `O243199 (F2361 / op17)` |
-| `O705512 (F6849 / V16)` | data pointer | 64 bits | lower alternative | none | must | C6849 / `true` | `O705463 (F6849 / op17)` |
-| `O137880 (F1338 / V17)` | data pointer | 64 bits | lower alternative | none | must | C1338 / `true` | `O137831 (F1338 / op18)` |
-| `O600144 (F5826 / V17)` | data pointer | 64 bits | lower alternative | none | must | C5826 / `true` | `O600095 (F5826 / op18)` |
-| `O32409 (F314 / V18)` | data pointer | 64 bits | lower alternative | none | must | C314 / `true` | `O32360 (F314 / op19)` |
-| `O494673 (F4802 / V18)` | data pointer | 64 bits | lower alternative | none | must | C4802 / `true` | `O494624 (F4802 / op19)` |
-| `O956937 (F9290 / V18)` | data pointer | 64 bits | lower alternative | none | must | C9290 / `true` | `O956888 (F9290 / op19)` |
-| `O389305 (F3779 / V19)` | data pointer | 64 bits | lower alternative | none | must | C3779 / `true` | `O389256 (F3779 / op20)` |
-| `O851569 (F8267 / V19)` | data pointer | 64 bits | lower alternative | none | must | C8267 / `true` | `O851520 (F8267 / op20)` |
-| `O283834 (F2755 / V20)` | data pointer | 64 bits | lower alternative | none | must | C2755 / `true` | `O283785 (F2755 / op21)` |
-| `O746098 (F7243 / V20)` | data pointer | 64 bits | lower alternative | none | must | C7243 / `true` | `O746049 (F7243 / op21)` |
-| `O178363 (F1731 / V21)` | data pointer | 64 bits | lower alternative | none | must | C1731 / `true` | `O178314 (F1731 / op22)` |
-| `O640627 (F6219 / V21)` | data pointer | 64 bits | lower alternative | none | must | C6219 / `true` | `O640578 (F6219 / op22)` |
-| `O72995 (F708 / V22)` | data pointer | 64 bits | lower alternative | none | must | C708 / `true` | `O72946 (F708 / op23)` |
-| `O535259 (F5196 / V22)` | data pointer | 64 bits | lower alternative | none | must | C5196 / `true` | `O535210 (F5196 / op23)` |
-| `O997523 (F9684 / V22)` | data pointer | 64 bits | lower alternative | none | must | C9684 / `true` | `O997474 (F9684 / op23)` |
-| `O429788 (F4172 / V23)` | data pointer | 64 bits | lower alternative | none | must | C4172 / `true` | `O429739 (F4172 / op24)` |
-| `O892052 (F8660 / V23)` | data pointer | 64 bits | lower alternative | none | must | C8660 / `true` | `O892003 (F8660 / op24)` |
-| `O324420 (F3149 / V24)` | data pointer | 64 bits | lower alternative | none | must | C3149 / `true` | `O324371 (F3149 / op25)` |
-| `O786684 (F7637 / V24)` | data pointer | 64 bits | lower alternative | none | must | C7637 / `true` | `O786635 (F7637 / op25)` |
-| `O218949 (F2125 / V25)` | data pointer | 64 bits | lower alternative | none | must | C2125 / `true` | `O218900 (F2125 / op26)` |
-| `O681213 (F6613 / V25)` | data pointer | 64 bits | lower alternative | none | must | C6613 / `true` | `O681164 (F6613 / op26)` |
-| `O113478 (F1101 / V26)` | data pointer | 64 bits | lower alternative | none | must | C1101 / `true` | `O113429 (F1101 / op27)` |
-| `O575742 (F5589 / V26)` | data pointer | 64 bits | lower alternative | none | must | C5589 / `true` | `O575693 (F5589 / op27)` |
-| `O8110 (F78 / V27)` | data pointer | 64 bits | lower alternative | none | must | C78 / `true` | `O8061 (F78 / op28)` |
-| `O470374 (F4566 / V27)` | data pointer | 64 bits | lower alternative | none | must | C4566 / `true` | `O470325 (F4566 / op28)` |
-| `O932638 (F9054 / V27)` | data pointer | 64 bits | lower alternative | none | must | C9054 / `true` | `O932589 (F9054 / op28)` |
-| `O364903 (F3542 / V28)` | data pointer | 64 bits | lower alternative | none | must | C3542 / `true` | `O364854 (F3542 / op29)` |
-| `O827167 (F8030 / V28)` | data pointer | 64 bits | lower alternative | none | must | C8030 / `true` | `O827118 (F8030 / op29)` |
-| `O259535 (F2519 / V29)` | data pointer | 64 bits | lower alternative | none | must | C2519 / `true` | `O259486 (F2519 / op30)` |
-| `O721799 (F7007 / V29)` | data pointer | 64 bits | lower alternative | none | must | C7007 / `true` | `O721750 (F7007 / op30)` |
-| `O154064 (F1495 / V30)` | data pointer | 64 bits | lower alternative | none | must | C1495 / `true` | `O154015 (F1495 / op31)` |
-| `O616328 (F5983 / V30)` | data pointer | 64 bits | lower alternative | none | must | C5983 / `true` | `O616279 (F5983 / op31)` |
-| `O48593 (F471 / V31)` | data pointer | 64 bits | lower alternative | none | must | C471 / `true` | `O48544 (F471 / op32)` |
-| `O510857 (F4959 / V31)` | data pointer | 64 bits | lower alternative | none | must | C4959 / `true` | `O510808 (F4959 / op32)` |
-| `O973224 (F9448 / V31)` | data pointer | 64 bits | lower alternative | none | must | C9448 / `true` | `O973175 (F9448 / op32)` |
-| `O405489 (F3936 / V32)` | data pointer | 64 bits | lower alternative | none | must | C3936 / `true` | `O405440 (F3936 / op33)` |
-| `O867753 (F8424 / V32)` | data pointer | 64 bits | lower alternative | none | must | C8424 / `true` | `O867704 (F8424 / op33)` |
-| `O300018 (F2912 / V33)` | data pointer | 64 bits | lower alternative | none | must | C2912 / `true` | `O299969 (F2912 / op34)` |
-| `O762282 (F7400 / V33)` | data pointer | 64 bits | lower alternative | none | must | C7400 / `true` | `O762233 (F7400 / op34)` |
-| `O194650 (F1889 / V34)` | data pointer | 64 bits | lower alternative | none | must | C1889 / `true` | `O194601 (F1889 / op35)` |
-| `O656914 (F6377 / V34)` | data pointer | 64 bits | lower alternative | none | must | C6377 / `true` | `O656865 (F6377 / op35)` |
-| `O89179 (F865 / V35)` | data pointer | 64 bits | lower alternative | none | must | C865 / `true` | `O89130 (F865 / op36)` |
-| `O551443 (F5353 / V35)` | data pointer | 64 bits | lower alternative | none | must | C5353 / `true` | `O551394 (F5353 / op36)` |
-| `O1013707 (F9841 / V35)` | data pointer | 64 bits | lower alternative | none | must | C9841 / `true` | `O1013658 (F9841 / op36)` |
-| `O445972 (F4329 / V36)` | data pointer | 64 bits | lower alternative | none | must | C4329 / `true` | `O445923 (F4329 / op37)` |
-| `O908339 (F8818 / V36)` | data pointer | 64 bits | lower alternative | none | must | C8818 / `true` | `O908290 (F8818 / op37)` |
-| `O340604 (F3306 / V37)` | data pointer | 64 bits | lower alternative | none | must | C3306 / `true` | `O340555 (F3306 / op38)` |
-| `O802868 (F7794 / V37)` | data pointer | 64 bits | lower alternative | none | must | C7794 / `true` | `O802819 (F7794 / op38)` |
-| `O235133 (F2282 / V38)` | data pointer | 64 bits | lower alternative | none | must | C2282 / `true` | `O235084 (F2282 / op39)` |
-| `O697397 (F6770 / V38)` | data pointer | 64 bits | lower alternative | none | must | C6770 / `true` | `O697348 (F6770 / op39)` |
-| `O129765 (F1259 / V39)` | data pointer | 64 bits | lower alternative | none | must | C1259 / `true` | `O129716 (F1259 / op40)` |
-| `O592029 (F5747 / V39)` | data pointer | 64 bits | lower alternative | none | must | C5747 / `true` | `O591980 (F5747 / op40)` |
-| `O24294 (F235 / V40)` | data pointer | 64 bits | lower alternative | none | must | C235 / `true` | `O24245 (F235 / op41)` |
-| `O486558 (F4723 / V40)` | data pointer | 64 bits | lower alternative | none | must | C4723 / `true` | `O486509 (F4723 / op41)` |
-| `O948822 (F9211 / V40)` | data pointer | 64 bits | lower alternative | none | must | C9211 / `true` | `O948773 (F9211 / op41)` |
-| `O381087 (F3699 / V41)` | data pointer | 64 bits | lower alternative | none | must | C3699 / `true` | `O381038 (F3699 / op42)` |
-| `O843454 (F8188 / V41)` | data pointer | 64 bits | lower alternative | none | must | C8188 / `true` | `O843405 (F8188 / op42)` |
-| `O275719 (F2676 / V42)` | data pointer | 64 bits | lower alternative | none | must | C2676 / `true` | `O275670 (F2676 / op43)` |
-| `O737983 (F7164 / V42)` | data pointer | 64 bits | lower alternative | none | must | C7164 / `true` | `O737934 (F7164 / op43)` |
-| `O170248 (F1652 / V43)` | data pointer | 64 bits | lower alternative | none | must | C1652 / `true` | `O170199 (F1652 / op44)` |
-| `O632512 (F6140 / V43)` | data pointer | 64 bits | lower alternative | none | must | C6140 / `true` | `O632463 (F6140 / op44)` |
-| `O64880 (F629 / V44)` | data pointer | 64 bits | lower alternative | none | must | C629 / `true` | `O64831 (F629 / op45)` |
-| `O527144 (F5117 / V44)` | data pointer | 64 bits | lower alternative | none | must | C5117 / `true` | `O527095 (F5117 / op45)` |
-| `O989408 (F9605 / V44)` | data pointer | 64 bits | lower alternative | none | must | C9605 / `true` | `O989359 (F9605 / op45)` |
-| `O421673 (F4093 / V45)` | data pointer | 64 bits | lower alternative | none | must | C4093 / `true` | `O421624 (F4093 / op46)` |
-| `O883937 (F8581 / V45)` | data pointer | 64 bits | lower alternative | none | must | C8581 / `true` | `O883888 (F8581 / op46)` |
-| `O316202 (F3069 / V46)` | data pointer | 64 bits | lower alternative | none | must | C3069 / `true` | `O316153 (F3069 / op47)` |
-| `O778569 (F7558 / V46)` | data pointer | 64 bits | lower alternative | none | must | C7558 / `true` | `O778520 (F7558 / op47)` |
-| `O210834 (F2046 / V47)` | data pointer | 64 bits | lower alternative | none | must | C2046 / `true` | `O210785 (F2046 / op48)` |
-| `O673098 (F6534 / V47)` | data pointer | 64 bits | lower alternative | none | must | C6534 / `true` | `O673049 (F6534 / op48)` |
-| `O105363 (F1022 / V48)` | data pointer | 64 bits | lower alternative | none | must | C1022 / `true` | `O105314 (F1022 / op49)` |
-| `O567627 (F5510 / V48)` | data pointer | 64 bits | lower alternative | none | must | C5510 / `true` | `O567578 (F5510 / op49)` |
-| `O1029994 (F9999 / V48)` | data pointer | 64 bits | lower alternative | none | must | C9999 / `true` | `O1029945 (F9999 / op49)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O98 (F0 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O2 (F0 / op3)` |
+| `O57881 (F561 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C561 / `true` | `O57785 (F561 / op3)` |
+| `O115664 (F1122 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1122 / `true` | `O115568 (F1122 / op3)` |
+| `O173447 (F1683 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1683 / `true` | `O173351 (F1683 / op3)` |
+| `O231230 (F2244 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2244 / `true` | `O231134 (F2244 / op3)` |
+| `O289013 (F2805 / V49)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2805 / `true` | `O288917 (F2805 / op3)` |
+| `O346796 (F3366 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3366 / `true` | `O346700 (F3366 / op3)` |
+| `O404579 (F3927 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3927 / `true` | `O404483 (F3927 / op3)` |
+| `O462362 (F4488 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C4488 / `true` | `O462266 (F4488 / op3)` |
+| `O520145 (F5049 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5049 / `true` | `O520049 (F5049 / op3)` |
+| `O577928 (F5610 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C5610 / `true` | `O577832 (F5610 / op3)` |
+| `O635711 (F6171 / V49)` | data pointer | 64 bits | whole value | upper requirement | none | must | C6171 / `true` | `O635615 (F6171 / op3)` |
+| `O693447 (F6732 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6732 / `true` | `O693398 (F6732 / op3)` |
+| `O751230 (F7293 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7293 / `true` | `O751181 (F7293 / op3)` |
+| `O809013 (F7854 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7854 / `true` | `O808964 (F7854 / op3)` |
+| `O866796 (F8415 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8415 / `true` | `O866747 (F8415 / op3)` |
+| `O924579 (F8976 / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8976 / `true` | `O924530 (F8976 / op3)` |
+| `O982362 (F9537 / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C9537 / `true` | `O982313 (F9537 / op3)` |
+| `O40532 (F393 / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C393 / `true` | `O40483 (F393 / op5)` |
+| `O271664 (F2637 / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C2637 / `true` | `O271615 (F2637 / op5)` |
+| `O502796 (F4881 / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C4881 / `true` | `O502747 (F4881 / op5)` |
+| `O733928 (F7125 / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C7125 / `true` | `O733879 (F7125 / op5)` |
+| `O965060 (F9369 / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C9369 / `true` | `O965011 (F9369 / op5)` |
+| `O332534 (F3228 / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3228 / `true` | `O332484 (F3228 / op1)` |
+| `O794798 (F7716 / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7716 / `true` | `O794748 (F7716 / op1)` |
+| `O113604 (F1102 / V49)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1102 / `true` | `O113508 (F1102 / op3)` |
+| `O344736 (F3346 / V49)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C3346 / `true` | `O344640 (F3346 / op3)` |
+| `O575868 (F5590 / V49)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C5590 / `true` | `O575772 (F5590 / op3)` |
+| `O807000 (F7834 / V49)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C7834 / `true` | `O806906 (F7834 / op5)` |
+| `O16225 (F157 / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C157 / `true` | `O16176 (F157 / op6)` |
+| `O478489 (F4645 / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4645 / `true` | `O478440 (F4645 / op6)` |
+| `O940753 (F9133 / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9133 / `true` | `O940704 (F9133 / op6)` |
+| `O373018 (F3621 / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3621 / `true` | `O372969 (F3621 / op7)` |
+| `O835282 (F8109 / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8109 / `true` | `O835233 (F8109 / op7)` |
+| `O267650 (F2598 / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2598 / `true` | `O267601 (F2598 / op8)` |
+| `O729914 (F7086 / V7)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7086 / `true` | `O729865 (F7086 / op8)` |
+| `O162179 (F1574 / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1574 / `true` | `O162130 (F1574 / op9)` |
+| `O624443 (F6062 / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6062 / `true` | `O624394 (F6062 / op9)` |
+| `O56708 (F550 / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C550 / `true` | `O56659 (F550 / op10)` |
+| `O519075 (F5039 / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5039 / `true` | `O519026 (F5039 / op10)` |
+| `O981339 (F9527 / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9527 / `true` | `O981290 (F9527 / op10)` |
+| `O413604 (F4015 / V10)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4015 / `true` | `O413555 (F4015 / op11)` |
+| `O875868 (F8503 / V10)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8503 / `true` | `O875819 (F8503 / op11)` |
+| `O308133 (F2991 / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2991 / `true` | `O308084 (F2991 / op12)` |
+| `O770397 (F7479 / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7479 / `true` | `O770348 (F7479 / op12)` |
+| `O202765 (F1968 / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1968 / `true` | `O202716 (F1968 / op13)` |
+| `O665029 (F6456 / V12)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6456 / `true` | `O664980 (F6456 / op13)` |
+| `O97294 (F944 / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C944 / `true` | `O97245 (F944 / op14)` |
+| `O559558 (F5432 / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5432 / `true` | `O559509 (F5432 / op14)` |
+| `O1021822 (F9920 / V13)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9920 / `true` | `O1021773 (F9920 / op14)` |
+| `O454190 (F4409 / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4409 / `true` | `O454141 (F4409 / op15)` |
+| `O916454 (F8897 / V14)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8897 / `true` | `O916405 (F8897 / op15)` |
+| `O348719 (F3385 / V15)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3385 / `true` | `O348670 (F3385 / op16)` |
+| `O810983 (F7873 / V15)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7873 / `true` | `O810934 (F7873 / op16)` |
+| `O243248 (F2361 / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2361 / `true` | `O243199 (F2361 / op17)` |
+| `O705512 (F6849 / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6849 / `true` | `O705463 (F6849 / op17)` |
+| `O137880 (F1338 / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1338 / `true` | `O137831 (F1338 / op18)` |
+| `O600144 (F5826 / V17)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5826 / `true` | `O600095 (F5826 / op18)` |
+| `O32409 (F314 / V18)` | data pointer | 64 bits | whole value | lower alternative | none | must | C314 / `true` | `O32360 (F314 / op19)` |
+| `O494673 (F4802 / V18)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4802 / `true` | `O494624 (F4802 / op19)` |
+| `O956937 (F9290 / V18)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9290 / `true` | `O956888 (F9290 / op19)` |
+| `O389305 (F3779 / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3779 / `true` | `O389256 (F3779 / op20)` |
+| `O851569 (F8267 / V19)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8267 / `true` | `O851520 (F8267 / op20)` |
+| `O283834 (F2755 / V20)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2755 / `true` | `O283785 (F2755 / op21)` |
+| `O746098 (F7243 / V20)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7243 / `true` | `O746049 (F7243 / op21)` |
+| `O178363 (F1731 / V21)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1731 / `true` | `O178314 (F1731 / op22)` |
+| `O640627 (F6219 / V21)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6219 / `true` | `O640578 (F6219 / op22)` |
+| `O72995 (F708 / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C708 / `true` | `O72946 (F708 / op23)` |
+| `O535259 (F5196 / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5196 / `true` | `O535210 (F5196 / op23)` |
+| `O997523 (F9684 / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9684 / `true` | `O997474 (F9684 / op23)` |
+| `O429788 (F4172 / V23)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4172 / `true` | `O429739 (F4172 / op24)` |
+| `O892052 (F8660 / V23)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8660 / `true` | `O892003 (F8660 / op24)` |
+| `O324420 (F3149 / V24)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3149 / `true` | `O324371 (F3149 / op25)` |
+| `O786684 (F7637 / V24)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7637 / `true` | `O786635 (F7637 / op25)` |
+| `O218949 (F2125 / V25)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2125 / `true` | `O218900 (F2125 / op26)` |
+| `O681213 (F6613 / V25)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6613 / `true` | `O681164 (F6613 / op26)` |
+| `O113478 (F1101 / V26)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1101 / `true` | `O113429 (F1101 / op27)` |
+| `O575742 (F5589 / V26)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5589 / `true` | `O575693 (F5589 / op27)` |
+| `O8110 (F78 / V27)` | data pointer | 64 bits | whole value | lower alternative | none | must | C78 / `true` | `O8061 (F78 / op28)` |
+| `O470374 (F4566 / V27)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4566 / `true` | `O470325 (F4566 / op28)` |
+| `O932638 (F9054 / V27)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9054 / `true` | `O932589 (F9054 / op28)` |
+| `O364903 (F3542 / V28)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3542 / `true` | `O364854 (F3542 / op29)` |
+| `O827167 (F8030 / V28)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8030 / `true` | `O827118 (F8030 / op29)` |
+| `O259535 (F2519 / V29)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2519 / `true` | `O259486 (F2519 / op30)` |
+| `O721799 (F7007 / V29)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7007 / `true` | `O721750 (F7007 / op30)` |
+| `O154064 (F1495 / V30)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1495 / `true` | `O154015 (F1495 / op31)` |
+| `O616328 (F5983 / V30)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5983 / `true` | `O616279 (F5983 / op31)` |
+| `O48593 (F471 / V31)` | data pointer | 64 bits | whole value | lower alternative | none | must | C471 / `true` | `O48544 (F471 / op32)` |
+| `O510857 (F4959 / V31)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4959 / `true` | `O510808 (F4959 / op32)` |
+| `O973224 (F9448 / V31)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9448 / `true` | `O973175 (F9448 / op32)` |
+| `O405489 (F3936 / V32)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3936 / `true` | `O405440 (F3936 / op33)` |
+| `O867753 (F8424 / V32)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8424 / `true` | `O867704 (F8424 / op33)` |
+| `O300018 (F2912 / V33)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2912 / `true` | `O299969 (F2912 / op34)` |
+| `O762282 (F7400 / V33)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7400 / `true` | `O762233 (F7400 / op34)` |
+| `O194650 (F1889 / V34)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1889 / `true` | `O194601 (F1889 / op35)` |
+| `O656914 (F6377 / V34)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6377 / `true` | `O656865 (F6377 / op35)` |
+| `O89179 (F865 / V35)` | data pointer | 64 bits | whole value | lower alternative | none | must | C865 / `true` | `O89130 (F865 / op36)` |
+| `O551443 (F5353 / V35)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5353 / `true` | `O551394 (F5353 / op36)` |
+| `O1013707 (F9841 / V35)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9841 / `true` | `O1013658 (F9841 / op36)` |
+| `O445972 (F4329 / V36)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4329 / `true` | `O445923 (F4329 / op37)` |
+| `O908339 (F8818 / V36)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8818 / `true` | `O908290 (F8818 / op37)` |
+| `O340604 (F3306 / V37)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3306 / `true` | `O340555 (F3306 / op38)` |
+| `O802868 (F7794 / V37)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7794 / `true` | `O802819 (F7794 / op38)` |
+| `O235133 (F2282 / V38)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2282 / `true` | `O235084 (F2282 / op39)` |
+| `O697397 (F6770 / V38)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6770 / `true` | `O697348 (F6770 / op39)` |
+| `O129765 (F1259 / V39)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1259 / `true` | `O129716 (F1259 / op40)` |
+| `O592029 (F5747 / V39)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5747 / `true` | `O591980 (F5747 / op40)` |
+| `O24294 (F235 / V40)` | data pointer | 64 bits | whole value | lower alternative | none | must | C235 / `true` | `O24245 (F235 / op41)` |
+| `O486558 (F4723 / V40)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4723 / `true` | `O486509 (F4723 / op41)` |
+| `O948822 (F9211 / V40)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9211 / `true` | `O948773 (F9211 / op41)` |
+| `O381087 (F3699 / V41)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3699 / `true` | `O381038 (F3699 / op42)` |
+| `O843454 (F8188 / V41)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8188 / `true` | `O843405 (F8188 / op42)` |
+| `O275719 (F2676 / V42)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2676 / `true` | `O275670 (F2676 / op43)` |
+| `O737983 (F7164 / V42)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7164 / `true` | `O737934 (F7164 / op43)` |
+| `O170248 (F1652 / V43)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1652 / `true` | `O170199 (F1652 / op44)` |
+| `O632512 (F6140 / V43)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6140 / `true` | `O632463 (F6140 / op44)` |
+| `O64880 (F629 / V44)` | data pointer | 64 bits | whole value | lower alternative | none | must | C629 / `true` | `O64831 (F629 / op45)` |
+| `O527144 (F5117 / V44)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5117 / `true` | `O527095 (F5117 / op45)` |
+| `O989408 (F9605 / V44)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9605 / `true` | `O989359 (F9605 / op45)` |
+| `O421673 (F4093 / V45)` | data pointer | 64 bits | whole value | lower alternative | none | must | C4093 / `true` | `O421624 (F4093 / op46)` |
+| `O883937 (F8581 / V45)` | data pointer | 64 bits | whole value | lower alternative | none | must | C8581 / `true` | `O883888 (F8581 / op46)` |
+| `O316202 (F3069 / V46)` | data pointer | 64 bits | whole value | lower alternative | none | must | C3069 / `true` | `O316153 (F3069 / op47)` |
+| `O778569 (F7558 / V46)` | data pointer | 64 bits | whole value | lower alternative | none | must | C7558 / `true` | `O778520 (F7558 / op47)` |
+| `O210834 (F2046 / V47)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2046 / `true` | `O210785 (F2046 / op48)` |
+| `O673098 (F6534 / V47)` | data pointer | 64 bits | whole value | lower alternative | none | must | C6534 / `true` | `O673049 (F6534 / op48)` |
+| `O105363 (F1022 / V48)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1022 / `true` | `O105314 (F1022 / op49)` |
+| `O567627 (F5510 / V48)` | data pointer | 64 bits | whole value | lower alternative | none | must | C5510 / `true` | `O567578 (F5510 / op49)` |
+| `O1029994 (F9999 / V48)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9999 / `true` | `O1029945 (F9999 / op49)` |
 
 _Showing 128 evenly sampled rows out of 570000; model counts and test assertions cover the complete result._
 

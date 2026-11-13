@@ -221,40 +221,40 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
-| `O14 (stack_activation_relay / V2)` | integer | 64 bits | lower alternative | none | must | - | `O9 (stack_activation_relay / op1)` |
-| `O16 (stack_activation_relay / V4)` | integer | 64 bits | upper requirement | none | must | - | `O9 (stack_activation_relay / op1)` |
-| `O15 (stack_activation_relay / V3)` | integer | 64 bits | lower alternative | none | must | - | `O11 (stack_activation_relay / op3)` |
-| `O13 (stack_activation_relay / V1)` | integer | 64 bits | upper requirement | none | must | - | `O11 (stack_activation_relay / op3)` |
-| `O31 (stack_activation_root / V5)` | integer | 64 bits | lower alternative | none | must | - | `O25 (stack_activation_root / op6)` |
-| `O27 (stack_activation_root / V1)` | integer | 64 bits | upper requirement | none | must | - | `O25 (stack_activation_root / op6)` |
-| `O3 (stack_activation_leaf / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | - | `O1 (stack_activation_leaf / op2)` |
-| `O18 (stack_activation_relay / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (stack_activation_relay / op2)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
-| `O37 (stack_activation_root / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (stack_activation_root / op4)` |
-| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O27 (stack_activation_root / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O23 (stack_activation_root / op4)` |
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
-| `O14 (stack_activation_relay / V2)` | integer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-67ec31793d9ee91bd51998700ea00e0fd70cac3f67f74d6a5aa342df8041a669,op=2) && (target(stack_activation_leaf@ram:10623744) && true)` | `O10 (stack_activation_relay / op2)` |
-| `O13 (stack_activation_relay / V1)` | integer | 64 bits | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-67ec31793d9ee91bd51998700ea00e0fd70cac3f67f74d6a5aa342df8041a669,op=2) && (target(stack_activation_leaf@ram:10623744) && true)` | `O10 (stack_activation_relay / op2)` |
-| `O28 (stack_activation_root / V2)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O23 (stack_activation_root / op4)` |
-| `O4 (stack_activation_leaf / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O0 (stack_activation_leaf / op1)` |
-| `O4 (stack_activation_leaf / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O0 (stack_activation_leaf / op1)` |
-| `O31 (stack_activation_root / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O25 (stack_activation_root / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
+| `O14 (stack_activation_relay / V2)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O9 (stack_activation_relay / op1)` |
+| `O16 (stack_activation_relay / V4)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O9 (stack_activation_relay / op1)` |
+| `O15 (stack_activation_relay / V3)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O11 (stack_activation_relay / op3)` |
+| `O13 (stack_activation_relay / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O11 (stack_activation_relay / op3)` |
+| `O31 (stack_activation_root / V5)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O25 (stack_activation_root / op6)` |
+| `O27 (stack_activation_root / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O25 (stack_activation_root / op6)` |
+| `O3 (stack_activation_leaf / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | - | `O1 (stack_activation_leaf / op2)` |
+| `O18 (stack_activation_relay / V6)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O10 (stack_activation_relay / op2)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O29 (stack_activation_root / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O24 (stack_activation_root / op5)` |
+| `O37 (stack_activation_root / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O23 (stack_activation_root / op4)` |
+| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O28 (stack_activation_root / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O27 (stack_activation_root / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O23 (stack_activation_root / op4)` |
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O32 (stack_activation_root / V6)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O22 (stack_activation_root / op3)` |
+| `O14 (stack_activation_relay / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-67ec31793d9ee91bd51998700ea00e0fd70cac3f67f74d6a5aa342df8041a669,op=2) && (target(stack_activation_leaf@ram:10623744) && true)` | `O10 (stack_activation_relay / op2)` |
+| `O13 (stack_activation_relay / V1)` | integer | 64 bits | whole value | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-67ec31793d9ee91bd51998700ea00e0fd70cac3f67f74d6a5aa342df8041a669,op=2) && (target(stack_activation_leaf@ram:10623744) && true)` | `O10 (stack_activation_relay / op2)` |
+| `O28 (stack_activation_root / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O23 (stack_activation_root / op4)` |
+| `O4 (stack_activation_leaf / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C3 / `true` | `O0 (stack_activation_leaf / op1)` |
+| `O4 (stack_activation_leaf / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C3 / `true` | `O0 (stack_activation_leaf / op1)` |
+| `O31 (stack_activation_root / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-912be7f138444b929170629fb46dbfd84dbeadd3cc9fed63fb41c2ed81dd08bc,op=4) && (target(stack_activation_relay@ram:10623488) && true)` | `O25 (stack_activation_root / op6)` |
 
 ## Typed guard atoms
 

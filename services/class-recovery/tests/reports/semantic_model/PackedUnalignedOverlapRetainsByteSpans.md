@@ -15,7 +15,7 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Memory accesses / transparent queries | 8 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 94 / 9 / 98 / 0 |
+| Relations / fields / type uses / frontiers | 94 / 9 / 109 / 0 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -206,8 +206,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must) | `true` | must | machine observation |
 | G0 | 0 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G0 | 1 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
-| G0 | 3 | 1 bytes | whole access |  | read | integer (8 bits, must) | `true` | must | machine observation |
-| G0 | 3 | 1 bytes | value[0,3) -> memory[2,5) |  | read | integer (3 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 1 bytes | whole access |  | read | integer (8 bits, must)<br/>integer (subject bits [2,5), 32 bits, must)<br/>integer (subject bits [2,5), 8 bits, must)<br/>integer (subject bits [2,8), 8 bits, must) | `true` | must | machine observation |
+| G0 | 3 | 1 bytes | value[0,3) -> memory[2,5) |  | read | integer (3 logical bits, 32-bit carrier, must)<br/>integer (subject bits [0,3), 3 logical bits, 8-bit carrier, must) | `true` | must | machine observation |
 | G0 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G1 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | floating point (64 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
@@ -251,106 +251,117 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
-| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
-| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O66 (fx_union_views / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O66 (fx_union_views / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
-| `O68 (fx_union_views / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
-| `O68 (fx_union_views / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O73 (fx_union_views / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O73 (fx_union_views / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O28 (fx_packed_read / V7)` | integer | 8 bits | lower alternative | none | must | - | `O6 (fx_packed_read / op7)` |
-| `O27 (fx_packed_read / V6)` | integer | 8 bits | upper requirement | none | must | - | `O6 (fx_packed_read / op7)` |
-| `O29 (fx_packed_read / V8)` | integer | 8 bits | lower alternative | none | must | - | `O7 (fx_packed_read / op8)` |
-| `O28 (fx_packed_read / V7)` | integer | 8 bits | upper requirement | none | must | - | `O7 (fx_packed_read / op8)` |
-| `O34 (fx_packed_read / V13)` | integer | 32 bits | lower alternative | none | must | - | `O12 (fx_packed_read / op13)` |
-| `O23 (fx_packed_read / V2)` | integer | 8 bits | upper requirement | none | must | - | `O12 (fx_packed_read / op13)` |
-| `O35 (fx_packed_read / V14)` | integer | 32 bits | lower alternative | none | must | - | `O13 (fx_packed_read / op14)` |
-| `O25 (fx_packed_read / V4)` | integer | 16 bits | upper requirement | none | must | - | `O13 (fx_packed_read / op14)` |
-| `O36 (fx_packed_read / V15)` | integer | 32 bits | lower alternative | none | must | - | `O14 (fx_packed_read / op15)` |
-| `O29 (fx_packed_read / V8)` | integer | 8 bits | upper requirement | none | must | - | `O14 (fx_packed_read / op15)` |
-| `O37 (fx_packed_read / V16)` | integer | 32 bits | lower alternative | none | must | - | `O15 (fx_packed_read / op16)` |
-| `O34 (fx_packed_read / V13)` | integer | 32 bits | upper requirement | none | must | - | `O15 (fx_packed_read / op16)` |
-| `O35 (fx_packed_read / V14)` | integer | 32 bits | upper requirement | none | must | - | `O15 (fx_packed_read / op16)` |
-| `O38 (fx_packed_read / V17)` | integer | 32 bits | lower alternative | none | must | - | `O16 (fx_packed_read / op17)` |
-| `O37 (fx_packed_read / V16)` | integer | 32 bits | upper requirement | none | must | - | `O16 (fx_packed_read / op17)` |
-| `O36 (fx_packed_read / V15)` | integer | 32 bits | upper requirement | none | must | - | `O16 (fx_packed_read / op17)` |
-| `O39 (fx_packed_read / V18)` | integer | 32 bits | lower alternative | none | must | - | `O17 (fx_packed_read / op18)` |
-| `O38 (fx_packed_read / V17)` | integer | 32 bits | upper requirement | none | must | - | `O17 (fx_packed_read / op18)` |
-| `O31 (fx_packed_read / V10)` | integer | 32 bits | upper requirement | none | must | - | `O17 (fx_packed_read / op18)` |
-| `O40 (fx_packed_read / V19)` | integer | 64 bits | lower alternative | none | must | - | `O18 (fx_packed_read / op19)` |
-| `O39 (fx_packed_read / V18)` | integer | 32 bits | upper requirement | none | must | - | `O18 (fx_packed_read / op19)` |
-| `O41 (fx_packed_read / V20)` | integer | 64 bits | lower alternative | none | must | - | `O19 (fx_packed_read / op20)` |
-| `O33 (fx_packed_read / V12)` | integer | 64 bits | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
-| `O40 (fx_packed_read / V19)` | integer | 64 bits | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
-| `O65 (fx_union_views / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O50 (fx_union_views / op1)` |
-| `O77 (fx_union_views / V13)` | integer | 64 bits | upper requirement | none | must | - | `O50 (fx_union_views / op1)` |
-| `O65 (fx_union_views / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O51 (fx_union_views / op2)` |
-| `O70 (fx_union_views / V6)` | integer | 32 bits | lower alternative | none | must | - | `O56 (fx_union_views / op7)` |
-| `O67 (fx_union_views / V3)` | integer | 32 bits | upper requirement | none | must | - | `O56 (fx_union_views / op7)` |
-| `O69 (fx_union_views / V5)` | integer | 32 bits | upper requirement | none | must | - | `O56 (fx_union_views / op7)` |
-| `O71 (fx_union_views / V7)` | integer | 64 bits | lower alternative | none | must | - | `O57 (fx_union_views / op8)` |
-| `O70 (fx_union_views / V6)` | integer | 32 bits | upper requirement | none | must | - | `O57 (fx_union_views / op8)` |
-| `O75 (fx_union_views / V11)` | floating point | 64 bits | lower alternative | none | must | - | `O62 (fx_union_views / op13)` |
-| `O74 (fx_union_views / V10)` | floating point | 64 bits | upper requirement | none | must | - | `O62 (fx_union_views / op13)` |
-| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
-| `O66 (fx_union_views / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O68 (fx_union_views / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
-| `O73 (fx_union_views / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
-| `O42 (fx_packed_read / V21)` | integer | 64 bits | lower alternative | none | must | - | `O20 (fx_packed_read / op21)` |
-| `O72 (fx_union_views / V8)` | integer | 64 bits | lower alternative | none | must | - | `O58 (fx_union_views / op9)` |
-| `O76 (fx_union_views / V12)` | floating point | 64 bits | lower alternative | none | must | - | `O63 (fx_union_views / op14)` |
-| `O66 (fx_union_views / V2)` | data pointer | 64 bits | lower alternative | none | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
-| `O66 (fx_union_views / V2)` | data pointer | 64 bits | lower alternative | none | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
-| `O68 (fx_union_views / V4)` | data pointer | 64 bits | lower alternative | none | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
-| `O68 (fx_union_views / V4)` | data pointer | 64 bits | lower alternative | none | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
-| `O73 (fx_union_views / V9)` | data pointer | 64 bits | lower alternative | none | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
-| `O73 (fx_union_views / V9)` | data pointer | 64 bits | lower alternative | none | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | none | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
-| `O80 (fx_union_views / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
+| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
+| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O66 (fx_union_views / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O66 (fx_union_views / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
+| `O68 (fx_union_views / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
+| `O68 (fx_union_views / V4)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O73 (fx_union_views / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O73 (fx_union_views / V9)` | data pointer | 64 bits | whole value | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O28 (fx_packed_read / V7)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O6 (fx_packed_read / op7)` |
+| `O27 (fx_packed_read / V6)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O6 (fx_packed_read / op7)` |
+| `O29 (fx_packed_read / V8)` | integer | 8 bits | whole value | lower alternative | none | must | - | `O7 (fx_packed_read / op8)` |
+| `O28 (fx_packed_read / V7)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O7 (fx_packed_read / op8)` |
+| `O34 (fx_packed_read / V13)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O12 (fx_packed_read / op13)` |
+| `O23 (fx_packed_read / V2)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O12 (fx_packed_read / op13)` |
+| `O35 (fx_packed_read / V14)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O13 (fx_packed_read / op14)` |
+| `O25 (fx_packed_read / V4)` | integer | 16 bits | whole value | upper requirement | none | must | - | `O13 (fx_packed_read / op14)` |
+| `O36 (fx_packed_read / V15)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O14 (fx_packed_read / op15)` |
+| `O29 (fx_packed_read / V8)` | integer | 8 bits | whole value | upper requirement | none | must | - | `O14 (fx_packed_read / op15)` |
+| `O37 (fx_packed_read / V16)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O15 (fx_packed_read / op16)` |
+| `O34 (fx_packed_read / V13)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O15 (fx_packed_read / op16)` |
+| `O35 (fx_packed_read / V14)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O15 (fx_packed_read / op16)` |
+| `O38 (fx_packed_read / V17)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O16 (fx_packed_read / op17)` |
+| `O37 (fx_packed_read / V16)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O16 (fx_packed_read / op17)` |
+| `O36 (fx_packed_read / V15)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O16 (fx_packed_read / op17)` |
+| `O39 (fx_packed_read / V18)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O17 (fx_packed_read / op18)` |
+| `O38 (fx_packed_read / V17)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O17 (fx_packed_read / op18)` |
+| `O31 (fx_packed_read / V10)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O17 (fx_packed_read / op18)` |
+| `O40 (fx_packed_read / V19)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O18 (fx_packed_read / op19)` |
+| `O39 (fx_packed_read / V18)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O18 (fx_packed_read / op19)` |
+| `O41 (fx_packed_read / V20)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O19 (fx_packed_read / op20)` |
+| `O33 (fx_packed_read / V12)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
+| `O40 (fx_packed_read / V19)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
+| `O65 (fx_union_views / V1)` | boolean | 8 bits | whole value | lower alternative | none | must | - | `O50 (fx_union_views / op1)` |
+| `O77 (fx_union_views / V13)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O50 (fx_union_views / op1)` |
+| `O65 (fx_union_views / V1)` | boolean | 8 bits | whole value | upper requirement | none | must | - | `O51 (fx_union_views / op2)` |
+| `O70 (fx_union_views / V6)` | integer | 32 bits | whole value | lower alternative | none | must | - | `O56 (fx_union_views / op7)` |
+| `O67 (fx_union_views / V3)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O56 (fx_union_views / op7)` |
+| `O69 (fx_union_views / V5)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O56 (fx_union_views / op7)` |
+| `O71 (fx_union_views / V7)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O57 (fx_union_views / op8)` |
+| `O70 (fx_union_views / V6)` | integer | 32 bits | whole value | upper requirement | none | must | - | `O57 (fx_union_views / op8)` |
+| `O75 (fx_union_views / V11)` | floating point | 64 bits | whole value | lower alternative | none | must | - | `O62 (fx_union_views / op13)` |
+| `O74 (fx_union_views / V10)` | floating point | 64 bits | whole value | upper requirement | none | must | - | `O62 (fx_union_views / op13)` |
+| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
+| `O66 (fx_union_views / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O68 (fx_union_views / V4)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
+| `O73 (fx_union_views / V9)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O43 (fx_packed_read / V22)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |
+| `O29 (fx_packed_read / V8)` | integer | 8 bits | [0,3); logical view `O28 (fx_packed_read / V7)` [0,3) | lower alternative | none | must | - | `O7 (fx_packed_read / op8)` |
+| `O27 (fx_packed_read / V6)` | integer | 8 bits | [2,8); logical view `O28 (fx_packed_read / V7)` [0,6) | upper requirement | none | must | - | `O6 (fx_packed_read / op7)` |
+| `O36 (fx_packed_read / V15)` | integer | 8 bits | [0,3); logical view `O29 (fx_packed_read / V8)` [0,3) | lower alternative | none | must | - | `O14 (fx_packed_read / op15)` |
+| `O28 (fx_packed_read / V7)` | integer | 8 bits | [0,3); logical view `O29 (fx_packed_read / V8)` [0,3) | upper requirement | none | must | - | `O7 (fx_packed_read / op8)` |
+| `O29 (fx_packed_read / V8)` | integer | 32 bits | [0,3); logical view `O36 (fx_packed_read / V15)` [0,3) | upper requirement | none | must | - | `O14 (fx_packed_read / op15)` |
+| `O40 (fx_packed_read / V19)` | integer | 32 bits | [0,32) | lower alternative | none | must | - | `O18 (fx_packed_read / op19)` |
+| `O39 (fx_packed_read / V18)` | integer | 64 bits | [0,32); logical view `O40 (fx_packed_read / V19)` [0,32) | upper requirement | none | must | - | `O18 (fx_packed_read / op19)` |
+| `O42 (fx_packed_read / V21)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O20 (fx_packed_read / op21)` |
+| `O72 (fx_union_views / V8)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O58 (fx_union_views / op9)` |
+| `O76 (fx_union_views / V12)` | floating point | 64 bits | whole value | lower alternative | none | must | - | `O63 (fx_union_views / op14)` |
+| `O36 (fx_packed_read / V15)` | integer | 8 bits | [0,3); logical view `O28 (fx_packed_read / V7)` [0,3) | lower alternative | none | must | - | `O14 (fx_packed_read / op15)` |
+| `O27 (fx_packed_read / V6)` | integer | 8 bits | [2,5); logical view `O29 (fx_packed_read / V8)` [0,3) | upper requirement | none | must | - | `O6 (fx_packed_read / op7)` |
+| `O28 (fx_packed_read / V7)` | integer | 32 bits | [0,3); logical view `O36 (fx_packed_read / V15)` [0,3) | upper requirement | none | must | - | `O7 (fx_packed_read / op8)` |
+| `O27 (fx_packed_read / V6)` | integer | 32 bits | [2,5); logical view `O36 (fx_packed_read / V15)` [0,3) | upper requirement | none | must | - | `O6 (fx_packed_read / op7)` |
+| `O66 (fx_union_views / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
+| `O66 (fx_union_views / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
+| `O68 (fx_union_views / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
+| `O68 (fx_union_views / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
+| `O73 (fx_union_views / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
+| `O73 (fx_union_views / V9)` | data pointer | 64 bits | whole value | lower alternative | none | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | none | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C13 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O54 (fx_union_views / op5)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C15 / `((true && register:16:8 == const:0:8)) && ((true && register:16:8 != const:0:8))` | `O60 (fx_union_views / op11)` |
+| `O80 (fx_union_views / V16)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C16 / `(true && register:16:8 != const:0:8)` | `O60 (fx_union_views / op11)` |
 
 ## Typed guard atoms
 

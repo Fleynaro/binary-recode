@@ -15,7 +15,7 @@ A caller passes an exact stack-local object through a direct pointer-only relay 
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 54 / 4 / 58 / 0 |
+| Relations / fields / type uses / frontiers | 55 / 4 / 58 / 0 |
 | Source instructions / exact encodings / observed bytes | 13 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -242,66 +242,66 @@ Each route starts at the field access and follows exact call-argument/address su
 
 Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|---|
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O28 (stack_object_relay_owner / V7)` | integer | 64 bits | lower alternative | none | must | - | `O20 (stack_object_relay_owner / op7)` |
-| `O22 (stack_object_relay_owner / V1)` | integer | 64 bits | upper requirement | none | must | - | `O20 (stack_object_relay_owner / op7)` |
-| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O11 (stack_pointer_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O9 (stack_pointer_relay / op1)` |
-| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O32 (stack_object_relay_owner / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O17 (stack_object_relay_owner / op4)` |
-| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O22 (stack_object_relay_owner / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
-| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (stack_object_relay_owner / op3)` |
-| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
-| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O16 (stack_object_relay_owner / op3)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
-| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O23 (stack_object_relay_owner / V2)` | integer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O17 (stack_object_relay_owner / op4)` |
-| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
-| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
-| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O18 (stack_object_relay_owner / op5)` |
-| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O18 (stack_object_relay_owner / op5)` |
-| `O28 (stack_object_relay_owner / V7)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O20 (stack_object_relay_owner / op7)` |
-| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| Subject occurrence | Use | Width | Subject bit range | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|---|
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | none | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O28 (stack_object_relay_owner / V7)` | integer | 64 bits | whole value | lower alternative | none | must | - | `O20 (stack_object_relay_owner / op7)` |
+| `O22 (stack_object_relay_owner / V1)` | integer | 64 bits | whole value | upper requirement | none | must | - | `O20 (stack_object_relay_owner / op7)` |
+| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O11 (stack_pointer_relay / V1)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O9 (stack_pointer_relay / op1)` |
+| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O32 (stack_object_relay_owner / V11)` | code pointer | unspecified | whole value | upper requirement | none | must | - | `O17 (stack_object_relay_owner / op4)` |
+| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | must | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O22 (stack_object_relay_owner / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
+| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | must | C1 / `true` | `O16 (stack_object_relay_owner / op3)` |
+| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
+| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | whole value | lower alternative | none | may | C1 / `true` | `O16 (stack_object_relay_owner / op3)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O25 (stack_object_relay_owner / V4)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | must | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O12 (stack_pointer_relay / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O16 (stack_object_relay_owner / op3)` |
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O9 (stack_pointer_relay / op1)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C0 / `true` | `O1 (stack_relay_leaf_writer / op2)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
+| `O29 (stack_object_relay_owner / V8)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O23 (stack_object_relay_owner / V2)` | integer | 64 bits | whole value | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O17 (stack_object_relay_owner / op4)` |
+| `O3 (stack_relay_leaf_writer / V1)` | data pointer | 64 bits | whole value | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
+| `O4 (stack_relay_leaf_writer / V2)` | data pointer | 64 bits | whole value | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-9d12fb1cc34c35009c1b32be7c8d9db99d7c6fe4d8374ebd166f595d5787753c,op=1) && (true)` | `O0 (stack_relay_leaf_writer / op1)` |
+| `O24 (stack_object_relay_owner / V3)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O18 (stack_object_relay_owner / op5)` |
+| `O26 (stack_object_relay_owner / V5)` | data pointer | 64 bits | whole value | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | `O18 (stack_object_relay_owner / op5)` |
+| `O28 (stack_object_relay_owner / V7)` | data pointer | 64 bits | whole value | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | `O20 (stack_object_relay_owner / op7)` |
+| `O23 (stack_object_relay_owner / V2)` | data pointer | 64 bits | whole value | upper requirement | read pointee | may | C1 / `true` | `O19 (stack_object_relay_owner / op6)` |
 
 ## Invocation-context field views
 
@@ -344,6 +344,7 @@ flowchart LR
   O3["F0 / V1"]
   O4["F0 / V2"]
   O5["F0 / V3"]
+  O7["F0 / V5"]
   O12["F1 / V2"]
   O22["F2 / V1"]
   O23["F2 / V2"]
@@ -411,6 +412,7 @@ flowchart LR
   O24 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O18| O26
   O24 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O18| O26
   O22 -.->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O20| O28
+  O7 -.->|exact bits / memory load / 0..32 to 0..32 / c3 / boundary O19| O27
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -469,6 +471,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O24 | unspecified | O26 | unspecified | 1 | `true` | must | 18 |
 | subobject / delta +8 bytes | address calculation | O24 | unspecified | O26 | unspecified | 3 | `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (true)` | may | 18 |
 | subobject / delta +56 bytes | address calculation | O22 | unspecified | O28 | unspecified | 4 | `callsite(psm-function-sha256-v1-ed1c9bb3cffcc9899a35e6f36ce4c6ec573692e4b0d2a3beef8c35f88397fd19,op=4) && (target(stack_pointer_relay@ram:10619904) && true)` | may | 20 |
+| exact bits | memory load | O7 | [0,32) | O27 | [0,32) | 3 | `target(stack_pointer_relay@ram:10619904) && target(stack_relay_leaf_writer@ram:10620160) && true` | may | 19 |
 
 ## Independent machine oracle
 

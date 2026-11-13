@@ -10,15 +10,29 @@ conversion source and destination interpretations separate. Packed field observa
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
 LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
 callsite alternatives context-qualified and declining to infer nominal type equality.
+Type-use rows distinguish whole-value interpretations from a selected half-open bit range on a wider SSA value.
+Range-qualified evidence follows exact source/destination mappings by intersecting their bit intervals; when one typed
+value is assembled from several fragments, evidence retains both the fragment's carrier bits and its coordinates in
+the anchored logical value. Polarity, strength, context, and provenance stay attached, and computed-dependency relations
+are never treated as copies. Packed-lane evidence is kept out of whole-value field-shape and pointer consumers until
+those projections model the selected range themselves. Semantic reports show both source and logical-view intervals.
 Bounded regular type-graph queries also expose pointer-target shape constraints for exact field-slot assignability:
 read-only pointee requirements create covariant candidate-layout edges, write-only requirements create contravariant
 edges, and mixed read/write use keeps both directions. Each result retains the slot relation, both points-to facts,
 capability evidence, context, certainty, and open-target markers. These are type-shape constraints, not runtime value
 flow or nominal type equality; candidate pairing and work are bounded by `maximum_type_constraints`.
-After current-memory resolution, a provenance-backed exact relation also connects a full-width local STORE operand to
-the later LOAD result when the source fragment, byte mapping, and typed access context agree. The present type bridge
-intentionally leaves split/packed fragments and cross-function memory routes in their current-memory evidence form;
-neither is promoted to whole-value type identity by this rule.
+After current-memory resolution, provenance-backed exact relations connect STORE values to later LOAD results only for
+the exact byte/bit intervals justified by the source fragment, memory mapping, and access context. Interprocedural
+routes can emit several exact segment relations from one complete multi-STORE alternative; the independent route binder
+must prove each address substitution and unique ABI pointer binding. A segment remains partial when its source STORE
+supplies only part of the loaded value. The relation retains the callsite context, guard, memory-load transformation,
+and weakest certainty among memory and call proofs; a MAY argument route therefore remains MAY. One complete local
+caller guard is supported when the memory fact, call route, and ABI argument carry structurally identical typed
+predicates and CFG edges. Mismatched or incomplete guard contexts, ambiguous bindings, unresolved targets, and
+incomplete routes remain current-memory evidence only. These relations constrain compatible machine-use
+interpretations; they do not establish nominal type or object identity. Rule set v50 adds anchored logical-view ranges
+so a type use on the whole LOAD can flow backward through each exact source segment without widening a fragment into
+the whole value.
 Current-memory facts cover packed lanes and ordinary whole-byte field reads. A bounded may-write summary follows
 installed call-target edges backward from functions with memory writes; residual, unavailable, and out-of-inventory
 targets stay open. For candidate LOADs, the analyzer asks Global DFG for state immediately before the access and
@@ -167,8 +181,7 @@ fact, relation, context, field, memory-state, occurrence, digest-only image-read
 abstract-region, CFG-edge identity, semantic-tag, observed-layout shape, source-body-range, and function-manifest
 rows/text can spill; image manifests and object projections, nested proof payloads, and
 a hard mapped-page working-set policy remain open P10 work, alongside runtime integration and the 200,000-function
-memory gate. A
-separate schema-v54 compact codec now writes a versioned CBOR table container with a fixed header,
+memory gate. A separate schema-v57 compact codec now writes a versioned CBOR table container with a fixed header,
 root-array directory, offsets, lengths, and CRC-32 checks for the directory and each table section. The decoder
 validates this directory before its bounded two-pass SAX reconstruction; the content-addressed store verifies the
 complete artifact with SHA-256 before returning it. The compact encoder is explicitly available through
@@ -346,8 +359,14 @@ so the vectors are released before incoming-relation-index cleanup. The same bou
 labels and component sizes after their final cycle-bound lookup. Its lifecycle span/log compare per-field rows with the
 durable field count, SCC-label rows with the function manifest, report the combined five-vector capacity estimate,
 and confirm zero residual rows for both groups.
-Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
-marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
+The service accepts machine-derived `SameType` relations as symmetric whole-value constraints only when both sides have
+the same known width and compatible context. Compatible lower alternatives and upper requirements cross those
+relations while retaining their original certainty and context; they never create value-bit or object identity.
+Matching field slots can also exchange type constraints when machine evidence links their owner roots. The transport
+requires equal owner-relative offsets, widths, packed bit maps, affine array strides, and compatible guard partitions;
+its derivation retains both field accesses and the `SameType` premise. It never merges object groups, and ambiguous
+owner-root membership is reported as an incomplete frontier. The published model is rebuilt from Global DFG and
+machine metadata; the service has no client-authored type or field proposal layer.
 Class layouts are one projection of the model; the service is
 intended to support later type and semantic-tag consumers as well.
 
@@ -704,6 +723,24 @@ available to service clients; automatic runtime registration remains outside thi
   the two projected field views keep their own discriminator values while the reader's local field remains
   unconditional. Its semantic and raw Global DFG reports are categorized under `tests/reports/semantic_model` and
   `tests/reports/global_dfg/control_flow`.
+  P5 memory-to-type projection accepts sparse and endian-scattered exact fragments from one complete multi-STORE
+  alternative. It intersects each STORE-to-query bit map with the full LOAD map and emits one exact relation per
+  source/destination segment. Type evidence keeps the fragment's carrier bits separate from its anchored logical LOAD
+  range, so a 32-bit use can annotate an 8-bit or 16-bit source fragment without claiming that the STORE operand
+  itself was 32 bits. Transfers require matching byte order and memory space, exact source/LOAD widths, a complete
+  memory fact, and validated call-target and ABI base bindings at each route hop; function-local normalized offsets
+  are never compared across pointer bases. Derived certainty remains the weakest memory and route certainty, so a
+  MAY call argument remains MAY. `InterproceduralMemoryFragmentsComposeOneRead` checks outer-byte relay fragments,
+  a middle-word leaf overwrite, range-preserving backward type flow, and snapshot round-trip; positive and negative
+  mapping cases are reported under `tests/reports/semantic_model` and `tests/reports/global_dfg/bitfields`.
+  Exact memory type-flow now also follows an ordered multi-hop direct-call chain when each hop has one complete
+  full-width memory-base argument binding and its direct target names the next function in the route. The final
+  contiguous source fragment must still cover the complete LOAD, and intermediate hops must have unconditional
+  local contexts; otherwise the type transfer remains unresolved. Derived relations retain every call/argument
+  binding plus source STORE and destination LOAD provenance, keep the full target-qualified route guard, and use the
+  weakest hop certainty. The route scan shares the bounded build-work budget and exposes accepted transitive count
+  and maximum accepted depth in OTel. `OrdinaryFieldStoreAcrossTransitiveCalls` checks that a reader's f32 use reaches
+  the leaf writer through a relay as MAY, with a paired report in `tests/reports/global_dfg/interprocedural`.
   The S2.1 virtual-family fixture separately defines a canonical Entity/Vehicle/Ped object and three-slot table image,
   resolves update calls from relocations, and keeps source class names confined to report-only oracle sketches.
   The vptr lifecycle case also dispatches once while the Entity construction table is current and again after the
@@ -748,7 +785,7 @@ relations. Opaque effects remain incomplete, and no synchronous callback frame i
 `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` accepts provider-owned, versioned facts for exact
 external code addresses. During a build these facts close only memory-write uncertainty for matching absent direct
 calls; installed bodies take precedence, and indirect or residual targets remain open. The contracts are included in
-the durable model identity and schema-v54 snapshots, and `create_memory_region_overlay` exports them for later Global
+the durable model identity and schema-v57 snapshots, and `create_memory_region_overlay` exports them for later Global
 DFG queries. They do not claim register preservation, return values, exceptions, object lifetime, or any other effect.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
@@ -797,8 +834,6 @@ not implement general alias-driven strong/weak updates, all CFG-wide byte-reachi
 summaries. Integration fixtures cover exact local, direct-relay, closed indirect, disjoint-write, no-write,
 open-residual, recursive, and two-hop nested stack cases, while preserving the distinction between a known guarded
 route and a complete query.
-`apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
-machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
 static-image observations can identify the exact bytes and relocation map used during analysis. A build binds every
 Global DFG value, slice, and CALLIND query to one `GlobalDfgQueryTargetEnvironment` from its paged source inventory;
@@ -839,8 +874,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v54 while
-retaining read compatibility with schemas v2-v54. Schema v46 added grouped relation provenance; schema v47 added
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v55 while
+retaining read compatibility with schemas v2-v55. Schema v46 added grouped relation provenance; schema v47 added
 rule identities but its provenance-based premise claims migrate conservatively as unknown. Schema v48 stores explicit
 premise occurrences separately from provenance anchors. Schema v49 folds occurrence memberships into the canonical
 node identity directory and drops the duplicate top-level occurrence array. Independent derivation bundles are OR alternatives, and
