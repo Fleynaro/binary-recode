@@ -1,5 +1,10 @@
 # Agent Rules
 
+## Computer Use
+
+- Computer Use is disabled for this project. Do not use the Computer Use skill, `mcp__cua_repl`, or other UI/browser automation to inspect or operate applications for project tasks.
+- Use repository files, command-line tools, APIs, and dedicated integrations instead.
+
 ## Project Direction
 
 - This project is based on a port of Ghidra, but it is an independent implementation with its own architecture and feature priorities.
