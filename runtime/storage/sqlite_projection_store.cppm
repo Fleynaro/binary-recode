@@ -8082,6 +8082,48 @@ private:
                 return std::unexpected(changed.error());
             return {};
         };
+        const auto replace_type_references = [this, &execute](
+                                                 std::string_view owner_kind, std::string_view owner_id,
+                                                 const std::set<std::string, std::less<>>& referenced_type_ids)
+            -> core::Result<void> {
+            if (const auto removed = execute(
+                    "DELETE FROM current_type_references WHERE project_id=? AND owner_kind=? AND owner_id=?;",
+                    {project_->value(), std::string{owner_kind}, std::string{owner_id}});
+                !removed)
+                return removed;
+            if (referenced_type_ids.empty())
+                return {};
+
+            constexpr std::size_t columns_per_row{4U};
+            const auto variable_limit = connection_->variable_limit();
+            if (variable_limit < columns_per_row)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "SQLite variable limit cannot insert one type-reference edge"));
+            const auto rows_per_statement = std::max<std::size_t>(1U, variable_limit / columns_per_row);
+            auto reference = referenced_type_ids.begin();
+            auto remaining = referenced_type_ids.size();
+            while (remaining != 0U) {
+                const auto count = std::min(rows_per_statement, remaining);
+                std::string sql{
+                    "INSERT OR IGNORE INTO current_type_references(project_id,owner_kind,owner_id,type_id) VALUES "};
+                std::vector<SqliteParameter> parameters;
+                parameters.reserve(count * columns_per_row);
+                for (std::size_t index{}; index < count; ++index, ++reference) {
+                    if (index != 0U)
+                        sql.push_back(',');
+                    sql += "(?,?,?,?)";
+                    detail::append_sqlite_parameters(parameters, SqliteTextView{project_->value()},
+                                                     SqliteTextView{owner_kind}, SqliteTextView{owner_id},
+                                                     SqliteTextView{*reference});
+                }
+                sql.push_back(';');
+                if (const auto inserted = connection_->execute_cached(sql, parameters); !inserted)
+                    return std::unexpected(inserted.error());
+                remaining -= count;
+            }
+            return {};
+        };
         // Membership rows have their own indexed relation and no current-entity pointer; apply their compact deltas
         // before the entity-event path validates the different aggregate identity shape.
         if (event.event_type == "GeneratedSourceMemberStateChanged" ||
@@ -8362,6 +8404,41 @@ private:
             return written;
 
         if (event.event_type == "TypeStateChanged") {
+            // Multi-event type batches populate these edges in the set-oriented batch writer. A normal RPC type
+            // create/update contains one event and reaches this reducer directly, so replace this owner's reverse
+            // edges here as part of the same SQLite transaction.
+            std::set<std::string, std::less<>> referenced_type_ids;
+            if (const auto element_type = field("element_type"); !element_type.empty())
+                referenced_type_ids.emplace(element_type);
+            const auto reference_field_count = parse_offset(field("field_count"));
+            if (!reference_field_count || *reference_field_count > fields.size())
+                return std::unexpected(!reference_field_count ? reference_field_count.error()
+                                                    : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                        "Type reference field count exceeds its event fields"));
+            for (std::uint64_t ordinal{}; ordinal < *reference_field_count; ++ordinal) {
+                const auto field_type = field("field." + std::to_string(ordinal) + ".type_id");
+                if (!field_type.empty())
+                    referenced_type_ids.emplace(field_type);
+            }
+            const auto has_signature = field("has_signature");
+            if (has_signature == "1") {
+                if (const auto return_type = field("signature.return_type"); !return_type.empty())
+                    referenced_type_ids.emplace(return_type);
+                const auto reference_parameter_count = parse_offset(field("signature.parameter_count"));
+                if (!reference_parameter_count || *reference_parameter_count > fields.size())
+                    return std::unexpected(!reference_parameter_count ? reference_parameter_count.error()
+                                                            : core::Error::make(
+                                                                  core::DiagnosticCode::event_corrupt,
+                                                                  "Type signature parameter count exceeds its event fields"));
+                for (std::uint64_t ordinal{}; ordinal < *reference_parameter_count; ++ordinal) {
+                    const auto parameter_type = field("signature.parameter." + std::to_string(ordinal) + ".type_id");
+                    if (!parameter_type.empty())
+                        referenced_type_ids.emplace(parameter_type);
+                }
+            }
+            if (const auto indexed = replace_type_references("type", entity_id, referenced_type_ids); !indexed)
+                return indexed;
+
             // Replace only this type's search rows inside the same event transaction, keeping indexed matches aligned
             // with the authoritative current-entity pointer.
             if (const auto removed_page_rows = execute(
@@ -8485,6 +8562,27 @@ private:
         }
 
         if (function_event) {
+            // Single-function RPC commits bypass persist_function_projection_batch, but still need current signature
+            // edges for indexed type-impact queries. Batch commits are handled by that set-oriented writer.
+            std::set<std::string, std::less<>> referenced_type_ids;
+            if (field("has_signature") == "1") {
+                if (const auto return_type = field("signature.return_type"); !return_type.empty())
+                    referenced_type_ids.emplace(return_type);
+                const auto reference_parameter_count = parse_offset(field("signature.parameter_count"));
+                if (!reference_parameter_count || *reference_parameter_count > 4096U)
+                    return std::unexpected(!reference_parameter_count ? reference_parameter_count.error()
+                                                            : core::Error::make(
+                                                                  core::DiagnosticCode::event_corrupt,
+                                                                  "Function signature contains too many parameters for type-reference indexing"));
+                for (std::uint64_t ordinal{}; ordinal < *reference_parameter_count; ++ordinal) {
+                    const auto parameter_type = field("signature.parameter." + std::to_string(ordinal) + ".type");
+                    if (!parameter_type.empty())
+                        referenced_type_ids.emplace(parameter_type);
+                }
+            }
+            if (const auto indexed = replace_type_references("function", entity_id, referenced_type_ids); !indexed)
+                return indexed;
+
             const auto space = field("space");
             const auto name = field("name");
             const auto name_space = field("namespace");

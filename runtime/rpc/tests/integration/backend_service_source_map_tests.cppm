@@ -1022,9 +1022,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
+    const auto rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count();
     const auto renamed_type = service().handle(
         "source/renameSymbol", object({{"symbolId", "type.player_kind"}, {"newName", "PlayerCategory"}}));
     ASSERT_EQ(renamed_type.at("entityId").string(), "type.player_kind");
+    const auto selected_type_file =
+        service().handle("source/file/get", object({{"relativePath", "types/player.h"}}));
+    static_cast<void>(wait_for_source_file_regeneration(service(), selected_type_file.at("fileId").string(),
+                                                        rename_requested_unix_ms));
     const auto updated_type_map =
         service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
     const auto renamed_type_entry = std::ranges::find_if(updated_type_map.at("entries").array(), [](const auto& entry) {
@@ -1112,20 +1119,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         service(), object({{"documentPath", recursive_file->at("absolutePath")},
                            {"includeHighPcodeSourceNodes", true}}),
         recursive_function_id);
-    const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
-    /// Finds the conditional branch mapping that also carries the adjacent native comparison address.
-    /// @param candidate Source mapping being examined for the comparison and branch addresses.
-    /// @return Whether this mapping owns both native instructions for the recursive condition.
-    const auto recursive_condition_mapping = std::ranges::find_if(recursive_mappings, [](const auto& candidate) {
-        bool has_comparison = false;
-        bool has_branch = false;
-        for (const auto& address : candidate.at("addresses").array()) {
-            has_comparison = has_comparison || address.string() == "0x140001158";
-            has_branch = has_branch || address.string() == "0x14000115B";
-        }
-        return has_comparison && has_branch;
+    const auto recursive_high_pcode = service().handle("highPcode/get", object({{"functionId", recursive_function_id}}));
+    const auto& recursive_coverage = recursive_source_map.at("instructionCoverageMappings").array();
+    const auto recursive_condition_mapping = std::ranges::find_if(recursive_coverage, [](const auto& candidate) {
+        return candidate.at("address").string() == "0x14000115B";
     });
-    ASSERT_NE(recursive_condition_mapping, recursive_mappings.end());
+    ASSERT_NE(recursive_condition_mapping, recursive_coverage.end())
+        << "Recursive branch source map: " << recursive_source_map.stringify() << "\nHigh P-code: "
+        << recursive_high_pcode.stringify() << "\nSource:\n" << recursive_source;
     const auto predicate_offset = recursive_source.find("param_1 < 2");
     ASSERT_NE(predicate_offset, std::string::npos) << recursive_source;
     const auto predicate_line_start = recursive_source.rfind('\n', predicate_offset);
@@ -1142,9 +1143,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         << recursive_condition_mapping->stringify();
     EXPECT_GE(recursive_range.at("endCharacter").integer(), predicate_end_column)
         << recursive_condition_mapping->stringify() << "\nSource:\n" << recursive_source;
+    const auto resolved_recursive_branch = source_resolve_address_when_ready(
+        service(), object({{"address", "0x14000115B"}}), recursive_function_id);
+    ASSERT_FALSE(resolved_recursive_branch.is_null()) << recursive_source_map.stringify();
+    EXPECT_EQ(resolved_recursive_branch.at("line").integer(), predicate_line);
     /// Finds the native return instruction's generated-source mapping.
     /// @param candidate Source mapping being checked for the return instruction address.
     /// @return Whether this mapping owns address `0x14000115D`.
+    const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
     const auto return_mapping = std::ranges::find_if(recursive_mappings, [](const auto& candidate) {
         return std::ranges::any_of(candidate.at("addresses").array(), [](const auto& address) {
             return address.string() == "0x14000115D";
@@ -1234,7 +1240,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         -32602, "non-negative");
 }
 
-/// Verifies exact operation markup keeps CMP on sparse_mode's condition and CMOVNZ on its assignment statement.
+/// Verifies CMP coverage owns sparse_mode's condition and CMOVNZ maps to its source assignment.
 TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
     ASSERT_EQ(fixture_path_, snapshot_fixture_path_)
         << "Sparse-mode source mapping requires the expanded PDB-backed analyzer fixture";
@@ -1274,6 +1280,8 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         }
         ASSERT_NE(source_map.find("instructionMappings"), nullptr) << source_map.stringify();
         const auto& mappings = source_map.at("instructionMappings").array();
+        ASSERT_NE(source_map.find("instructionCoverageMappings"), nullptr) << source_map.stringify();
+        const auto& coverage_mappings = source_map.at("instructionCoverageMappings").array();
         JsonValue high_pcode;
         phase = "read sparse_mode high P-code";
         try {
@@ -1319,6 +1327,19 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
                                            [&](const auto& candidate) { return candidate.string() == address; });
             });
         };
+        /// Finds the debugger coverage fallback that contains one native address without claiming semantic ownership.
+        /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+        /// @return The first coverage mapping containing that instruction address.
+        const auto coverage_mapping_for_address = [&coverage_mappings](std::string_view address) {
+            return std::ranges::find_if(coverage_mappings, [&](const auto& mapping) {
+                return mapping.at("address").string() == address;
+            });
+        };
+        const auto coverage_mapping_count_for_address = [&coverage_mappings](std::string_view address) {
+            return std::ranges::count_if(coverage_mappings, [&](const auto& mapping) {
+                return mapping.at("address").string() == address;
+            });
+        };
 
         phase = "match source lines to instruction mappings";
         const auto condition_line = line_containing("if (param_1 != 1000)");
@@ -1326,18 +1347,24 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         ASSERT_TRUE(condition_line.has_value()) << source;
         ASSERT_TRUE(assignment_line.has_value()) << source;
         const auto comparison_mapping = mapping_for_address("0x140001271");
+        const auto comparison_coverage_mapping = coverage_mapping_for_address("0x140001271");
         const auto conditional_move_mapping = mapping_for_address("0x140001277");
-        ASSERT_NE(comparison_mapping, mappings.end()) << "CMP has no semantic source mapping";
+        EXPECT_EQ(comparison_mapping, mappings.end())
+            << "CMP is debugger coverage for the branch condition and must not claim semantic ownership\n"
+            << source_map.stringify();
+        ASSERT_NE(comparison_coverage_mapping, coverage_mappings.end())
+            << "CMP has no debugger coverage mapping\nSource map:\n" << source_map.stringify() << "\nSource:\n" << source;
         ASSERT_NE(conditional_move_mapping, mappings.end()) << "CMOVNZ has no semantic source mapping";
 
-        EXPECT_EQ(comparison_mapping->at("range").at("startLine").integer(), *condition_line)
-            << comparison_mapping->stringify();
+        EXPECT_EQ(comparison_coverage_mapping->at("range").at("startLine").integer(), *condition_line)
+            << comparison_coverage_mapping->stringify();
         EXPECT_EQ(conditional_move_mapping->at("range").at("startLine").integer(), *assignment_line)
             << conditional_move_mapping->stringify() << "\nSource:\n"
             << source << "\nHigh P-code:\n"
             << high_pcode.at("operations").stringify() << "\nMarkup nodes:\n"
             << source_map.at("highPcodeSourceNodes").stringify();
         EXPECT_EQ(mapping_count_for_address("0x140001277"), 1);
+        EXPECT_EQ(coverage_mapping_count_for_address("0x140001271"), 1);
 
         phase = "resolve mapped instruction addresses";
         const auto resolved_comparison =

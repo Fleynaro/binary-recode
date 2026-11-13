@@ -158,6 +158,8 @@ protected:
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
             test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
             test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
+            test_name == "NamespaceRenamePersistsAcrossNestedAndAncestorSourceRefreshes" ||
+            test_name == "GeneratedCallInstructionMapsToCallExpression" ||
             test_name == "SparseModeInstructionMappingsUseExactOperationStatementOwners" ||
             test_name == "SnapshotTargetMetadataUsesPdbRecoveredMemberAbi" ||
             test_name == "GeneratedFunctionParameterRenameUsesStableSourceMapIdentity" ||

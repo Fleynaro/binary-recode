@@ -1178,7 +1178,9 @@ public:
             span.fail(error, "validate_visit_options");
             return std::unexpected(error);
         }
-        std::scoped_lock lock(mutex_);
+        // The index and committed frame files are immutable while this shared guard is held. Each traversal owns its
+        // stream and bounded batch buffer, so history readers can proceed together while append/recovery stay exclusive.
+        std::shared_lock lock(mutex_);
         if (projection_header_indexed_) {
             const auto head = last_revision_by_project_.find(project.value());
             if (head == last_revision_by_project_.end() || from.value > head->second) {

@@ -897,11 +897,60 @@ BackendSourceRpcService::type_name_for_id(std::string_view id, std::shared_ptr<c
     return JsonValue{std::move(result)};
 }
 
-[[nodiscard]] JsonValue BackendSourceRpcService::type_mutation_result(std::string entity_id, std::uint64_t revision, std::string affected_type_id) {
-    // Type edits already admitted their exact owner file into the durable source-refresh queue during commit.
-    // Keep the interactive source RPC response bounded and let the worker publish the selected header afterward.
-    return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id), true,
-                                                   false, false);
+void BackendSourceRpcService::queue_type_source_dependents(std::string_view type_id) const {
+    if (!context_.project_state.facade || type_id.empty())
+        return;
+    const auto live_query = context_.project_state.facade->query();
+    auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin project metadata for the type source refresh."};
+    if (!query->data_type(type_id))
+        return;
+
+    const std::vector<decompilation_index::DependencyKey> refresh_keys{
+        {decompilation_index::DependencyEntityKind::data_type, std::string{type_id}, {}}};
+    std::vector<core::SourceFileIdentity> source_file_seeds;
+    const auto owner = query->generated_source_file_for_member(
+        core::GeneratedSourceEntityKind::data_type, type_id,
+        core::GeneratedSourceEntityRole::declaration);
+    if (!owner)
+        throw RpcError{-32001, "Unable to resolve the changed type's generated header: " + owner.error().message};
+    if (owner->has_value())
+        source_file_seeds.emplace_back(owner->value().id);
+    // Release the read snapshot before the queue inserts its durable task rows.
+    query.reset();
+
+    // The durable coordinator expands this one indexed type dependency into bounded function pages. Cache
+    // invalidation happens as each page is admitted, and the exact owner header is a separate file seed.
+    const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
+        refresh_keys, {}, false, 0,
+        [this](std::span<const std::string> function_ids) {
+            for (const auto& function_id : function_ids)
+                context_.invalidate_function_source_artifacts(function_id);
+        },
+        true, context_.source_state.source_revision, {}, source_file_seeds);
+    if (!queued)
+        throw RpcError{-32001, "Type source dependents could not be queued: " + queued.error().message};
+}
+
+[[nodiscard]] JsonValue BackendSourceRpcService::type_update(const JsonValue& params) {
+    const auto type_id = required_string(params, "typeId");
+    // Dependents are invalidated by the durable coordinator as its indexed pages are admitted; publishing the
+    // selected header is likewise queued so unrelated RPCs do not wait for source rendering.
+    auto result = type_rpc_service().type_update(params, false, false, true);
+    queue_type_source_dependents(type_id);
+    result.object().insert_or_assign("publicationPending", true);
+    return result;
+}
+
+[[nodiscard]] JsonValue BackendSourceRpcService::type_mutation_result(std::string entity_id, std::uint64_t revision,
+                                                                     std::string affected_type_id) {
+    const auto changed_type_id = affected_type_id.empty() ? entity_id : affected_type_id;
+    auto result = type_rpc_service().type_mutation_result(std::move(entity_id), revision, changed_type_id,
+                                                          false, false, false);
+    queue_type_source_dependents(changed_type_id);
+    result.object().insert_or_assign("publicationPending", true);
+    return result;
 }
 
 void BackendSourceRpcService::validate_image(const JsonValue& params) const {

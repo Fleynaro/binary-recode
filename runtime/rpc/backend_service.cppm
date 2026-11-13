@@ -523,7 +523,7 @@ public:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
         const auto* method_metadata = recode::runtime::rpc::protocol::find_method(method);
-        const bool parallel_read = method_metadata != nullptr && method_metadata->parallel_read;
+        const bool parallel_read = recode::runtime::rpc::protocol::is_parallel_read_method(method);
         std::shared_lock request_read_lock{request_mutex_, std::defer_lock};
         std::unique_lock request_write_lock{request_mutex_, std::defer_lock};
         std::shared_lock state_read_lock{mutex_, std::defer_lock};
@@ -760,7 +760,7 @@ public:
         if (method == "type/create")
             return source_rpc_.type_rpc_service().type_create(params);
         if (method == "type/update")
-            return source_rpc_.type_rpc_service().type_update(params, true, false);
+            return source_rpc_.type_update(params);
         if (method == "type/delete")
             return source_rpc_.type_rpc_service().type_delete(params);
         if (method == "type/impact")
@@ -857,7 +857,7 @@ private:
 
     /// Evicts the coldest local p-code response so its RAII lease releases shared resident capacity.
     /// @return True when one key was removed, otherwise false when the local cache was already empty.
-    bool evict_one_instruction_pcode() const {
+    bool evict_one_instruction_pcode_locked() const {
         auto& order = query_state_.instruction_pcode_cache_order;
         if (order.empty())
             return false;
@@ -1895,6 +1895,7 @@ private:
                                                      bool bypass_cache = false) const {
         const auto key = address_string(instruction.key.address);
         if (!bypass_cache) {
+            std::scoped_lock cache_lock{instruction_pcode_cache_mutex_};
             if (const auto cached = query_state_.instruction_pcode_cache.find(key);
                 cached != query_state_.instruction_pcode_cache.end()) {
                 auto& order = query_state_.instruction_pcode_cache_order;
@@ -1937,27 +1938,43 @@ private:
                     recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
                     recode::runtime::storage::CacheAccessPattern::interactive);
                 // Reclaim only this optional response cache; canonical listing and generated artifacts keep priority.
-                while (!budget && evict_one_instruction_pcode())
+                while (!budget) {
+                    bool evicted{};
+                    {
+                        std::scoped_lock cache_lock{instruction_pcode_cache_mutex_};
+                        evicted = evict_one_instruction_pcode_locked();
+                    }
+                    if (!evicted)
+                        break;
                     budget = cache_budget->try_reserve(
                         recode::runtime::storage::CacheCategory::decoded_instructions,
                         recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
                         recode::runtime::storage::CacheAccessPattern::interactive);
-                while (budget && query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit)
-                    static_cast<void>(evict_one_instruction_pcode());
+                }
                 if (budget) {
-                    auto& order = query_state_.instruction_pcode_cache_order;
-                    order.push_back(key);
-                    auto recent_position = std::prev(order.end());
-                    auto [entry, inserted] = query_state_.instruction_pcode_cache.emplace(
-                        key, service::BackendQueryState::CachedInstructionPcode{
-                                 .operations = result,
-                                 .budget = std::move(*budget),
-                                 .recent_position = recent_position});
-                    if (!inserted) {
-                        order.erase(recent_position);
-                        auto& current_order = query_state_.instruction_pcode_cache_order;
-                        current_order.splice(current_order.end(), current_order, entry->second.recent_position);
-                        entry->second.recent_position = std::prev(current_order.end());
+                    std::scoped_lock cache_lock{instruction_pcode_cache_mutex_};
+                    while (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit)
+                        if (!evict_one_instruction_pcode_locked())
+                            break;
+                    if (const auto cached = query_state_.instruction_pcode_cache.find(key);
+                        cached != query_state_.instruction_pcode_cache.end()) {
+                        auto& order = query_state_.instruction_pcode_cache_order;
+                        order.splice(order.end(), order, cached->second.recent_position);
+                        cached->second.recent_position = std::prev(order.end());
+                    } else {
+                        auto& order = query_state_.instruction_pcode_cache_order;
+                        order.push_back(key);
+                        auto recent_position = std::prev(order.end());
+                        try {
+                            query_state_.instruction_pcode_cache.emplace(
+                                key, service::BackendQueryState::CachedInstructionPcode{
+                                         .operations = result,
+                                         .budget = std::move(*budget),
+                                         .recent_position = recent_position});
+                        } catch (...) {
+                            order.erase(recent_position);
+                            throw;
+                        }
                     }
                 }
             }
@@ -2161,6 +2178,7 @@ private:
         if (!query)
             throw RpcError{-32001, "Cannot refresh an instruction override because the project query is unavailable."};
         const auto cache_key = address_string(address);
+        std::scoped_lock cache_lock{instruction_pcode_cache_mutex_};
         if (const auto cached = query_state_.instruction_pcode_cache.find(cache_key);
             cached != query_state_.instruction_pcode_cache.end()) {
             query_state_.instruction_pcode_cache_order.erase(cached->second.recent_position);
@@ -2325,8 +2343,11 @@ private:
         function_snapshot_cache_.clear();
         query_state_.instructions.clear();
         query_state_.function_instruction_indices.clear();
-        query_state_.instruction_pcode_cache.clear();
-        query_state_.instruction_pcode_cache_order.clear();
+        {
+            std::scoped_lock cache_lock{instruction_pcode_cache_mutex_};
+            query_state_.instruction_pcode_cache.clear();
+            query_state_.instruction_pcode_cache_order.clear();
+        }
         query_state_.symbols.clear();
         // Drop retained section strings and vector capacity so a closed PE project does not pin its image catalog.
         std::vector<core::MemoryRegion>{}.swap(query_state_.memory_regions);
@@ -2669,32 +2690,49 @@ private:
         }
 
         constexpr std::string_view builtin_file_id{"generated-source:types/builtins.h"};
-        const auto current_query = project_state_.facade->query();
-        const auto builtin_file_result = current_query->generated_source_file(builtin_file_id);
-        if (!builtin_file_result)
-            throw RpcError{-32001, "Unable to read native built-in generated source file: " +
-                                       builtin_file_result.error().message};
-        core::GeneratedSourceFile file;
-        if (builtin_file_result->has_value())
-            file = builtin_file_result->value();
-        else {
-            file.id = std::string{builtin_file_id};
+        constexpr std::size_t maximum_header_commit_attempts = 4U;
+        for (std::size_t attempt = 0U; attempt < maximum_header_commit_attempts; ++attempt) {
+            // A load-triggered analysis delta may commit while the native header is being initialized. Pin both the
+            // membership read and its expected revision together, then retry only a stale-revision conflict so a
+            // concurrent publisher's newly added header members are merged instead of overwritten.
+            const auto live_query = project_state_.facade->query();
+            const auto current_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!current_query)
+                throw RpcError{-32001, "Unable to pin the project snapshot while initializing the native built-in "
+                                       "generated source file."};
+            const auto builtin_file_result = current_query->generated_source_file(builtin_file_id);
+            if (!builtin_file_result)
+                throw RpcError{-32001, "Unable to read native built-in generated source file: " +
+                                           builtin_file_result.error().message};
+            core::GeneratedSourceFile file;
+            if (builtin_file_result->has_value())
+                file = builtin_file_result->value();
+            else {
+                file.id = std::string{builtin_file_id};
+                file.relative_path = "types/builtins.h";
+                file.kind = core::GeneratedSourceFileKind::header;
+            }
+            const auto original_members = file.members;
+            const auto original_path = file.relative_path;
             file.relative_path = "types/builtins.h";
-            file.kind = core::GeneratedSourceFileKind::header;
-        }
-        const auto original_members = file.members;
-        const auto original_path = file.relative_path;
-        file.relative_path = "types/builtins.h";
-        for (const auto& type_id : builtin_type_ids) {
-            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
-                                                         core::GeneratedSourceEntityRole::declaration};
-            if (std::ranges::find(file.members, member) == file.members.end())
-                file.members.push_back(member);
-        }
-        if (!builtin_file_result->has_value() || file.members != original_members || file.relative_path != original_path) {
+            for (const auto& type_id : builtin_type_ids) {
+                const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
+                                                             core::GeneratedSourceEntityRole::declaration};
+                if (std::ranges::find(file.members, member) == file.members.end())
+                    file.members.push_back(member);
+            }
+            if (builtin_file_result->has_value() && file.members == original_members &&
+                file.relative_path == original_path)
+                return;
+
             const auto result = project_state_.facade->upsert_generated_source_file(
                 std::move(file), current_query->current_revision());
-            if (!result)
+            if (result)
+                return;
+            const bool stale_revision_conflict =
+                result.error().code == core::DiagnosticCode::conflict &&
+                result.error().message.find("Project revision changed before commit") != std::string::npos;
+            if (!stale_revision_conflict || attempt + 1U == maximum_header_commit_attempts)
                 throw RpcError{-32001, "Unable to initialize native built-in generated source file: " +
                                            result.error().message};
         }
@@ -5881,6 +5919,8 @@ private:
     service::BackendQueryState query_state_;
     /// Fixed-capacity on-demand function snapshots for legacy service callbacks.
     mutable std::map<std::string, core::FunctionSnapshot> function_snapshot_cache_;
+    /// Protects the bounded instruction P-Code LRU while independent listing range requests share backend state.
+    mutable std::mutex instruction_pcode_cache_mutex_;
     /// Frontend listing markers and display settings.
     service::BackendListingState listing_state_;
     /// Generated-source repository and process-local naming overlays.

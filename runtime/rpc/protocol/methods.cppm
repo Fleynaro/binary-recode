@@ -14,7 +14,8 @@ struct MethodMetadata final {
     bool writes_state{};
     /// Whether invoking this method may change generated source files.
     bool changes_generated_source{};
-    /// Whether this read-only handler uses immutable snapshots and may run alongside other reads.
+    /// Whether this read-only handler uses request snapshots or separately synchronized bounded state and may run
+    /// alongside other reads. Handlers with unguarded shared caches or external state remain exclusive.
     bool parallel_read{};
 };
 
@@ -22,50 +23,50 @@ struct MethodMetadata final {
 [[nodiscard]] std::span<const MethodMetadata> method_metadata() noexcept {
     static constexpr std::array methods{
         MethodMetadata{"notifications/next"},
-        MethodMetadata{"analysis/catalog"},
+        MethodMetadata{"analysis/catalog", false, false, true},
         MethodMetadata{"analysis/start", true},
         MethodMetadata{"cfg/get"},
         MethodMetadata{"debug/attach"},
         MethodMetadata{"debug/launch"},
         MethodMetadata{"debug/pcodeSnapshot/launch"},
         MethodMetadata{"decompiler/get"},
-        MethodMetadata{"events/facets"},
-        MethodMetadata{"events/get"},
-        MethodMetadata{"events/list"},
+        MethodMetadata{"events/facets", false, false, true},
+        MethodMetadata{"events/get", false, false, true},
+        MethodMetadata{"events/list", false, false, true},
         MethodMetadata{"function/dependencies"},
-        MethodMetadata{"function/dependents"},
-        MethodMetadata{"source/dependents"},
+        MethodMetadata{"function/dependents", false, false, true},
+        MethodMetadata{"source/dependents", false, false, true},
         MethodMetadata{"function/get"},
         MethodMetadata{"function/prototype/search"},
         MethodMetadata{"function/prototype/set", true, true},
         MethodMetadata{"function/reports/generate"},
-        MethodMetadata{"function/resolveAddress"},
+        MethodMetadata{"function/resolveAddress", false, false, true},
         MethodMetadata{"highPcode/get"},
         MethodMetadata{"instruction/delete", true},
         MethodMetadata{"instruction/override", true, true},
         MethodMetadata{"instructions/get"},
         MethodMetadata{"listing/bookmark/create", true},
         MethodMetadata{"listing/bookmark/delete", true},
-        MethodMetadata{"listing/bookmark/get"},
+        MethodMetadata{"listing/bookmark/get", false, false, true},
         MethodMetadata{"listing/bookmark/update", true},
-        MethodMetadata{"listing/bookmarks"},
+        MethodMetadata{"listing/bookmarks", false, false, true},
         MethodMetadata{"listing/breakpoint/set", true},
-        MethodMetadata{"listing/breakpoints"},
+        MethodMetadata{"listing/breakpoints", false, false, true},
         MethodMetadata{"listing/data/setType", true},
-        MethodMetadata{"listing/edges"},
-        MethodMetadata{"listing/info"},
-        MethodMetadata{"listing/range"},
-        MethodMetadata{"listing/resolvePosition"},
-        MethodMetadata{"listing/resolvePositions"},
-        MethodMetadata{"listing/settings/get"},
+        MethodMetadata{"listing/edges", false, false, true},
+        MethodMetadata{"listing/info", false, false, true},
+        MethodMetadata{"listing/range", false, false, true},
+        MethodMetadata{"listing/resolvePosition", false, false, true},
+        MethodMetadata{"listing/resolvePositions", false, false, true},
+        MethodMetadata{"listing/settings/get", false, false, true},
         MethodMetadata{"listing/settings/set", true},
-        MethodMetadata{"listing/xrefs"},
+        MethodMetadata{"listing/xrefs", false, false, true},
         MethodMetadata{"pcodeSnapshot/test"},
         MethodMetadata{"project/close", true},
         MethodMetadata{"project/create", true},
-        MethodMetadata{"project/migrationFormats"},
+        MethodMetadata{"project/migrationFormats", false, false, true},
         MethodMetadata{"project/migrate", true},
-        MethodMetadata{"project/status"},
+        MethodMetadata{"project/status", false, false, true},
         MethodMetadata{"runtimePatch/createTests", true},
         MethodMetadata{"runtimePatch/editFunction", true},
         MethodMetadata{"search/delete", true},
@@ -103,10 +104,10 @@ struct MethodMetadata final {
         MethodMetadata{"traceTestSnapshot/createAll", true},
         MethodMetadata{"taskQueue/enqueueFunctions", true},
         MethodMetadata{"taskQueue/control", true},
-        MethodMetadata{"taskQueue/list"},
-        MethodMetadata{"taskQueue/runs"},
+        MethodMetadata{"taskQueue/list", false, false, true},
+        MethodMetadata{"taskQueue/runs", false, false, true},
         MethodMetadata{"taskQueue/startDecompileAll", true},
-        MethodMetadata{"taskQueue/status"},
+        MethodMetadata{"taskQueue/status", false, false, true},
         MethodMetadata{"type/create", true, true},
         MethodMetadata{"type/delete", true, true},
         MethodMetadata{"type/get", false, false, true},
@@ -140,6 +141,15 @@ struct MethodMetadata final {
 [[nodiscard]] bool is_source_change_method(std::string_view name) noexcept {
     const auto* metadata = find_method(name);
     return metadata != nullptr && metadata->changes_generated_source;
+}
+
+/// Returns whether a catalogued read can share dispatch gates with other safe reads.
+/// Write/source-change metadata takes precedence so a catalog mistake cannot admit a mutation to shared dispatch.
+/// @param name Name used to identify, display, or resolve this value.
+[[nodiscard]] bool is_parallel_read_method(std::string_view name) noexcept {
+    const auto* metadata = find_method(name);
+    return metadata != nullptr && metadata->parallel_read && !metadata->writes_state &&
+           !metadata->changes_generated_source;
 }
 
 } // namespace recode::runtime::rpc::protocol

@@ -928,6 +928,54 @@ TEST(RuntimeInfrastructureTest, EventLogStreamsBatchesWithExactHistoryPositions)
     EXPECT_FALSE(cleanup_error);
 }
 
+/// Verifies independent event-log history traversals can hold the read gate at the same time.
+TEST(RuntimeInfrastructureTest, EventLogConcurrentHistoryReadersShareLock) {
+    const auto directory = temporary_project_path("concurrent-history-readers");
+    const auto project = core::ProjectId{"concurrent-history-project"};
+    const core::CorrelationId correlation{"concurrent-history-correlation"};
+    auto opened = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened);
+    const core::events::EventDraft draft{project, "history", "record", "HistoryRecordChanged", 1U, correlation,
+                                         std::nullopt, "runtime-test", "concurrent-history-event", "value=reader;"};
+    ASSERT_TRUE((*opened)->append(project, std::span{&draft, 1U}));
+
+    std::mutex visitors_mutex;
+    std::condition_variable visitors_changed;
+    std::size_t visitors_entered{};
+    std::atomic_size_t overlapping_visitors{};
+    std::atomic_bool visitor_timed_out{};
+    const auto read_history = [&] {
+        return (*opened)->for_each_batch_with_position(
+            project, core::Revision{1U}, 1U,
+            [&](std::span<const core::events::EventEnvelope> batch,
+                const core::contracts::EventHistoryPosition&) -> core::Result<void> {
+                EXPECT_EQ(batch.size(), 1U);
+                std::unique_lock lock{visitors_mutex};
+                ++visitors_entered;
+                visitors_changed.notify_all();
+                if (visitors_changed.wait_for(lock, std::chrono::seconds{1}, [&] { return visitors_entered == 2U; }))
+                    ++overlapping_visitors;
+                else
+                    visitor_timed_out = true;
+                return {};
+            });
+    };
+
+    auto first_reader = std::async(std::launch::async, read_history);
+    auto second_reader = std::async(std::launch::async, read_history);
+    const auto first_result = first_reader.get();
+    const auto second_result = second_reader.get();
+    EXPECT_TRUE(first_result);
+    EXPECT_TRUE(second_result);
+    EXPECT_FALSE(visitor_timed_out.load());
+    EXPECT_EQ(overlapping_visitors.load(), 2U);
+
+    (*opened)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Verifies a global-sequence tail read skips older records while retaining only the requested project's suffix.
 TEST(RuntimeInfrastructureTest, EventLogTailReadReturnsOnlyTheRequestedProjectSuffix) {
     const auto directory = temporary_project_path("tail-sequence-read");

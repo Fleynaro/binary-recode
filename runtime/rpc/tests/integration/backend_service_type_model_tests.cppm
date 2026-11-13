@@ -122,7 +122,7 @@ TEST_F(BackendServiceIntegrationTest, TypeLocationMutationKeepsTheResponseBounde
               std::string{type_id});
 }
 
-/// Verifies a type rename reserves its one generated header before mutation work can race queued regeneration.
+/// Verifies a type rename reserves its header before queued regeneration and returns the immediate invalidation path.
 TEST_F(BackendServiceIntegrationTest, TypeRenameReservesItsHeaderBeforePublishing) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
@@ -149,8 +149,10 @@ TEST_F(BackendServiceIntegrationTest, TypeRenameReservesItsHeaderBeforePublishin
     const auto elapsed = std::chrono::steady_clock::now() - started_at;
     EXPECT_LT(elapsed, std::chrono::seconds{3}) << "A one-header type rename must stay within the RPC latency budget";
     EXPECT_EQ(renamed.at("entityId").string(), std::string{type_id});
-    ASSERT_EQ(renamed.at("changedFiles").array().size(), 1U);
-    EXPECT_EQ(renamed.at("changedFiles").array().front().string(), std::string{relative_path});
+    EXPECT_TRUE(renamed.at("changedFiles").array().empty())
+        << "Type edits queue publication and return before materialization";
+    ASSERT_EQ(renamed.at("invalidatedFiles").array().size(), 1U);
+    EXPECT_EQ(renamed.at("invalidatedFiles").array().front().string(), std::string{relative_path});
 
     const auto reservation = std::ranges::find_if(captured_rename.spans(), [](const auto& span) {
         return span.name == "source.mutation.header_path_reservation";
@@ -485,6 +487,12 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
         "source/entity/location/set",
         object({{"entityKind", "type"}, {"entityId", "type.rpc.flags"}, {"role", "declaration"},
                 {"relativePath", "types/rpc-flags.h"}})));
+    const auto type_file_layout =
+        service().handle("source/file/get", object({{"relativePath", "types/rpc-flags.h"}}));
+    const auto wait_for_type_header = [&](std::int64_t minimum_updated_at_ms) {
+        static_cast<void>(wait_for_source_file_regeneration(service(), type_file_layout.at("fileId").string(),
+                                                            minimum_updated_at_ms));
+    };
     const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
     ASSERT_EQ(detail.at("fields").array().size(), 2U);
     EXPECT_EQ(detail.at("fields").array()[1].at("bitOffset").integer(), 1);
@@ -506,16 +514,35 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
     EXPECT_NE(initial_header.find("bit offset 1 | Mode bits"), std::string::npos) << initial_header;
 
+    const auto overlapping_width_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::system_clock::now().time_since_epoch())
+                                                         .count();
     const auto overlapping_width = service().handle(
-        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.ready"},
+                                           {"ownerTypeId", "type.rpc.flags"},
+                                           {"bitSize", std::int64_t{2}}}));
     EXPECT_EQ(overlapping_width.at("entityId").string(), "field.rpc.flags.ready");
-    EXPECT_FALSE(overlapping_width.at("changedFiles").array().empty());
-    EXPECT_NE(read_header().find("union {"), std::string::npos);
+    EXPECT_TRUE(overlapping_width.at("changedFiles").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(overlapping_width.at("invalidatedFiles").array(),
+                                    [](const auto& path) { return path.string() == "types/rpc-flags.h"; }));
+    wait_for_type_header(overlapping_width_requested_unix_ms);
+    const auto overlapping_header = read_header();
+    EXPECT_NE(overlapping_header.find("union alignas(4) RpcFlags {"), std::string::npos) << overlapping_header;
+    EXPECT_NE(overlapping_header.find("ready : 2;"), std::string::npos) << overlapping_header;
+    EXPECT_NE(overlapping_header.find("mode : 3;"), std::string::npos) << overlapping_header;
 
+    const auto width_edit_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count();
     const auto width_edit = service().handle(
-        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"}, {"bitSize", std::int64_t{2}}}));
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"},
+                                           {"ownerTypeId", "type.rpc.flags"},
+                                           {"bitSize", std::int64_t{2}}}));
     EXPECT_EQ(width_edit.at("entityId").string(), "field.rpc.flags.mode");
-    EXPECT_FALSE(width_edit.at("changedFiles").array().empty());
+    EXPECT_TRUE(width_edit.at("changedFiles").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(width_edit.at("invalidatedFiles").array(),
+                                    [](const auto& path) { return path.string() == "types/rpc-flags.h"; }));
+    wait_for_type_header(width_edit_requested_unix_ms);
     const auto width_edited_detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
     EXPECT_EQ(width_edited_detail.at("fields").array()[1].at("bitSize").integer(), 2);
     const auto width_edited_header = read_header();
@@ -525,32 +552,41 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     expect_rpc_error(
         [&] {
             return service().handle("source/setBitFieldSize",
-                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{0}}}));
+                                    object({{"symbolId", "field.rpc.flags.ready"},
+                                            {"ownerTypeId", "type.rpc.flags"},
+                                            {"bitSize", std::int64_t{0}}}));
         },
         -32602, "positive");
     expect_rpc_error(
         [&] {
             return service().handle("source/setBitFieldSize",
-                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{33}}}));
+                                    object({{"symbolId", "field.rpc.flags.ready"},
+                                            {"ownerTypeId", "type.rpc.flags"},
+                                            {"bitSize", std::int64_t{33}}}));
         },
         -32602, "exceeds its integer storage range");
     expect_rpc_error(
         [&] {
             return service().handle("source/setBitFieldSize",
-                                    object({{"symbolId", "type.player.field.id"}, {"bitSize", std::int64_t{2}}}));
+                                    object({{"symbolId", "type.player.field.id"},
+                                            {"ownerTypeId", "type.player"},
+                                            {"bitSize", std::int64_t{2}}}));
         },
         -32602, "not a bit-field");
 
     auto edited_fields = initial_fields;
     edited_fields[1] = bitfield("field.rpc.flags.mode", "mode", 4, 5, "Mode bits");
+    const auto type_update_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::system_clock::now().time_since_epoch())
+                                                   .count();
     const auto updated =
         service().handle("type/update", object({{"typeId", "type.rpc.flags"},
                                                 {"expectedRevision", width_edited_detail.at("revision").integer()},
                                                 {"type", object({{"fields", JsonValue{edited_fields}}})}}));
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitOffset").integer(), 4);
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);
-    // type/update invalidates its generated header; explicitly refresh before inspecting its bytes.
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", "type.rpc.flags"}})));
+    // type/update queues publication for its generated header without a follow-up refresh request.
+    wait_for_type_header(type_update_requested_unix_ms);
     const auto edited_header = read_header();
     EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
     EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
@@ -719,7 +755,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTh
                                                        {"ordinal", std::int64_t{0}}})}}}});
     static_cast<void>(create_type(grown_tail, "types/rpc-layout-grown-tail.h"));
     const auto grown_tail_retype = service().handle(
-        "source/setSymbolType", object({{"symbolId", std::string{grown_tail_field_id}}, {"newTypeId", "type.uint8"}}));
+        "source/setSymbolType",
+        object({{"symbolId", std::string{grown_tail_field_id}},
+                {"newTypeId", "type.uint8"},
+                {"ownerTypeId", std::string{grown_tail_id}},
+                {"targetKind", "field"}}));
     EXPECT_EQ(grown_tail_retype.at("entityId").string(), grown_tail_field_id);
 
     const auto source_tree = service().handle("source/tree", object({}));

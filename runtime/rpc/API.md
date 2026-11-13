@@ -43,7 +43,7 @@ Calls use the runtime API directly, including mutations, so select the intended 
 - The backend or mock Extension Host publishes one atomically written JSON manifest per instance under `%LOCALAPPDATA%\ReCode\runtime-rpc` on Windows. On other platforms the default is `$XDG_STATE_HOME/recode/runtime-rpc`, then `$HOME/.local/state/recode/runtime-rpc`. `RECODE_RPC_DISCOVERY_DIR` overrides the location. A manifest contains protocol version, instance ID, PID, process name, host, port, worktree, start time, and the bearer token. A process removes only its own manifest during orderly shutdown; after a crash, the client checks `/health` and whether the recorded PID/process name still identifies its owner, pruning only dead-process records.
 - The frontend passes the backend checkout root as `RECODE_RPC_WORKSPACE`; when absent, the server records its current working directory. This distinguishes paired checkouts and Git worktrees even when multiple VS Code windows are open.
 - `runtime/rpc/rpc-agent.bat` reads the same discovery directory. If `RECODE_RPC_DISCOVERY_DIR` is customized, set it for both the backend and the agent shell.
-- The real server serializes dispatched method handlers per RPC server instance; `notifications/next` polling is serviced separately. Tempo records the time waiting for that gate as `rpc.server.dispatch_lock_wait` (`recode.rpc.dispatch.lock_wait_us`), separately from backend handler work, so queued requests can be distinguished from slow method execution.
+- The real server runs explicitly audited read-only handlers under a shared dispatch gate, while writes and unclassified methods retain an exclusive gate; `notifications/next` polling is serviced separately. The backend applies the same fail-closed policy to its project-lifecycle and state gates. Low-level SQLite connection mutexes and the single projection/event append commit lane remain in place. Tempo records dispatch-gate wait as `rpc.server.dispatch_lock_wait` (`recode.rpc.dispatch.lock_wait_us`), separately from backend handler work, so queued requests can be distinguished from slow method execution.
 
 | Environment variable | Default | Meaning |
 |---|---|---|
@@ -60,12 +60,18 @@ The real backend logs successful write calls once at INFO with the method, opera
 
 ## Request and Response Shape
 
-HTTP dispatch allows the explicitly audited immutable read handlers `source/map`, `source/resolveAddress`,
-`source/resolveSymbol`, `source/file/get`, `source/file/search`, `global/get`, `type/get`, `type/impact`, and
-`types/get` to overlap. They read pinned project queries and request-local result buffers; shared source caches own
-their synchronization. Mutations, project lifecycle operations, listing methods with mutable presentation caches,
-and every unclassified method retain exclusive dispatch. `rpc.server.dispatch_lock_wait` records time spent waiting
-for either dispatch lane separately from backend handler duration.
+HTTP and backend dispatch allow these audited read-only handlers to overlap: `analysis/catalog`, `events/facets`,
+`events/get`, `events/list`, `function/dependents`, `function/resolveAddress`, `source/dependents`,
+`listing/bookmark/get`, `listing/bookmarks`, `listing/breakpoints`, `listing/edges`, `listing/info`, `listing/range`,
+`listing/resolvePosition`, `listing/resolvePositions`, `listing/settings/get`, `listing/xrefs`,
+`project/migrationFormats`, `project/status`, `taskQueue/list`, `taskQueue/runs`, `taskQueue/status`, `source/map`,
+`source/resolveAddress`, `source/resolveSymbol`, `source/file/get`, `source/file/search`, `global/get`, `type/get`,
+`type/impact`, and `types/get`. The bounded listing reads use per-request project snapshots; `listing/range` also protects
+its bounded P-Code LRU with a short cache mutex. The SQLite task/dependency sidecars keep their per-connection and
+transaction locks. Reads that touch unsynchronized function-snapshot caches, report generation, external trace/debug
+state, mutations, project lifecycle operations, and every unclassified method retain exclusive dispatch.
+`rpc.server.dispatch_lock_wait` records time spent waiting for either dispatch lane separately from backend handler
+duration. HTTP request admission remains bounded by the existing eight worker slots and request-body limits.
 
 Request parameters use the same DTOs as the VS Code JSON-RPC stream. The reserved object `params.__recode` carries tracing metadata and is ignored by method-specific service logic:
 
