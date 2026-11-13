@@ -1769,7 +1769,18 @@ public:
             throw RpcError{-32602, "listing edges require startPosition and endPosition"};
         if (context_.mixed_listing_count && context_.mixed_listing_page) {
             using Kind = core::contracts::ListingViewRowKind;
-            const auto total_result = context_.mixed_listing_count(show_unknown_bytes());
+            const auto total_result = [&] {
+                telemetry::Span count_span{"rpc.listing.edges.visible_count", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "rpc"};
+                auto result = context_.mixed_listing_count(show_unknown_bytes());
+                if (!result)
+                    count_span.fail(result.error(), "count_visible_listing");
+                else {
+                    count_span.attribute("recode.listing.edge.total_rows", static_cast<std::int64_t>(*result));
+                    count_span.result("counted");
+                }
+                return result;
+            }();
             if (!total_result)
                 throw RpcError{-32001, "Unable to read unified Listing count: " + total_result.error().message};
             const auto total = *total_result;
@@ -1782,10 +1793,22 @@ public:
                                                                                   static_cast<std::int64_t>(range_start))),
                            512U));
             const auto row_count = range_end - range_start;
-            const auto page = row_count == 0U
+            const auto page = [&] {
+                telemetry::Span page_span{"rpc.listing.edges.visible_page", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "rpc"};
+                auto result = row_count == 0U
                                   ? core::Result<core::contracts::ListingViewPage>{
                                         core::contracts::ListingViewPage{range_start, total, {}}}
                                   : context_.mixed_listing_page(range_start, row_count, show_unknown_bytes());
+                if (!result)
+                    page_span.fail(result.error(), "read_visible_listing_page");
+                else {
+                    page_span.attribute("recode.listing.edge.visible_row_count",
+                                        static_cast<std::int64_t>(result->rows.size()));
+                    page_span.result("loaded");
+                }
+                return result;
+            }();
             if (!page)
                 throw RpcError{-32001, "Unable to read Listing edge window: " + page.error().message};
 
@@ -1916,9 +1939,26 @@ public:
             const auto& target_reference_query = context_.control_flow_reference_pages_to
                                                      ? context_.control_flow_reference_pages_to
                                                      : context_.reference_pages_to;
-            collect(source_addresses, source_reference_query, "source");
-            if (!reference_error && scanned < reference_scan_budget && candidates.size() < candidate_limit)
-                collect(target_addresses, target_reference_query, "target");
+            {
+                telemetry::Span reference_span{"rpc.listing.edges.reference_collection",
+                                               telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "rpc"};
+                collect(source_addresses, source_reference_query, "source");
+                if (!reference_error && scanned < reference_scan_budget && candidates.size() < candidate_limit)
+                    collect(target_addresses, target_reference_query, "target");
+                reference_span.attribute("recode.listing.edge.source_address_count",
+                                         static_cast<std::int64_t>(source_addresses.size()));
+                reference_span.attribute("recode.listing.edge.target_address_count",
+                                         static_cast<std::int64_t>(target_addresses.size()));
+                reference_span.attribute("recode.listing.edge.reference_scan_count",
+                                         static_cast<std::int64_t>(scanned));
+                reference_span.attribute("recode.listing.edge.candidate_count",
+                                         static_cast<std::int64_t>(candidates.size()));
+                if (reference_error)
+                    reference_span.fail(*reference_error, reference_failure_stage);
+                else
+                    reference_span.result("collected");
+            }
 
             std::set<core::Address> endpoint_set;
             std::set<std::string> emitted_routes;
@@ -1942,6 +1982,12 @@ public:
             if (!reference_error && context_.mixed_listing_positions && !unresolved_visible_endpoints.empty()) {
                 std::vector<core::Address> unresolved(unresolved_visible_endpoints.begin(),
                                                      unresolved_visible_endpoints.end());
+                telemetry::Span position_span{"rpc.listing.edges.endpoint_positions",
+                                              telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "rpc"};
+                position_span.attribute("recode.listing.edge.endpoint_position_lookup_count",
+                                        static_cast<std::int64_t>(unresolved.size()));
+                std::size_t resolved_endpoint_count{};
                 for (std::size_t offset{}; offset < unresolved.size(); offset += 512U) {
                     const auto batch = std::span<const core::Address>{unresolved}.subspan(
                         offset, std::min<std::size_t>(512U, unresolved.size() - offset));
@@ -1958,9 +2004,17 @@ public:
                         break;
                     }
                     for (std::size_t index{}; index < positions->size(); ++index)
-                        if ((*positions)[index])
+                        if ((*positions)[index]) {
                             positions_by_address.insert_or_assign(batch[index], *(*positions)[index]);
+                            ++resolved_endpoint_count;
+                        }
                 }
+                position_span.attribute("recode.listing.edge.resolved_endpoint_count",
+                                        static_cast<std::int64_t>(resolved_endpoint_count));
+                if (reference_error)
+                    position_span.fail(*reference_error, reference_failure_stage);
+                else
+                    position_span.result("resolved");
             }
             span.attribute("recode.listing.edge.endpoint_count", static_cast<std::int64_t>(endpoints.size()));
             span.attribute("recode.listing.edge.endpoint_position_lookup_count",

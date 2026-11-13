@@ -2198,7 +2198,8 @@ public:
 
     /// Resolves a bounded address batch against one pinned rank snapshot without one SQLite query per address.
     [[nodiscard]] core::Result<std::vector<std::optional<core::contracts::ListingViewResolvedPosition>>>
-    listing_view_resolved_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const {
+    listing_view_resolved_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes,
+                                    bool include_entity_identity = true) const {
         if (addresses.size() > core::contracts::maximum_listing_query_page_size)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument, "Listing address batch exceeds 512 addresses"));
@@ -2252,9 +2253,42 @@ public:
         scope_addresses.reserve(requests_by_scope.size());
         for (const auto& [key, _] : requests_by_scope)
             scope_addresses.push_back(storage_listing::ListingScopeAddress{key.first, key.second});
+        telemetry::Span position_span{"projection.listing.position_scope_lookup",
+                                      telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "projection"};
+        position_span.attribute("recode.listing.position.address_count",
+                                static_cast<std::int64_t>(addresses.size()));
+        position_span.attribute("recode.listing.position.unique_scope_count",
+                                static_cast<std::int64_t>(scope_addresses.size()));
         const auto ranks = (*query)->view_scope_prefixes(scope_addresses, expand_unknown_bytes);
         if (!ranks)
             return std::unexpected(ranks.error());
+        std::vector<core::MemoryRegion> known_regions;
+        if (!include_entity_identity) {
+            using ScopeRange = std::pair<std::uint64_t, std::uint64_t>;
+            std::map<std::string, ScopeRange> region_query_ranges;
+            constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+            for (const auto& [key, _] : requests_by_scope) {
+                const auto scope_end = key.second > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                                           ? std::numeric_limits<std::uint64_t>::max()
+                                           : key.second + scope_size - 1U;
+                const auto [range, inserted] = region_query_ranges.try_emplace(
+                    key.first, ScopeRange{key.second, scope_end});
+                if (!inserted) {
+                    range->second.first = std::min(range->second.first, key.second);
+                    range->second.second = std::max(range->second.second, scope_end);
+                }
+            }
+            for (const auto& [address_space, range] : region_query_ranges) {
+                const core::AddressSpaceId space{address_space};
+                const auto regions = memory_regions_in_range(
+                    core::AddressRange{core::Address{space, range.first}, core::Address{space, range.second}},
+                    core::contracts::maximum_project_model_enumeration_page_size);
+                if (!regions)
+                    return std::unexpected(regions.error());
+                known_regions.insert(known_regions.end(), regions->begin(), regions->end());
+            }
+        }
         std::size_t scope_index{};
         for (const auto& [key, requested_addresses] : requests_by_scope) {
             if (!(*ranks)[scope_index]) {
@@ -2262,15 +2296,35 @@ public:
                 continue;
             }
             const auto& rank = *(*ranks)[scope_index++];
-            auto rows = listing_view_scope_rows(key.first, key.second, {},
-                                                core::contracts::QueryAccessPattern::bounded_transient);
-            if (!rows)
-                return std::unexpected(rows.error());
-            const auto& scope_rows = **rows;
-            if (scope_rows.size() != rank.compact_rows)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "Mixed Listing scope rows disagree with the persisted exact count index"));
+            std::vector<core::contracts::ListingViewRow> position_rows;
+            std::shared_ptr<const std::vector<core::contracts::ListingViewRow>> identity_rows;
+            const std::vector<core::contracts::ListingViewRow>* scope_rows_pointer{};
+            if (include_entity_identity) {
+                auto rows = listing_view_scope_rows(key.first, key.second, {},
+                                                    core::contracts::QueryAccessPattern::bounded_transient);
+                if (!rows)
+                    return std::unexpected(rows.error());
+                identity_rows = std::move(*rows);
+                if (identity_rows->size() != rank.compact_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Mixed Listing scope rows disagree with the persisted exact count index"));
+                scope_rows_pointer = identity_rows.get();
+            } else {
+                // Position-only callers need ordered addresses and instruction byte lengths. Hydrating every
+                // instruction, function, and symbol event in each remote scope makes edge decoration scale with
+                // entire 16 KiB scopes rather than with the selected endpoints.
+                auto rows = listing_view_scope_position_rows(key.first, key.second, known_regions, true);
+                if (!rows)
+                    return std::unexpected(rows.error());
+                position_rows = std::move(*rows);
+                if (position_rows.size() != rank.compact_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Position-only Listing scope rows disagree with the persisted exact count index"));
+                scope_rows_pointer = std::addressof(position_rows);
+            }
+            const auto& scope_rows = *scope_rows_pointer;
             std::vector<std::size_t> expanded_prefix;
             if (expand_unknown_bytes) {
                 expanded_prefix.resize(scope_rows.size() + 1U);
@@ -2316,46 +2370,51 @@ public:
                         address.offset - row.address.offset < row.byte_length)
                         resolved_address.offset += address.offset - row.address.offset;
                     Resolved resolved{static_cast<std::size_t>(absolute), row.kind, {}, std::move(resolved_address)};
-                    switch (row.kind) {
-                        case core::contracts::ListingViewRowKind::function_header:
-                            if (const auto* function = std::get_if<core::FunctionSnapshot>(&row.payload))
-                                resolved.entity_id = function->key.entity.value();
-                            else
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::event_corrupt,
-                                    "Function-header Listing row has no function identity"));
-                            break;
-                        case core::contracts::ListingViewRowKind::data_symbol:
-                            if (const auto* symbol = std::get_if<core::Symbol>(&row.payload))
-                                resolved.entity_id = symbol->id.value();
-                            else
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::event_corrupt,
-                                    "Data-symbol Listing row has no symbol identity"));
-                            break;
-                        case core::contracts::ListingViewRowKind::segment_header:
-                            if (const auto* region = std::get_if<core::MemoryRegion>(&row.payload))
-                                resolved.entity_id = region->id.value();
-                            else
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::event_corrupt,
-                                    "Segment-header Listing row has no memory-region identity"));
-                            break;
-                        case core::contracts::ListingViewRowKind::instruction:
-                        case core::contracts::ListingViewRowKind::unknown_bytes:
-                            break;
+                    if (include_entity_identity) {
+                        switch (row.kind) {
+                            case core::contracts::ListingViewRowKind::function_header:
+                                if (const auto* function = std::get_if<core::FunctionSnapshot>(&row.payload))
+                                    resolved.entity_id = function->key.entity.value();
+                                else
+                                    return std::unexpected(core::Error::make(
+                                        core::DiagnosticCode::event_corrupt,
+                                        "Function-header Listing row has no function identity"));
+                                break;
+                            case core::contracts::ListingViewRowKind::data_symbol:
+                                if (const auto* symbol = std::get_if<core::Symbol>(&row.payload))
+                                    resolved.entity_id = symbol->id.value();
+                                else
+                                    return std::unexpected(core::Error::make(
+                                        core::DiagnosticCode::event_corrupt,
+                                        "Data-symbol Listing row has no symbol identity"));
+                                break;
+                            case core::contracts::ListingViewRowKind::segment_header:
+                                if (const auto* region = std::get_if<core::MemoryRegion>(&row.payload))
+                                    resolved.entity_id = region->id.value();
+                                else
+                                    return std::unexpected(core::Error::make(
+                                        core::DiagnosticCode::event_corrupt,
+                                        "Segment-header Listing row has no memory-region identity"));
+                                break;
+                            case core::contracts::ListingViewRowKind::instruction:
+                            case core::contracts::ListingViewRowKind::unknown_bytes:
+                                break;
+                        }
                     }
                     positions[input_index] = std::move(resolved);
                 }
             }
         }
+        position_span.attribute("recode.listing.position.completed_scope_count",
+                                static_cast<std::int64_t>(scope_index));
+        position_span.result("positions_resolved");
         return positions;
     }
 
     /// Resolves a bounded address batch to positions without hydrating full page rows a second time.
     [[nodiscard]] core::Result<std::vector<std::optional<std::size_t>>>
     listing_view_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const override {
-        const auto resolved = listing_view_resolved_positions(addresses, expand_unknown_bytes);
+        const auto resolved = listing_view_resolved_positions(addresses, expand_unknown_bytes, false);
         if (!resolved)
             return std::unexpected(resolved.error());
         std::vector<std::optional<std::size_t>> positions;
