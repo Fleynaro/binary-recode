@@ -829,7 +829,8 @@ public:
                                                           bool include_high_pcode_source_nodes = false,
                                                           bool include_namespace_entries = false,
                                                           const core::GeneratedSourceFile* indexed_file_layout =
-                                                              nullptr) const;
+                                                              nullptr,
+                                                          bool include_instruction_mappings = true) const;
 
     /// Adds bounded namespace-wrapper mappings for the selected member of one grouped generated header.
     /// @param response One selected function's existing source-map response.
@@ -848,7 +849,8 @@ public:
                                                           GeneratedArtifactHandle artifact,
                                                           bool include_high_pcode_source_nodes = false,
                                                           const core::GeneratedSourceFile* indexed_file_layout =
-                                                              nullptr) const;
+                                                              nullptr,
+                                                          bool include_instruction_mappings = true) const;
 
     /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
     /// @param params JSON-RPC parameter object supplied by the caller.

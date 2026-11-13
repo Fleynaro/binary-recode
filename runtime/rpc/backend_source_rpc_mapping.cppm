@@ -97,9 +97,11 @@ void BackendSourceRpcService::remap_source_map_ranges(JsonValue::Array& values, 
 
 [[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(
     const core::FunctionSnapshot& function, std::string_view path, bool include_high_pcode_source_nodes,
-    bool include_namespace_entries, const core::GeneratedSourceFile* indexed_file_layout) const {
+    bool include_namespace_entries, const core::GeneratedSourceFile* indexed_file_layout,
+    bool include_instruction_mappings) const {
     auto response = generated_function_source_map(function, path, generated_function_artifact(function),
-                                                  include_high_pcode_source_nodes, indexed_file_layout);
+                                                  include_high_pcode_source_nodes, indexed_file_layout,
+                                                  include_instruction_mappings);
     if (include_namespace_entries && std::filesystem::path{path}.extension() == ".h")
         append_grouped_function_namespace_source_map_entries(response, function, path);
     return response;
@@ -192,7 +194,8 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
 
 [[nodiscard]] JsonValue BackendSourceRpcService::generated_function_source_map(
     const core::FunctionSnapshot& function, std::string_view path, GeneratedArtifactHandle artifact,
-    bool include_high_pcode_source_nodes, const core::GeneratedSourceFile* indexed_file_layout) const {
+    bool include_high_pcode_source_nodes, const core::GeneratedSourceFile* indexed_file_layout,
+    bool include_instruction_mappings) const {
     JsonValue::Array entries;
     JsonValue::Array mappings;
     JsonValue::Array coverage_mappings;
@@ -288,8 +291,22 @@ void BackendSourceRpcService::append_grouped_function_namespace_source_map_entri
         }
         // New artifacts already carry typed service-produced declaration maps. Older in-memory artifact
         // variants are repaired above before the editor-facing ranges are shifted into the physical file.
-        mappings = artifact->instruction_mappings;
-        coverage_mappings = artifact->instruction_coverage_mappings;
+        if (include_instruction_mappings) {
+            mappings = artifact->instruction_mappings;
+            coverage_mappings = artifact->instruction_coverage_mappings;
+        } else {
+            // Cursor-to-symbol resolution consumes only entity ranges. Copying the instruction and coverage
+            // mapping arrays here duplicates potentially large JSON trees that the resolver immediately discards.
+            telemetry::Span mapping_transfer_span{"source.map.instruction_mapping_transfer",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "source"};
+            mapping_transfer_span.attribute("recode.function.id", function.key.entity.value());
+            mapping_transfer_span.attribute("recode.source.map.instruction_mapping_count",
+                                            static_cast<std::int64_t>(artifact->instruction_mappings.size()));
+            mapping_transfer_span.attribute("recode.source.map.instruction_coverage_mapping_count",
+                                            static_cast<std::int64_t>(artifact->instruction_coverage_mappings.size()));
+            mapping_transfer_span.result("skipped_for_cursor_resolution");
+        }
     }
     bool grouped_member{};
     bool strip_member_namespace{};
@@ -1108,7 +1125,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                         source::GeneratedFunctionArtifactBuildMode::source_text);
                     if (artifact) {
                         auto mapped = generated_function_source_map(function, document_path, artifact, false,
-                                                                    indexed_file_layout);
+                                                                    indexed_file_layout, false);
                         if (include_namespace_entries && std::filesystem::path{document_path}.extension() == ".h")
                             append_grouped_function_namespace_source_map_entries(mapped, function, document_path);
                         const auto* entries = mapped.find("entries");
@@ -1137,7 +1154,8 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                     }
                 }
                 auto mapped = generated_function_source_map(function, document_path, include_pcode,
-                                                             include_namespace_entries, indexed_file_layout);
+                                                             include_namespace_entries, indexed_file_layout,
+                                                             !cursor_position.has_value());
                 function_map_span.result("function_entries_mapped");
                 return mapped;
             }};

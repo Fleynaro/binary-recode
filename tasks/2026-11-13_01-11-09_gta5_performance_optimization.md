@@ -124,3 +124,52 @@ Total wall-clock from the report start (2026-11-13 01:11:09 UTC) to the latest c
 ## Final Outcome
 
 This run found and fixed measurable source-map duplication, listing identity duplication, type-impact full-catalog scans, synchronous global-header publication, serialized audited source/type reads, and a listing bookmark batch query that took about 0.89 s because it scanned all project bookmarks. The bookmark SQL now performs exact indexed seeks and its RPC contract documents the complexity; the focused C++ module build passed. Real GTA5 migration completed, representative RPC workflows were exercised, type/global/field probes were restored, and the task queue is idle. The active backend remains on the pre-fix executable because the already-open elevated profile denied replacement; the page-first bookmark query and shared read lane therefore still need one normal `dev:extension:gta5` restart and live RPC/Tempo comparison. A normal-close request has been sent; the old process remains active and the user response is still outstanding. Cold Listing scope materialization remains about 154 ms, `type/get` is near but below the 1 s average target on the latest sample, and the attempted type move remains safely blocked until function-source dependency coverage is complete. No schema change was introduced for the bookmark fix; earlier type-reference work uses projection schema 22, so older development projects require recreation/remigration.
+
+## Follow-Up Record — Slow `source/resolveSymbol` Operation
+
+### Task Statement
+
+Investigate the user-reported slow operation `op_68a7f31c-51b7-4875-8cc1-63a350b1df06` in Grafana/Tempo, identify the work responsible for its latency, fix the measured source-map bottleneck, rebuild and launch the `dev:extension:gta5` profile, and repeat the same cursor-resolution RPC plus a normal source-map RPC. Preserve correct symbol resolution and instruction-navigation mappings, and keep the representative direct RPC calls under two seconds.
+
+### Execution Timeline
+
+- Follow-up duration was approximately 13 minutes, from an estimated 10:50 UTC resume to the final check at 11:03:38 UTC. The exact resume time was not recorded.
+- The previously captured Tempo trace `4ffae8cc1fc380c2a92fd05066ce351a` for `op_68a7f31c-51b7-4875-8cc1-63a350b1df06` measured 8,159.7 ms end-to-end, including about 2,557 ms before backend receipt; 5,602.0 ms in the backend handler; 5,212.6 ms in `rpc.source.map`; and 4,501.0 ms in `source.map.function_entry_build` for `FUN_140A9244C`. Inside the function-map span, the source-text and complete-map passes each had a generated-file-by-ID lookup of about 371 ms and 356 ms, followed by about 1.9 s and 1.8 s of uninstrumented map work. Backend dispatcher-lock wait was about 0.006 ms, so the trace did not indicate a held dispatcher lock.
+- Added a cursor-resolution mode that builds only symbol ranges and skips deep copies of instruction and coverage mapping JSON arrays. The normal `source/map` response retains those arrays.
+- Closed the clean, elevated Extension Development Host with its normal window-close message after automated key and click input did not close it. The backend exited; no source files were dirty.
+- `pnpm run dev:extension:gta5` succeeded in approximately 116.4 s, including a 9.57 s frontend bundle build and an incremental 218-step production backend build. The launcher reused the existing GTA5 project and entered ready mode; it did not rerun migration.
+- Repeated `source/resolveSymbol` on the same function and body cursor. The cold request returned `xStack_24` at line 31, characters 2–11; a warm repeat returned the same identity and range.
+- Called `source/map` without a cursor to verify the ordinary navigation response, then checked `taskQueue/status`.
+
+### Implementation Details
+
+- [backend_source_rpc_mapping.cppm](../runtime/rpc/backend_source_rpc_mapping.cppm) passes an `include_instruction_mappings` option through both function-map overloads. Cursor-based symbol resolution sets it to `false`; ordinary mapping keeps the default `true`. The resolver consumes `entries` and discards the instruction arrays, so these copies did no useful work for `source/resolveSymbol`.
+- [backend_source_rpc.cppm](../runtime/rpc/service/backend_source_rpc.cppm) declares the optional mapping-transfer flag with a compatibility-preserving default.
+- [sqlite_connection.cppm](../runtime/storage/sqlite_connection.cppm) adds targeted timing for generated-source-file-by-ID SQL, separating SQLite statement-mutex wait from query execution. That specific SQL span did not appear in the new cursor-resolution trace.
+- The cursor trace reported two mapping-transfer spans marked `skipped_for_cursor_resolution`; the complete-map pass counted 29 instruction mappings and 8 coverage mappings that were intentionally not copied into the symbol-only response. The non-cursor RPC returned all 29 instruction mappings and all 8 coverage mappings.
+- The change adds no persistent cache or project-wide index. It removes temporary JSON copies from one requested function map; retained RAM and disk usage do not increase.
+
+### Problems and Resolutions
+
+- The original trace ID was no longer retrievable from Tempo during this follow-up, and TraceQL search by the supplied operation ID returned no trace. The previously captured span timings above were retained in the active task context and used for the before comparison.
+- The elevated VS Code host did not respond to three `@oai/sky` key/click attempts. A process-level normal close message succeeded in 1.2 s and released the backend executable.
+- The first status/diff command used `C:\RE` instead of the repository root and failed in about 0.2 s; rerunning from `C:\RE\re` succeeded. `rpc-agent.bat help` returned its supported-command usage in about 0.6 s; `discover` and `call-base64` were used instead.
+- The old trace also showed about 2.56 s between the extension client timestamp and backend receipt. This is separate from backend map construction. Current direct `rpc-agent` calls use the backend HTTP endpoint and therefore do not reproduce the extension host's stdio send path. The current queue snapshot was idle, but the extension-side interval was not remeasured end to end in this follow-up.
+
+### Validation
+
+- `pnpm run dev:extension:gta5` — passed; production backend and frontend built, and the GTA5 profile reopened in ready mode using the existing project.
+- Cold `source/resolveSymbol` RPC: operation `op_979a2df71017443981f8d213cd13d46a`, trace `4ea577596b374d7c9a7380699d53ae5f`; direct client wall 1,324 ms, Tempo backend server 823.5 ms, `source.map.function_entry_build` 66.1 ms. Correct result: local symbol `xStack_24`.
+- Warm `source/resolveSymbol` RPC: operation `op_20dc4c95c0a8479db06b2e372d5b67a9`, trace `1932c67356a9a85b395442fb64879d94`; direct client wall 1,247 ms, backend server 770.9 ms, function-entry map 30.5 ms. Same symbol and range.
+- Non-cursor `source/map`: operation `op_e0798f0bab7546ecbc953f796a0cc373`, trace `52a342688e7701ce8c8ec87a49c6cc8f`; direct client wall 1,226 ms, backend server 741.5 ms; 118 symbol entries, 29 instruction mappings, and 8 coverage mappings.
+- `taskQueue/status`: operation `op_e6dc63547a4d4a7fbecd082ece95a452`, trace `ab23cdd2205c90c479ec98a3294343a1`; 495 ms direct client wall, zero active workers, pending, running, retry-wait, or failed tasks.
+- `git diff --check` — passed. No test suite was run; the requested profile build and live RPC/Tempo checks were used for this performance change, and no tests were requested.
+- The follow-up build command lasted about 116.4 s. The direct RPC calls took 1.324 s, 1.247 s, 1.226 s, and 0.495 s. No additional retry build was needed. Build/relaunch waiting was the main elapsed-time cost; the initial wrong-directory command, unsupported `help` command, and nonresponsive UI-input attempts accounted for under 3 s of measured tooling time, excluding brief human/tool transition time. No parallel-agent, worktree, or merge conflicts occurred.
+
+### Performance and Process Reflection
+
+The source-map backend time fell from 5,212.6 ms in the captured slow trace to 823.5 ms on the cold live call and 770.9 ms on the warm call, an 84–85% reduction. The expensive function-entry span fell from 4,501.0 ms to 66.1 ms cold and 30.5 ms warm. The three measured server RPCs averaged about 779 ms; each direct client call stayed between 1.23 and 1.33 s. The regular source-map response remained complete. The full launcher build took 116.4 s because CMake rebuilt 218 steps after the recent source changes; rerunning a narrower compile would not have launched the production profile needed for live Tempo validation. No tests were run. For a similar follow-up, record the exact resume time and capture the extension's stdio client span alongside the backend trace so pre-receive waits can be attributed without relying on an HTTP RPC control path.
+
+### Final Outcome
+
+The measured backend source-map bottleneck for `op_68a7f31c-51b7-4875-8cc1-63a350b1df06` was removed from the cursor-resolution path and live-validated on the GTA5 profile. The same symbol now resolves correctly in about 0.77–0.82 s server-side, while ordinary `source/map` still returns instruction navigation data in about 0.74 s server-side. No decompilation queue backlog was present. The separate 2.56 s pre-backend interval from the old trace was not proven to be caused by the task queue and remains unverified through the extension-host stdio path. Other unrelated pending live checks from the broader GTA5 optimization report remain outside this follow-up.

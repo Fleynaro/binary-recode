@@ -1077,7 +1077,25 @@ private:
     [[nodiscard]] core::Result<std::vector<std::vector<std::string>>> query_text_rows_impl(
         std::string_view sql, std::span<const std::string> values, bool capture_span) const {
         const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const bool instrument_generated_source_file_id =
+            !capture_span && sql.find("generated_source_files WHERE project_id=? AND file_id=?") !=
+                                 std::string_view::npos;
+        std::optional<telemetry::Span> generated_source_file_query_span;
+        if (instrument_generated_source_file_id) {
+            generated_source_file_query_span.emplace("storage.sqlite_connection.generated_source_file_id",
+                                                      telemetry::current_operation_id(),
+                                                      telemetry::SpanKind::client, "storage");
+            generated_source_file_query_span->attribute("recode.storage.sqlite.query_shape",
+                                                        "generated_source_file_by_id");
+        }
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
         const std::scoped_lock lock{statement_mutex_};
+        const auto mutex_acquired = std::chrono::steady_clock::now();
+        if (generated_source_file_query_span)
+            generated_source_file_query_span->attribute(
+                "recode.storage.sqlite.statement_mutex_wait_us",
+                std::chrono::duration_cast<std::chrono::microseconds>(mutex_acquired - mutex_wait_started).count());
+        const auto query_execution_started = mutex_acquired;
         // PRAGMA reads and row-producing schema operations share this API, so invalidate conservatively before use.
         if (invalidates_schema)
             invalidate_statements_locked();
@@ -1133,6 +1151,16 @@ private:
         }
         if (span)
             span->attribute("db.response.returned_rows", static_cast<std::int64_t>(rows.size()));
+        if (generated_source_file_query_span) {
+            generated_source_file_query_span->attribute(
+                "recode.storage.sqlite.query_execution_us",
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      query_execution_started)
+                    .count());
+            generated_source_file_query_span->attribute("recode.storage.sqlite.returned_rows",
+                                                        static_cast<std::int64_t>(rows.size()));
+            generated_source_file_query_span->result("query_completed");
+        }
         return rows;
     }
 
