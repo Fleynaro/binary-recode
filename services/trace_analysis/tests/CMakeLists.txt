@@ -13,5 +13,7 @@ target_link_libraries(trace_analysis_tests PRIVATE
 )
 target_compile_features(trace_analysis_tests PRIVATE cxx_std_23)
 
-add_test(NAME trace_analysis_tests COMMAND trace_analysis_tests)
+recode_add_gtest_test(trace_analysis_tests trace_analysis_tests
+    STRESS_EXCLUSIONS "TraceInvocationSets.HandlesOneMillionRowsWithLinearMergeOperations"
+)
 set_tests_properties(trace_analysis_tests PROPERTIES TIMEOUT 180)

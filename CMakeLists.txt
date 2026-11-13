@@ -88,6 +88,32 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
 
+option(RECODE_ENABLE_STRESS_TESTS
+    "Include opt-in scale and stress GoogleTests in registered backend test runs"
+    OFF
+)
+
+function(recode_add_gtest_test test_name target_name)
+    set(one_value_arguments WORKING_DIRECTORY)
+    set(multi_value_arguments STRESS_EXCLUSIONS)
+    cmake_parse_arguments(RECODE_GTEST "" "${one_value_arguments}" "${multi_value_arguments}" ${ARGN})
+    if(NOT TARGET "${target_name}")
+        message(FATAL_ERROR "recode_add_gtest_test received unknown target '${target_name}'.")
+    endif()
+    list(JOIN RECODE_GTEST_STRESS_EXCLUSIONS ":" _stress_exclusion_filter)
+
+    add_test(NAME "${test_name}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DRECODE_GTEST_EXECUTABLE=$<TARGET_FILE:${target_name}>"
+            "-DRECODE_GTEST_ENABLE_STRESS_TESTS=${RECODE_ENABLE_STRESS_TESTS}"
+            "-DRECODE_GTEST_STRESS_EXCLUSIONS=${_stress_exclusion_filter}"
+            -P "${CMAKE_SOURCE_DIR}/scripts/run_gtest_with_optional_stress.cmake"
+    )
+    if(RECODE_GTEST_WORKING_DIRECTORY)
+        set_tests_properties("${test_name}" PROPERTIES WORKING_DIRECTORY "${RECODE_GTEST_WORKING_DIRECTORY}")
+    endif()
+endfunction()
+
 set(RECODE_TEST_SNAPSHOT_MODE "VERIFY" CACHE STRING
     "Test Markdown snapshot behavior: VERIFY creates missing baselines and compares existing ones; REWRITE replaces baselines"
 )

@@ -176,6 +176,10 @@ endif()
 # serial 400+ second CTest entry while preserving one execution of every registered test.
 set(RECODE_RUNTIME_RPC_TEST_SHARD_COUNT 4)
 set(RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER "BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints")
+if(NOT RECODE_ENABLE_STRESS_TESTS)
+    string(APPEND RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER
+        ":RuntimeRpcGeneratedSourceRepository.BuildsBoundedTrigramIndexForMigrationScaleGlobals")
+endif()
 foreach(shard_index RANGE 0 3)
     if(shard_index EQUAL 0)
         set(shard_test_name recode_runtime_rpc_tests)

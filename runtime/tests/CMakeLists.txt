@@ -31,7 +31,11 @@ if(BUILD_TESTING)
         RECODE_RUNTIME_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/runtime"
         RECODE_INSTRUCTION_CHUNK_SELF_PATH="$<TARGET_FILE:recode_runtime_tests>"
     )
-    add_test(NAME recode_runtime_tests COMMAND recode_runtime_tests)
+    recode_add_gtest_test(recode_runtime_tests recode_runtime_tests
+        STRESS_EXCLUSIONS
+            "RuntimeDependencyIndex.TwoHundredThousandFunctionLookupUsesBoundedPages"
+            "RuntimeDependencyIndex.SourceFileReverseLookupPagesFortyThousandTypesWithoutProjectScan"
+    )
     # This target contains the full persistence/query regression suite (214 cases); allow its bounded recovery
     # fixtures to finish even when CTest runs the registered executables serially.
     set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 300)

@@ -55,5 +55,7 @@ if(BUILD_TESTING)
         GTest::gtest_main
     )
     target_compile_features(source_materialization_tests PRIVATE cxx_std_23)
-    add_test(NAME source_materialization_tests COMMAND source_materialization_tests)
+    recode_add_gtest_test(source_materialization_tests source_materialization_tests
+        STRESS_EXCLUSIONS "TypeDependencyClosure.RejectsClosuresOverFiftyThousandUniqueTypesBeforeQuerying"
+    )
 endif()

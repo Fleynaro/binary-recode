@@ -32,7 +32,8 @@ target_compile_definitions(global_dfg_tests PRIVATE
 )
 target_link_libraries(global_dfg_tests PRIVATE Psapi)
 
-add_test(NAME global_dfg_tests COMMAND global_dfg_tests)
-set_tests_properties(global_dfg_tests PROPERTIES
+recode_add_gtest_test(global_dfg_tests global_dfg_tests
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    STRESS_EXCLUSIONS
+        "GlobalDfgScale.*:GlobalDfgCallBoundary.LargeMutualRecursionSolvesAndRetractsInputSummary:GlobalDfgReturnRelaySummaries.ResolvesTenThousandRelaysAndKeepsRepeatedCallSitesSeparate"
 )

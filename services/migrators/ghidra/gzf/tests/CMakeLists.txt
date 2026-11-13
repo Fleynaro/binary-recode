@@ -11,4 +11,6 @@ target_compile_features(ghidra_gzf_migrator_tests PRIVATE cxx_std_23)
 target_compile_definitions(ghidra_gzf_migrator_tests PRIVATE
     GZF_TEST_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/tests/data/test_analyzers_integration.exe.gzf"
 )
-add_test(NAME ghidra_gzf_migrator_tests COMMAND ghidra_gzf_migrator_tests)
+recode_add_gtest_test(ghidra_gzf_migrator_tests ghidra_gzf_migrator_tests
+    STRESS_EXCLUSIONS "GzfArchiveReaderTest.LargeArchiveStreamingExtractionDiagnostic"
+)

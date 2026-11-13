@@ -60,9 +60,15 @@ target_compile_definitions(class_recovery_tests PRIVATE
     RECODE_GLOBAL_DFG_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/global_dfg"
     RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests/reports"
 )
-add_test(NAME class_recovery_tests COMMAND class_recovery_tests)
-set_tests_properties(class_recovery_tests PROPERTIES
+recode_add_gtest_test(class_recovery_tests class_recovery_tests
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+    STRESS_EXCLUSIONS
+        "ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer"
+        "ClassRecoveryScale.HundredThousandCallerSitesFeedSharedHandler"
+        "ClassRecoveryScale.TenThousandVirtualTargetsKeepBoundedCandidatesAndResidual"
+        "ClassRecoveryScale.FiveThousandCallsitesKeepThreeMayTargetsAndResidual"
+        "ClassRecoveryScale.TwoThousandMutuallyRecursiveFunctionsConvergeAndRetractFinalGroundedInput"
+        "ClassRecoveryScale.TwoHundredThousandFunctionInventoryKeepsPerCallContexts"
 )
 
 # Keep compact page-store tests isolated from the large integration-test module so adding storage-family coverage does

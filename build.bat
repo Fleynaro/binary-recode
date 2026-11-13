@@ -35,6 +35,7 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+set "INCLUDE_STRESS_TESTS=0"
 set "PRESERVE_TESTS_ENABLED=0"
 rem CMake build parallelism uses its native default; CTest defaults to 16 slots unless overridden.
 set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
@@ -442,6 +443,10 @@ if defined SNAPSHOT_MODE_SPECIFIED if "%RUN_TESTS%"=="0" (
     echo ERROR: --snapshot-mode requires a test-enabled build mode and --test.
     exit /b 2
 )
+if "%INCLUDE_STRESS_TESTS%"=="1" if "%RUN_TESTS%"=="0" (
+    echo ERROR: --include-stress-tests requires --test.
+    exit /b 2
+)
 if /I "%BUILD_CONFIG%"=="Debug" set "NORMALIZED_BUILD_CONFIG=Debug"
 if /I "%BUILD_CONFIG%"=="Release" set "NORMALIZED_BUILD_CONFIG=Release"
 if /I "%BUILD_CONFIG%"=="RelWithDebInfo" set "NORMALIZED_BUILD_CONFIG=RelWithDebInfo"
@@ -484,6 +489,10 @@ if "%CLEAN_BUILD%"=="1" if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 
 set "PROFILE_CMAKE_OPTION=OFF"
 if "%PROFILE_TESTS%"=="1" set "PROFILE_CMAKE_OPTION=ON"
+set "RECODE_STRESS_TESTS_OPTION=OFF"
+if "%INCLUDE_STRESS_TESTS%"=="1" set "RECODE_STRESS_TESTS_OPTION=ON"
+if "%INCLUDE_STRESS_TESTS%"=="1" echo Opt-in scale/stress tests: enabled
+if "%INCLUDE_STRESS_TESTS%"=="0" echo Opt-in scale/stress tests: disabled by default
 set "GTEST_FILTER_ENV="
 if defined GTEST_FILTER (
     set "GTEST_FILTER_ENV=GTEST_FILTER=%GTEST_FILTER%"
@@ -597,6 +606,9 @@ rem The wrapper's default is VERIFY; reconfigure only when the persistent cache 
 set "CACHED_SNAPSHOT_MODE="
 if exist "%BUILD_DIR%\CMakeCache.txt" for /f "tokens=1,* delims==" %%A in ('findstr /B /C:"RECODE_TEST_SNAPSHOT_MODE:" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_SNAPSHOT_MODE=%%B"
 if /I not "%CACHED_SNAPSHOT_MODE%"=="%SNAPSHOT_MODE%" set "NEEDS_CMAKE_CONFIGURE=1"
+set "CACHED_STRESS_TESTS_OPTION="
+if exist "%BUILD_DIR%\CMakeCache.txt" for /f "tokens=1,* delims==" %%A in ('findstr /B /C:"RECODE_ENABLE_STRESS_TESTS:BOOL=" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_STRESS_TESTS_OPTION=%%B"
+if /I not "%CACHED_STRESS_TESTS_OPTION%"=="%RECODE_STRESS_TESTS_OPTION%" set "NEEDS_CMAKE_CONFIGURE=1"
 
 if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
     echo CMake build configuration: %BUILD_CONFIG%
@@ -605,6 +617,7 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
         -DVCPKG_TARGET_TRIPLET=x64-windows ^
         -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
         -DBUILD_TESTING=%BUILD_TESTING_VALUE% ^
+        -DRECODE_ENABLE_STRESS_TESTS=%RECODE_STRESS_TESTS_OPTION% ^
         -DRECODE_TEST_SNAPSHOT_MODE=%SNAPSHOT_MODE% ^
         -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
         "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
@@ -839,13 +852,14 @@ if /I "%BUILD_ARGUMENT:~0,15%"=="--snapshot-mode" (
     if /I not "%SNAPSHOT_MODE%"=="VERIFY" if /I not "%SNAPSHOT_MODE%"=="REWRITE" set "SNAPSHOT_MODE_ERROR=--snapshot-mode must be verify or rewrite."
 )
 if /I "%~1"=="--test" set "RUN_TESTS=1"
+if /I "%~1"=="--include-stress-tests" set "INCLUDE_STRESS_TESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
 call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--snapshot-mode=verify^|rewrite] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--include-stress-tests] [--snapshot-mode=verify^|rewrite] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Default configuration: RelWithDebInfo. It uses optimized code and keeps debug information.
@@ -856,6 +870,7 @@ echo Use a module mode to build only that module.
 echo Use rpc_compile to build only the RPC library while keeping test targets configured for later focused checks.
 echo Use analyzer_cli --start followed by analyzer CLI arguments to build and launch the analyzer benchmark tool.
 echo Use all to build every target; add --test to run every registered test.
+echo Scale and stress GoogleTests are filtered from CTest by default; add --include-stress-tests with --test to run them.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
