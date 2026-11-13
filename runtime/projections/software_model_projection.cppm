@@ -97,10 +97,10 @@ public:
         return found->second.value;
     }
 
-    /// Admits a completed scope if its conservative estimate fits the shared 16 MiB interactive cache category.
+    /// Admits a completed scope if its conservative estimate fits the shared 32 MiB interactive cache category.
     [[nodiscard]] std::pair<std::shared_ptr<const Value>, bool> insert(Key key, Rows rows) {
-        constexpr std::uint64_t maximum_estimated_entry_bytes{16ULL * 1024ULL * 1024ULL};
-        constexpr std::uint64_t maximum_cache_bytes{16ULL * 1024ULL * 1024ULL};
+        constexpr std::uint64_t maximum_estimated_entry_bytes{32ULL * 1024ULL * 1024ULL};
+        constexpr std::uint64_t maximum_cache_bytes{32ULL * 1024ULL * 1024ULL};
         constexpr std::uint64_t conservative_per_row_bytes{4096U};
         constexpr std::size_t maximum_entries{8U};
         if (rows.size() > maximum_estimated_entry_bytes / conservative_per_row_bytes)

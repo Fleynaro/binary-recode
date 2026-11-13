@@ -247,7 +247,7 @@ CacheBudgetLimits::CacheBudgetLimits()
       total_mapped_bytes(512ULL * 1024ULL * 1024ULL), interactive_reserve_bytes(64ULL * 1024ULL * 1024ULL),
       bounded_transient_reserve_bytes(32ULL * 1024ULL * 1024ULL),
       category_limits{{{512ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
-                       {16ULL * 1024ULL * 1024ULL, 0U, 0U},
+                       {32ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {64ULL * 1024ULL * 1024ULL, 0U, 0U}, // generated_global_symbols

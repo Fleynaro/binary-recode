@@ -2261,7 +2261,9 @@ public:
             "ORDER BY file.relative_path DESC LIMIT 1),"
             "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
         // Keep the compact file table and FTS-selected type IDs outside the larger membership/document tables.
-        // The reverse membership and parent/field indexes then expand only rows related to those selected keys.
+        // Field documents already index their parent type name/path in FTS. Keep exact text, current-path, referenced
+        // type-name, and path-fallback matches as separate candidate sources so broad counts avoid correlated
+        // per-document path/type probes.
         const std::string candidate_cte = is_qualified_query
             ? qualified_type_candidate_cte
             : use_indexed_candidates
@@ -2271,25 +2273,32 @@ public:
                                 "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
                                 "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field')"}
                    : std::string{"WITH matching_type_ids AS MATERIALIZED ("
-              "SELECT DISTINCT d.result_id AS type_id FROM data_type_search_fts f "
+              "SELECT d.result_id AS type_id,(d.name LIKE ? ESCAPE '\\') AS name_matches,"
+              "(('types/'||d.name||'.h') LIKE ? ESCAPE '\\') AS fallback_path_matches,"
+              "NOT EXISTS(SELECT 1 FROM current_generated_source_members member WHERE "
+              "member.project_id=d.project_id AND member.entity_kind='type' AND member.role='declaration' "
+              "AND member.entity_id=d.type_id) AS missing_declaration "
+              "FROM data_type_search_fts f "
               "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
               "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field'), "
               "matching_search_rows AS MATERIALIZED ("
               "SELECT f.rowid FROM data_type_search_fts f "
               "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
-              "WHERE data_type_search_fts MATCH ? AND d.project_id=? UNION "
+              "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.search_text LIKE ? ESCAPE '\\' UNION "
               "SELECT d.rowid FROM generated_source_files file "
               "CROSS JOIN current_generated_source_members member INDEXED BY current_generated_source_members_by_file "
               "ON member.project_id=file.project_id AND member.file_id=file.file_id AND member.entity_kind='type' "
               "AND member.role='declaration' "
               "JOIN data_type_search_documents d ON d.project_id=member.project_id AND d.type_id=member.entity_id "
-              "WHERE file.relative_path LIKE ? ESCAPE '\\' UNION "
-              "SELECT d.rowid FROM matching_type_ids target "
-              "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_type "
-              "WHERE d.project_id=? AND d.category='field' AND d.type_id=target.type_id UNION "
+              "WHERE file.project_id=? AND file.relative_path LIKE ? ESCAPE '\\' UNION "
               "SELECT d.rowid FROM matching_type_ids target "
               "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_field_type "
-              "WHERE d.project_id=? AND d.category='field' AND d.field_type_id=target.type_id)"})
+              "WHERE d.project_id=? AND d.category='field' AND d.field_type_id=target.type_id "
+              "AND target.name_matches UNION "
+              "SELECT d.rowid FROM matching_type_ids target "
+              "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_type "
+              "WHERE d.project_id=? AND d.category='field' AND d.type_id=target.type_id "
+              "AND target.fallback_path_matches AND target.missing_declaration)"})
             : use_prefix_candidates
                   ? "WITH matching_search_rows AS MATERIALIZED ("
                     "SELECT d.rowid FROM data_type_search_documents d "
@@ -2306,14 +2315,16 @@ public:
         if (request.type_candidates_only)
             document_predicate += " AND d.category<>'field'";
         if (!is_qualified_query && !request.query.empty()) {
-            if (use_indexed_candidates)
+            if (use_indexed_candidates && !request.type_candidates_only) {
+                // The materialized FTS/path/type candidate CTE already contains exact text-search matches.
+            } else if (use_indexed_candidates)
                 document_predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
             else if (use_prefix_candidates)
                 document_predicate += " AND (d.name LIKE ? ESCAPE '\\' OR "
                                       "(d.category<>'field' AND d.namespace LIKE ? ESCAPE '\\'))";
             else
                 document_predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR ";
-            if (!use_prefix_candidates)
+            if (!use_prefix_candidates && !(use_indexed_candidates && !request.type_candidates_only))
                 document_predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
                                       "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
                                       "AND target.name LIKE ? ESCAPE '\\')))";
@@ -2332,8 +2343,9 @@ public:
                 if (request.type_candidates_only)
                     values = {*fts_match, project_.value()};
                 else
-                    values = {*fts_match, project_.value(), *fts_match, project_.value(), exact_pattern,
-                              project_.value(), project_.value()};
+                    values = {exact_pattern, exact_pattern, *fts_match, project_.value(), *fts_match,
+                              project_.value(), exact_pattern, project_.value(), exact_pattern, project_.value(),
+                              project_.value()};
             } else if (use_prefix_candidates) {
                 values = {project_.value(), prefix_pattern, project_.value(), prefix_pattern};
             }
@@ -2344,7 +2356,7 @@ public:
                 if (use_prefix_candidates) {
                     values.push_back(prefix_pattern);
                     values.push_back(prefix_pattern);
-                } else {
+                } else if (!use_indexed_candidates || request.type_candidates_only) {
                     values.push_back(exact_pattern);
                     values.push_back(exact_pattern);
                     values.push_back(exact_pattern);
@@ -2380,33 +2392,61 @@ public:
             count_predicate += " AND d.category=?";
             count_parameters.push_back(request.category_filter);
         }
-        const auto count_rows = connection_->query_text_rows_without_span(
-            (materialized_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group + ",COUNT(*)" +
-                count_source + count_predicate + " GROUP BY " + result_group + ";",
-            count_parameters);
+        const auto count_rows = [&]() {
+            telemetry::Span count_span{"storage.sqlite_entity_query.type_text_search.count",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            count_span.attribute("recode.storage.sqlite.type_search.strategy",
+                                 is_qualified_query ? "qualified_namespace_and_name_indexes"
+                                 : use_indexed_candidates ? "materialized_trigram_candidates"
+                                 : use_prefix_candidates ? "materialized_name_prefix_candidates"
+                                                         : "project_document_scan");
+            auto counted_rows = connection_->query_text_rows_without_span(
+                (materialized_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group +
+                    ",d.category,COUNT(*)" + count_source + count_predicate + " GROUP BY " + result_group +
+                    ",d.category ORDER BY d.category;",
+                count_parameters);
+            if (!counted_rows)
+                count_span.fail(counted_rows.error(), "count_type_text_matches");
+            else {
+                count_span.attribute("recode.storage.sqlite.type_search.category_rows",
+                                     static_cast<std::int64_t>(counted_rows->size()));
+                count_span.result("counted");
+            }
+            return counted_rows;
+        }();
         if (!count_rows) {
             span.fail(count_rows.error(), "count_type_text_matches");
             auto error = count_rows.error();
             error.message = "Type text-search count query failed: " + error.message;
             return std::unexpected(std::move(error));
         }
+        if (count_rows->size() > 16U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite type-search count exceeded its bounded document category count");
+            span.fail(error, "validate_type_text_search_category_count");
+            return std::unexpected(error);
+        }
         SqliteTypeTextSearchPage result;
+        std::vector<std::pair<std::string, std::size_t>> matching_category_counts;
+        matching_category_counts.reserve(count_rows->size());
         for (const auto& row : *count_rows) {
-            if (row.size() != 2U || row[0].empty()) {
+            if (row.size() != 3U || row[0].empty() || row[1].empty()) {
                 const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "SQLite type-search count returned an unexpected row shape");
                 span.fail(error, "validate_type_text_match_count");
                 return std::unexpected(error);
             }
             std::size_t count{};
-            const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
-            if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
+            const auto [end, parse_error] = std::from_chars(row[2].data(), row[2].data() + row[2].size(), count);
+            if (parse_error != std::errc{} || end != row[2].data() + row[2].size()) {
                 const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "SQLite type-search count is malformed");
                 span.fail(error, "parse_type_text_match_count");
                 return std::unexpected(error);
             }
-            result.category_counts.emplace(row[0], count);
+            result.category_counts[row[0]] += count;
+            matching_category_counts.emplace_back(row[1], count);
         }
 
         std::string page_predicate = predicate + " AND (?='' OR " + result_group + "=?)";
@@ -2415,37 +2455,142 @@ public:
             page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.result_id>?))";
         const auto page_group = request.type_candidates_only ? std::string_view{"'type-picker'"}
                                                               : std::string_view{result_group};
-        const std::string page_sql =
-            (materialized_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
-            "SELECT current.event_id,d.project_id,d.type_id,d.result_id,d.category,d.name,d.parent_name,"
-            "current.created_key," + std::string{page_group} + " AS result_group" + source + page_predicate +
-            "), ranked AS (SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
-            "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
-            "FROM matching) SELECT event_id,type_id,result_id,category,"
-            "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
-            "JOIN generated_source_files file ON file.project_id=member.project_id AND file.file_id=member.file_id "
-            "WHERE member.project_id=ranked.project_id AND member.entity_kind='type' AND member.role='declaration' "
-            "AND member.entity_id=ranked.type_id "
-            "ORDER BY file.relative_path DESC LIMIT 1),"
-            "'types/'||CASE WHEN ranked.category='field' THEN ranked.parent_name ELSE ranked.name END||'.h') "
-            "AS relative_path,created_key FROM ranked "
-            // Query parameters are bound as text; explicitly cast the limit because a window-expression value has no
-            // column affinity to coerce the parameter, otherwise SQLite may compare integer page numbers as types.
-            "WHERE page_number<=CAST(? AS INTEGER) ORDER BY result_group,page_number;";
-        auto page_values = search_parameters();
-        page_values.push_back(request.page_category);
-        page_values.push_back(request.page_category);
-        const bool category_filter_applies = request.filter == "types";
-        page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
-        page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
-        if (request.cursor_last_modified_at) {
-            const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
-            page_values.push_back(timestamp);
-            page_values.push_back(timestamp);
-            page_values.push_back(request.cursor_entity_id);
+        std::size_t total_match_count{};
+        for (const auto& [group, count] : result.category_counts) {
+            static_cast<void>(group);
+            total_match_count += count;
         }
-        page_values.push_back(std::to_string(request.limit));
-        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        constexpr std::size_t minimum_ordered_page_candidate_count{256U};
+        const auto ordered_page_threshold = std::max(minimum_ordered_page_candidate_count, request.limit * 8U);
+        const bool use_ordered_category_page =
+            use_indexed_candidates && !request.type_candidates_only && total_match_count >= ordered_page_threshold;
+        span.attribute("recode.storage.sqlite.type_search.page_strategy",
+                       use_ordered_category_page ? "recent_category_index_top_k"
+                                                 : "ranked_text_candidates");
+
+        std::string page_sql;
+        std::vector<std::string> page_values;
+        if (use_ordered_category_page) {
+            // The text-search count supplies the exact per-document-category cardinality. Drive each nonempty
+            // category from its recent-order index and retain at most one bounded page per category, then rank only
+            // that bounded union into the user-visible result groups.
+            std::string bounded_categories_sql;
+            for (const auto& [category, count] : matching_category_counts) {
+                if (count == 0U)
+                    continue;
+                const auto category_group = request.filter == "types"
+                                                ? std::string_view{category}
+                                                : category == "field" ? std::string_view{"fields"}
+                                                                       : std::string_view{"types"};
+                if ((!request.page_category.empty() && request.page_category != category_group) ||
+                    (request.filter == "types" && request.category_filter != "all" &&
+                     request.category_filter != category))
+                    continue;
+
+                if (!bounded_categories_sql.empty())
+                    bounded_categories_sql += " UNION ALL ";
+                bounded_categories_sql +=
+                    "SELECT * FROM (SELECT current.event_id,d.project_id,d.type_id,d.result_id,d.category,d.name,"
+                    "d.parent_name,p.created_key," + std::string{page_group} + " AS result_group "
+                    "FROM data_type_search_page_documents p INDEXED BY data_type_search_page_by_recent "
+                    "JOIN data_type_search_documents d ON d.project_id=p.project_id AND d.result_id=p.result_id "
+                    "AND d.type_id=p.type_id JOIN current_entity_events current ON current.project_id=d.project_id "
+                    "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+                    "WHERE p.project_id=? AND p.category=? AND " + page_predicate.substr(7U) + " AND "
+                    "(d.search_text LIKE ? ESCAPE '\\' OR " + relative_path +
+                    " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS(SELECT 1 FROM data_types target "
+                    "WHERE target.entity_id=d.field_type_id AND target.name LIKE ? ESCAPE '\\'))) "
+                    " ORDER BY p.created_key DESC,p.result_id ASC LIMIT CAST(? AS INTEGER))";
+
+                page_values.push_back(project_.value());
+                page_values.push_back(category);
+                page_values.push_back(project_.value());
+                page_values.push_back(request.page_category);
+                page_values.push_back(request.page_category);
+                const bool category_filter_applies = request.filter == "types";
+                page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+                page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+                if (request.cursor_last_modified_at) {
+                    const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+                    page_values.push_back(timestamp);
+                    page_values.push_back(timestamp);
+                    page_values.push_back(request.cursor_entity_id);
+                }
+                page_values.push_back(exact_pattern);
+                page_values.push_back(exact_pattern);
+                page_values.push_back(exact_pattern);
+                page_values.push_back(std::to_string(request.limit));
+            }
+
+            if (bounded_categories_sql.empty()) {
+                page_sql = "SELECT '' AS event_id,'' AS type_id,'' AS result_id,'' AS category,'' AS relative_path,"
+                           "'0' AS created_key WHERE 0;";
+            } else {
+                page_sql =
+                    "WITH bounded AS (" + bounded_categories_sql + "), ranked AS ("
+                    "SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
+                    "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
+                    "FROM bounded) SELECT event_id,type_id,result_id,category,"
+                    "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
+                    "JOIN generated_source_files file ON file.project_id=member.project_id "
+                    "AND file.file_id=member.file_id WHERE member.project_id=ranked.project_id "
+                    "AND member.entity_kind='type' AND member.role='declaration' "
+                    "AND member.entity_id=ranked.type_id ORDER BY file.relative_path DESC LIMIT 1),"
+                    "'types/'||CASE WHEN ranked.category='field' THEN ranked.parent_name ELSE ranked.name END||'.h') "
+                    "AS relative_path,created_key FROM ranked WHERE page_number<=CAST(? AS INTEGER) "
+                    "ORDER BY result_group,page_number;";
+                page_values.push_back(std::to_string(request.limit));
+            }
+        } else {
+            page_sql =
+                (materialized_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
+                "SELECT current.event_id,d.project_id,d.type_id,d.result_id,d.category,d.name,d.parent_name,"
+                "current.created_key," + std::string{page_group} + " AS result_group" + source + page_predicate +
+                "), ranked AS (SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
+                "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
+                "FROM matching) SELECT event_id,type_id,result_id,category,"
+                "COALESCE((SELECT file.relative_path FROM current_generated_source_members member "
+                "JOIN generated_source_files file ON file.project_id=member.project_id AND file.file_id=member.file_id "
+                "WHERE member.project_id=ranked.project_id AND member.entity_kind='type' AND member.role='declaration' "
+                "AND member.entity_id=ranked.type_id "
+                "ORDER BY file.relative_path DESC LIMIT 1),"
+                "'types/'||CASE WHEN ranked.category='field' THEN ranked.parent_name ELSE ranked.name END||'.h') "
+                "AS relative_path,created_key FROM ranked "
+                // Query parameters are bound as text; explicitly cast the limit because a window-expression value has no
+                // column affinity to coerce the parameter, otherwise SQLite may compare integer page numbers as types.
+                "WHERE page_number<=CAST(? AS INTEGER) ORDER BY result_group,page_number;";
+            page_values = search_parameters();
+            page_values.push_back(request.page_category);
+            page_values.push_back(request.page_category);
+            const bool category_filter_applies = request.filter == "types";
+            page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+            page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+            if (request.cursor_last_modified_at) {
+                const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+                page_values.push_back(timestamp);
+                page_values.push_back(timestamp);
+                page_values.push_back(request.cursor_entity_id);
+            }
+            page_values.push_back(std::to_string(request.limit));
+        }
+        const auto rows = [&]() {
+            telemetry::Span page_span{"storage.sqlite_entity_query.type_text_search.page",
+                                      telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            page_span.attribute("recode.storage.sqlite.type_search.strategy",
+                                is_qualified_query ? "qualified_namespace_and_name_indexes"
+                                : use_indexed_candidates ? "materialized_trigram_candidates"
+                                : use_prefix_candidates ? "materialized_name_prefix_candidates"
+                                                        : "project_document_scan");
+            auto selected_rows = connection_->query_text_rows_without_span(page_sql, page_values);
+            if (!selected_rows)
+                page_span.fail(selected_rows.error(), "read_type_text_search_page");
+            else {
+                page_span.attribute("recode.storage.sqlite.page.returned_rows",
+                                    static_cast<std::int64_t>(selected_rows->size()));
+                page_span.result("read");
+            }
+            return selected_rows;
+        }();
         if (!rows) {
             span.fail(rows.error(), "read_type_text_search_page");
             auto error = rows.error();
@@ -2491,7 +2636,19 @@ public:
             if (selected_type_ids.emplace(row[1]).second)
                 type_event_rows.push_back({row[0], row[1]});
         }
-        auto selected_events = read_verified_events(type_event_rows, "type", "TypeStateChanged");
+        auto selected_events = [&]() {
+            telemetry::Span hydrate_span{"storage.sqlite_entity_query.type_text_search.hydrate",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            auto hydrated = read_verified_events(type_event_rows, "type", "TypeStateChanged");
+            if (!hydrated)
+                hydrate_span.fail(hydrated.error(), "hydrate_type_text_search_page");
+            else {
+                hydrate_span.attribute("recode.storage.sqlite.type_search.parent_event_count",
+                                       static_cast<std::int64_t>(hydrated->size()));
+                hydrate_span.result("verified");
+            }
+            return hydrated;
+        }();
         if (!selected_events) {
             span.fail(selected_events.error(), "hydrate_type_text_search_page");
             return std::unexpected(selected_events.error());
