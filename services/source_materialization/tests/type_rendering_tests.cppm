@@ -2006,6 +2006,165 @@ TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFu
     EXPECT_EQ(header.find("extern "), std::string::npos) << header;
 }
 
+/// Verifies structure fields use the named function-pointer alias and keep the expanded ABI signature in a comment.
+TEST(SourceMaterializationTypeRendering, RendersPrototypeFieldsThroughTheirNamedType) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = int4.id,
+        .parameters = {core::DataTypeParameter{.id = "parameter.callback.value",
+                                                .name = "value",
+                                                .type_id = int4.id}},
+        .calling_convention = "cdecl"};
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "type.callback-pointer";
+    callback_pointer.name = "CallbackPointer";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.element_type = callback.id;
+    callback_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback_holder;
+    callback_holder.id = "type.callback-holder";
+    callback_holder.name = "CallbackHolder";
+    callback_holder.kind = core::DataTypeKind::structure;
+    callback_holder.size = 16U;
+    callback_holder.alignment = 8U;
+    callback_holder.fields = {core::DataTypeField{.id = "field.callback",
+                                                  .name = "callback",
+                                                  .type_id = callback.id,
+                                                  .offset = 0U,
+                                                  .length = 8U,
+                                                  .ordinal = 0U,
+                                                  .comment = "Recovered callback"},
+                              core::DataTypeField{.id = "field.callback-pointer",
+                                                  .name = "callback_pointer",
+                                                  .type_id = callback_pointer.id,
+                                                  .offset = 8U,
+                                                  .length = 8U,
+                                                  .ordinal = 1U}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {int4.id, int4}, {callback.id, callback}, {callback_pointer.id, callback_pointer},
+        {callback_holder.id, callback_holder}};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("generated-source:types/callbacks.h", "types/callbacks.h",
+                         {int4.id, callback.id, callback_holder.id})};
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .target_pointer_size = 8U,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array declarations{int4, callback, callback_holder};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/callbacks.h", context);
+
+    EXPECT_NE(header.find("using Callback = int4 (__cdecl *)(int4 value);"), std::string::npos) << header;
+    EXPECT_NE(header.find("// Prototype: int4 (__cdecl *callback)(int4)"), std::string::npos) << header;
+    EXPECT_NE(header.find("// Prototype: int4 (__cdecl *callback_pointer)(int4)"), std::string::npos) << header;
+    EXPECT_NE(header.find("Callback callback; // offset 0 | Recovered callback"), std::string::npos) << header;
+    EXPECT_NE(header.find("Callback callback_pointer; // offset 8 | No comment"), std::string::npos) << header;
+    EXPECT_EQ(header.find("(__cdecl *callback)(int4);"), std::string::npos) << header;
+}
+
+/// Verifies a prototype header is retained when cycle breaking would otherwise replace its field with byte storage.
+TEST(SourceMaterializationTypeRendering, IncludesOmittedPrototypeDependencyForStructureFields) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback-cycle";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = int4.id,
+        .parameters = {core::DataTypeParameter{.id = "parameter.callback-cycle.value",
+                                                .name = "value",
+                                                .type_id = int4.id}},
+        .calling_convention = "cdecl"};
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "type.callback-cycle-pointer";
+    callback_pointer.name = "CallbackPointer";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.element_type = callback.id;
+    callback_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback_holder;
+    callback_holder.id = "type.callback-cycle-holder";
+    callback_holder.name = "CallbackCycleHolder";
+    callback_holder.kind = core::DataTypeKind::structure;
+    callback_holder.size = 8U;
+    callback_holder.alignment = 8U;
+    callback_holder.fields = {core::DataTypeField{.id = "field.callback-cycle",
+                                                  .name = "callback",
+                                                  .type_id = callback_pointer.id,
+                                                  .offset = 0U,
+                                                  .length = 8U,
+                                                  .ordinal = 0U}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {int4.id, int4}, {callback.id, callback}, {callback_pointer.id, callback_pointer},
+        {callback_holder.id, callback_holder}};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("generated-source:types/primitives.h", "types/primitives.h", {int4.id}),
+        type_source_file("generated-source:types/callbacks.h", "types/callbacks.h", {callback.id}),
+        type_source_file("generated-source:types/structures.h", "types/structures.h", {callback_holder.id}),
+    };
+    auto omitted_dependencies = std::unordered_map<std::string, std::unordered_set<std::string>>{};
+    omitted_dependencies["types/structures.h"].emplace("types/callbacks.h");
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .target_pointer_size = 8U,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .omitted_header_dependencies = std::move(omitted_dependencies),
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array declarations{callback_holder};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/structures.h", context);
+
+    EXPECT_NE(header.find("#include \"types/callbacks.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("Callback callback; // offset 0 | No comment"), std::string::npos) << header;
+    EXPECT_EQ(header.find("std::uint8_t callback[8]"), std::string::npos) << header;
+}
+
 /// Verifies duplicate member names are resolved in the stored descriptor and rendered without materializer suffixes.
 TEST(SourceMaterializationTypeRendering, RendersPersistedResolvedMemberNames) {
     core::DataTypeDescriptor integer;

@@ -317,9 +317,23 @@ public:
             }
             return resolved;
         };
+        /// Returns the named function signature behind one direct prototype descriptor or pointer wrapper.
+        const auto function_prototype_type = [&](std::string_view type_id)
+            -> const core::DataTypeDescriptor* {
+            const auto* type = context.find_type ? context.find_type(type_id) : nullptr;
+            if (!type)
+                return nullptr;
+            if (type->kind == core::DataTypeKind::function_definition)
+                return type;
+            if (type->kind != core::DataTypeKind::pointer)
+                return nullptr;
+            const auto* pointee = context.find_type ? context.find_type(type->element_type) : nullptr;
+            return pointee && pointee->kind == core::DataTypeKind::function_definition ? pointee : nullptr;
+        };
         /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
         /// Typedefs and function aliases still need their headers even when reached through a pointer wrapper.
         std::set<std::pair<std::string, bool>> visited_dependencies;
+        std::set<std::string> forced_function_prototype_dependencies;
         const std::function<void(std::string_view, bool)> add_dependency = [&](std::string_view id, bool by_value) {
             const auto* type = context.find_type(id);
             if (!type || !visited_dependencies.emplace(type->id, by_value).second)
@@ -358,6 +372,22 @@ public:
                 for (const auto& parameter : type.function_signature->parameters)
                     add_dependency(parameter.type_id, true);
             }
+            if (type.kind == core::DataTypeKind::structure) {
+                for (const auto& field : type.fields) {
+                    const auto* prototype = function_prototype_type(field.type_id);
+                    if (!prototype)
+                        continue;
+                    const auto prototype_path = type_source_path(context, prototype->id);
+                    if (prototype_path &&
+                        std::filesystem::path{*prototype_path}.generic_string() != current_path &&
+                        dependency_is_omitted(*prototype_path)) {
+                        // An omitted cyclic include would otherwise make the pointer look unavailable and erase the
+                        // prototype name. Its header is safe to include here because aggregate forward declarations
+                        // are emitted before this file's dependency includes.
+                        forced_function_prototype_dependencies.emplace(prototype->id);
+                    }
+                }
+            }
         }
 
         std::map<std::string, const core::DataTypeDescriptor*> declarations_by_id;
@@ -365,6 +395,8 @@ public:
             declarations_by_id.emplace(type.id, &type);
         const auto declaration_available = [&](std::string_view type_id) {
             if (declarations_by_id.contains(std::string{type_id}))
+                return true;
+            if (forced_function_prototype_dependencies.contains(std::string{type_id}))
                 return true;
             const auto path = type_source_path(context, type_id);
             return path && std::filesystem::path{*path}.generic_string() != current_path &&
@@ -666,7 +698,8 @@ public:
         std::set<std::string> include_paths;
         for (const auto& dependency_id : include_dependencies)
             if (const auto path = type_source_path(context, dependency_id);
-                path && std::filesystem::path{*path}.generic_string() != current_path && !dependency_is_omitted(*path))
+                path && std::filesystem::path{*path}.generic_string() != current_path &&
+                (!dependency_is_omitted(*path) || forced_function_prototype_dependencies.contains(dependency_id)))
                 include_paths.emplace(std::filesystem::path{*path}.generic_string());
         for (const auto& include_path : include_paths)
             result += "\n#include \"" + include_path + "\"";
@@ -899,6 +932,8 @@ public:
                             const auto storage_length = std::max<std::uint32_t>(1U, field->length);
                             return "std::uint8_t " + field_name + "[" + std::to_string(storage_length) + "]";
                         }
+                        if (function_prototype_type(field->type_id) != nullptr)
+                            return context.source_type_spelling(field->type_id) + " " + field_name;
                         return context.source_type_declaration(field->type_id, field_name);
                     };
                     const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent,
@@ -919,6 +954,13 @@ public:
                                                                      (extent_mismatch && !mismatch_uses_gap));
                         const auto field_comment = field->comment.empty() ? "No comment" : comment(field->comment);
                         const auto field_annotation = "; // offset " + std::to_string(field->offset) + " | " + field_comment;
+                        if (const auto* prototype_type = function_prototype_type(field->type_id)) {
+                            // The field uses the stable alias so edits and navigation target the declared prototype;
+                            // this adjacent comment preserves the full recovered signature for source inspection.
+                            result += std::string{indent} + "// Prototype: " +
+                                      comment(context.source_type_declaration(
+                                          prototype_type->id, "*" + emitted_field_name(field))) + "\n";
+                        }
                         if (needs_storage_overlay) {
                             result += std::string{indent} + "union {\n" + std::string{indent} + "    " + declaration +
                                       field_annotation + "\n" + std::string{indent} + "    std::uint8_t " +
