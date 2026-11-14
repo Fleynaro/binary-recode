@@ -181,6 +181,22 @@ public:
         session_->set_generated_project_headers_publisher(std::move(publisher));
     }
 
+    /// Registers bounded setup and finalization callbacks for project-header source-refresh tasks.
+    void set_generated_project_header_queue_callbacks(project::GeneratedProjectHeaderLayoutPreparer layout_preparer,
+                                                       project::GeneratedProjectHeaderFinalizer finalizer) {
+        session_->set_generated_project_header_queue_callbacks(std::move(layout_preparer), std::move(finalizer));
+    }
+
+    /// Enqueues shared-header work through the existing source-refresh coordinator and file-regeneration tasks.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> enqueue_project_headers_generation() {
+        return session_->enqueue_project_headers_generation();
+    }
+
+    /// Reads the stable project-header coordinator row for task queue and source-tree lifecycle decisions.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_project_headers_task() const {
+        return session_->runtime_project_headers_task();
+    }
+
     /// Starts deferred decompilation after the backend's callback and initial analysis setup are complete.
     /// @return Success when the request is retained, or a project lifecycle/output configuration diagnostic.
     [[nodiscard]] core::Result<void> enable_decompilation_processing() const {

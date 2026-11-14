@@ -122,7 +122,7 @@ TEST(CoreGeneratedSourceTest, DeepNamespaceTypeHeaderPathsUseStableBoundedFallba
         deep_components.push_back("NamespaceComponentLong_" + std::to_string(index));
     const auto shortened = generated_source_type_header_relative_path(
         "types/ghidra", deep_components, "DeepType.h", "long::namespace::identity");
-    EXPECT_LE(shortened.generic_string().size(), 220U);
+    EXPECT_LE(shortened.generic_string().size(), 150U);
     EXPECT_TRUE(shortened.generic_string().starts_with("types/ghidra/_nested_"));
     EXPECT_TRUE(shortened.generic_string().ends_with("/DeepType.h"));
     EXPECT_EQ(shortened,

@@ -344,7 +344,7 @@ BackendSourceRpcService::generated_source_header_content(
 }
 
 [[nodiscard]] std::vector<source::SourceTreeFile>
-BackendSourceRpcService::prepare_default_global_sources(const std::map<std::string, GeneratedGlobalSymbol>& symbols, const std::shared_ptr<const core::contracts::IProjectQuery>& pinned_query, const std::shared_ptr<const SourceProjectMetadata>& metadata, const std::map<std::string, std::string>& global_aliases) const {
+BackendSourceRpcService::prepare_default_global_sources(const std::map<std::string, GeneratedGlobalSymbol>& symbols, const std::shared_ptr<const core::contracts::IProjectQuery>& pinned_query, const std::shared_ptr<const SourceProjectMetadata>& metadata, const std::map<std::string, std::string>& global_aliases, bool materialize_outputs) const {
     if (!context_.project_state.facade)
         throw RpcError{-32001, "A project must be open before assigning generated global shards."};
     const auto query = pinned_query ? pinned_query : context_.project_state.facade->query();
@@ -587,22 +587,25 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         shard_paths.push_back(file.relative_path);
     }
     for (const auto& [index, file] : files_by_shard) {
-        core::SourceMaterializedFile output;
-        static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
-                                                                   std::addressof(output)));
-        if (index == 0U && shard_paths.size() > 1U) {
-            std::vector<std::string> later_shards(shard_paths.begin() + 1, shard_paths.end());
-            output.content += "\n" + source::GeneratedSourceTextBuilder::render_global_index_file(later_shards);
-            auto later_file = std::next(files_by_shard.begin());
-            for (; later_file != files_by_shard.end(); ++later_file) {
-                const core::SourceFileIdentity identity{later_file->second.id};
-                if (std::ranges::find(output.included_source_files, identity) ==
-                    output.included_source_files.end())
-                    output.included_source_files.push_back(identity);
+        std::optional<core::SourceMaterializedFile> materialized;
+        if (materialize_outputs) {
+            core::SourceMaterializedFile output;
+            static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
+                                                                       std::addressof(output)));
+            if (index == 0U && shard_paths.size() > 1U) {
+                std::vector<std::string> later_shards(shard_paths.begin() + 1, shard_paths.end());
+                output.content += "\n" + source::GeneratedSourceTextBuilder::render_global_index_file(later_shards);
+                auto later_file = std::next(files_by_shard.begin());
+                for (; later_file != files_by_shard.end(); ++later_file) {
+                    const core::SourceFileIdentity identity{later_file->second.id};
+                    if (std::ranges::find(output.included_source_files, identity) ==
+                        output.included_source_files.end())
+                        output.included_source_files.push_back(identity);
+                }
+                output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
             }
-            output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
+            materialized = std::move(output);
         }
-        std::optional<core::SourceMaterializedFile> materialized{std::move(output)};
         result.push_back({file, std::move(materialized)});
     }
     return result;
@@ -1495,10 +1498,11 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     if (!query)
         throw RpcError{-32001, "Unable to pin the generated source header's project query."};
 
+    const auto metadata = cached_source_project_metadata(query);
     core::SourceMaterializedFile materialized;
     static_cast<void>(materialize_generated_source_header_file(file, replacement_member, replacement_text, false,
                                                                std::addressof(materialized),
-                                                               queue_missing_function_artifacts));
+                                                               queue_missing_function_artifacts, metadata.get()));
     if (file.relative_path == source::GeneratedSourceRepository::global_header_relative_path().generic_string()) {
         std::vector<std::string> later_shards;
         std::vector<core::SourceFileIdentity> included_files;

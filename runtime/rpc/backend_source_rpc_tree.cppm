@@ -27,6 +27,27 @@ namespace recode::runtime::rpc::service {
     span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
     span.attribute("recode.source.tree.function_inventory_omitted", omit_function_inventory);
     auto query = context_.project_state.facade->query()->pinned_snapshot();
+    const auto queued_project_headers = context_.project_state.facade->runtime_project_headers_task();
+    if (!queued_project_headers)
+        throw RpcError{-32001, "Unable to inspect queued project-header generation: " +
+                                   queued_project_headers.error().message};
+    if (queued_project_headers->has_value() &&
+        queued_project_headers->value().status != "completed") {
+        std::size_t type_count{};
+        if (query) {
+            const auto types = query->project_model_enumeration_page(
+                {core::contracts::ProjectModelEnumerationKind::data_types}, 0U, 1U);
+            if (!types)
+                throw RpcError{-32001, "Unable to count types while shared headers are queued: " +
+                                           types.error().message};
+            type_count = types->total_count;
+        }
+        // The project model count includes declarations that have no local body and cannot produce source. Use the
+        // dependency index only once its singleton summary covers the live revision; migration itself never waits
+        // for background indexing and reports a zero/unknown denominator until that bounded summary is ready.
+        span.attribute("recode.source.tree.defer_reason", "project_headers_task_queue");
+        return deferred_source_tree(type_count);
+    }
     const auto namespace_index_result = namespace_path_mapping_index(query);
     if (!namespace_index_result)
         throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_index_result.error().message};
@@ -39,7 +60,7 @@ namespace recode::runtime::rpc::service {
         if (type_page && core::contracts::validate_project_model_enumeration_page(
                              *type_page, core::contracts::ProjectModelEnumerationKind::data_types, 0U, 1U)) {
             span.attribute("recode.source.tree.defer_reason", "large_function_catalog");
-            return deferred_source_tree(type_page->total_count, context_.query_state.project_function_count);
+            return deferred_source_tree(type_page->total_count);
         }
     }
     if (!generation_finalizer && (background_generation || omit_function_inventory) && query &&
@@ -52,37 +73,7 @@ namespace recode::runtime::rpc::service {
             types->total_count > synchronous_catalog_limit) {
             const auto file_count = types->total_count;
             span.attribute("recode.source.tree.defer_reason", "large_type_catalog");
-            auto source_function_count = context_.query_state.project_function_count;
-            if (function_generation_allowed) {
-                // The type catalog may be too large for a synchronous tree response while the function catalog
-                // is still small enough to count safely. Keep progress restricted to local body-backed functions.
-                source_function_count = 0U;
-                constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
-                std::size_t offset{};
-                std::optional<std::size_t> expected_total;
-                while (!expected_total || offset < *expected_total) {
-                    const auto page = query->project_model_enumeration_page(
-                        {core::contracts::ProjectModelEnumerationKind::functions}, offset, page_size);
-                    if (!page)
-                        throw RpcError{-32000, page.error().message};
-                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                            *page, core::contracts::ProjectModelEnumerationKind::functions, offset, page_size,
-                            expected_total);
-                        !valid)
-                        throw RpcError{-32000, valid.error().message};
-                    const auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows);
-                    if (functions == nullptr)
-                        throw RpcError{-32000, "Project function page returned a different row family"};
-                    expected_total = page->total_count;
-                    for (const auto& function : *functions)
-                        if (source::is_function_source_candidate(function))
-                            ++source_function_count;
-                    if (functions->empty())
-                        break;
-                    offset += functions->size();
-                }
-            }
-            return deferred_source_tree(file_count, source_function_count);
+            return deferred_source_tree(file_count);
         }
     }
     std::vector<std::string> no_code_function_ids;
@@ -811,11 +802,35 @@ namespace recode::runtime::rpc::service {
                        : !context_.source_state.generation_errors.empty() ? "partial"
                        : context_.source_state.generation_complete        ? "complete"
                                                                           : "idle";
+    auto total_functions = context_.source_state.generation_total_functions;
+    if (total_functions == 0U &&
+        context_.source_state.generation_project_id == context_.project_state.descriptor.id) {
+        if (const auto indexed_count = current_indexed_source_function_count())
+            total_functions = *indexed_count;
+    }
     return object(
         {{"state", state},
          {"completedFunctions", static_cast<std::int64_t>(context_.source_state.generation_completed_functions)},
-         {"totalFunctions", static_cast<std::int64_t>(context_.source_state.generation_total_functions)},
+         {"totalFunctions", static_cast<std::int64_t>(total_functions)},
          {"errors", std::move(errors)}});
+}
+
+[[nodiscard]] std::optional<std::size_t> BackendSourceRpcService::current_indexed_source_function_count() const {
+    if (!context_.project_state.facade)
+        return std::nullopt;
+    const auto query = context_.project_state.facade->query();
+    if (!query)
+        return std::nullopt;
+    const auto revision = query->current_revision().value;
+    const auto backfill = context_.project_state.facade->runtime_dependency_backfill_progress();
+    const auto work = context_.project_state.facade->runtime_decompilation_work_summary();
+    if (!backfill || !work || !backfill->has_value())
+        return std::nullopt;
+    const auto& progress = backfill->value();
+    if (!progress.enumeration_complete || progress.project_revision != revision ||
+        work->indexed_revision != revision || work->eligible_functions != progress.total_functions)
+        return std::nullopt;
+    return static_cast<std::size_t>(work->eligible_functions);
 }
 
 void BackendSourceRpcService::start_function_source_generation(std::shared_ptr<api::ProjectFacade> facade, std::size_t function_count,

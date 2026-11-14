@@ -143,7 +143,8 @@ struct GeneratedTypeFunctionOwner final {
 [[nodiscard]] inline std::filesystem::path generated_source_type_header_relative_path(
     std::string_view source_root, std::span<const std::string> namespace_components,
     std::string_view header_file_name, std::string_view stable_namespace_identity) {
-    constexpr std::size_t maximum_relative_header_path_bytes{220U};
+    // Leave room for a typical project root and the `recode` directory in a Windows MAX_PATH output path.
+    constexpr std::size_t maximum_relative_header_path_bytes{150U};
     auto path = std::filesystem::path{source_root};
     for (const auto& component : namespace_components)
         path /= component;

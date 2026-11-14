@@ -75,7 +75,7 @@ struct GeneratedSourceMemberMove final {
     return {committed->value, std::move(previous), std::move(target), true};
 }
 
-[[nodiscard]] JsonValue BackendSourceRpcService::deferred_source_tree(std::size_t type_count, std::size_t function_count) {
+[[nodiscard]] JsonValue BackendSourceRpcService::deferred_source_tree(std::size_t type_count) {
     telemetry::Span span{"source.workspace_tree.defer_large_project", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     const auto project_id = context_.project_state.descriptor.id;
@@ -95,6 +95,7 @@ struct GeneratedSourceMemberMove final {
     }
 
     const auto current_source_version = source_version();
+    const auto function_count = current_indexed_source_function_count().value_or(0U);
     if (context_.source_state.generation_project_id != project_id) {
         context_.source_state.generation_project_id = project_id;
         context_.source_state.generation_pending = false;
@@ -104,6 +105,10 @@ struct GeneratedSourceMemberMove final {
         context_.source_state.generation_total_functions = function_count;
         context_.source_state.generation_errors.clear();
         context_.source_state.generation_repair_attempts = 0U;
+    } else if (context_.source_state.generation_total_functions == 0U && function_count != 0U) {
+        // The first migration response may precede dependency-index backfill. Refresh deferred progress on later
+        // workspace initialization once the exact indexed count becomes available.
+        context_.source_state.generation_total_functions = function_count;
     }
     span.attribute("recode.source.workspace_tree.deferred", true);
     span.attribute("recode.source.workspace_tree.type_count", static_cast<std::int64_t>(type_count));
@@ -174,12 +179,10 @@ struct GeneratedSourceMemberMove final {
             "recode.source.workspace_tree.function_inventory_sync_limit",
             static_cast<std::int64_t>(source::synchronous_workspace_function_inventory_limit));
         function_inventory_span.result("function_inventory_omitted");
-        const auto function_count =
-            functions ? functions->total_count : context_.query_state.project_function_count;
-        return deferred_source_tree(page->total_count, function_count);
+        return deferred_source_tree(page->total_count);
     }
 
-    return deferred_source_tree(page->total_count, context_.query_state.project_function_count);
+    return deferred_source_tree(page->total_count);
 }
 
 [[nodiscard]] JsonValue BackendSourceRpcService::generated_source_file_search(const JsonValue& params) const {

@@ -1317,10 +1317,113 @@ struct DecompileAllFunctionsTask final {
     std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
 
+/// Stores a restart-safe bounded cursor and one page of shared project headers for the source-refresh coordinator.
+struct ProjectHeadersTask final {
+    std::uint64_t project_revision{};
+    std::string phase{"prepare"};
+    std::string path_cursor;
+    std::string page_next_path_cursor;
+    std::vector<recode::core::SourceFileIdentity> page_source_files;
+    bool page_has_more{};
+    bool page_enqueued{};
+    std::uint64_t discovered_files{};
+    std::uint64_t completed_files{};
+    std::uint64_t failed_files{};
+    std::uint64_t completed_project_revision{};
+};
+
 /// Bounds the number of identity/fingerprint pairs retained by the persistent all-functions coordinator.
 inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 /// Keeps enough distinct output files in flight to saturate the source workers' 14 x 50 work-unit capacity.
 inline constexpr std::size_t maximum_decompile_all_source_file_page_size{1'000U};
+/// Limits one project-header coordinator page so task payloads and child-count queries stay bounded.
+inline constexpr std::size_t maximum_project_header_file_page_size{100U};
+
+/// Identifies one shared project-header generation under the existing source-refresh coordinator.
+[[nodiscard]] std::string serialize_project_headers_parameters() {
+    return R"({"scope":"project_headers"})";
+}
+
+/// Serializes the coordinator cursor and currently admitted bounded child page.
+[[nodiscard]] std::string serialize_project_headers_task(const ProjectHeadersTask& task) {
+    nlohmann::json files = nlohmann::json::array();
+    for (const auto& identity : task.page_source_files)
+        files.push_back(identity.id);
+    return nlohmann::json{{"schemaVersion", 1},
+                          {"projectRevision", task.project_revision},
+                          {"phase", task.phase},
+                          {"pathCursor", task.path_cursor},
+                          {"pageNextPathCursor", task.page_next_path_cursor},
+                          {"pageSourceFiles", std::move(files)},
+                          {"pageHasMore", task.page_has_more},
+                          {"pageEnqueued", task.page_enqueued},
+                          {"discoveredFiles", task.discovered_files},
+                          {"completedFiles", task.completed_files},
+                          {"failedFiles", task.failed_files},
+                          {"completedProjectRevision", task.completed_project_revision}}
+        .dump();
+}
+
+/// Parses only bounded project-header coordinator state persisted by the current project session.
+[[nodiscard]] std::optional<ProjectHeadersTask> parse_project_headers_task(std::string_view payload,
+                                                                            std::string* failure_reason = nullptr) {
+    const auto reject = [failure_reason](std::string_view reason) -> std::optional<ProjectHeadersTask> {
+        if (failure_reason != nullptr)
+            *failure_reason = reason;
+        return std::nullopt;
+    };
+    const auto json = nlohmann::json::parse(payload, nullptr, false);
+    if (json.is_discarded() || !json.is_object())
+        return reject("payload is not a JSON object");
+    if (!json.contains("schemaVersion") || !json["schemaVersion"].is_number_integer() ||
+        json["schemaVersion"].get<int>() != 1)
+        return reject("schemaVersion is missing, invalid, or unsupported");
+    if (!json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned())
+        return reject("projectRevision is missing or not an unsigned integer");
+    if (!json.contains("phase") || !json["phase"].is_string() || !json.contains("pathCursor") ||
+        !json["pathCursor"].is_string() || !json.contains("pageNextPathCursor") ||
+        !json["pageNextPathCursor"].is_string())
+        return reject("phase or path cursor fields are missing or invalid");
+    if (!json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
+        json["pageSourceFiles"].size() > maximum_project_header_file_page_size)
+        return reject("pageSourceFiles is missing, invalid, or exceeds the bounded page size");
+    if (!json.contains("pageHasMore") || !json["pageHasMore"].is_boolean() ||
+        !json.contains("pageEnqueued") || !json["pageEnqueued"].is_boolean())
+        return reject("page state flags are missing or invalid");
+    if (!json.contains("discoveredFiles") || !json["discoveredFiles"].is_number_unsigned() ||
+        !json.contains("completedFiles") || !json["completedFiles"].is_number_unsigned() ||
+        !json.contains("failedFiles") || !json["failedFiles"].is_number_unsigned() ||
+        !json.contains("completedProjectRevision") || !json["completedProjectRevision"].is_number_unsigned())
+        return reject("file counters or completion revision are missing or invalid");
+    ProjectHeadersTask task;
+    task.project_revision = json["projectRevision"].get<std::uint64_t>();
+    task.phase = json["phase"].get<std::string>();
+    task.path_cursor = json["pathCursor"].get<std::string>();
+    task.page_next_path_cursor = json["pageNextPathCursor"].get<std::string>();
+    task.page_has_more = json["pageHasMore"].get<bool>();
+    task.page_enqueued = json["pageEnqueued"].get<bool>();
+    task.discovered_files = json["discoveredFiles"].get<std::uint64_t>();
+    task.completed_files = json["completedFiles"].get<std::uint64_t>();
+    task.failed_files = json["failedFiles"].get<std::uint64_t>();
+    task.completed_project_revision = json["completedProjectRevision"].get<std::uint64_t>();
+    if ((task.phase != "prepare" && task.phase != "types" && task.phase != "globals" &&
+         task.phase != "finalize") || task.path_cursor.size() > 4096U ||
+        task.page_next_path_cursor.size() > 4096U || task.completed_files > task.discovered_files ||
+        task.failed_files > task.discovered_files ||
+        task.completed_files > task.discovered_files - task.failed_files ||
+        (task.page_enqueued && json["pageSourceFiles"].empty()))
+        return reject("phase, cursors, counters, or enqueue state violates coordinator bounds");
+    std::size_t file_index{};
+    for (const auto& file : json["pageSourceFiles"]) {
+        if (!file.is_string() || file.get_ref<const std::string&>().empty() ||
+            file.get_ref<const std::string&>().size() > 4096U)
+            return reject("pageSourceFiles contains an invalid identity at index " +
+                          std::to_string(file_index));
+        task.page_source_files.push_back({file.get<std::string>()});
+        ++file_index;
+    }
+    return task;
+}
 
 /// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
 /// @param options Handler behaviors selected by a typed project API call.
@@ -2291,6 +2394,12 @@ using GeneratedSourceFunctionInvalidator = std::function<void(std::span<const st
 /// Publishes project-wide type/global headers after startup analysis settles and before function workers are released.
 using GeneratedProjectHeadersPublisher = std::function<core::Result<void>()>;
 
+/// Creates any missing shared-header layouts before the shared source-refresh coordinator admits file tasks.
+using GeneratedProjectHeaderLayoutPreparer = std::function<core::Result<void>(std::stop_token)>;
+
+/// Persists currentness metadata after all shared-header regeneration children have completed.
+using GeneratedProjectHeaderFinalizer = std::function<core::Result<void>(std::uint64_t)>;
+
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
@@ -2857,6 +2966,14 @@ public:
         generated_project_headers_publisher_ = std::move(publisher);
     }
 
+    /// Registers background setup for unassigned globals and final marker persistence for queued shared headers.
+    void set_generated_project_header_queue_callbacks(GeneratedProjectHeaderLayoutPreparer layout_preparer,
+                                                       GeneratedProjectHeaderFinalizer finalizer) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_project_header_layout_preparer_ = std::move(layout_preparer);
+        generated_project_header_finalizer_ = std::move(finalizer);
+    }
+
     /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
     /// @return Success when the activation request is retained, or a lifecycle/output configuration diagnostic.
     [[nodiscard]] core::Result<void> enable_decompilation_processing() {
@@ -2991,6 +3108,57 @@ public:
         return task_queue_->find_task("decompilation", "source_refresh",
                                       project_session_detail::serialize_decompile_all_parameters(),
                                       "all_functions");
+    }
+
+    /// Resolves the stable project-header generation row from the shared source-refresh coordinator.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_project_headers_task() const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->find_task("decompilation", "source_refresh",
+                                      project_session_detail::serialize_project_headers_parameters(),
+                                      "project_headers");
+    }
+
+    /// Enqueues initial shared-header generation and opens the durable dispatcher so its existing file children run.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> enqueue_project_headers_generation() {
+        if (!task_queue_ || !projection_ || !task_dispatcher_ || !source_regeneration_enabled())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project header generation requires the source publisher and durable task runtime"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project header generation requires a current project snapshot"));
+        const auto revision = query->current_revision().value;
+        project_session_detail::ProjectHeadersTask initial;
+        initial.project_revision = revision;
+        const auto initial_payload = project_session_detail::serialize_project_headers_task(initial);
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "source_refresh",
+            .deduplication_key = "project_headers",
+            .payload_json = initial_payload,
+            .input_fingerprint = std::to_string(revision),
+            .requested_revision = revision,
+            .priority = 20,
+            .parameters_json = project_session_detail::serialize_project_headers_parameters(),
+            .persistent = true,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .restart_payload_json = initial_payload,
+            .task_name = "Generate project headers"};
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        task_dispatcher_->enable_dispatch();
+        task_dispatcher_->wake();
+        telemetry::log(telemetry::Severity::info, "task_queue",
+                       "Queued generated project headers through source refresh",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.task.id", enqueued->front().task_id},
+                                  telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(revision)}});
+        return enqueued->front();
     }
 
     /// Starts or reuses the permanent project-wide task after function indexing is ready.
@@ -4445,6 +4613,31 @@ private:
 
         if (source_regeneration_enabled() &&
             !generated_project_headers_published_.load(std::memory_order_acquire)) {
+            const auto queued_headers = runtime_project_headers_task();
+            if (!queued_headers) {
+                report_decompilation_gate_wait("project_headers_task_lookup_failed");
+                return false;
+            }
+            if (queued_headers->has_value()) {
+                const auto& task = queued_headers->value();
+                if (task.status == "pending" || task.status == "running" || task.status == "retry_wait") {
+                    report_decompilation_gate_wait("project_headers_task_" + task.status);
+                    return false;
+                }
+                if (task.status == "failed" || task.status == "cancelled" || task.status == "superseded") {
+                    report_decompilation_gate_wait("project_headers_task_" + task.status);
+                    return false;
+                }
+                const auto state = project_session_detail::parse_project_headers_task(task.payload_json);
+                const auto query = projection_->pinned_snapshot();
+                if (task.status == "completed" && task.result_key == "project_headers_complete" && state && query &&
+                    state->completed_project_revision == query->current_revision().value) {
+                    // The queued run already wrote every file and its manifests. The regular publisher's indexed
+                    // currentness path restores its process-local fingerprint without rendering the full type set.
+                }
+                // A completed old header task is a valid migration-time generation only at the revision it stored.
+                // Later project edits resume the ordinary startup publisher for the new revision.
+            }
             GeneratedProjectHeadersPublisher publisher;
             {
                 std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
@@ -5498,6 +5691,229 @@ private:
         return yield(std::chrono::milliseconds{0});
     }
 
+    /// Advances project-wide shared-header generation by enqueueing existing one-file source tasks in bounded pages.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_project_headers_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.project_headers", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.run_id", task.active_run_id);
+        const auto parameters = project_session_detail::serialize_project_headers_parameters();
+        std::string state_error;
+        auto state = project_session_detail::parse_project_headers_task(task.payload_json, &state_error);
+        if (task.task_kind != "source_refresh")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Project-header refresh received task kind " + task.task_kind));
+        if (task.parameters_json != parameters)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Project-header refresh received unexpected task parameters: " + task.parameters_json));
+        if (task.deduplication_key != "project_headers")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Project-header refresh received unexpected deduplication key: " + task.deduplication_key));
+        if (!task.persistent)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Project-header refresh task is not persistent"));
+        if (!state) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Project-header refresh received malformed task state: " + state_error));
+        }
+        if (task.current_run_id != 0 && task.current_run_id != task.active_run_id) {
+            span.result("superseded_before_step");
+            return task_queue::TaskHandlerResult{"superseded", false};
+        }
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Project-header refresh stopped before its next bounded page"));
+        if (!task_queue_ || !dependency_index_ || !projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project-header refresh providers are unavailable"));
+
+        const auto yield = [&](std::chrono::milliseconds delay) -> core::Result<task_queue::TaskHandlerResult> {
+            const auto progress_completed = state->completed_files + state->failed_files;
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_project_headers_task(*state), progress_completed,
+                state->discovered_files, delay);
+            if (!yielded)
+                return std::unexpected(yielded.error());
+            return task_queue::TaskHandlerResult{"project_headers_step", true, true};
+        };
+
+        if (state->phase == "prepare") {
+            GeneratedProjectHeaderLayoutPreparer preparer;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                preparer = generated_project_header_layout_preparer_;
+            }
+            if (!preparer)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Project-header layout preparation is not registered for this backend session"));
+            const auto prepared = preparer(stop);
+            if (!prepared) {
+                span.fail(prepared.error(), "prepare_project_header_layouts");
+                return std::unexpected(prepared.error());
+            }
+            state->phase = "types";
+            span.result("shared_layouts_prepared");
+            return yield(std::chrono::milliseconds{0});
+        }
+
+        if (state->phase == "types" || state->phase == "globals") {
+            if (state->page_source_files.empty()) {
+                auto query = projection_->pinned_snapshot();
+                if (!query)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project-header refresh cannot pin the current generated-file catalog"));
+                const bool type_phase = state->phase == "types";
+                const auto page = query->generated_source_file_page(
+                    {.path_prefix = type_phase ? "types/" : "globals/default",
+                     .after_path = state->path_cursor.empty()
+                                       ? std::optional<std::string>{}
+                                       : std::optional<std::string>{state->path_cursor},
+                     .limit = project_session_detail::maximum_project_header_file_page_size,
+                     .kind = core::GeneratedSourceFileKind::header});
+                if (!page)
+                    return std::unexpected(page.error());
+                if (page->files.empty()) {
+                    if (type_phase) {
+                        state->phase = "globals";
+                        state->path_cursor.clear();
+                        state->page_has_more = false;
+                        span.result("type_headers_enumerated");
+                        return yield(std::chrono::milliseconds{0});
+                    }
+                    if (state->failed_files != 0U) {
+                        const auto diagnostic = core::Error::make(
+                            core::DiagnosticCode::io_failure,
+                            "Project header generation failed for " + std::to_string(state->failed_files) +
+                                " generated files",
+                            "Inspect failed regenerate_source_file rows in Task Queue, then restart Generate project headers.");
+                        span.fail(diagnostic, "regenerate_source_file_children");
+                        return std::unexpected(diagnostic);
+                    }
+                    const auto current = projection_->pinned_snapshot();
+                    if (!current)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project-header refresh cannot pin its completion revision"));
+                    state->completed_project_revision = current->current_revision().value;
+                    state->phase = "finalize";
+                    state->page_has_more = false;
+                    span.result("shared_header_files_regenerated");
+                    return yield(std::chrono::milliseconds{0});
+                }
+                state->page_source_files.reserve(page->files.size());
+                for (const auto& file : page->files)
+                    state->page_source_files.emplace_back(file.id);
+                state->page_next_path_cursor = page->next_after_path.value_or(std::string{});
+                state->page_has_more = page->has_more;
+                state->discovered_files += state->page_source_files.size();
+                return yield(std::chrono::milliseconds{0});
+            }
+
+            std::vector<std::string> resource_keys;
+            resource_keys.reserve(state->page_source_files.size());
+            for (const auto& identity : state->page_source_files)
+                resource_keys.push_back(project_session_detail::source_file_task_resource_key(identity));
+            if (!state->page_enqueued) {
+                const auto query = projection_->pinned_snapshot();
+                if (!query)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project-header refresh cannot pin the revision for its file page"));
+                const auto revision = query->current_revision().value;
+                state->project_revision = revision;
+                std::vector<task_queue::TaskRequest> requests;
+                requests.reserve(state->page_source_files.size());
+                const auto generated_root = config_.directory.parent_path().parent_path() / "recode";
+                for (const auto& identity : state->page_source_files) {
+                    const auto work_units = project_session_detail::estimate_source_file_work_units(identity,
+                                                                                                     generated_root);
+                    requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
+                        {identity, 0U, work_units}, revision, 100, std::nullopt, 0U, true,
+                        revision, revision));
+                }
+                const auto enqueued = task_queue_->enqueue_page(requests);
+                if (!enqueued)
+                    return std::unexpected(enqueued.error());
+                state->page_enqueued = true;
+                if (task_dispatcher_)
+                    task_dispatcher_->wake();
+                span.attribute("recode.task_queue.project_headers.page_size",
+                               static_cast<std::int64_t>(state->page_source_files.size()));
+                span.result("source_file_children_enqueued");
+                return yield(std::chrono::milliseconds{500});
+            }
+
+            const auto counts = task_queue_->task_page_counts("decompilation", "regenerate_source_file", resource_keys);
+            if (!counts)
+                return std::unexpected(counts.error());
+            if (counts->total() != state->page_source_files.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Project-header refresh lost one or more source-file regeneration tasks"));
+            if (counts->active() != 0U)
+                return yield(std::chrono::milliseconds{500});
+            const auto errors = counts->failed + counts->cancelled + counts->superseded;
+            state->completed_files += counts->completed;
+            state->failed_files += errors;
+            const bool completed_type_phase = state->phase == "types" && !state->page_has_more;
+            const bool completed_global_phase = state->phase == "globals" && !state->page_has_more;
+            state->path_cursor = state->page_has_more ? state->page_next_path_cursor : std::string{};
+            state->page_next_path_cursor.clear();
+            state->page_source_files.clear();
+            state->page_has_more = false;
+            state->page_enqueued = false;
+            if (completed_type_phase) {
+                state->phase = "globals";
+            } else if (completed_global_phase) {
+                const auto current = projection_->pinned_snapshot();
+                if (!current)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project-header refresh cannot pin its completion revision"));
+                state->completed_project_revision = current->current_revision().value;
+                state->phase = "finalize";
+            }
+            span.attribute("recode.task_queue.project_headers.completed_files",
+                           static_cast<std::int64_t>(state->completed_files));
+            span.attribute("recode.task_queue.project_headers.failed_files",
+                           static_cast<std::int64_t>(state->failed_files));
+            span.result("source_file_page_complete");
+            return yield(std::chrono::milliseconds{0});
+        }
+
+        if (state->completed_project_revision == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Project-header refresh omitted its completion revision"));
+        GeneratedProjectHeaderFinalizer finalizer;
+        {
+            std::scoped_lock lock{generated_source_task_publisher_mutex_};
+            finalizer = generated_project_header_finalizer_;
+        }
+        if (!finalizer)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project-header manifest finalization is not registered for this backend session"));
+        const auto finalized = finalizer(state->completed_project_revision);
+        if (!finalized) {
+            span.fail(finalized.error(), "finalize_project_header_manifests");
+            return std::unexpected(finalized.error());
+        }
+        generated_project_headers_failure_reported_.store(false, std::memory_order_release);
+        generated_project_headers_published_.store(true, std::memory_order_release);
+        span.attribute("recode.task_queue.project_headers.file_count",
+                       static_cast<std::int64_t>(state->completed_files));
+        span.result("completed");
+        return task_queue::TaskHandlerResult{"project_headers_complete", false};
+    }
+
     /// Runs one unified impact scope: discover and finish function artifacts, then regenerate its unique files.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_source_refresh_impact_task(const task_queue::TaskRecord& task, std::stop_token stop) {
@@ -5863,6 +6279,8 @@ private:
         if (task.task_kind == "source_refresh") {
             if (task.parameters_json == project_session_detail::serialize_decompile_all_parameters())
                 return execute_decompile_all_task(task, stop);
+            if (task.parameters_json == project_session_detail::serialize_project_headers_parameters())
+                return execute_project_headers_task(task, stop);
             if (project_session_detail::source_refresh_impact_parameters_match(task.parameters_json,
                                                                                 task.input_fingerprint))
                 return execute_source_refresh_impact_task(task, stop);
@@ -10286,6 +10704,10 @@ private:
     GeneratedSourceFunctionInvalidator generated_source_function_invalidator_;
     /// Source-layer callback that materializes project-wide headers before any decompilation task can run.
     GeneratedProjectHeadersPublisher generated_project_headers_publisher_;
+    /// Source-layer callback that assigns any missing shared-header layouts in a background coordinator step.
+    GeneratedProjectHeaderLayoutPreparer generated_project_header_layout_preparer_;
+    /// Source-layer callback that records manifests after all shared-header file tasks complete.
+    GeneratedProjectHeaderFinalizer generated_project_header_finalizer_;
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.

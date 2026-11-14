@@ -2589,6 +2589,9 @@ private:
             });
         project_state_.facade->set_generated_project_headers_publisher(
             [this] { return source_rpc_.publish_project_headers(); });
+        project_state_.facade->set_generated_project_header_queue_callbacks(
+            [this](std::stop_token stop) { return source_rpc_.prepare_project_header_layouts_for_queue(stop); },
+            [this](std::uint64_t revision) { return source_rpc_.finalize_queued_project_headers(revision); });
         write_descriptor();
         // A persisted analysisComplete flag restores project readiness; it is not a request to re-run every analyzer
         // over the entire event history on each open. The PE load events above are delivered through the bounded
@@ -3237,6 +3240,7 @@ private:
         std::uint64_t entity_total{};
         JsonValue::Object entity_counts;
         JsonValue::Array entity_summaries;
+        std::int64_t queued_header_task_id{};
         for (const auto& entity : extraction_entities) {
             if (entity.total > std::numeric_limits<std::uint64_t>::max() - entity_total)
                 throw RpcError{-32001, "The migration entity total exceeds the supported project range"};
@@ -3408,46 +3412,9 @@ private:
             project_state_.descriptor.analysisComplete = true;
             write_descriptor();
             refresh_model();
-            // Loading the extracted input above used the ordinary PE loader, input manifest, and model event path.
-            // Publish the complete imported type/global headers before source workers start. source/tree intentionally
-            // bounds huge inventories and can defer header materialization, while migration promises usable files on
-            // first open even when the imported type count exceeds that interactive inventory threshold.
-            outcome.stage = "publish_project_headers";
-            const bool migration_owned_state_lock = state_lock.owns_lock();
-            if (migration_owned_state_lock)
-                state_lock.unlock();
-            core::Result<void> headers_published;
-            try {
-                headers_published = source_rpc_.publish_project_headers();
-            } catch (...) {
-                if (migration_owned_state_lock)
-                    state_lock.lock();
-                throw;
-            }
-            if (migration_owned_state_lock)
-                state_lock.lock();
-            if (!headers_published) {
-                outcome.failure_category = "project_headers_failed";
-                telemetry::log_required(
-                    telemetry::Severity::error, "migration",
-                    "Initial migrated project-header publication failed",
-                    std::array{telemetry::Field{"recode.migration.failure_category",
-                                                outcome.failure_category},
-                               telemetry::Field{"recode.migration.failure_stage",
-                                                std::string{"publish_project_headers"}},
-                               telemetry::Field{"recode.migration.failure_message",
-                                                headers_published.error().message},
-                               telemetry::Field{"recode.migration.failure_remediation",
-                                                headers_published.error().remediation}});
-                publish_failure(headers_published.error().message);
-                span.fail(headers_published.error(), "publish_project_headers");
-                auto message = "Unable to publish migrated project headers: " + headers_published.error().message;
-                if (!headers_published.error().remediation.empty())
-                    message += " (" + headers_published.error().remediation + ")";
-                throw RpcError{-32001, std::move(message)};
-            }
-            // Shared source-file publication may append current member events after the streamed entity projection.
-            // Rebuild the derived empty-query page index only after those final current project events are committed.
+            // Imported type/search rows are finalized before the header coordinator is admitted. Header bytes are
+            // independent derived artifacts and continue through the existing durable source-refresh task lane.
+            outcome.stage = "rebuild_type_search_projection";
             const auto type_search_page_projection =
                 project_state_.facade->rebuild_type_search_page_projection();
             if (!type_search_page_projection) {
@@ -3457,20 +3424,44 @@ private:
                 throw RpcError{-32001, "Unable to finalize migrated type search: " +
                                            type_search_page_projection.error().message};
             }
-            // Imported facts and generated shared headers are now committed, so the durable queue can run.
-            if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
-                outcome.failure_category = "decompilation_queue_start_failed";
-                publish_failure(enabled.error().message);
-                throw RpcError{-32001, "Unable to start migrated project decompilation: " + enabled.error().message};
+
+            outcome.stage = "queue_project_headers";
+            const bool migration_owned_state_lock = state_lock.owns_lock();
+            if (migration_owned_state_lock)
+                state_lock.unlock();
+            try {
+                const auto queued_headers = project_state_.facade->enqueue_project_headers_generation();
+                if (!queued_headers) {
+                    outcome.failure_category = "project_headers_queue_failed";
+                    publish_failure(queued_headers.error().message);
+                    span.fail(queued_headers.error(), "enqueue_project_headers");
+                    throw RpcError{-32001, "Unable to queue migrated project headers: " +
+                                               queued_headers.error().message};
+                }
+                queued_header_task_id = queued_headers->task_id;
+                span.attribute("recode.migration.project_headers_task_id", queued_header_task_id);
+                // Queue admission happens after the imported projection is ready. The existing dispatcher can now
+                // run its source_refresh coordinator and regenerate_source_file children after this dialog closes.
+                if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
+                    outcome.failure_category = "decompilation_queue_start_failed";
+                    publish_failure(enabled.error().message);
+                    span.fail(enabled.error(), "start_decompilation_queue");
+                    throw RpcError{-32001, "Unable to start migrated project task processing: " +
+                                               enabled.error().message};
+                }
+                outcome.stage = "materialize_generated_source_tree";
+                const auto generated_tree = source_rpc_.source_tree(true, true);
+                span.attribute("recode.migration.generated_source_file_count",
+                               static_cast<std::int64_t>(generated_tree.at("files").array().size()));
+                span.attribute("recode.migration.source_generation_state",
+                               generated_tree.at("generation").at("state").string());
+            } catch (...) {
+                if (migration_owned_state_lock)
+                    state_lock.lock();
+                throw;
             }
-            // Project-wide function decompilation is opt-in through the durable task queue. Keep the migration-time
-            // source tree bounded to shared project files and inventory; it must not admit function tasks.
-            outcome.stage = "materialize_generated_source_tree";
-            const auto generated_tree = source_rpc_.source_tree(true, true);
-            span.attribute("recode.migration.generated_source_file_count",
-                           static_cast<std::int64_t>(generated_tree.at("files").array().size()));
-            span.attribute("recode.migration.source_generation_state",
-                           generated_tree.at("generation").at("state").string());
+            if (migration_owned_state_lock)
+                state_lock.lock();
             outcome.stage = "initialize_project_patch_sdk";
             const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
             RuntimePatchArtifactService::initialize_project(
@@ -3514,6 +3505,7 @@ private:
                            telemetry::Field{"recode.migration.events_log_bytes", bounded_json_integer(persisted->events_log_bytes).integer()},
                            telemetry::Field{"recode.migration.projection_bytes", bounded_json_integer(persisted->projection_bytes).integer()},
                            telemetry::Field{"recode.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer()},
+                           telemetry::Field{"recode.migration.project_headers_task_id", queued_header_task_id},
                            telemetry::Field{"recode.migration.result", std::string{"completed"}}});
             const auto status = ProjectRpcService::status(ProjectStatusSnapshot{
                 .open = true, .analyzed = true, .id = project_state_.descriptor.id,
@@ -3522,6 +3514,7 @@ private:
                 .architecture = project_state_.descriptor.architecture,
                 .compiler = project_state_.descriptor.compiler});
             auto response = object({{"project", status.at("project")},
+                                    {"projectHeadersTaskId", queued_header_task_id},
                                     {"manifest", object({{"formatId", manifest.format_id},
                                                          {"sourceName", source_program_name},
                                                          {"sourceSnapshotId", manifest.source_snapshot_id},

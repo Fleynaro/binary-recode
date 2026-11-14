@@ -810,4 +810,136 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
     }
 }
 
+[[nodiscard]] core::Result<void>
+BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_token stop) {
+    telemetry::Span span{"source.project_headers.queue_prepare", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    if (stop.stop_requested())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "Project-header layout preparation was cancelled"));
+    if (!context_.project_state.facade)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "No project is open for shared-header layout preparation"));
+    const auto facade = context_.project_state.facade;
+    const auto project_id = context_.project_state.descriptor.id;
+    const auto project_root = context_.project_state.descriptor.rootPath;
+    std::unique_lock publication_lock{context_.source_publication_mutex};
+    const auto project_query = facade->query();
+    if (!project_query)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The project query is unavailable for shared-header layout preparation"));
+    const auto query = project_query->pinned_snapshot();
+    if (!query)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The project snapshot is unavailable for shared-header layout preparation"));
+    try {
+        const auto metadata = source_project_metadata(query, false, false, project_id, project_root, true, true);
+        auto globals = collect_generated_global_symbols();
+        const auto global_aliases = merge_project_global_symbols(globals, *metadata);
+        context_.source_state.repository.set_generated_global_symbols(globals);
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Project-header layout preparation was cancelled"));
+        const auto layouts = prepare_default_global_sources(globals, project_query, metadata, global_aliases, false);
+        span.attribute("recode.source.headers.queued.global_layout_count",
+                       static_cast<std::int64_t>(layouts.size()));
+        const auto refreshed = facade->query()->pinned_snapshot();
+        if (!refreshed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to refresh the project snapshot after global layout setup"));
+        const auto refreshed_metadata = source_project_metadata(refreshed, false, false, project_id, project_root,
+                                                               true, true);
+        if (!refreshed_metadata)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to refresh generated-source metadata after layout setup"));
+        span.attribute("recode.source.headers.queued.type_file_count",
+                       static_cast<std::int64_t>(refreshed_metadata->generated_source_files.size()));
+        span.result("layouts_ready_for_file_tasks");
+        return {};
+    } catch (const RpcError& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                  "Unable to prepare shared project-header layouts", error.what());
+        span.fail(diagnostic, "layout_preparation");
+        return std::unexpected(diagnostic);
+    } catch (const std::exception& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                  "Unable to prepare shared project-header layouts", error.what());
+        span.fail(diagnostic, "layout_preparation");
+        return std::unexpected(diagnostic);
+    }
+}
+
+[[nodiscard]] core::Result<void>
+BackendSourceRpcService::finalize_queued_project_headers(std::uint64_t expected_project_revision) {
+    telemetry::Span span{"source.project_headers.queue_finalize", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.project.revision", static_cast<std::int64_t>(expected_project_revision));
+    if (!context_.project_state.facade)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "No project is open to finalize queued shared headers"));
+    const auto facade = context_.project_state.facade;
+    const auto project_id = context_.project_state.descriptor.id;
+    const auto project_root = std::filesystem::path{context_.project_state.descriptor.rootPath};
+    std::unique_lock publication_lock{context_.source_publication_mutex};
+    const auto expected_source_version = source_version();
+    try {
+        const auto query = facade->query()->pinned_snapshot();
+        if (!query || query->current_revision().value != expected_project_revision)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The project changed before queued shared-header generation could be finalized"));
+        const auto metadata = source_project_metadata(query, false, false, project_id, project_root.generic_string(),
+                                                      true, true);
+        const auto generated_root = project_root / "recode";
+        const auto header_fingerprint = source::GeneratedHeaderManifest::generated_header_tree_fingerprint(
+            generated_root, project_id, expected_source_version, metadata->generated_source_files,
+            metadata->data_types);
+        if (!header_fingerprint)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure,
+                "Queued shared-header generation did not produce every current type header"));
+        const auto header_inventory = source::GeneratedHeaderManifest::generated_header_inventory_signature(generated_root);
+        if (!header_inventory)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure,
+                "Unable to inspect the queued generated-header inventory"));
+        auto globals = collect_generated_global_symbols();
+        const auto global_aliases = merge_project_global_symbols(globals, *metadata);
+        if (query->current_revision().value != expected_project_revision || source_version() != expected_source_version)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The project changed while queued shared-header manifests were being prepared"));
+        const bool type_manifest_persisted = source::GeneratedHeaderManifest::persist_generated_header_manifest(
+            project_root, project_id, expected_source_version, *header_fingerprint, *header_inventory,
+            target_pointer_size(), target_wchar_size());
+        const bool global_manifest_persisted = source::GeneratedHeaderManifest::persist_global_header_manifest(
+            project_root, project_id, expected_source_version,
+            globals.size() >= global_aliases.size() ? globals.size() - global_aliases.size() : 0U);
+        if (!type_manifest_persisted || !global_manifest_persisted)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure,
+                "Unable to persist currentness manifests for queued shared project headers"));
+        {
+            const std::scoped_lock fingerprint_lock{context_.source_state.generated_header_fingerprint_mutex};
+            context_.source_state.generated_header_fingerprint = *header_fingerprint;
+        }
+        span.attribute("recode.source.headers.queued.type_count",
+                       static_cast<std::int64_t>(metadata->data_types.size()));
+        span.attribute("recode.source.headers.queued.file_count",
+                       static_cast<std::int64_t>(header_inventory->file_count));
+        span.result("manifests_persisted");
+        return {};
+    } catch (const RpcError& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                  "Unable to finalize queued shared project headers", error.what());
+        span.fail(diagnostic, "manifest_finalization");
+        return std::unexpected(diagnostic);
+    } catch (const std::exception& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                  "Unable to finalize queued shared project headers", error.what());
+        span.fail(diagnostic, "manifest_finalization");
+        return std::unexpected(diagnostic);
+    }
+}
+
 } // namespace recode::runtime::rpc::service

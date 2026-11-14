@@ -786,6 +786,44 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.events_log_bytes"));
     EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.projection_bytes"));
     EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.project_bytes"));
+    const auto project_headers_task_id = imported.at("projectHeadersTaskId").integer();
+    ASSERT_GT(project_headers_task_id, 0);
+    const auto queued_header_tasks = migration_service.handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                   {"query", "Generate project headers"}, {"limit", std::int64_t{20}}}));
+    const auto queued_headers = std::ranges::find_if(queued_header_tasks.at("tasks").array(), [&](const auto& task) {
+        return task.at("taskId").integer() == project_headers_task_id;
+    });
+    ASSERT_NE(queued_headers, queued_header_tasks.at("tasks").array().end()) << queued_header_tasks.stringify();
+    EXPECT_EQ(queued_headers->at("kind").string(), "source_refresh");
+    EXPECT_EQ(queued_headers->at("taskName").string(), "Generate project headers");
+
+    // The migration response/progress is complete as soon as the durable coordinator is admitted. Header bytes are
+    // verified only after that existing source-refresh task has independently finished its one-file child tasks.
+    const auto header_task_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{10};
+    JsonValue latest_header_task = *queued_headers;
+    while (std::chrono::steady_clock::now() < header_task_deadline) {
+        const auto page = migration_service.handle(
+            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                       {"query", "Generate project headers"}, {"limit", std::int64_t{20}}}));
+        const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
+            return candidate.at("taskId").integer() == project_headers_task_id;
+        });
+        if (task != page.at("tasks").array().end()) {
+            latest_header_task = *task;
+            const auto status = task->at("status").string();
+            if (status == "completed")
+                break;
+            if (status == "failed" || status == "cancelled" || status == "superseded")
+                FAIL() << "Queued project-header generation ended as " << status << ": " << task->stringify();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_EQ(latest_header_task.at("status").string(), "completed") << latest_header_task.stringify();
+    EXPECT_EQ(latest_header_task.at("resultKey").string(), "project_headers_complete");
+    EXPECT_GT(latest_header_task.at("progressTotal").integer(), 0);
+    EXPECT_EQ(latest_header_task.at("progressCompleted").integer(),
+              latest_header_task.at("progressTotal").integer());
     EXPECT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     EXPECT_EQ(imported.at("manifest").at("sourceName").string(), "test_analyzers_integration.exe");
     const auto& counts = imported.at("manifest").at("entityCounts");
@@ -815,7 +853,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     };
     expect_no_function_decompilation_tasks();
 
-    // Migration completion must leave the editor-facing source tree and Patch SDK ready before the new window opens.
+    // Migration creates the editor-facing source tree and Patch SDK immediately; shared header bytes are handled by
+    // the task above and are inspected only after its durable coordinator completes.
     const auto generated_root = project_root / "recode";
     ASSERT_TRUE(std::filesystem::is_directory(generated_root));
     for (const auto directory : {"types", "functions", "globals", "sdk"})
@@ -854,18 +893,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_NE(canonical_builtins_text.find("using " + std::string{expected_name} + " ="), std::string::npos)
             << "The generated built-ins header must preserve alias " << expected_name;
     }
-    const auto imported_builtins_path =
-        generated_root / "types" / "ghidra" / "_root" / "built-in_datatypes.h";
-    ASSERT_TRUE(std::filesystem::is_regular_file(imported_builtins_path));
-    std::ifstream imported_builtins_header{imported_builtins_path, std::ios::binary};
-    ASSERT_TRUE(imported_builtins_header.is_open());
-    const std::string imported_builtins_text{std::istreambuf_iterator<char>{imported_builtins_header},
-                                             std::istreambuf_iterator<char>{}};
-    imported_builtins_header.close();
+    std::string imported_type_header_text;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "types" / "ghidra")) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".h")
+            continue;
+        std::ifstream imported_type_header{entry.path(), std::ios::binary};
+        ASSERT_TRUE(imported_type_header.is_open()) << entry.path().string();
+        imported_type_header_text.append(std::istreambuf_iterator<char>{imported_type_header},
+                                         std::istreambuf_iterator<char>{});
+        imported_type_header_text.push_back('\n');
+    }
     for (const auto name : {"int1", "int2", "int4", "int8", "uint1", "uint2", "uint4", "uint8",
                             "float4", "float8"})
-        EXPECT_EQ(imported_builtins_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
-            << "A Ghidra built-in scalar alias must reuse the ReCode built-in: " << name;
+        EXPECT_EQ(imported_type_header_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
+            << "An imported Ghidra header must reuse the ReCode scalar alias without a duplicate: " << name;
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
@@ -981,16 +1022,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::filesystem::is_regular_file(
         generated_root / "types" / "ghidra" / "engine" / "engine.h"));
     const auto initial_source_generation = migration_service.handle("source/tree/status", object({}));
-    EXPECT_GT(initial_source_generation.at("totalFunctions").integer(), 0)
-        << "Functions without a saved body remain searchable but are not decompilation candidates";
     EXPECT_LE(initial_source_generation.at("totalFunctions").integer(), counts.at("function").integer())
-        << "Source generation is bounded by imported function records";
+        << "Deferred source progress must never exceed imported function records";
     EXPECT_TRUE(initial_source_generation.at("errors").array().empty())
         << initial_source_generation.stringify();
     std::size_t materialized_type_headers{};
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "types"))
-        if (entry.is_regular_file() && entry.path().extension() == ".h")
+        if (entry.is_regular_file() && entry.path().extension() == ".h") {
             ++materialized_type_headers;
+            EXPECT_LT(entry.path().wstring().size(), 260U)
+                << "Generated type-header paths must fit the default Windows path limit: " << entry.path().string();
+        }
     EXPECT_GT(materialized_type_headers, 0U);
     EXPECT_LT(materialized_type_headers, 4'837U)
         << "Ghidra category groups must keep generated headers below the individual type count";
@@ -998,8 +1040,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto workspace_tree = migration_service.handle("workspace/initialize", object({}));
     EXPECT_EQ(workspace_tree.at("rootRelativePath").string(), "recode");
     EXPECT_FALSE(workspace_tree.at("generationPending").boolean());
-    EXPECT_EQ(workspace_tree.at("generation").at("totalFunctions").integer(),
-              initial_source_generation.at("totalFunctions").integer());
+    EXPECT_LE(workspace_tree.at("generation").at("totalFunctions").integer(), counts.at("function").integer())
+        << "Deferred source progress must remain bounded while dependency-index coverage catches up";
     EXPECT_TRUE(workspace_tree.at("files").array().empty())
         << "A project with more than 4,096 imported type descriptors must keep workspace initialization bounded";
     EXPECT_TRUE(std::filesystem::is_regular_file(
@@ -2298,9 +2340,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << completed_migration_queue.stringify();
     EXPECT_GE(completed_migration_queue.at("backfill").at("totalFunctions").integer(),
               initial_source_generation.at("totalFunctions").integer())
-        << "Dependency backfill enumerates all canonical function rows, while the source status reports local, "
-           "body-backed functions: "
+        << "The durable dependency index must cover every function counted for local body-backed source progress: "
         << completed_migration_queue.stringify();
+    const auto completed_source_generation = migration_service.handle("source/tree/status", object({}));
+    EXPECT_EQ(completed_source_generation.at("totalFunctions").integer(),
+              completed_migration_queue.at("backfill").at("totalFunctions").integer())
+        << "Deferred progress must resolve to the indexed body-backed denominator once backfill completes";
     const auto failed_migration_tasks = checked_migration_rpc(
         "failed migration task diagnostics", "taskQueue/list",
         object({{"status", "failed"}, {"limit", std::int64_t{100}}}));
@@ -2318,7 +2363,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_GT(migrated_function_task_count, 0U)
         << "Selected native-report reads must leave inspectable durable task history";
-    EXPECT_LT(migrated_function_task_count, static_cast<std::size_t>(initial_source_generation.at("totalFunctions").integer()))
+    EXPECT_LT(migrated_function_task_count,
+              static_cast<std::size_t>(completed_source_generation.at("totalFunctions").integer()))
         << "Explicitly selected functions must not expand into project-wide automatic decompilation";
     const auto normalized_address = [](std::string_view address) {
         std::string normalized{address};

@@ -411,11 +411,20 @@ public:
     /// @return Success after every current project header is on disk, or a diagnostic for a failed query or write.
     [[nodiscard]] core::Result<void> publish_project_headers();
 
+    /// Assigns initial global shard layouts without materializing header bytes so queued file tasks can own output.
+    [[nodiscard]] core::Result<void> prepare_project_header_layouts_for_queue(std::stop_token stop);
+
+    /// Persists currentness manifests after every shared header was generated through a durable file task.
+    [[nodiscard]] core::Result<void> finalize_queued_project_headers(std::uint64_t expected_project_revision);
+
     /// Returns a bounded source-tree summary without enumerating model entities for large projects.
     /// @param type_count Exact count of canonical data-type records used to bound initial source inventory work.
-    /// @param function_count Exact function count from the indexed projection.
     /// @return A summary containing the generated root and source-generation status.
-    [[nodiscard]] JsonValue deferred_source_tree(std::size_t type_count, std::size_t function_count);
+    [[nodiscard]] JsonValue deferred_source_tree(std::size_t type_count);
+
+    /// Returns the indexed body-backed function count only after dependency coverage matches the live project revision.
+    /// The singleton summary keeps deferred source status independent of project-wide function enumeration.
+    [[nodiscard]] std::optional<std::size_t> current_indexed_source_function_count() const;
 
     /// Returns a bounded initial workspace tree for projects whose source catalog would require a model-wide read.
     /// @return The ordinary generated tree for small projects, or a bounded summary for large projects.
@@ -561,7 +570,8 @@ public:
     prepare_default_global_sources(const std::map<std::string, GeneratedGlobalSymbol>& symbols,
                                    const std::shared_ptr<const core::contracts::IProjectQuery>& pinned_query,
                                    const std::shared_ptr<const SourceProjectMetadata>& metadata,
-                                   const std::map<std::string, std::string>& global_aliases = {}) const;
+                                   const std::map<std::string, std::string>& global_aliases = {},
+                                   bool materialize_outputs = true) const;
 
     /// Renders one generated header from the file's indexed members and file-owned ordering settings.
     /// Types, globals, and function declarations share one namespace-aware member stream. Descriptor and function
