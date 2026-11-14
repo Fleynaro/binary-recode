@@ -4470,9 +4470,37 @@ public:
         const auto entity_query = entity_query_handle();
         if (!entity_query)
             return std::unexpected(entity_query.error());
-        auto files = (*entity_query)->generated_source_files_by_identity(ids);
-        if (!files)
-            log_entity_query_failure("generated_source_files_by_identity", files.error());
+        std::vector<core::GeneratedSourceFile> files;
+        files.reserve(ids.size());
+        constexpr auto maximum_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
+        constexpr std::string_view member_hydration_limit_message{
+            "Generated-source file batch exceeds the 50000-member hydration bound"};
+        const auto append_batch = [&](auto&& self, std::span<const std::string> batch) -> core::Result<void> {
+            auto selected = (*entity_query)->generated_source_files_by_identity(batch);
+            if (!selected) {
+                const auto& error = selected.error();
+                if (batch.size() > 1U && error.code == core::DiagnosticCode::invalid_argument &&
+                    error.message == member_hydration_limit_message) {
+                    // Split only the recoverable membership-cap failure. Logging each failed probe as ERROR
+                    // obscures real storage failures when callers are deliberately hydrating large closures.
+                    const auto middle = batch.size() / 2U;
+                    if (const auto first = self(self, batch.first(middle)); !first)
+                        return first;
+                    return self(self, batch.subspan(middle));
+                }
+                return std::unexpected(error);
+            }
+            files.insert(files.end(), std::make_move_iterator(selected->begin()),
+                         std::make_move_iterator(selected->end()));
+            return {};
+        };
+        for (std::size_t offset{}; offset < ids.size(); offset += maximum_batch_size) {
+            const auto count = std::min(maximum_batch_size, ids.size() - offset);
+            if (const auto loaded = append_batch(append_batch, ids.subspan(offset, count)); !loaded) {
+                log_entity_query_failure("generated_source_files_by_identity", loaded.error());
+                return std::unexpected(loaded.error());
+            }
+        }
         return files;
     }
 
