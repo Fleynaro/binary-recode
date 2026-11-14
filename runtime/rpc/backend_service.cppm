@@ -3428,6 +3428,17 @@ private:
                 state_lock.lock();
             if (!headers_published) {
                 outcome.failure_category = "project_headers_failed";
+                telemetry::log_required(
+                    telemetry::Severity::error, "migration",
+                    "Initial migrated project-header publication failed",
+                    std::array{telemetry::Field{"recode.migration.failure_category",
+                                                outcome.failure_category},
+                               telemetry::Field{"recode.migration.failure_stage",
+                                                std::string{"publish_project_headers"}},
+                               telemetry::Field{"recode.migration.failure_message",
+                                                headers_published.error().message},
+                               telemetry::Field{"recode.migration.failure_remediation",
+                                                headers_published.error().remediation}});
                 publish_failure(headers_published.error().message);
                 span.fail(headers_published.error(), "publish_project_headers");
                 auto message = "Unable to publish migrated project headers: " + headers_published.error().message;

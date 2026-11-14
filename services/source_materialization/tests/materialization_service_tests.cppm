@@ -96,6 +96,50 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     return function;
 }
 
+TEST(SourceMaterializationService, TypeCommentAfterNamespaceOpenerDoesNotDuplicateTheScope) {
+    core::DataTypeDescriptor commented;
+    commented.id = "type.commented";
+    commented.name = "CommentedType";
+    commented.namespace_name = "game";
+    commented.kind = core::DataTypeKind::structure;
+    commented.size = 4U;
+    commented.alignment = 4U;
+    commented.comment = "A comment before the first namespace member";
+
+    const std::array type_ids{commented.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.test";
+    input.project_revision = 1U;
+    input.file_generation = 1U;
+    input.file = type_source_file("types.commented", "types/game/CommentedType.h", type_ids);
+    input.file.order_mode = core::GeneratedSourceOrderMode::manual;
+    input.types = {commented};
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    const auto count = [&header](std::string_view text) {
+        std::size_t occurrences{};
+        for (std::size_t position{}; (position = header.find(text, position)) != std::string::npos;
+             position += text.size())
+            ++occurrences;
+        return occurrences;
+    };
+    EXPECT_EQ(count("namespace game {"), 2U) << header;
+    EXPECT_EQ(count("} // namespace game"), 2U) << header;
+    const auto namespace_open = header.rfind("namespace game {");
+    const auto comment = header.find("// A comment before the first namespace member");
+    const auto declaration = header.find("struct alignas(4) CommentedType {");
+    ASSERT_NE(namespace_open, std::string::npos) << header;
+    ASSERT_NE(comment, std::string::npos) << header;
+    ASSERT_NE(declaration, std::string::npos) << header;
+    EXPECT_LT(namespace_open, comment);
+    EXPECT_LT(comment, declaration);
+}
+
 [[nodiscard]] core::Decompilation make_decompilation(const core::FunctionSnapshot& function) {
     core::Decompilation result;
     result.function = function.key;

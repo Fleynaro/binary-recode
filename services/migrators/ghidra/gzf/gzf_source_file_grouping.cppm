@@ -15,42 +15,50 @@ struct GzfSourceFileGroup final {
     std::string file_stem;
 };
 
-/// Groups imported entities without losing saved source-header families or producing one file per PDB class category.
+/// Groups imported datatypes by their complete namespace while bounding very large namespace headers.
 class GzfSourceFileGrouping final {
 public:
     /// Keeps generated category files small enough for incremental source lookup and rendering.
     static constexpr std::uint64_t maximum_members_per_file{512U};
 
-    /// Recognizes the nearest saved C header category, including descendants such as `winnt.h/functions`.
-    /// @param category_path Normalized `::`-separated Ghidra category path.
-    /// @return The path through the first `.h` component, or no value for non-header categories.
-    [[nodiscard]] static std::optional<std::string> source_header_category_path(std::string_view category_path) {
-        std::size_t begin{};
-        while (begin < category_path.size()) {
-            const auto separator = category_path.find("::", begin);
-            const auto end = separator == std::string_view::npos ? category_path.size() : separator;
-            auto component = category_path.substr(begin, end - begin);
-            if (component.size() >= 2U && component[component.size() - 2U] == '.' &&
-                (component.back() == 'h' || component.back() == 'H'))
-                return std::string{category_path.substr(0U, end)};
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
+    /// Follows Ghidra wrapper datatypes when a field uses a pointer, array, or typedef to a function definition.
+    /// @param referenced_type_id Numeric identity of the type referenced by a field.
+    /// @param function_type_ids Numeric identities of imported function-definition types.
+    /// @param wrapper_targets Underlying type identity for each pointer, array, or typedef type.
+    /// @return The function-definition identity reached within the depth bound, or empty for other/cyclic types.
+    [[nodiscard]] static std::optional<std::uint64_t> resolve_function_signature_type(
+        std::uint64_t referenced_type_id, const std::unordered_set<std::uint64_t>& function_type_ids,
+        const std::unordered_map<std::uint64_t, std::uint64_t>& wrapper_targets) noexcept {
+        constexpr std::size_t maximum_wrapper_depth{32U};
+        std::array<std::uint64_t, maximum_wrapper_depth> visited{};
+        std::size_t visited_count{};
+        auto current = referenced_type_id;
+        for (std::size_t depth{}; depth <= maximum_wrapper_depth; ++depth) {
+            if (function_type_ids.contains(current))
+                return current;
+            if (depth == maximum_wrapper_depth)
+                return std::nullopt;
+            if (std::ranges::find(std::span{visited}.first(visited_count), current) !=
+                std::span{visited}.first(visited_count).end())
+                return std::nullopt;
+            visited[visited_count++] = current;
+            const auto target = wrapper_targets.find(current);
+            if (target == wrapper_targets.end())
+                return std::nullopt;
+            current = target->second;
         }
         return std::nullopt;
     }
 
-    /// Assigns nested, non-header category trees to their top-level family instead of making a file per child folder.
-    /// @param category_path Normalized Ghidra category path; empty paths use the source manager family.
-    /// @param source_table Ghidra datatype manager table used when no category was saved.
-    /// @return Stable source-file group shared by the prepass and each emitted member.
+    /// Uses the complete namespace as the stable owner so related type declarations share a readable header.
+    /// @param category_path Normalized Ghidra namespace/category path; empty paths use the source manager family.
+    /// @param source_table Retained for caller context; global-scope rows share the `_global` namespace group.
+    /// @return Stable namespace group shared by the prepass and each emitted member.
     [[nodiscard]] static std::string root_key(std::string_view category_path, std::string_view source_table) {
-        if (const auto header_path = source_header_category_path(category_path))
-            return "source-header:" + *header_path;
+        static_cast<void>(source_table);
         if (category_path.empty())
-            return "root:" + std::string{source_table};
-        const auto separator = category_path.find("::");
-        return "category:" + std::string{category_path.substr(0U, separator)};
+            return "namespace:_global";
+        return "namespace:" + std::string{category_path};
     }
 
     /// Computes a deterministic FNV-1a hash for stable shard assignment across runs and platforms.
@@ -96,30 +104,25 @@ public:
         throw std::length_error{"GZF source-file grouping exhausted its planned shards"};
     }
 
-    /// Selects one deterministic output file within a top-level category or source-table family.
+    /// Selects one deterministic output file within a complete namespace or source-table family.
     /// @param category_path Normalized Ghidra category path.
     /// @param source_table Source manager family.
     /// @param source_key Stable Ghidra entity record key.
     /// @param shard_count Number of non-header shards computed by the bounded catalog prepass.
     /// @param shard_member_counts Mutable occupancy counters, shared in source-row order for sharded groups.
-    /// @return Stable group identity, output category directory, and file stem.
+    /// @return Stable group identity, full output namespace directory, and matching header stem.
     [[nodiscard]] static GzfSourceFileGroup assign(std::string_view category_path, std::string_view source_table,
                                                     std::string_view source_key, std::uint32_t shard_count,
                                                     std::span<std::uint16_t> shard_member_counts = {}) {
-        if (const auto header_path = source_header_category_path(category_path)) {
-            const auto separator = header_path->find_last_of(':');
-            const auto leaf_begin = separator == std::string::npos ? 0U : separator + 1U;
-            auto stem = header_path->substr(leaf_begin);
-            if (stem.size() >= 2U)
-                stem.resize(stem.size() - 2U);
-            return {"source-header:" + *header_path, *header_path, std::move(stem)};
-        }
-
         const auto root = root_key(category_path, source_table);
-        const auto category_separator = category_path.find("::");
-        const auto output_category = category_path.empty()
-                                         ? std::string{}
-                                         : std::string{category_path.substr(0U, category_separator)};
+        const auto output_category = std::string{category_path};
+        const auto namespace_separator = category_path.find_last_of(':');
+        const auto leaf_begin = namespace_separator == std::string_view::npos ? 0U : namespace_separator + 1U;
+        auto stem = category_path.empty() ? std::string{"_global"} : std::string{category_path.substr(leaf_begin)};
+        if (stem.size() >= 2U && stem.ends_with(".h"))
+            stem.resize(stem.size() - 2U);
+        if (stem.empty())
+            stem = std::string{source_table};
         if (shard_count == 0U)
             throw std::invalid_argument{"GZF source-file grouping received an empty shard plan"};
         if (shard_count > 1U) {
@@ -127,9 +130,8 @@ public:
             auto label = std::to_string(shard);
             if (label.size() < 3U)
                 label.insert(0U, 3U - label.size(), '0');
-            return {root + ":shard:" + label, output_category, "source_" + label};
+            return {root + ":shard:" + label, output_category, "part_" + label};
         }
-        const auto stem = category_path.empty() ? std::string{source_table} : output_category;
         return {root, output_category, stem};
     }
 };

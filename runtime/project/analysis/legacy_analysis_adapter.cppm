@@ -2000,30 +2000,9 @@ public:
         const auto qualified_name = [](const legacy::PdbTypeRecord& type) {
             return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
         };
-        /// Assigns one deterministic source file per emitted PDB type so unrelated declarations cannot break a user
-        /// function's include graph; namespace directories keep generated files browsable in the project tree.
-        const auto generated_source_file_for = [](const core::DataTypeDescriptor& type) {
-            const auto digest = core::sha256_digest_hex(type.id);
-            std::string relative_path{"types/pdb/"};
-            std::size_t namespace_begin = 0U;
-            while (namespace_begin < type.namespace_name.size()) {
-                const auto separator = type.namespace_name.find("::", namespace_begin);
-                const auto namespace_end = separator == std::string::npos ? type.namespace_name.size() : separator;
-                relative_path.append(type.namespace_name, namespace_begin, namespace_end - namespace_begin);
-                relative_path.push_back('/');
-                if (separator == std::string::npos)
-                    break;
-                namespace_begin = separator + 2U;
-            }
-            relative_path += type.name + "_" + digest.substr(0U, 12U) + ".h";
-            core::GeneratedSourceFile file;
-            file.id = "generated-source:types/pdb/" + digest;
-            file.relative_path = std::move(relative_path);
-            file.kind = core::GeneratedSourceFileKind::header;
-            file.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
-                                    core::GeneratedSourceEntityRole::declaration});
-            return file;
-        };
+        // Keep the stable PDB discovery sequence for manual type layout; source files are grouped by namespace after
+        // the bounded type graph has been materialized.
+        std::vector<std::string> generated_declaration_type_ids;
         std::set<std::string> composite_scope_names;
         for (const auto& type : records)
             if ((type.kind == "struct" || type.kind == "union") && valid_identifier(type.name) &&
@@ -2519,7 +2498,7 @@ public:
                 }
             }
             if (has_generated_declaration)
-                result.generated_source_files.push_back(generated_source_file_for(descriptor));
+                generated_declaration_type_ids.push_back(type_id);
             return type_id;
         };
 
@@ -2548,6 +2527,169 @@ public:
         for (const auto data_type_index : data_symbol_type_indices)
             if (const auto type_id = ensure_type(data_type_index))
                 result.type_ids_by_index.insert_or_assign(data_type_index, *type_id);
+
+        std::map<std::string, std::vector<std::string>, std::less<>> type_ids_by_namespace;
+        for (const auto& type_id : generated_declaration_type_ids) {
+            const auto descriptor = result.descriptors.find(type_id);
+            if (descriptor != result.descriptors.end())
+                type_ids_by_namespace[descriptor->second.namespace_name].push_back(type_id);
+        }
+        constexpr std::size_t maximum_members_per_file{512U};
+        const auto stable_hash = [](std::string_view value) noexcept {
+            std::uint64_t hash{14695981039346656037ULL};
+            for (const unsigned char character : value) {
+                hash ^= character;
+                hash *= 1099511628211ULL;
+            }
+            return hash;
+        };
+        const auto stable_suffix = [&](std::string_view value) {
+            std::array<char, 16U> digits{};
+            const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), stable_hash(value), 16);
+            const auto encoded = error == std::errc{} ? std::string{digits.data(), end} : std::string{"00000000"};
+            return encoded.substr(encoded.size() > 8U ? encoded.size() - 8U : 0U);
+        };
+        std::unordered_set<std::string> occupied_type_paths;
+        std::map<std::string, std::size_t, std::less<>> generated_file_index_by_namespace_shard;
+        std::vector<std::string> all_function_type_ids;
+        for (const auto& type_id : generated_declaration_type_ids) {
+            const auto descriptor = result.descriptors.find(type_id);
+            if (descriptor != result.descriptors.end() &&
+                descriptor->second.kind == core::DataTypeKind::function_definition)
+                all_function_type_ids.push_back(type_id);
+        }
+
+        for (const auto& [name_space, type_ids] : type_ids_by_namespace) {
+            const auto shard_count = type_ids.size() / maximum_members_per_file +
+                                    (type_ids.size() % maximum_members_per_file == 0U ? 0U : 1U);
+            std::vector<std::uint16_t> shard_occupancy(shard_count);
+            for (const auto& type_id : type_ids) {
+                std::size_t shard{};
+                if (shard_count > 1U) {
+                    const auto first = static_cast<std::size_t>(stable_hash(type_id) % shard_count);
+                    bool allocated{};
+                    for (std::size_t probe{}; probe < shard_count; ++probe) {
+                        const auto candidate = (first + probe) % shard_count;
+                        if (shard_occupancy[candidate] >= maximum_members_per_file)
+                            continue;
+                        shard = candidate;
+                        ++shard_occupancy[candidate];
+                        allocated = true;
+                        break;
+                    }
+                    if (!allocated)
+                        throw std::length_error{"PDB generated type namespace exhausted its planned shards"};
+                }
+                const auto namespace_key = name_space + "\x1f" + std::to_string(shard);
+                const auto existing = generated_file_index_by_namespace_shard.find(namespace_key);
+                std::size_t file_index{};
+                if (existing == generated_file_index_by_namespace_shard.end()) {
+                    const auto components = core::generated_source_namespace_path(name_space);
+                    auto header_name = shard_count == 1U ? components.back() + ".h"
+                                                         : "part_" + (shard < 10U ? std::string{"00"}
+                                                                                 : shard < 100U ? std::string{"0"}
+                                                                                                : std::string{}) +
+                                                               std::to_string(shard) + ".h";
+                    auto relative_path = core::generated_source_type_header_relative_path(
+                        "types/pdb", components, header_name, namespace_key);
+                    auto path_text = relative_path.generic_string();
+                    auto folded_path = path_text;
+                    for (auto& character : folded_path)
+                        if (character >= 'A' && character <= 'Z')
+                            character = static_cast<char>(character - 'A' + 'a');
+                    if (!occupied_type_paths.emplace(folded_path).second) {
+                        relative_path.replace_filename(relative_path.stem().string() + "__" + stable_suffix(name_space) +
+                                                       relative_path.extension().string());
+                        path_text = relative_path.generic_string();
+                        folded_path = path_text;
+                        for (auto& character : folded_path)
+                            if (character >= 'A' && character <= 'Z')
+                                character = static_cast<char>(character - 'A' + 'a');
+                        occupied_type_paths.emplace(std::move(folded_path));
+                    }
+
+                    core::GeneratedSourceFile generated_file;
+                    generated_file.relative_path = std::move(path_text);
+                    generated_file.id = "generated-source:" + generated_file.relative_path;
+                    generated_file.kind = core::GeneratedSourceFileKind::header;
+                    generated_file.order_mode = core::GeneratedSourceOrderMode::manual;
+                    file_index = result.generated_source_files.size();
+                    result.generated_source_files.push_back(std::move(generated_file));
+                    generated_file_index_by_namespace_shard.emplace(namespace_key, file_index);
+                } else {
+                    file_index = existing->second;
+                }
+                result.generated_source_files[file_index].members.push_back(
+                    {core::GeneratedSourceEntityKind::data_type, type_id,
+                     core::GeneratedSourceEntityRole::declaration});
+            }
+        }
+
+        constexpr std::size_t maximum_function_type_owner_relations{1'000'000U};
+        bool function_type_owner_tracking_complete{true};
+        std::vector<core::GeneratedTypeFunctionOwner> function_type_owners;
+        const auto collect_function_type_use = [&](std::string owner_id, std::string_view referenced_type_id,
+                                                   std::vector<core::GeneratedTypeFunctionOwner>& destination) {
+            if (!function_type_owner_tracking_complete)
+                return;
+            std::string current{referenced_type_id};
+            std::unordered_set<std::string> visited;
+            for (std::size_t depth{}; depth < 32U && !current.empty() && visited.emplace(current).second; ++depth) {
+                const auto descriptor = result.descriptors.find(current);
+                if (descriptor == result.descriptors.end())
+                    return;
+                const auto& type = descriptor->second;
+                if (type.kind == core::DataTypeKind::function_definition) {
+                    if (destination.size() >= maximum_function_type_owner_relations) {
+                        // Do not retain an incomplete edge set; otherwise a shared function type could look private.
+                        function_type_owner_tracking_complete = false;
+                        destination.clear();
+                        return;
+                    }
+                    destination.push_back({owner_id, type.id});
+                    return;
+                }
+                if (type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array &&
+                    type.kind != core::DataTypeKind::typedef_type)
+                    return;
+                current = type.element_type;
+            }
+        };
+        for (const auto& type_id : generated_declaration_type_ids) {
+            if (!function_type_owner_tracking_complete)
+                break;
+            const auto descriptor = result.descriptors.find(type_id);
+            if (descriptor == result.descriptors.end())
+                continue;
+            const auto& type = descriptor->second;
+            for (const auto& field : type.fields)
+                collect_function_type_use(type.id, field.type_id, function_type_owners);
+            if (type.kind == core::DataTypeKind::function_definition && type.function_signature) {
+                collect_function_type_use(type.id, type.function_signature->return_type, function_type_owners);
+                for (const auto& parameter : type.function_signature->parameters)
+                    collect_function_type_use(type.id, parameter.type_id, function_type_owners);
+            }
+        }
+        for (const auto type_index : signature_type_indices) {
+            if (!function_type_owner_tracking_complete)
+                break;
+            const auto type = id_by_index.find(type_index);
+            if (type != id_by_index.end())
+                collect_function_type_use("symbol.function." + std::to_string(type_index), type->second,
+                                          function_type_owners);
+        }
+        for (const auto type_index : data_symbol_type_indices) {
+            if (!function_type_owner_tracking_complete)
+                break;
+            const auto type = id_by_index.find(type_index);
+            if (type != id_by_index.end())
+                collect_function_type_use("symbol.data." + std::to_string(type_index), type->second,
+                                          function_type_owners);
+        }
+        if (function_type_owner_tracking_complete)
+            core::localize_unique_generated_function_types(result.generated_source_files, all_function_type_ids,
+                                                           function_type_owners);
+        std::erase_if(result.generated_source_files, [](const auto& file) { return file.members.empty(); });
         return result;
     }
 

@@ -51,6 +51,211 @@ struct GeneratedSourceFile final {
     std::uint64_t revision{};
 };
 
+/// Identifies a function-signature type and the declaration type that uses it.
+/// These edges are captured from recovered aggregate fields before generated headers are published.
+struct GeneratedTypeFunctionOwner final {
+    /// Aggregate or other source-declared type that uses the signature.
+    std::string owner_type_id;
+    /// Function-definition type used by the owner.
+    std::string function_type_id;
+};
+
+/// Normalizes one namespace component into a portable, bounded generated-source directory name.
+/// Valid C++ identifiers retain their spelling; altered, reserved, or overlong names receive a stable hash suffix.
+/// @param value One namespace/category component, without `::` separators.
+/// @return A Windows- and POSIX-safe path component of at most 48 bytes.
+[[nodiscard]] inline std::string generated_source_path_component(std::string_view value) {
+    std::string component;
+    component.reserve(std::min<std::size_t>(value.size(), 48U));
+    for (const unsigned char character : value) {
+        if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') || character == '_' || character == '-' || character == '.')
+            component.push_back(static_cast<char>(character));
+        else
+            component.push_back('_');
+    }
+    while (!component.empty() && (component.back() == '.' || component.back() == ' '))
+        component.pop_back();
+    if (component.empty() || component == "." || component == "..")
+        component = "unnamed";
+
+    std::string folded;
+    folded.reserve(component.size());
+    for (const unsigned char character : component)
+        folded.push_back(static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character));
+    static constexpr std::array<std::string_view, 22U> reserved_names{
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    const bool reserved = std::ranges::find(reserved_names, folded) != reserved_names.end();
+    const bool changed = component != value || reserved || value.size() > 48U;
+    if (!changed)
+        return component;
+
+    std::uint64_t hash{14695981039346656037ULL};
+    for (const unsigned char character : value) {
+        hash ^= character;
+        hash *= 1099511628211ULL;
+    }
+    std::array<char, 16U> digits{};
+    const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16);
+    const auto hash_text = error == std::errc{} ? std::string{digits.data(), end} : std::string{"00000000"};
+    const auto suffix = "__" + hash_text.substr(hash_text.size() > 8U ? hash_text.size() - 8U : 0U);
+    if (reserved)
+        component.insert(component.begin(), '_');
+    const auto maximum_prefix = 48U - suffix.size();
+    if (component.size() > maximum_prefix)
+        component.resize(maximum_prefix);
+    component += suffix;
+    return component;
+}
+
+/// Splits a canonical namespace into portable path components for generated type headers.
+/// @param name_space Namespace spelling separated by `::`; empty denotes global scope.
+/// @return Directory components preserving valid identifier spelling, or `_global` for global scope.
+[[nodiscard]] inline std::vector<std::string> generated_source_namespace_path(std::string_view name_space) {
+    if (name_space.empty())
+        return {"_global"};
+    std::vector<std::string> components;
+    std::size_t begin{};
+    while (begin < name_space.size()) {
+        const auto separator = name_space.find("::", begin);
+        const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+        components.push_back(generated_source_path_component(name_space.substr(begin, end - begin)));
+        if (separator == std::string_view::npos)
+            break;
+        begin = separator + 2U;
+    }
+    if (components.empty())
+        components.emplace_back("_global");
+    return components;
+}
+
+/// Bounds one namespace-aligned generated type header path before it reaches the filesystem.
+/// Ordinary namespace hierarchies keep their readable directories. A hierarchy that exceeds the relative-path
+/// budget retains its leaf header name under a stable hashed namespace directory, while the C++ declaration keeps
+/// its original namespace. The limit includes the header filename, not only the directory prefix.
+/// @param source_root Relative generated-source root such as `types/ghidra` or `types/pdb`.
+/// @param namespace_components Sanitized namespace components in source order.
+/// @param header_file_name Sanitized header filename including its extension.
+/// @param stable_namespace_identity Stable source namespace/shard identity used for the fallback directory.
+/// @return A normalized relative header path no longer than the bounded-path policy.
+/// @throws std::length_error if even the short fallback cannot fit the configured path budget.
+[[nodiscard]] inline std::filesystem::path generated_source_type_header_relative_path(
+    std::string_view source_root, std::span<const std::string> namespace_components,
+    std::string_view header_file_name, std::string_view stable_namespace_identity) {
+    constexpr std::size_t maximum_relative_header_path_bytes{220U};
+    auto path = std::filesystem::path{source_root};
+    for (const auto& component : namespace_components)
+        path /= component;
+    path /= header_file_name;
+    if (path.generic_string().size() <= maximum_relative_header_path_bytes)
+        return path;
+
+    std::uint64_t hash{14695981039346656037ULL};
+    for (const unsigned char character : stable_namespace_identity) {
+        hash ^= character;
+        hash *= 1099511628211ULL;
+    }
+    std::array<char, 16U> digits{};
+    const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16);
+    const auto hash_text = error == std::errc{} ? std::string{digits.data(), end} : std::string{"0000000000000000"};
+    auto shortened = std::filesystem::path{source_root} / ("_nested_" + hash_text) / header_file_name;
+    if (shortened.generic_string().size() > maximum_relative_header_path_bytes)
+        throw std::length_error{"Generated type header filename exceeds the bounded relative-path length"};
+    return shortened;
+}
+
+/// Moves a function-definition declaration into the only generated type header that uses it, immediately before its
+/// owner. Shared signatures and signatures without an emitted owner keep their original file assignment and order.
+/// Empty headers remain in the namespace plan so import progress and planned file identities stay deterministic.
+/// @param function_type_ids Identities known to represent function-definition types.
+/// @param owners Direct owner-to-signature relationships captured from type descriptors.
+inline void localize_unique_generated_function_types(std::vector<GeneratedSourceFile>& files,
+                                                      std::span<const std::string> function_type_ids,
+                                                      std::span<const GeneratedTypeFunctionOwner> owners) {
+    if (files.empty() || function_type_ids.empty() || owners.empty())
+        return;
+
+    std::unordered_set<std::string_view> function_types;
+    function_types.reserve(function_type_ids.size());
+    for (const auto& type_id : function_type_ids)
+        function_types.emplace(type_id);
+
+    std::unordered_map<std::string_view, std::unordered_set<std::string_view>> owners_by_function;
+    owners_by_function.reserve(owners.size());
+    for (const auto& owner : owners)
+        if (function_types.contains(owner.function_type_id))
+            owners_by_function[owner.function_type_id].emplace(owner.owner_type_id);
+
+    std::unordered_map<std::string, GeneratedSourceFileMember> function_members;
+    std::unordered_map<std::string_view, GeneratedSourceFileMember> owner_members;
+    function_members.reserve(function_types.size());
+    for (const auto& file : files)
+        for (const auto& member : file.members)
+            if (member.entity_kind == GeneratedSourceEntityKind::data_type &&
+                member.role == GeneratedSourceEntityRole::declaration) {
+                if (function_types.contains(member.entity_id))
+                    function_members.try_emplace(member.entity_id, member);
+                else
+                    owner_members.try_emplace(member.entity_id, member);
+            }
+
+    std::unordered_map<std::string_view, std::vector<std::string_view>> functions_by_owner;
+    std::unordered_set<std::string_view> localized_functions;
+    for (const auto& [function_id, function_owners] : owners_by_function) {
+        if (function_owners.size() != 1U || !function_members.contains(std::string{function_id}))
+            continue;
+        const auto owner_id = *function_owners.begin();
+        if (!owner_members.contains(owner_id))
+            continue;
+        functions_by_owner[owner_id].push_back(function_id);
+        localized_functions.emplace(function_id);
+    }
+    if (localized_functions.empty())
+        return;
+
+    // Preserve the signature membership's preexisting sequence when an owner has multiple private callbacks.
+    std::unordered_map<std::string_view, std::size_t> original_order;
+    std::size_t next_order{};
+    for (const auto& file : files)
+        for (const auto& member : file.members)
+            if (localized_functions.contains(member.entity_id))
+                original_order.try_emplace(member.entity_id, next_order++);
+    for (auto& [unused_owner, function_ids] : functions_by_owner) {
+        static_cast<void>(unused_owner);
+        std::ranges::stable_sort(function_ids, [&](std::string_view left, std::string_view right) {
+            return original_order[left] < original_order[right];
+        });
+    }
+
+    for (auto& file : files)
+        std::erase_if(file.members, [&](const auto& member) {
+            return member.entity_kind == GeneratedSourceEntityKind::data_type &&
+                   member.role == GeneratedSourceEntityRole::declaration && localized_functions.contains(member.entity_id);
+        });
+
+    for (auto& file : files) {
+        std::vector<GeneratedSourceFileMember> ordered;
+        std::size_t localized_member_count{};
+        for (const auto& member : file.members)
+            if (member.entity_kind == GeneratedSourceEntityKind::data_type &&
+                member.role == GeneratedSourceEntityRole::declaration)
+                if (const auto local = functions_by_owner.find(member.entity_id); local != functions_by_owner.end())
+                    localized_member_count += local->second.size();
+        ordered.reserve(file.members.size() + localized_member_count);
+        for (const auto& member : file.members) {
+            if (member.entity_kind == GeneratedSourceEntityKind::data_type &&
+                member.role == GeneratedSourceEntityRole::declaration) {
+                if (const auto local = functions_by_owner.find(member.entity_id); local != functions_by_owner.end())
+                    for (const auto function_id : local->second)
+                        ordered.push_back(function_members.at(std::string{function_id}));
+            }
+            ordered.push_back(member);
+        }
+        file.members = std::move(ordered);
+    }
+}
+
 /// Returns the canonical event spelling for one generated-source entity kind.
 [[nodiscard]] constexpr std::string_view generated_source_entity_kind_name(GeneratedSourceEntityKind kind) noexcept {
     switch (kind) {

@@ -509,6 +509,9 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         });
     if (!shard_plan)
         throw RpcError{-32001, "Unable to assign generated global shards: " + shard_plan.error().message};
+    std::map<std::size_t, std::size_t> previous_member_counts;
+    for (const auto& [index, file] : files_by_shard)
+        previous_member_counts.emplace(index, file.members.size());
     for (const auto& assignment : shard_plan->assignments) {
         if (assignment.symbol == nullptr)
             throw RpcError{-32001, "Generated global shard plan contains an invalid symbol reference."};
@@ -530,22 +533,50 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         changed_shards.emplace(append_shard);
     }
 
-    std::vector<core::GeneratedSourceFile> changed_files;
-    changed_files.reserve(changed_shards.size());
-    for (const auto index : changed_shards)
-        changed_files.push_back(files_by_shard.at(index));
-    for (std::size_t offset = 0U; offset < changed_files.size(); offset += 256U) {
-        const auto end = std::min(changed_files.size(), offset + 256U);
-        std::vector<core::GeneratedSourceFile> batch;
-        batch.reserve(end - offset);
-        for (auto index = offset; index < end; ++index)
-            batch.push_back(changed_files[index]);
+    // Bound both the copied membership working set and event-frame size. Existing shards can emit a file-state event,
+    // per-member removal events, and per-member assignment events; new shards emit one bounded membership snapshot.
+    constexpr std::size_t maximum_global_file_mutation_batch_files{64U};
+    constexpr auto global_file_mutation_event_budget =
+        core::contracts::maximum_event_batch_event_count - 256U;
+    std::vector<core::GeneratedSourceFile> batch;
+    batch.reserve(maximum_global_file_mutation_batch_files);
+    std::size_t batch_event_upper_bound{};
+    const auto commit_batch = [&]() -> core::Result<void> {
+        if (batch.empty())
+            return {};
         const auto committed =
             context_.project_state.facade->mutate_generated_source_files(std::move(batch), {}, std::nullopt);
         if (!committed)
-            throw RpcError{-32001,
-                           "Unable to persist append-only global shard assignments: " + committed.error().message};
+            return std::unexpected(committed.error());
+        batch.clear();
+        batch.reserve(maximum_global_file_mutation_batch_files);
+        batch_event_upper_bound = 0U;
+        return {};
+    };
+    for (const auto index : changed_shards) {
+        const auto& file = files_by_shard.at(index);
+        const auto previous = previous_member_counts.find(index);
+        const std::size_t event_upper_bound = previous == previous_member_counts.end()
+                                                  ? 1U
+                                                  : previous->second + file.members.size() + 1U;
+        if (event_upper_bound > global_file_mutation_event_budget)
+            throw RpcError{-32001, "A generated global shard exceeds the bounded event-frame capacity."};
+        if (!batch.empty() &&
+            (batch.size() >= maximum_global_file_mutation_batch_files ||
+             event_upper_bound > global_file_mutation_event_budget - batch_event_upper_bound)) {
+            const auto committed = commit_batch();
+            if (!committed)
+                throw RpcError{-32001,
+                               "Unable to persist append-only global shard assignments: " +
+                                   committed.error().message};
+        }
+        batch.push_back(file);
+        batch_event_upper_bound += event_upper_bound;
     }
+    const auto committed = commit_batch();
+    if (!committed)
+        throw RpcError{-32001,
+                       "Unable to persist append-only global shard assignments: " + committed.error().message};
 
     std::vector<source::SourceTreeFile> result;
     result.reserve(files_by_shard.size());

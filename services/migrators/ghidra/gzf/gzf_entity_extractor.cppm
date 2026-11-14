@@ -14,6 +14,7 @@ import recode.core.bytes;
 import recode.core.contracts.migration;
 import recode.core.diagnostics;
 import recode.core.flow;
+import recode.core.generated_source;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
@@ -412,10 +413,14 @@ struct GzfReferenceFact final {
 class GzfEntityExtractor final {
     /// Exact migration-progress total and stable shard counts for the streamed datatype catalog.
     struct SourceFileGroupingPlan final {
-        /// Number of non-empty generated headers, including source-header groups and every planned shard.
+        /// Number of non-empty generated headers, including every namespace group and planned shard.
         std::uint64_t file_count{};
-        /// Planned bounded shard count for each category/table root; one means the root needs no shard suffix.
+        /// Planned bounded shard count for each complete namespace/table root; one means no shard suffix is needed.
         std::unordered_map<std::string, std::uint32_t> shard_count_by_root;
+        /// Numeric identities of function-definition types, used to keep private vfunction prototypes beside owners.
+        std::unordered_set<std::uint64_t> function_signature_type_ids;
+        /// One-hop pointer, array, and typedef relationships used to resolve aggregate callback fields.
+        std::unordered_map<std::uint64_t, std::uint64_t> function_signature_wrapper_targets;
     };
 
     /// Builds typed common references in parallel while the caller retains bounded, ordered sink ownership.
@@ -1240,17 +1245,23 @@ public:
         // Imported source grouping mirrors Ghidra's category headers while descriptors still stream directly to
         // the snapshot sink. Only generic file identity/path and role membership metadata is retained.
         struct ImportedGeneratedSourceFile final {
-            /// Stable generic file identity assigned to one Ghidra category header.
+            /// Stable generic file identity assigned to one Ghidra namespace header or shard.
             std::string id;
-            /// Safe project-relative header path shared by the category's canonical datatypes.
+            /// Safe project-relative header path shared by the namespace's canonical datatypes.
             std::string relative_path;
             /// Canonical entity roles owned by this generic physical file.
             std::vector<core::GeneratedSourceFileMember> members;
+        /// Type-owned uses of function-definition types, in field and source discovery order.
+            std::vector<core::GeneratedTypeFunctionOwner> function_signature_owners;
         };
         std::vector<ImportedGeneratedSourceFile> imported_generated_source_files;
         std::unordered_map<std::string, std::size_t> imported_source_file_group_index;
         std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
         std::set<std::string> occupied_type_source_paths;
+        static constexpr std::size_t maximum_function_signature_owner_relations{1'000'000U};
+        std::size_t function_signature_owner_relation_count{};
+        bool function_signature_owner_tracking_complete{true};
+        std::vector<core::GeneratedTypeFunctionOwner> external_function_signature_owners;
 
         /// Produces an eight-digit stable suffix so shortening never merges distinct imported names.
         const auto stable_path_suffix = [](std::string_view value) {
@@ -1264,42 +1275,9 @@ public:
             const auto hash_text = error == std::errc{} ? std::string{digits.data(), end} : std::string{"00000000"};
             return hash_text.substr(hash_text.size() > 8U ? hash_text.size() - 8U : 0U);
         };
-        /// Converts one untrusted archive category or datatype name into a single safe Windows/POSIX path component.
+        /// Converts one untrusted archive namespace component into a stable portable path component.
         const auto safe_path_component = [&](std::string_view value) {
-            std::string component;
-            component.reserve(value.size());
-            for (const unsigned char character : value) {
-                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
-                    (character >= '0' && character <= '9') || character == '_' || character == '-' ||
-                    character == '.')
-                    component.push_back(static_cast<char>(character >= 'A' && character <= 'Z'
-                                                              ? character - 'A' + 'a'
-                                                              : character));
-                else
-                    component.push_back('_');
-            }
-            while (!component.empty() && (component.back() == '.' || component.back() == ' '))
-                component.pop_back();
-            if (component.empty() || component == "." || component == "..")
-                component = "unnamed";
-            if (component.size() > 48U) {
-                // Keep names comfortably below Windows path limits while making truncation deterministic.
-                component.resize(38U);
-                component += "__" + stable_path_suffix(value);
-            }
-            // Windows reserves device names even when they have an extension, so keep imported names portable.
-            std::string folded;
-            folded.reserve(component.size());
-            for (const unsigned char character : component)
-                folded.push_back(static_cast<char>(character >= 'A' && character <= 'Z'
-                                                       ? character - 'A' + 'a'
-                                                       : character));
-            static constexpr std::array<std::string_view, 22U> reserved_names{
-                "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
-                "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
-            if (std::ranges::find(reserved_names, folded) != reserved_names.end())
-                component.insert(component.begin(), '_');
-            return component;
+            return core::generated_source_path_component(value);
         };
         /// Makes a case-insensitive comparison key because generated projects are commonly opened on Windows.
         const auto type_path_key = [](std::string value) {
@@ -1308,9 +1286,8 @@ public:
                     character = static_cast<char>(character - 'A' + 'a');
             return value;
         };
-        /// Builds a portable header path for a Ghidra header category or bounded top-level category shard.
-        const auto make_generated_source_file = [&](const GzfSourceFileGroup& group, std::string_view source_table) {
-            std::filesystem::path relative_path{"types/ghidra"};
+        /// Builds a namespace-aligned header path or a bounded shard below that namespace.
+        const auto make_generated_source_file = [&](const GzfSourceFileGroup& group) {
             std::vector<std::string> category_components;
             std::size_t begin{};
             while (begin < group.category_path.size()) {
@@ -1324,27 +1301,22 @@ public:
             }
             std::string file_stem;
             if (category_components.empty()) {
-                // Uncategorised Ghidra manager rows still get a small number of predictable family headers.
-                relative_path /= "_root";
-                file_stem = safe_path_component(group.file_stem.empty() ? source_table : group.file_stem);
+                // Global-scope types live together below one explicit namespace folder.
+                category_components.emplace_back("_global");
+                file_stem = safe_path_component(group.file_stem.empty() ? "_global" : group.file_stem);
             } else {
                 for (auto& component : category_components) {
                     if (component.ends_with(".h"))
                         component.resize(component.size() - 2U);
                     if (component.empty())
                         component = "unnamed";
-                    relative_path /= component;
                 }
                 file_stem = safe_path_component(group.file_stem.empty() ? category_components.back()
                                                                          : group.file_stem);
             }
-            if (relative_path.generic_string().size() > 56U) {
-                // Retain the source category in each descriptor, but hash unusually deep paths to bound file names.
-                relative_path = std::filesystem::path{"types/ghidra"} /
-                                ("_nested_" + stable_path_suffix(group.key));
-            }
             auto filename = file_stem + ".h";
-            relative_path /= filename;
+            auto relative_path = core::generated_source_type_header_relative_path(
+                "types/ghidra", category_components, filename, group.key);
             if (!occupied_type_source_paths.emplace(type_path_key(relative_path.generic_string())).second) {
                 // Distinct source categories may collapse to the same safe path on a case-insensitive filesystem.
                 filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(group.key) + ".h";
@@ -2135,6 +2107,38 @@ public:
                     if (!payload)
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
+                    const auto add_function_type_use = [&](std::string owner_id, const Json& reference,
+                                                           std::vector<core::GeneratedTypeFunctionOwner>& destination) {
+                        if (!function_signature_owner_tracking_complete || !reference.is_string())
+                            return;
+                        constexpr std::string_view type_prefix{"ghidra.type."};
+                        const auto reference_id = reference.get_ref<const std::string&>();
+                        if (!reference_id.starts_with(type_prefix))
+                            return;
+                        std::uint64_t source_type_id{};
+                        const auto numeric = std::string_view{reference_id}.substr(type_prefix.size());
+                        const auto [type_end, type_error] =
+                            std::from_chars(numeric.data(), numeric.data() + numeric.size(), source_type_id);
+                        if (type_error != std::errc{} || type_end != numeric.data() + numeric.size())
+                            return;
+                        const auto function_type_id = GzfSourceFileGrouping::resolve_function_signature_type(
+                            source_type_id, generated_source_grouping_plan.function_signature_type_ids,
+                            generated_source_grouping_plan.function_signature_wrapper_targets);
+                        if (!function_type_id)
+                            return;
+                        if (function_signature_owner_relation_count >= maximum_function_signature_owner_relations) {
+                            // Disable localization entirely when its bounded relationship catalog is incomplete; a
+                            // truncated graph must never make a shared signature look private.
+                            function_signature_owner_tracking_complete = false;
+                            external_function_signature_owners.clear();
+                            for (auto& source_file : imported_generated_source_files)
+                                source_file.function_signature_owners.clear();
+                            return;
+                        }
+                        destination.push_back(
+                            {std::move(owner_id), "ghidra.type." + std::to_string(*function_type_id)});
+                        ++function_signature_owner_relation_count;
+                    };
                     if (kind == "data_type") {
                         // Share one generated header across a source category instead of creating one file per type.
                         // Canonical scalar aliases still consume their planned source group, but remain owned by the
@@ -2164,13 +2168,33 @@ public:
                         auto group = imported_source_file_group_index.find(generated_source_group.key);
                         if (group == imported_source_file_group_index.end()) {
                             const auto index = imported_generated_source_files.size();
-                            imported_generated_source_files.push_back(make_generated_source_file(generated_source_group, table.name));
+                            imported_generated_source_files.push_back(make_generated_source_file(generated_source_group));
                             group = imported_source_file_group_index.emplace(generated_source_group.key, index).first;
                         }
                         if (!type_id.starts_with("type.")) {
-                            imported_generated_source_files[group->second].members.push_back(
-                                {core::GeneratedSourceEntityKind::data_type, type_id,
-                                 core::GeneratedSourceEntityRole::declaration});
+                            auto& generated_file = imported_generated_source_files[group->second];
+                            generated_file.members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
+                                                              core::GeneratedSourceEntityRole::declaration});
+                            const auto model_kind = model_value.value("kind", std::string{});
+                            if (model_kind == "structure" && model_value.contains("fields") &&
+                                model_value["fields"].is_array()) {
+                                for (const auto& field : model_value["fields"])
+                                    if (field.is_object() && field.contains("type_id"))
+                                        add_function_type_use(type_id, field["type_id"],
+                                                              generated_file.function_signature_owners);
+                            } else if (model_kind == "function_definition" &&
+                                       model_value.contains("function_signature") &&
+                                       model_value["function_signature"].is_object()) {
+                                const auto& signature = model_value["function_signature"];
+                                if (signature.contains("return_type"))
+                                    add_function_type_use(type_id, signature["return_type"],
+                                                          generated_file.function_signature_owners);
+                                if (signature.contains("parameters") && signature["parameters"].is_array())
+                                    for (const auto& parameter : signature["parameters"])
+                                        if (parameter.is_object() && parameter.contains("type_id"))
+                                            add_function_type_use(type_id, parameter["type_id"],
+                                                                  generated_file.function_signature_owners);
+                            }
                         }
                     }
                     if (table.name == "Data" && record_payload.contains("data_type_id") &&
@@ -2185,6 +2209,10 @@ public:
                                 return std::unexpected(associated.error());
                         }
                     }
+                    if (kind == "symbol" && function_signature_owner_tracking_complete &&
+                        record_payload.contains("data_type_id"))
+                        add_function_type_use("source.symbol." + row.key, record_payload["data_type_id"],
+                                              external_function_signature_owners);
                     const auto result = emit(MigrationEntity{kind, source_id(table.name, row.key),
                                                              record_payload.dump()}, accept, progress);
                     if (!result)
@@ -2469,15 +2497,47 @@ public:
             table_progress.finish(table_rows_scanned);
         }
 
-        std::ranges::sort(imported_generated_source_files, {}, &ImportedGeneratedSourceFile::relative_path);
-        for (const auto& source_file : imported_generated_source_files) {
+        std::vector<core::GeneratedSourceFile> generated_source_files;
+        generated_source_files.reserve(imported_generated_source_files.size());
+        std::vector<core::GeneratedTypeFunctionOwner> function_signature_owners;
+        if (function_signature_owner_tracking_complete)
+            function_signature_owners.reserve(function_signature_owner_relation_count);
+        for (auto& source_file : imported_generated_source_files) {
+            core::GeneratedSourceFile generated_file;
+            generated_file.id = std::move(source_file.id);
+            generated_file.relative_path = std::move(source_file.relative_path);
+            generated_file.kind = core::GeneratedSourceFileKind::header;
+            generated_file.order_mode = core::GeneratedSourceOrderMode::manual;
+            generated_file.members = std::move(source_file.members);
+            if (function_signature_owner_tracking_complete)
+                function_signature_owners.insert(function_signature_owners.end(),
+                                                 std::make_move_iterator(source_file.function_signature_owners.begin()),
+                                                 std::make_move_iterator(source_file.function_signature_owners.end()));
+            generated_source_files.push_back(std::move(generated_file));
+        }
+        if (function_signature_owner_tracking_complete) {
+            function_signature_owners.insert(
+                function_signature_owners.end(),
+                std::make_move_iterator(external_function_signature_owners.begin()),
+                std::make_move_iterator(external_function_signature_owners.end()));
+            std::vector<std::string> function_signature_type_ids(
+                generated_source_grouping_plan.function_signature_type_ids.size());
+            std::ranges::transform(generated_source_grouping_plan.function_signature_type_ids,
+                                   function_signature_type_ids.begin(), [](std::uint64_t type_id) {
+                                       return "ghidra.type." + std::to_string(type_id);
+                                   });
+            core::localize_unique_generated_function_types(generated_source_files, function_signature_type_ids,
+                                                           function_signature_owners);
+        }
+        std::ranges::sort(generated_source_files, {}, &core::GeneratedSourceFile::relative_path);
+        for (const auto& source_file : generated_source_files) {
             Json members = Json::array();
             for (const auto& member : source_file.members)
                 members.push_back(Json{{"entity_kind", core::generated_source_entity_kind_name(member.entity_kind)},
                                        {"entity_id", member.entity_id},
                                        {"role", core::generated_source_entity_role_name(member.role)}});
             Json file{{"id", source_file.id}, {"relative_path", source_file.relative_path}, {"kind", "header"},
-                      {"order_mode", "automatic"}, {"sort_key", "name"}, {"group_by_namespace", false},
+                      {"order_mode", "manual"}, {"sort_key", "name"}, {"group_by_namespace", false},
                       {"namespace_order", Json::array()}, {"members", std::move(members)}, {"revision", 0U}};
             const auto emitted = emit(MigrationEntity{
                 "generated_source_file", "ghidra-generated-source-file." + source_file.id,
@@ -5391,7 +5451,7 @@ private:
         return "database_record";
     }
 
-    /// Counts source-header groups and plans bounded category shards before publishing migration progress.
+    /// Counts complete namespace groups and plans bounded shards before publishing migration progress.
     /// @param catalog Validated MasterTable descriptors for the source Program database.
     /// @param source_index Disk-backed manager index containing the already staged datatype primary rows.
     /// @return Stable shard counts and the exact number of generated headers.
@@ -5418,8 +5478,9 @@ private:
         std::unordered_set<std::string> seen_type_source_keys;
         seen_type_source_keys.reserve(
             static_cast<std::size_t>(std::min<std::uint64_t>(source_rows_total, maximum_source_key_cache_entries)));
-        std::unordered_map<std::string, std::uint64_t> category_type_counts;
-        std::set<std::string> source_header_groups;
+        std::unordered_map<std::string, std::uint64_t> namespace_type_counts;
+        std::unordered_set<std::uint64_t> function_signature_type_ids;
+        std::unordered_map<std::uint64_t, std::uint64_t> function_signature_wrapper_targets;
         std::uint64_t source_rows_scanned{};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
@@ -5442,13 +5503,28 @@ private:
                         if (!category_path)
                             return std::unexpected(category_path.error());
                         const auto group_root = GzfSourceFileGrouping::root_key(*category_path, table_name);
-                        if (group_root.starts_with("header:"))
-                            source_header_groups.emplace(group_root);
-                        else
-                            ++category_type_counts[group_root];
+                        if (table_name == "Function Definitions" || table_name == "Pointers" ||
+                            table_name == "Arrays" || table_name == "Typedefs") {
+                            std::uint64_t source_type_id{};
+                            const auto [key_end, key_error] = std::from_chars(
+                                row.key.data(), row.key.data() + row.key.size(), source_type_id);
+                            if (key_error != std::errc{} || key_end != row.key.data() + row.key.size()) {
+                                const auto signed_id = parse_signed_key(row.key);
+                                if (!signed_id)
+                                    return std::unexpected(record_error(
+                                        "A GZF function-definition key is not numeric", table_name, row.key));
+                                source_type_id = static_cast<std::uint64_t>(*signed_id);
+                            }
+                            if (table_name == "Function Definitions") {
+                                function_signature_type_ids.emplace(source_type_id);
+                            } else if (const auto element_type_id =
+                                           unsigned_value(field_value(row.fields_json, "Data Type ID"))) {
+                                function_signature_wrapper_targets.try_emplace(source_type_id, *element_type_id);
+                            }
+                        }
+                        ++namespace_type_counts[group_root];
                     }
-                    scan_progress.advance(++source_rows_scanned, source_header_groups.size() +
-                                                                        category_type_counts.size());
+                    scan_progress.advance(++source_rows_scanned, namespace_type_counts.size());
                     return {};
                 });
             if (!scanned) {
@@ -5457,10 +5533,10 @@ private:
             }
         }
         SourceFileGroupingPlan plan;
-        plan.file_count = static_cast<std::uint64_t>(source_header_groups.size());
+        plan.file_count = 0U;
         std::uint64_t sharded_group_count{};
         std::uint64_t occupied_shard_count{};
-        for (const auto& [group_root, type_count] : category_type_counts) {
+        for (const auto& [group_root, type_count] : namespace_type_counts) {
             const auto shard_count = GzfSourceFileGrouping::shard_count_for(type_count);
             if (shard_count == 0U)
                 return std::unexpected(core::Error::make(
@@ -5474,11 +5550,13 @@ private:
                 occupied_shard_count += shard_count;
             }
         }
+        plan.function_signature_type_ids = std::move(function_signature_type_ids);
+        plan.function_signature_wrapper_targets = std::move(function_signature_wrapper_targets);
         scan_progress.finish(source_rows_scanned, plan.file_count);
         count_span.attribute("recode.migration.type_header_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             plan.file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         count_span.attribute("recode.migration.type_header_source_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
-            category_type_counts.size() + source_header_groups.size(),
+            namespace_type_counts.size(),
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         count_span.attribute("recode.migration.type_header_sharded_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             sharded_group_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
@@ -5488,12 +5566,12 @@ private:
         return plan;
     }
 
-    /// Computes progress denominators from primary tables, including category-grouped type headers and typed strings.
+    /// Computes progress denominators from primary tables, including namespace-grouped type headers and typed strings.
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
-    /// @param generated_source_file_count Unique category headers counted by a streaming manager-table pass.
+    /// @param generated_source_file_count Namespace headers counted by a streaming manager-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,

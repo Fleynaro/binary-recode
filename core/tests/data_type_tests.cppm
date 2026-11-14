@@ -98,6 +98,86 @@ TEST(CoreGeneratedSourceTest, FileLayoutKeepsMixedMembersAndOrderPolicy) {
     EXPECT_EQ(fields.at("member.3.role"), "declaration");
 }
 
+/// Verifies namespace directories preserve readable source spelling and normalize unsafe path components stably.
+TEST(CoreGeneratedSourceTest, NamespacePathsMatchSourceNamesAndBoundUnsafeComponents) {
+    EXPECT_EQ(generated_source_namespace_path("ClassDataTypes::BuyVehicleGameTransactionHttpTask"),
+              (std::vector<std::string>{"ClassDataTypes", "BuyVehicleGameTransactionHttpTask"}));
+    EXPECT_EQ(generated_source_namespace_path(""), (std::vector<std::string>{"_global"}));
+    const auto unsafe = generated_source_path_component("Invalid Namespace/Name");
+    EXPECT_LE(unsafe.size(), 48U);
+    EXPECT_EQ(unsafe, generated_source_path_component("Invalid Namespace/Name"));
+    EXPECT_EQ(unsafe.find('/'), std::string::npos);
+}
+
+/// Verifies the complete header path, including its filename, is shortened when a nested namespace exceeds the limit.
+TEST(CoreGeneratedSourceTest, DeepNamespaceTypeHeaderPathsUseStableBoundedFallbacks) {
+    const std::vector<std::string> ordinary_components{"ClassDataTypes", "BuyVehicleGameTransactionHttpTask"};
+    const auto ordinary = generated_source_type_header_relative_path(
+        "types/ghidra", ordinary_components, "BuyVehicleGameTransactionHttpTask.h", "ordinary_namespace");
+    EXPECT_EQ(ordinary.generic_string(),
+              "types/ghidra/ClassDataTypes/BuyVehicleGameTransactionHttpTask/BuyVehicleGameTransactionHttpTask.h");
+
+    std::vector<std::string> deep_components;
+    for (std::size_t index{}; index < 10U; ++index)
+        deep_components.push_back("NamespaceComponentLong_" + std::to_string(index));
+    const auto shortened = generated_source_type_header_relative_path(
+        "types/ghidra", deep_components, "DeepType.h", "long::namespace::identity");
+    EXPECT_LE(shortened.generic_string().size(), 220U);
+    EXPECT_TRUE(shortened.generic_string().starts_with("types/ghidra/_nested_"));
+    EXPECT_TRUE(shortened.generic_string().ends_with("/DeepType.h"));
+    EXPECT_EQ(shortened,
+              generated_source_type_header_relative_path("types/ghidra", deep_components, "DeepType.h",
+                                                         "long::namespace::identity"));
+}
+
+/// Verifies a private callback declaration moves into its sole owner's header while a shared one stays in place.
+TEST(CoreGeneratedSourceTest, UniqueFunctionTypesStayBesideTheirOnlyOwningType) {
+    GeneratedSourceFile owner_file;
+    owner_file.id = "source.owner";
+    owner_file.relative_path = "types/game/Owner/Owner.h";
+    owner_file.order_mode = GeneratedSourceOrderMode::manual;
+    owner_file.members = {
+        {GeneratedSourceEntityKind::data_type, "type.owner", GeneratedSourceEntityRole::declaration},
+        {GeneratedSourceEntityKind::data_type, "type.other", GeneratedSourceEntityRole::declaration},
+    };
+    GeneratedSourceFile callback_file;
+    callback_file.id = "source.callbacks";
+    callback_file.relative_path = "types/game/Callbacks/Callbacks.h";
+    callback_file.order_mode = GeneratedSourceOrderMode::manual;
+    callback_file.members = {
+        {GeneratedSourceEntityKind::data_type, "type.private_callback", GeneratedSourceEntityRole::declaration},
+        {GeneratedSourceEntityKind::data_type, "type.shared_callback", GeneratedSourceEntityRole::declaration},
+    };
+    GeneratedSourceFile second_owner_file;
+    second_owner_file.id = "source.other";
+    second_owner_file.relative_path = "types/game/Other/Other.h";
+    second_owner_file.order_mode = GeneratedSourceOrderMode::manual;
+    second_owner_file.members = {
+        {GeneratedSourceEntityKind::data_type, "type.second_owner", GeneratedSourceEntityRole::declaration},
+    };
+    std::vector files{owner_file, callback_file, second_owner_file};
+    const std::array function_types{std::string{"type.private_callback"}, std::string{"type.shared_callback"}};
+    const std::array owners{
+        GeneratedTypeFunctionOwner{"type.owner", "type.private_callback"},
+        GeneratedTypeFunctionOwner{"type.owner", "type.shared_callback"},
+        GeneratedTypeFunctionOwner{"type.second_owner", "type.shared_callback"},
+    };
+
+    localize_unique_generated_function_types(files, function_types, owners);
+
+    ASSERT_EQ(files.size(), 3U);
+    const auto owner = std::ranges::find(files, "source.owner", &GeneratedSourceFile::id);
+    ASSERT_NE(owner, files.end());
+    ASSERT_EQ(owner->members.size(), 3U);
+    EXPECT_EQ(owner->members[0].entity_id, "type.private_callback");
+    EXPECT_EQ(owner->members[1].entity_id, "type.owner");
+    EXPECT_EQ(owner->members[2].entity_id, "type.other");
+    const auto callbacks = std::ranges::find(files, "source.callbacks", &GeneratedSourceFile::id);
+    ASSERT_NE(callbacks, files.end());
+    ASSERT_EQ(callbacks->members.size(), 1U);
+    EXPECT_EQ(callbacks->members[0].entity_id, "type.shared_callback");
+}
+
 /// Verifies adding or moving a generated-source member persists only one indexed owner row.
 TEST(CoreGeneratedSourceTest, MemberAssignmentEventsAreIncrementalAndValidated) {
     const GeneratedSourceFileMember member{

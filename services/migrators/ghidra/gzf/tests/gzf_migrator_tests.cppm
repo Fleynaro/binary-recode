@@ -126,24 +126,19 @@ protected:
     }
 };
 
-TEST(GzfSourceFileGroupingTest, KeepsSourceHeadersTogetherAndShardsNestedClassCategories) {
-    EXPECT_EQ(gzf::GzfSourceFileGrouping::source_header_category_path("winnt.h::functions"), "winnt.h");
-    EXPECT_EQ(gzf::GzfSourceFileGrouping::root_key("winnt.h::functions", "Function Definitions"),
-              "source-header:winnt.h");
-    const auto winnt = gzf::GzfSourceFileGrouping::assign(
-        "winnt.h::functions", "Function Definitions", "42", 1U);
-    EXPECT_EQ(winnt.category_path, "winnt.h");
-    EXPECT_EQ(winnt.file_stem, "winnt");
-    EXPECT_EQ(winnt.key, "source-header:winnt.h");
+TEST(GzfSourceFileGroupingTest, GroupsByFullNamespaceAndBoundsLargeNamespaceHeaders) {
+    EXPECT_EQ(gzf::GzfSourceFileGrouping::root_key("", "Composite Data Types"), "namespace:_global");
+    const auto transaction = gzf::GzfSourceFileGrouping::assign(
+        "ClassDataTypes::BuyVehicleGameTransactionHttpTask", "Function Definitions", "42", 1U);
+    EXPECT_EQ(transaction.category_path, "ClassDataTypes::BuyVehicleGameTransactionHttpTask");
+    EXPECT_EQ(transaction.file_stem, "BuyVehicleGameTransactionHttpTask");
+    EXPECT_EQ(transaction.key, "namespace:ClassDataTypes::BuyVehicleGameTransactionHttpTask");
+    EXPECT_NE(gzf::GzfSourceFileGrouping::root_key(
+                  "ClassDataTypes::CAgitatedConditionIsAgitatorArmed", "Composite Data Types"),
+              gzf::GzfSourceFileGrouping::root_key(
+                  "ClassDataTypes::CAgitatedConditionIsAgitatorArmed::Tunables", "Composite Data Types"));
 
-    const auto class_root =
-        gzf::GzfSourceFileGrouping::root_key("ClassDataTypes::CAgitatedConditionIsAgitatorArmed", "Composite Data Types");
-    EXPECT_EQ(class_root, "category:ClassDataTypes");
-    EXPECT_EQ(gzf::GzfSourceFileGrouping::root_key(
-                  "ClassDataTypes::CAgitatedConditionIsAgitatorArmed::Tunables", "Composite Data Types"),
-              class_root);
-
-    // GTA5 has over forty thousand class/category members; 512-member shards keep the output count in the low hundreds.
+    // A genuinely large single namespace remains bounded without reverting to unrelated top-level source_### files.
     constexpr std::uint64_t gta_type_count{42'427U};
     const auto shard_count = gzf::GzfSourceFileGrouping::shard_count_for(gta_type_count);
     EXPECT_EQ(shard_count, 83U);
@@ -151,14 +146,14 @@ TEST(GzfSourceFileGroupingTest, KeepsSourceHeadersTogetherAndShardsNestedClassCa
     std::vector<std::uint16_t> second_allocation(shard_count);
     std::set<std::string> occupied_shards;
     for (std::uint64_t type_id{}; type_id < gta_type_count; ++type_id) {
-        const auto category = "ClassDataTypes::Type_" + std::to_string(type_id);
+        constexpr std::string_view category{"ClassDataTypes"};
         const auto source_key = std::to_string(type_id);
         const auto group = gzf::GzfSourceFileGrouping::assign(
             category, "Composite Data Types", source_key, shard_count, first_allocation);
         const auto repeated = gzf::GzfSourceFileGrouping::assign(
             category, "Composite Data Types", source_key, shard_count, second_allocation);
-        EXPECT_EQ(group.category_path, "ClassDataTypes");
-        EXPECT_TRUE(group.file_stem.starts_with("source_"));
+        EXPECT_EQ(group.category_path, category);
+        EXPECT_TRUE(group.file_stem.starts_with("part_"));
         EXPECT_EQ(group.key, repeated.key);
         occupied_shards.emplace(group.key);
     }
@@ -166,6 +161,33 @@ TEST(GzfSourceFileGroupingTest, KeepsSourceHeadersTogetherAndShardsNestedClassCa
     EXPECT_EQ(std::accumulate(first_allocation.begin(), first_allocation.end(), std::uint64_t{}), gta_type_count);
     EXPECT_EQ(*std::ranges::max_element(first_allocation), gzf::GzfSourceFileGrouping::maximum_members_per_file);
     EXPECT_TRUE(std::ranges::equal(first_allocation, second_allocation));
+}
+
+/// Verifies vfunction field types resolve through bounded pointer/array/typedef wrapper chains.
+TEST(GzfSourceFileGroupingTest, ResolvesFunctionDefinitionsThroughDatatypeWrappers) {
+    const std::unordered_set<std::uint64_t> function_types{432345564227587997ULL};
+    const std::unordered_map<std::uint64_t, std::uint64_t> wrappers{
+        {288230376151742590ULL, 288230376151742591ULL},
+        {288230376151742591ULL, 432345564227587997ULL},
+        {288230376151742592ULL, 288230376151742590ULL},
+    };
+
+    EXPECT_EQ(gzf::GzfSourceFileGrouping::resolve_function_signature_type(
+                  288230376151742592ULL, function_types, wrappers),
+              432345564227587997ULL);
+    EXPECT_EQ(gzf::GzfSourceFileGrouping::resolve_function_signature_type(
+                  432345564227587997ULL, function_types, wrappers),
+              432345564227587997ULL);
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::resolve_function_signature_type(
+                     123U, function_types, wrappers)
+                     .has_value());
+
+    auto cyclic_wrappers = wrappers;
+    cyclic_wrappers.insert_or_assign(7U, 8U);
+    cyclic_wrappers.insert_or_assign(8U, 7U);
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::resolve_function_signature_type(
+                     7U, function_types, cyclic_wrappers)
+                     .has_value());
 }
 
 /// Rewrites one row as an indirect DBRecord and checks BufferSubMemoryBlock reads the same chained logical bytes.
@@ -1194,6 +1216,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             EXPECT_EQ(relative_path.find(".."), std::string::npos) << model.dump();
             EXPECT_EQ(relative_path.find('\\'), std::string::npos) << model.dump();
             EXPECT_EQ(model.at("kind"), "header") << model.dump();
+            EXPECT_EQ(model.at("order_mode"), "manual") << model.dump();
             EXPECT_TRUE(generated_source_file_ids.emplace(file_id).second) << model.dump();
             EXPECT_TRUE(generated_source_paths.emplace(relative_path).second) << model.dump();
             generated_source_file_member_counts.emplace(file_id, model.at("members").size());
@@ -1361,7 +1384,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(generated_source_file_found);
     EXPECT_LT(generated_source_file_members, data_type_ids.size());
-    EXPECT_LT(generated_source_file_ids.size(), generated_source_file_members);
+    EXPECT_LE(generated_source_file_ids.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_file_ids_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths.size(), generated_source_file_ids.size());
@@ -1371,37 +1394,17 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             return file == generated_source_file_ids_by_type_id.end();
         return file != generated_source_file_ids_by_type_id.end();
     }));
-    std::map<std::string, std::uint64_t> grouped_type_counts;
-    std::map<std::string, std::set<std::string>> grouped_header_paths;
-    std::set<std::string> winnt_header_type_names;
     for (const auto& [type_id, model] : data_type_models_by_id) {
         const auto category = model.value("namespace_name", std::string{});
         if (category.empty())
             continue;
         const auto path = generated_source_paths_by_type_id.find(type_id);
         ASSERT_NE(path, generated_source_paths_by_type_id.end()) << model.dump();
-        const auto group_root = gzf::GzfSourceFileGrouping::root_key(category, "Composite Data Types");
-        ++grouped_type_counts[group_root];
-        grouped_header_paths[group_root].insert(path->second);
-        const auto source_header = gzf::GzfSourceFileGrouping::source_header_category_path(category);
-        if (source_header == "winnt.h") {
-            EXPECT_EQ(path->second, "types/ghidra/winnt/winnt.h") << model.dump();
-            const auto name = model.value("name", std::string{});
-            if (name == "LPSTR" || name == "LPCSTR" || name == "WCHAR")
-                winnt_header_type_names.emplace(name);
-        }
+        EXPECT_TRUE(path->second.starts_with("types/ghidra/")) << model.dump();
     }
-    ASSERT_EQ(grouped_type_counts.size(), grouped_header_paths.size());
-    for (const auto& [group_root, type_count] : grouped_type_counts) {
-        const auto paths = grouped_header_paths.find(group_root);
-        ASSERT_NE(paths, grouped_header_paths.end());
-        const auto expected_file_count = group_root.starts_with("header:")
-                                             ? 1U
-                                             : gzf::GzfSourceFileGrouping::shard_count_for(type_count);
-        EXPECT_EQ(paths->second.size(), expected_file_count) << group_root;
-    }
-    for (const auto expected_name : {"LPCSTR", "WCHAR"})
-        EXPECT_TRUE(winnt_header_type_names.contains(expected_name)) << expected_name;
+    EXPECT_TRUE(std::ranges::all_of(generated_source_file_member_counts, [](const auto& file) {
+        return file.second <= gzf::GzfSourceFileGrouping::maximum_members_per_file;
+    }));
     bool entity_type_has_category_path{};
     for (const auto& [type_id, model] : data_type_models_by_id) {
         if (model.value("name", std::string{}) != "Entity" ||
@@ -1415,7 +1418,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         const auto file_members = generated_source_file_member_counts.find(file_id->second);
         ASSERT_NE(file_members, generated_source_file_member_counts.end());
         EXPECT_GT(file_members->second, 1U)
-            << "Types from the same Ghidra category must share a header: " << model.dump();
+            << "Types from the same namespace must share a header: " << model.dump();
         entity_type_has_category_path = true;
         break;
     }

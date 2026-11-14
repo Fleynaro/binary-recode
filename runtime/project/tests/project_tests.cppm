@@ -539,6 +539,50 @@ TEST(ProjectRuntimeTest, ImportedPdbGlobalArrayMaterializesItsAnonymousElementTy
     EXPECT_EQ(imported_pointer->second.element_type, "type.void");
 }
 
+/// Verifies PDB namespaces form manual headers and a private vfunction signature is placed before its only owner.
+TEST(ProjectRuntimeTest, ImportedPdbTypeHeadersFollowNamespacesAndLocalizePrivateVfunctions) {
+    recode::analyzer::PdbTypeRecord callback;
+    callback.type_index = 0x1700U;
+    callback.name = "vfunction1";
+    callback.namespace_name = "ClassDataTypes::VehicleTask::Callbacks";
+    callback.kind = "procedure";
+    callback.return_type_index = 0x0074U;
+
+    recode::analyzer::PdbTypeRecord callback_pointer;
+    callback_pointer.type_index = 0x1706U;
+    callback_pointer.kind = "pointer";
+    callback_pointer.element_type_index = callback.type_index;
+    callback_pointer.size = 8U;
+
+    recode::analyzer::PdbTypeRecord owner;
+    owner.type_index = 0x1710U;
+    owner.name = "VehicleTask";
+    owner.namespace_name = "ClassDataTypes::VehicleTask";
+    owner.kind = "struct";
+    owner.size = 8U;
+    owner.fields = {{"vfunction1", callback_pointer.type_index, 0U}};
+
+    const std::array records{callback, callback_pointer, owner};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U);
+
+    const auto callback_type = std::ranges::find_if(imported.descriptors, [](const auto& entry) {
+        return entry.second.name == "vfunction1" && entry.second.kind == core::DataTypeKind::function_definition;
+    });
+    const auto owner_type = std::ranges::find_if(imported.descriptors, [](const auto& entry) {
+        return entry.second.name == "VehicleTask" && entry.second.kind == core::DataTypeKind::structure;
+    });
+    ASSERT_NE(callback_type, imported.descriptors.end());
+    ASSERT_NE(owner_type, imported.descriptors.end());
+    ASSERT_EQ(imported.generated_source_files.size(), 1U);
+    const auto& generated_file = imported.generated_source_files.front();
+    EXPECT_EQ(generated_file.relative_path, "types/pdb/ClassDataTypes/VehicleTask/VehicleTask.h");
+    EXPECT_EQ(generated_file.order_mode, core::GeneratedSourceOrderMode::manual);
+    ASSERT_EQ(generated_file.members.size(), 2U);
+    EXPECT_EQ(generated_file.members[0].entity_id, callback_type->first);
+    EXPECT_EQ(generated_file.members[1].entity_id, owner_type->first);
+}
+
 /// Verifies CodeView primitive encodings preserve Windows widths while mapping to the project's established aliases.
 TEST(ProjectRuntimeTest, ImportedPdbTypeGraphMapsWindowsLongAndQuadWidthsCorrectly) {
     const auto make_primitive = [](std::string id, std::string name, core::DataTypeKind kind,
