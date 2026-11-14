@@ -131,10 +131,17 @@ public:
                         const auto qualified_name = TypeRendering::source_global_qualified_name(
                             symbol->name, symbol->namespace_name, symbol->id);
                         const auto qualified_separator = qualified_name.rfind("::");
-                        const auto emitted_name = qualified_separator == std::string::npos
-                                                      ? qualified_name
-                                                      : qualified_name.substr(qualified_separator + 2U);
-                        const auto name_position = TypeRendering::find_identifier(declaration, emitted_name);
+                        auto emitted_name = qualified_separator == std::string::npos
+                                                ? qualified_name
+                                                : qualified_name.substr(qualified_separator + 2U);
+                        auto name_position = TypeRendering::find_identifier(declaration, emitted_name);
+                        if (!name_position) {
+                            const auto disambiguated_name = TypeRendering::source_global_disambiguated_identifier(
+                                emitted_name, symbol->id);
+                            name_position = TypeRendering::find_identifier(declaration, disambiguated_name);
+                            if (name_position)
+                                emitted_name = disambiguated_name;
+                        }
                         if (name_position) {
                             const auto line = static_cast<std::uint32_t>(declaration_line);
                             if (!append_entry(make_entry(symbol->id, core::SourceMaterializationEntityKind::global,

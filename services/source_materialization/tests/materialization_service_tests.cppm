@@ -450,7 +450,8 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
 
     EXPECT_EQ(renderer.source_identifier("$counter"), renderer.source_identifier("counter"));
     EXPECT_EQ(renderer.source_function_identifier("game::update"), "update");
-    EXPECT_EQ(renderer.source_global_qualified_name("counter", "game", "global.counter"), "game::counter");
+    EXPECT_EQ(renderer.source_global_qualified_name("counter", "game", "global.counter"),
+              "game::counter");
     EXPECT_EQ(renderer.source_function_declaration_name("update", "game", false), "update");
     EXPECT_EQ(renderer.render_source_type_declaration("type.i32", "value", find_type), "int32 value");
     EXPECT_EQ(renderer.replace_source_identifier("counter; // counter", "counter", "count"),

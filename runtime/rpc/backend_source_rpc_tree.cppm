@@ -240,7 +240,7 @@ namespace recode::runtime::rpc::service {
     const bool full_function_generation_allowed = false;
     const auto project_metadata = source_project_metadata(
         query, false, function_generation_allowed && full_function_generation_allowed && !omit_function_inventory,
-        {}, {}, true);
+        {}, {}, true, true);
     const auto& types = project_metadata->data_types;
     const auto current_source_version = source_version();
     const auto project_id = context_.project_state.descriptor.id;
@@ -384,11 +384,20 @@ namespace recode::runtime::rpc::service {
     const auto render_source_tree_namespace = [namespace_index](std::string_view name_space) {
         return TypeRendering::source_namespace_name(core::current_namespace_path(*namespace_index, name_space));
     };
+    const auto source_tree_type_paths = source::GeneratedSourceTextBuilder::index_type_source_paths(generated_files);
+    const auto source_tree_type_dependency_plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(
+        generated_files, types, source_tree_type_paths);
+    auto source_tree_type_names = std::make_shared<std::unordered_map<std::string, std::string>>(
+        TypeRendering::index_source_type_names(types));
     const TypeRendering::SourceTypeNameRenderer render_source_tree_type_name =
-        [](const core::DataTypeDescriptor& type) { return TypeRendering::source_name(type); };
+        [source_tree_type_names](const core::DataTypeDescriptor& type) {
+            const auto found = source_tree_type_names->find(type.id);
+            return found == source_tree_type_names->end() ? TypeRendering::source_name(type) : found->second;
+        };
     const source::GeneratedSourceTextContext source_tree_text_context{
         .generated_source_files = generated_files,
-        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(generated_files),
+        .type_source_paths_by_id = source_tree_type_paths,
+        .omitted_header_dependencies = source_tree_type_dependency_plan.omitted_dependencies,
         .source_namespace_name = render_source_tree_namespace,
         .source_type_name = render_source_tree_type_name,
         .find_type = find_source_tree_type,
@@ -600,10 +609,14 @@ namespace recode::runtime::rpc::service {
         .generation_candidate_count = pending_function_count,
         .function_generation = generation,
         .render_header_file =
-            [this](const core::GeneratedSourceFile& file) {
+            [this, project_metadata, &source_tree_type_dependency_plan](const core::GeneratedSourceFile& file) {
                 core::SourceMaterializedFile materialized;
                 static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
-                                                                  std::addressof(materialized)));
+                                                                          std::addressof(materialized), false,
+                                                                          project_metadata.get(),
+                                                                          std::addressof(
+                                                                              source_tree_type_dependency_plan
+                                                                                  .omitted_dependencies)));
                 return materialized;
             },
         .publish_source_file = [this](const core::SourceMaterializedFile& file) {

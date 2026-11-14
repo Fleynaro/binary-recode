@@ -6,6 +6,7 @@ import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.type_rendering;
+import recode.services.source_materialization.text_builder;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
@@ -130,6 +131,8 @@ struct SourceProjectMetadata final {
     std::unordered_map<std::string, std::size_t, SourceMetadataStringHash, std::equal_to<>> type_indices;
     /// Sparse aliases for project-global type names reserved by the Windows/MSVC toolchain.
     std::unordered_map<std::string, std::string> host_safe_source_type_names_by_id;
+    /// Sparse type-header include edges removed from the complete generated type graph to break cycles.
+    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Per-space interval indices for resolving global p-code addresses without scanning every typed symbol.
     std::map<std::string, SourceGlobalSymbolIntervalIndex, std::less<>> global_symbol_intervals;
     /// Normalized source spelling to canonical type ID for recovering prototypes from native generated C text.
@@ -726,6 +729,10 @@ public:
                 metadata->estimated_bytes =
                     add_estimated_bytes(metadata->estimated_bytes, metadata->data_types[index].id.capacity() + 64U);
         metadata->host_safe_source_type_names_by_id = TypeRendering::index_source_type_names(metadata->data_types);
+        metadata->omitted_header_dependencies =
+            recode::services::source_materialization::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(
+                metadata->generated_source_files, metadata->data_types)
+                .omitted_dependencies;
         for (const auto& [type_id, source_name] : metadata->host_safe_source_type_names_by_id)
             metadata->estimated_bytes =
                 add_estimated_bytes(metadata->estimated_bytes, type_id.capacity() + source_name.capacity() + 64U);

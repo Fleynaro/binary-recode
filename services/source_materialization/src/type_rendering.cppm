@@ -49,11 +49,12 @@ public:
         return owner_id.has_value() && *owner_id != type.id;
     }
 
-    /// Assigns a source alias only when a project-global type name is reserved by the host toolchain.
+    /// Assigns sparse source aliases for host-reserved names and duplicate emitted C++ names.
     ///
-    /// Duplicate ReCode entity names are normalized before they reach this renderer and are never renamed here.
-    /// The returned map contains only host-name aliases; ordinary names remain implicit and do not add one retained
-    /// string per type. Natural names are reserved before an alias is chosen so the alias cannot shadow a project type.
+    /// Project names are normalized within their persisted namespace. Generated type catalogs can merge declarations
+    /// from multiple Ghidra archive paths into the global C++ namespace, so this renderer also resolves any remaining
+    /// emitted-name collisions without changing the persisted names. Natural names are reserved before aliases are
+    /// chosen so an alias cannot shadow another project type.
     /// @param types Canonical descriptors visible to the same source project.
     /// @return Sparse identity-to-source-name overrides for declarations and all references to those declarations.
     [[nodiscard]] static std::unordered_map<std::string, std::string>
@@ -92,22 +93,36 @@ public:
                     return left_builtin;
                 return left->id < right->id;
             });
-            if (!scope.empty() || !is_host_global_type_name(base_name) || members.empty())
+            const bool host_reserved = scope.empty() && is_host_global_type_name(base_name);
+            const bool canonical_builtin_collision = canonical_builtin &&
+                std::ranges::any_of(members, [&canonical_builtin_id](const auto* member) {
+                    return member->id == canonical_builtin_id;
+                });
+            if (members.empty() || (!host_reserved && members.size() < 2U) ||
+                (!host_reserved && canonical_builtin_collision))
                 continue;
             std::uint32_t suffix{1U};
-            std::string candidate;
-            do {
-                candidate = core::source_symbol_collision_identifier(base_name, suffix++);
-            } while (occupied_names[scope].contains(candidate));
-            occupied_names[scope].emplace(candidate);
-            renamed.emplace(members.front()->id, std::move(candidate));
+            const std::size_t first_member_to_alias = host_reserved ? 0U : 1U;
+            for (std::size_t index = first_member_to_alias; index < members.size(); ++index) {
+                std::string candidate;
+                do {
+                    candidate = core::source_symbol_collision_identifier(base_name, suffix++);
+                } while (occupied_names[scope].contains(candidate));
+                occupied_names[scope].emplace(candidate);
+                renamed.emplace(members[index]->id, std::move(candidate));
+            }
         }
         return renamed;
     }
 
     /// Checks names known to the MSVC CRT and Windows SDK before those headers can be included by a caller.
     [[nodiscard]] static bool is_host_global_type_name(std::string_view name) {
-        return core::is_host_global_source_type_name(name);
+        if (core::is_host_global_source_type_name(name))
+            return true;
+        // Imported declarations often gain a trailing underscore when their archive name is a host-reserved
+        // identifier (for example CLIENT_ID -> CLIENT_ID_). Keep that spelling protected as well so a generated
+        // type cannot collide with the archive's own escaped declaration.
+        return name.ends_with('_') && core::is_host_global_source_type_name(name.substr(0U, name.size() - 1U));
     }
 
     /// Resolves an explicit stable type identity written as a source type token.
@@ -428,6 +443,20 @@ public:
         return source_identifier(name);
     }
 
+    /// Disambiguates a global only when its emitted display name collides with another declaration.
+    /// @param name Imported or user-selected display name retained for the global symbol.
+    /// @param stable_id Stable project identity of the symbol, independent of its current display name.
+    /// @return A valid identifier with a stable suffix for one colliding global.
+    [[nodiscard]] static std::string source_global_disambiguated_identifier(std::string_view name,
+                                                                            std::string_view stable_id) {
+        auto identifier = source_identifier(name);
+        if (stable_id.empty())
+            return identifier;
+        identifier += "__";
+        identifier += stable_identity_suffix(stable_id);
+        return identifier;
+    }
+
     /// Qualifies a global identifier inside its sanitized imported namespace.
     /// @param name Imported or user-selected display name retained for the global symbol.
     /// @param name_space Archived namespace path whose components are sanitized independently.
@@ -448,7 +477,9 @@ public:
         }
         const auto rendered_namespace =
             render_namespace ? render_namespace(effective_namespace) : source_namespace_name(effective_namespace);
-        const auto rendered_leaf = source_global_identifier(leaf, stable_id);
+        const auto rendered_leaf = stable_id.starts_with("global.ram.")
+                                       ? source_global_disambiguated_identifier(leaf, stable_id)
+                                       : source_global_identifier(leaf, stable_id);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
 
@@ -810,6 +841,18 @@ public:
             base.append(current_declarator);
             return base;
         };
+        const auto resolve_imported_signature_typedef = [&resolver](std::string_view type_id) {
+            std::set<std::string> visited;
+            auto resolved = std::string{type_id};
+            while (visited.emplace(resolved).second) {
+                const auto type = resolver(resolved);
+                if (!type || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty() ||
+                    !type->source_archive || *type->source_archive != "ghidra.gzf")
+                    break;
+                resolved = type->element_type;
+            }
+            return resolved;
+        };
         const auto declare = [&](const auto& self, std::string_view current_id,
                                  std::string current_declarator) -> std::string {
             const auto type = resolver(current_id);
@@ -856,11 +899,13 @@ public:
                     convention != "__thiscall" && convention != "__vectorcall")
                     convention.clear();
 
-                result = source_spelling(signature.return_type, resolver, render_namespace, render_type_name);
+                result = source_spelling(resolve_imported_signature_typedef(signature.return_type), resolver,
+                                         render_namespace, render_type_name);
                 // A function returning a function pointer cannot be assembled by concatenating two inline
                 // declarators. Name the already-emitted function type alias at the return edge instead.
                 std::string function_pointer_return;
-                auto return_id = std::string_view{signature.return_type};
+                const auto resolved_return_id = resolve_imported_signature_typedef(signature.return_type);
+                auto return_id = std::string_view{resolved_return_id};
                 std::size_t pointer_depth{};
                 std::set<std::string> return_path;
                 while (!return_id.empty() && return_path.emplace(return_id).second) {
@@ -891,7 +936,8 @@ public:
                             nested_declarator += ", ";
                         const auto& parameter = signature.parameters[index];
                         const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
-                        nested_declarator += self(self, parameter.type_id, parameter_name);
+                    nested_declarator += self(self, resolve_imported_signature_typedef(parameter.type_id),
+                                              parameter_name);
                     }
                     if (signature.variadic) {
                         if (!signature.parameters.empty())
@@ -901,7 +947,8 @@ public:
                         nested_declarator += "void";
                     }
                     nested_declarator += ")";
-                    result = self(self, signature.return_type, std::move(nested_declarator));
+                    result = self(self, resolve_imported_signature_typedef(signature.return_type),
+                                  std::move(nested_declarator));
                     active.erase(type->id);
                     return result;
                 }
@@ -923,7 +970,7 @@ public:
                         result += ", ";
                     const auto& parameter = signature.parameters[index];
                     const auto parameter_name = include_parameter_names ? source_identifier(parameter.name) : "";
-                    result += self(self, parameter.type_id, parameter_name);
+                    result += self(self, resolve_imported_signature_typedef(parameter.type_id), parameter_name);
                 }
                 if (signature.variadic) {
                     if (!signature.parameters.empty())
