@@ -345,6 +345,47 @@ TEST(SourceMaterializationTypeRendering, DetectsGzfScalarCollisionsByEmittedSour
     EXPECT_FALSE(source::TypeRendering::has_duplicate_source_name(builtin, resolve_owner_id));
 }
 
+/// Keeps MSVC's intrinsic integer keywords out of generated alias declarations and maps native spellings to builtins.
+TEST(SourceMaterializationTypeRendering, RendersMsvcIntrinsicIntegerAliasesWithSafeNames) {
+    core::DataTypeDescriptor int8;
+    int8.id = "type.int8";
+    int8.name = "int8";
+    int8.kind = core::DataTypeKind::signed_integer;
+    int8.size = 8U;
+    int8.alignment = 8U;
+    int8.signed_value = true;
+
+    core::DataTypeDescriptor imported;
+    imported.id = "ghidra.type.msvc.int64";
+    imported.name = "__int64";
+    imported.kind = core::DataTypeKind::typedef_type;
+    imported.element_type = int8.id;
+    imported.source_archive = "ghidra.gzf";
+
+    const std::array types{int8, imported};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(types, "types/msvc.h", context);
+
+    EXPECT_EQ(source::TypeRendering::source_name(imported), "recode_int64");
+    EXPECT_NE(header.find("using recode_int64 = int8;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("using __int64 ="), std::string::npos) << header;
+    ASSERT_TRUE(source::TypeRendering::builtin_type_identity_from_source("__int64").has_value());
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("__int64")->value(), "type.int8");
+}
+
 /// Keeps missing Ghidra floating-point primitive spellings available through the shared generated prelude.
 TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliases) {
     const std::array<core::DataTypeDescriptor, 0> types{};
@@ -2088,8 +2129,8 @@ TEST(SourceMaterializationTypeRendering, RendersPrototypeFieldsThroughTheirNamed
     EXPECT_EQ(header.find("(__cdecl *callback)(int4);"), std::string::npos) << header;
 }
 
-/// Verifies a prototype header is retained when cycle breaking would otherwise replace its field with byte storage.
-TEST(SourceMaterializationTypeRendering, IncludesOmittedPrototypeDependencyForStructureFields) {
+/// Verifies a cross-header function prototype is emitted beside its owner without creating an include edge.
+TEST(SourceMaterializationTypeRendering, LocalizesCrossHeaderPrototypeBesideStructureFields) {
     core::DataTypeDescriptor int4;
     int4.id = "type.int4";
     int4.name = "int4";
@@ -2141,13 +2182,15 @@ TEST(SourceMaterializationTypeRendering, IncludesOmittedPrototypeDependencyForSt
         type_source_file("generated-source:types/callbacks.h", "types/callbacks.h", {callback.id}),
         type_source_file("generated-source:types/structures.h", "types/structures.h", {callback_holder.id}),
     };
-    auto omitted_dependencies = std::unordered_map<std::string, std::unordered_set<std::string>>{};
-    omitted_dependencies["types/structures.h"].emplace("types/callbacks.h");
+    const std::array all_types{int4, callback, callback_pointer, callback_holder};
+    const auto dependency_plan =
+        source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, all_types);
+    EXPECT_FALSE(dependency_plan.omitted_dependencies.contains("types/structures.h"));
     const source::GeneratedSourceTextContext context{
         .generated_source_files = bindings,
         .target_pointer_size = 8U,
         .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
-        .omitted_header_dependencies = std::move(omitted_dependencies),
+        .omitted_header_dependencies = dependency_plan.omitted_dependencies,
         .find_type = find_type,
         .source_type_spelling = [&find_type](std::string_view id) {
             return source::TypeRendering::source_spelling(id, find_type);
@@ -2160,8 +2203,16 @@ TEST(SourceMaterializationTypeRendering, IncludesOmittedPrototypeDependencyForSt
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/structures.h", context);
 
-    EXPECT_NE(header.find("#include \"types/callbacks.h\""), std::string::npos) << header;
-    EXPECT_NE(header.find("Callback callback; // offset 0 | No comment"), std::string::npos) << header;
+    const auto alias = "using recode_CallbackCycleHolder_prototype_1 = int4 (__cdecl *)(int4 value);";
+    const auto alias_position = header.find(alias);
+    const auto structure_position = header.find("struct alignas(8) CallbackCycleHolder {");
+    EXPECT_EQ(header.find("#include \"types/callbacks.h\""), std::string::npos) << header;
+    ASSERT_NE(alias_position, std::string::npos) << header;
+    ASSERT_NE(structure_position, std::string::npos) << header;
+    EXPECT_LT(alias_position, structure_position) << header;
+    EXPECT_NE(header.find("recode_CallbackCycleHolder_prototype_1 callback; // offset 0 | No comment"),
+              std::string::npos)
+        << header;
     EXPECT_EQ(header.find("std::uint8_t callback[8]"), std::string::npos) << header;
 }
 

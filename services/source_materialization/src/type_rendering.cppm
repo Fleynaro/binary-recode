@@ -150,10 +150,18 @@ public:
             std::pair{std::string_view{"void_t"}, std::string_view{"type.void"}},
             std::pair{std::string_view{"char"}, std::string_view{"type.int1"}},
             std::pair{std::string_view{"signed char"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"__int8"}, std::string_view{"type.int1"}},
             std::pair{std::string_view{"unsigned char"}, std::string_view{"type.uint1"}},
+            std::pair{std::string_view{"unsigned __int8"}, std::string_view{"type.uint1"}},
             std::pair{std::string_view{"int1"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"__int16"}, std::string_view{"type.int2"}},
+            std::pair{std::string_view{"unsigned __int16"}, std::string_view{"type.uint2"}},
             std::pair{std::string_view{"int2"}, std::string_view{"type.int2"}},
+            std::pair{std::string_view{"__int32"}, std::string_view{"type.int4"}},
+            std::pair{std::string_view{"unsigned __int32"}, std::string_view{"type.uint4"}},
             std::pair{std::string_view{"int4"}, std::string_view{"type.int4"}},
+            std::pair{std::string_view{"__int64"}, std::string_view{"type.int8"}},
+            std::pair{std::string_view{"unsigned __int64"}, std::string_view{"type.uint8"}},
             std::pair{std::string_view{"int8"}, std::string_view{"type.int8"}},
             std::pair{std::string_view{"float4"}, std::string_view{"type.float4"}},
             std::pair{std::string_view{"float8"}, std::string_view{"type.float8"}},
@@ -396,6 +404,17 @@ public:
         if (recovered_name == "wchar_t" || recovered_name == "char8_t" || recovered_name == "char16_t" ||
             recovered_name == "char32_t" || recovered_name == "float" || recovered_name == "double")
             return std::string{recovered_name};
+        // MSVC treats these spellings as intrinsic type keywords, so they cannot be redeclared as using-aliases.
+        // Keep imported typedef identities navigable under safe source names while native spellings resolve to the
+        // matching width-explicit built-ins above.
+        if (recovered_name == "__int8")
+            return "recode_int8";
+        if (recovered_name == "__int16")
+            return "recode_int16";
+        if (recovered_name == "__int32")
+            return "recode_int32";
+        if (recovered_name == "__int64")
+            return "recode_int64";
         if (type.source_archive && *type.source_archive == "ghidra.gzf") {
             if (type.kind == core::DataTypeKind::void_type)
                 return "void_t";
