@@ -454,6 +454,10 @@ struct SourceMaterializationInput final {
     std::vector<DataTypeDescriptor> types;
     /// Generic physical files required to resolve the selected type/include closure.
     std::vector<GeneratedSourceFile> generated_source_files;
+    /// Project-wide source-name aliases needed to keep separately materialized headers collision-free.
+    std::unordered_map<std::string, std::string> source_type_names_by_id;
+    /// Project-wide cycle-breaking include edges computed once for the generated type catalog.
+    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Globals assigned to this physical file or shard.
     std::vector<GeneratedGlobalSymbol> globals;
     /// Function snapshots assigned to this physical file.

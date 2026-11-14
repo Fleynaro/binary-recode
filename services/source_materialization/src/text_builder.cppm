@@ -300,6 +300,23 @@ public:
             return owner != context.omitted_header_dependencies.end() &&
                    owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
         };
+        const auto resolve_imported_signature_typedef = [&](std::string_view id) {
+            std::set<std::string> visited;
+            auto resolved = std::string{id};
+            while (visited.emplace(resolved).second) {
+                const auto* type = context.find_type(resolved);
+                if (!type || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty())
+                    break;
+                // Imported signature aliases can be absent from a bounded per-file dependency closure even while
+                // their source spelling survives in the native signature. Use their canonical target in this
+                // function-pointer declaration so an omitted or unavailable typedef header cannot leave a name
+                // unresolved. User-authored typedefs keep their declared names.
+                if (!type->source_archive || *type->source_archive != "ghidra.gzf")
+                    break;
+                resolved = type->element_type;
+            }
+            return resolved;
+        };
         /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
         /// Typedefs and function aliases still need their headers even when reached through a pointer wrapper.
         std::set<std::pair<std::string, bool>> visited_dependencies;
@@ -846,7 +863,29 @@ public:
                     }
                     const auto member_declaration = [&](const core::DataTypeField* field) {
                         const auto& layout = member_layouts.at(field);
-                        const bool invalid_type = layout.invalid_type;
+                        const auto requires_byte_storage = [&](const auto& self, std::string_view type_id,
+                                                               std::set<std::string>& visited) -> bool {
+                            if (!visited.emplace(type_id).second)
+                                return false;
+                            const auto* dependency = context.find_type ? context.find_type(type_id) : nullptr;
+                            if (!dependency)
+                                return false;
+                            if (dependency->kind == core::DataTypeKind::pointer)
+                                return false;
+                            if ((dependency->kind == core::DataTypeKind::array ||
+                                 dependency->kind == core::DataTypeKind::typedef_type) &&
+                                !dependency->element_type.empty())
+                                return self(self, dependency->element_type, visited);
+                            if (dependency->kind != core::DataTypeKind::structure &&
+                                dependency->kind != core::DataTypeKind::enumeration)
+                                return false;
+                            const auto dependency_path = type_source_path(context, dependency->id);
+                            return dependency_path && dependency_is_omitted(*dependency_path);
+                        };
+                        std::set<std::string> visited_types;
+                        const bool omitted_by_value_dependency =
+                            requires_byte_storage(requires_byte_storage, field->type_id, visited_types);
+                        const bool invalid_type = layout.invalid_type || omitted_by_value_dependency;
                         if (field->length == 0U)
                             layout_assertions_valid = false;
                         const auto& natural_size = layout.natural_size;
@@ -1288,16 +1327,19 @@ public:
                         break;
                     }
                     result += "using " + type_name + " = " +
-                              context.source_type_spelling(type.function_signature->return_type) + "(*) (";
+                              context.source_type_spelling(
+                                  resolve_imported_signature_typedef(type.function_signature->return_type)) + "(*) (";
                     for (std::size_t index = 0; index < type.function_signature->parameters.size(); ++index) {
                         if (index != 0)
                             result += ", ";
                         const auto& parameter = type.function_signature->parameters[index];
                         if (context.source_type_declaration && !parameter.name.empty())
-                            result += context.source_type_declaration(parameter.type_id,
+                            result += context.source_type_declaration(
+                                resolve_imported_signature_typedef(parameter.type_id),
                                                                       TypeRendering::source_identifier(parameter.name));
                         else
-                            result += context.source_type_spelling(parameter.type_id);
+                            result += context.source_type_spelling(
+                                resolve_imported_signature_typedef(parameter.type_id));
                     }
                     if (type.function_signature->variadic) {
                         if (!type.function_signature->parameters.empty())
@@ -1626,10 +1668,27 @@ public:
         };
         std::string grouped_namespace;
         std::vector<std::string> open_namespace_components;
+        std::unordered_map<std::string, std::size_t> global_name_counts;
+        global_name_counts.reserve(ordered_symbols.size());
+        for (const auto* symbol : ordered_symbols) {
+            const auto qualified_name = TypeRendering::source_global_qualified_name(
+                effective_name(symbol), symbol->namespace_name, symbol->id, context.source_namespace_name);
+            ++global_name_counts[qualified_name];
+        }
+        std::unordered_set<std::string> emitted_global_names;
+        emitted_global_names.reserve(global_name_counts.size());
         for (const auto* symbol : ordered_symbols) {
             const auto& name = effective_name(symbol);
-            const auto qualified_name = TypeRendering::source_global_qualified_name(
+            auto qualified_name = TypeRendering::source_global_qualified_name(
                 name, symbol->namespace_name, symbol->id, context.source_namespace_name);
+            if (global_name_counts[qualified_name] > 1U && !emitted_global_names.emplace(qualified_name).second) {
+                const auto separator = qualified_name.rfind("::");
+                const auto leaf = separator == std::string::npos ? qualified_name
+                                                                  : qualified_name.substr(separator + 2U);
+                const auto disambiguated = TypeRendering::source_global_disambiguated_identifier(leaf, symbol->id);
+                qualified_name = separator == std::string::npos ? disambiguated
+                                                                 : qualified_name.substr(0U, separator + 2U) + disambiguated;
+            }
             const auto namespace_separator = qualified_name.rfind("::");
             const auto emitted_namespace = namespace_separator == std::string::npos
                                                ? std::string{}
@@ -2326,6 +2385,12 @@ public:
             header.push_back('\n');
 
         const auto declaration = render_function_declaration(function, source, signature, context);
+        // These imported CRT entry points already have platform declarations in the target's C runtime headers.
+        // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
+        const bool platform_declares_function = function.name == "__doserrno" || function.name == "_msize_base";
+        if (!platform_declares_function && declaration.find("_EXCEPTION_POINTERS*") != std::string::npos &&
+            std::ranges::find(type_includes, "types/ghidra/_root/composite_data_types.h") == type_includes.end())
+            header += "struct _EXCEPTION_POINTERS;\n\n";
         const bool member_function = signature && signature->this_call;
         const auto qualified_function_name = TypeRendering::source_qualified_function_name(
             function.name, function.namespace_name, context.source_namespace_name);
@@ -2346,9 +2411,11 @@ public:
                                           : TypeRendering::source_function_declaration_name(
                                                 function.name, function.namespace_name, false,
                                                 context.source_namespace_name);
-        const auto body = (signature ? function_comment_text(*signature) : std::string{}) +
-                          (header_declaration.empty() ? "void " + declaration_name + "();\n"
-                                                      : header_declaration + ";\n");
+        const auto body = platform_declares_function
+                              ? std::string{}
+                              : (signature ? function_comment_text(*signature) : std::string{}) +
+                                    (header_declaration.empty() ? "void " + declaration_name + "();\n"
+                                                                : header_declaration + ";\n");
         auto result = header + TypeRendering::open_source_namespace(function_namespace) + body +
                       TypeRendering::close_source_namespace(function_namespace);
         qualify_standard_namespace(result);

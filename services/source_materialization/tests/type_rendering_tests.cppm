@@ -234,8 +234,8 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     EXPECT_EQ(outer_pointer.find("inner_parameter"), std::string::npos) << outer_pointer;
 }
 
-/// Verifies project collisions are left to creation-time normalization while host-reserved aliases use `_` suffixes.
-TEST(SourceMaterializationTypeRendering, PreservesProjectTypeNamesAndSanitizesHostReservedTypeNames) {
+/// Verifies emitted C++ names are unique after generated catalogs merge namespaces and host names are reserved.
+TEST(SourceMaterializationTypeRendering, ResolvesEmittedTypeNameCollisionsAndSanitizesHostReservedTypeNames) {
     core::DataTypeDescriptor first;
     first.id = "type.duplicate.a";
     first.name = "DuplicateType";
@@ -244,7 +244,7 @@ TEST(SourceMaterializationTypeRendering, PreservesProjectTypeNamesAndSanitizesHo
     second.id = "type.duplicate.b";
     core::DataTypeDescriptor natural_suffix = first;
     natural_suffix.id = "type.duplicate.natural-suffix";
-    natural_suffix.name = "DuplicateType_1";
+    natural_suffix.name = "DuplicateType_";
     core::DataTypeDescriptor guid;
     guid.id = "type.host.guid";
     guid.name = "GUID";
@@ -267,7 +267,8 @@ TEST(SourceMaterializationTypeRendering, PreservesProjectTypeNamesAndSanitizesHo
                            invalid_parameter_handler};
     const auto names = source::TypeRendering::index_source_type_names(types);
     EXPECT_FALSE(names.contains(first.id));
-    EXPECT_FALSE(names.contains(second.id));
+    ASSERT_TRUE(names.contains(second.id));
+    EXPECT_EQ(names.at(second.id), "DuplicateType_2");
     EXPECT_FALSE(names.contains(natural_suffix.id));
     ASSERT_TRUE(names.contains(guid.id));
     EXPECT_EQ(names.at(guid.id), "GUID_");
@@ -279,6 +280,26 @@ TEST(SourceMaterializationTypeRendering, PreservesProjectTypeNamesAndSanitizesHo
     EXPECT_EQ(names.at(search_compare.id), "_CoreCrtNonSecureSearchSortCompareFunction_");
     ASSERT_TRUE(names.contains(invalid_parameter_handler.id));
     EXPECT_EQ(names.at(invalid_parameter_handler.id), "_invalid_parameter_handler_");
+}
+
+/// Keeps a project's natural suffix reserved when assigning a source alias for a duplicate emitted type name.
+TEST(SourceMaterializationTypeRendering, SkipsNaturalNamesWhenResolvingEmittedTypeCollisions) {
+    core::DataTypeDescriptor first;
+    first.id = "ghidra.type.100";
+    first.name = "DuplicateClientId";
+    first.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor duplicate = first;
+    duplicate.id = "ghidra.type.200";
+    core::DataTypeDescriptor natural_suffix = first;
+    natural_suffix.id = "ghidra.type.300";
+    natural_suffix.name = "DuplicateClientId_";
+
+    const std::array types{duplicate, natural_suffix, first};
+    const auto names = source::TypeRendering::index_source_type_names(types);
+    ASSERT_TRUE(names.contains(duplicate.id));
+    EXPECT_EQ(names.at(duplicate.id), "DuplicateClientId_2");
+    EXPECT_FALSE(names.contains(first.id));
+    EXPECT_FALSE(names.contains(natural_suffix.id));
 }
 
 /// Verifies duplicate project primitive spellings are preserved for creation-time name normalization.
@@ -387,7 +408,17 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
               "engine::global");
     EXPECT_EQ(source::TypeRendering::source_qualified_function_name("$fun", "class"), "class_::fun");
     EXPECT_EQ(source::TypeRendering::source_qualified_function_name("function", ""), "function");
-    EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"), "internal_state");
+    EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"),
+              "internal_state");
+}
+
+/// Verifies same-named globals from separate imported catalogs get distinct, stable C++ identifiers.
+TEST(SourceMaterializationTypeRendering, DisambiguatesGlobalIdentifiersByStableIdentity) {
+    const auto first = source::TypeRendering::source_global_disambiguated_identifier("ExceptionTemplate", "global.ram.0x140010DC8");
+    const auto second = source::TypeRendering::source_global_disambiguated_identifier("ExceptionTemplate", "global.ram.0x140010DD0");
+    EXPECT_NE(first, second);
+    EXPECT_EQ(first, source::TypeRendering::source_global_disambiguated_identifier("ExceptionTemplate", "global.ram.0x140010DC8"));
+    EXPECT_TRUE(first.starts_with("ExceptionTemplate__"));
 }
 
 /// Verifies project declarations keep canonical namespace paths instead of acquiring materialization suffixes.
@@ -1620,6 +1651,128 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     EXPECT_EQ(second_header.find("// <recode-type id=\"type.cycle.first\">"), std::string::npos) << second_header;
 }
 
+/// Reproduces the imported CRT stream/IO-buffer header cycle that must remain compilable in standalone TUs.
+TEST(SourceMaterializationTypeRendering, BreaksImportedCrtStreamAndIoBufferHeaderCycle) {
+    core::DataTypeDescriptor io_buffer;
+    io_buffer.id = "ghidra.type.72057594037928185";
+    io_buffer.name = "_iobuf";
+    io_buffer.kind = core::DataTypeKind::structure;
+    io_buffer.size = 8U;
+    io_buffer.alignment = 8U;
+    io_buffer.fields = {core::DataTypeField{.id = "field.io_buffer.placeholder",
+                                            .name = "_Placeholder",
+                                            .type_id = "type.uint8",
+                                            .offset = 0U,
+                                            .length = 8U}};
+
+    core::DataTypeDescriptor stream_union;
+    stream_union.id = "ghidra.type.72057594037928510";
+    stream_union.name = "__crt_stdio_stream_data_u_0";
+    stream_union.kind = core::DataTypeKind::structure;
+    stream_union.size = 8U;
+    stream_union.alignment = 8U;
+    stream_union.fields = {core::DataTypeField{.id = "field.stream.io_buffer",
+                                               .name = "_public_file",
+                                               .type_id = io_buffer.id,
+                                               .offset = 0U,
+                                               .length = 8U}};
+
+    core::DataTypeDescriptor composite_owner;
+    composite_owner.id = "ghidra.type.72057594037928509";
+    composite_owner.name = "__crt_stdio_stream_data_";
+    composite_owner.kind = core::DataTypeKind::structure;
+    composite_owner.size = 64U;
+    composite_owner.alignment = 8U;
+    composite_owner.fields = {core::DataTypeField{.id = "field.composite.stream",
+                                                  .name = "field_0",
+                                                  .type_id = stream_union.id,
+                                                  .offset = 0U,
+                                                  .length = 8U}};
+
+    const std::vector<core::DataTypeDescriptor> types{io_buffer, stream_union, composite_owner};
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("source-file.composite", "types/ghidra/_root/composite_data_types.h",
+                         {io_buffer.id, composite_owner.id}, 0U),
+        type_source_file("source-file.stream", "types/ghidra/__crt_stdio_stream_data/__crt_stdio_stream_data.h",
+                         {stream_union.id}, 0U),
+    };
+    const auto plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, types);
+    ASSERT_TRUE(plan.omitted_dependencies.contains(
+        "types/ghidra/__crt_stdio_stream_data/__crt_stdio_stream_data.h"));
+    EXPECT_TRUE(plan.omitted_dependencies.at("types/ghidra/__crt_stdio_stream_data/__crt_stdio_stream_data.h")
+                    .contains("types/ghidra/_root/composite_data_types.h"));
+}
+
+/// Expands a typedef used by a function signature when its owning header edge was removed to break a cycle.
+TEST(SourceMaterializationTypeRendering, ExpandsOmittedTypedefInFunctionSignature) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+
+    core::DataTypeDescriptor result_alias;
+    result_alias.id = "type.cycle.result";
+    result_alias.name = "T_RESULT";
+    result_alias.kind = core::DataTypeKind::typedef_type;
+    result_alias.element_type = uint4.id;
+    result_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.cycle.callback";
+    callback.name = "Callback";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = result_alias.id, .calling_convention = "cdecl"};
+
+    core::DataTypeDescriptor holder;
+    holder.id = "type.cycle.holder";
+    holder.name = "CallbackHolder";
+    holder.kind = core::DataTypeKind::structure;
+    holder.size = 8U;
+    holder.alignment = 8U;
+    holder.fields = {core::DataTypeField{.id = "field.cycle.callback",
+                                         .name = "callback",
+                                         .type_id = callback.id,
+                                         .offset = 0U,
+                                         .length = 8U}};
+
+    const std::vector<core::DataTypeDescriptor> types{uint4, result_alias, callback, holder};
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("source-file.builtins", "types/builtins.h", {uint4.id}, 0U),
+        type_source_file("source-file.functions", "types/a_functions.h", {callback.id}, 0U),
+        type_source_file("source-file.typedefs", "types/z_typedefs.h", {result_alias.id, holder.id}, 0U),
+    };
+    const auto plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, types);
+    ASSERT_TRUE(plan.omitted_dependencies.contains("types/a_functions.h"));
+    ASSERT_TRUE(plan.omitted_dependencies.at("types/a_functions.h").contains("types/z_typedefs.h"));
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const auto paths = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings);
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .type_source_paths_by_id = paths,
+        .omitted_header_dependencies = plan.omitted_dependencies,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    const std::array function_types{callback};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        function_types, "types/a_functions.h", context);
+    EXPECT_NE(header.find("using Callback = uint4 (__cdecl *)(void);"), std::string::npos) << header;
+    EXPECT_EQ(header.find("T_RESULT(*)"), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
+}
+
 /// Verifies an omitted cycle include still leaves simple imported typedef aliases self-contained.
 TEST(SourceMaterializationTypeRendering, ExpandsPrimitiveAliasAcrossOmittedTypeHeaderCycle) {
     core::DataTypeDescriptor void_type;
@@ -1768,7 +1921,7 @@ TEST(SourceMaterializationTypeRendering, ExpandsFunctionAliasAcrossOmittedTypeHe
         source::GeneratedSourceTextBuilder::render_type_declarations(callback_types, "types/callbacks.h", context);
     EXPECT_NE(aliases_header.find("#include \"types/primitives.h\""), std::string::npos) << aliases_header;
     EXPECT_EQ(aliases_header.find("#include \"types/callbacks.h\""), std::string::npos) << aliases_header;
-    EXPECT_NE(aliases_header.find("using EngineCallback = int4 (__cdecl *)(CallbackContext context);"),
+    EXPECT_NE(aliases_header.find("using EngineCallback = int4 (__cdecl *)(int4 context);"),
               std::string::npos)
         << aliases_header;
     EXPECT_NE(callbacks_header.find("#include \"types/aliases.h\""), std::string::npos) << callbacks_header;

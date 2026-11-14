@@ -576,7 +576,9 @@ public:
         std::string_view replacement_text = {}, bool write_file = true,
         core::SourceMaterializedFile* materialized_output = nullptr,
         bool queue_missing_function_artifacts = true,
-        const SourceProjectMetadata* metadata = nullptr) const;
+        const SourceProjectMetadata* metadata = nullptr,
+        const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies =
+            nullptr) const;
 
     /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
     void append_generated_file_namespace_source_map_entries(

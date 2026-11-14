@@ -581,7 +581,8 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
 BackendSourceRpcService::materialize_generated_source_header_file(
     const core::GeneratedSourceFile& file, std::optional<core::GeneratedSourceFileMember> replacement_member,
     std::string_view replacement_text, bool write_file, core::SourceMaterializedFile* materialized_output,
-    bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata) const {
+    bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies) const {
         telemetry::Span prepare_span{"source.header_file.prepare", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
         prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
@@ -622,6 +623,15 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             false; // Publication is write-only; navigation builds a generation-pinned map on demand.
         input.replacement_member = replacement_member;
         input.replacement_source = std::string{replacement_text};
+        if (metadata != nullptr && metadata->all_data_types_loaded) {
+            input.source_type_names_by_id = metadata->host_safe_source_type_names_by_id;
+            input.omitted_header_dependencies = metadata->omitted_header_dependencies;
+        }
+        if (omitted_header_dependencies != nullptr)
+            for (const auto& [owner_path, omitted_paths] : *omitted_header_dependencies) {
+                auto& merged = input.omitted_header_dependencies[owner_path];
+                merged.insert(omitted_paths.begin(), omitted_paths.end());
+            }
 
         constexpr auto descriptor_batch_size = core::contracts::maximum_project_model_type_descriptor_lookup_count;
         std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;

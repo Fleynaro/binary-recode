@@ -732,6 +732,8 @@ public:
             [](std::string_view name_space) { return TypeRendering::source_namespace_name(name_space); };
         auto source_type_names = std::make_shared<std::unordered_map<std::string, std::string>>(
             TypeRendering::index_source_type_names(input.types));
+        for (const auto& [type_id, source_name] : input.source_type_names_by_id)
+            source_type_names->insert_or_assign(type_id, source_name);
         const TypeRendering::SourceTypeNameRenderer render_type_name =
             [source_type_names](const core::DataTypeDescriptor& type) {
                 const auto found = source_type_names->find(type.id);
@@ -741,23 +743,58 @@ public:
         for (const auto& address : input.string_data_addresses)
             string_addresses.emplace(address.space, address.offset);
         std::map<std::string, std::string, std::less<>> spelling_cache;
+        auto omitted_header_dependencies = dependency_plan.omitted_dependencies;
+        for (const auto& [owner_path, omitted_paths] : input.omitted_header_dependencies) {
+            auto& merged = omitted_header_dependencies[owner_path];
+            merged.insert(omitted_paths.begin(), omitted_paths.end());
+        }
+        const auto omitted_alias_target = [&find_type, &type_source_paths, &input,
+                                           &omitted_header_dependencies](std::string_view id)
+            -> std::optional<std::string> {
+            const auto* type = find_type(id);
+            if (!type || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty())
+                return std::nullopt;
+            const auto path = type_source_paths.find(type->id);
+            const auto current_path = std::filesystem::path{input.file.relative_path}.generic_string();
+            const auto omitted_owner = omitted_header_dependencies.find(current_path);
+            const bool omitted_dependency =
+                path == type_source_paths.end() ||
+                (omitted_owner != omitted_header_dependencies.end() &&
+                 omitted_owner->second.contains(path->second));
+            if (!omitted_dependency)
+                return std::nullopt;
+            return type->element_type;
+        };
+        const auto resolve_omitted_aliases = [&omitted_alias_target](std::string_view id) {
+            std::set<std::string> visited;
+            auto resolved = std::string{id};
+            while (visited.emplace(resolved).second) {
+                const auto target = omitted_alias_target(resolved);
+                if (!target)
+                    break;
+                resolved = *target;
+            }
+            return resolved;
+        };
         const GeneratedSourceTextContext render_context{
             .generated_source_files = generated_source_files,
             .target_pointer_size = input.target_pointer_size,
             .target_wchar_size = input.target_wchar_size,
             .type_source_paths_by_id = type_source_paths,
-            .omitted_header_dependencies = dependency_plan.omitted_dependencies,
+            .omitted_header_dependencies = std::move(omitted_header_dependencies),
             .source_namespace_name = render_namespace,
             .source_type_name = render_type_name,
             .find_type = find_type,
             .source_type_spelling =
-                [&find_type, &spelling_cache, render_namespace, render_type_name](std::string_view id) {
-                    return TypeRendering::source_spelling(id, find_type, spelling_cache, render_namespace,
+                [&find_type, &spelling_cache, render_namespace, render_type_name,
+                 &resolve_omitted_aliases](std::string_view id) {
+                    return TypeRendering::source_spelling(resolve_omitted_aliases(id), find_type, spelling_cache, render_namespace,
                                                           render_type_name);
                 },
             .source_type_declaration =
-                [&find_type, render_namespace, render_type_name](std::string_view id, std::string declarator) {
-                    return TypeRendering::source_declaration(id, std::move(declarator), find_type, render_namespace,
+                [&find_type, render_namespace, render_type_name,
+                 &resolve_omitted_aliases](std::string_view id, std::string declarator) {
+                    return TypeRendering::source_declaration(resolve_omitted_aliases(id), std::move(declarator), find_type, render_namespace,
                                                              render_type_name);
                 },
             .find_type_source_path = find_type_source_path,
@@ -1293,15 +1330,43 @@ private:
             if (const auto first_content = source_file_trailer.find_first_not_of(" \t\r\n");
                 first_content != std::string::npos)
                 source_file_trailer.erase(0U, first_content);
-            if (const auto last_type = types_by_id.find(type_blocks->back().id); last_type != types_by_id.end()) {
-                const auto last_namespace =
-                    context.source_namespace_name
-                        ? context.source_namespace_name(last_type->second->namespace_name)
-                        : TypeRendering::source_namespace_name(last_type->second->namespace_name);
-                const auto namespace_close = TypeRendering::close_source_namespace(last_namespace);
-                if (!namespace_close.empty() && source_file_trailer.starts_with(namespace_close))
-                    source_file_trailer.erase(0U, namespace_close.size());
+            // The source tree composes declarations into its own namespace scopes below. The selected renderer's
+            // trailing scopes belonged to the original file grouping; after extracting individual declarations,
+            // retaining those closes would emit unmatched braces (especially when the last entry is an array alias).
+            std::istringstream trailer_lines{source_file_trailer};
+            std::string trailer_line;
+            std::string normalized_trailer;
+            std::unordered_set<std::string> original_namespace_components;
+            for (const auto& type : selected_types) {
+                const auto name_space = context.source_namespace_name
+                                            ? context.source_namespace_name(type.namespace_name)
+                                            : TypeRendering::source_namespace_name(type.namespace_name);
+                std::size_t component_start{};
+                while (component_start < name_space.size()) {
+                    const auto separator = name_space.find("::", component_start);
+                    const auto component_end = separator == std::string::npos ? name_space.size() : separator;
+                    original_namespace_components.emplace(name_space.substr(component_start,
+                                                                              component_end - component_start));
+                    if (separator == std::string::npos)
+                        break;
+                    component_start = separator + 2U;
+                }
             }
+            while (std::getline(trailer_lines, trailer_line)) {
+                const auto first = trailer_line.find_first_not_of(" \t\r");
+                if (first != std::string::npos) {
+                    const auto line = std::string_view{trailer_line}.substr(first);
+                    constexpr std::string_view namespace_close_prefix{"} // namespace "};
+                    if (line.starts_with(namespace_close_prefix)) {
+                        const auto component = line.substr(namespace_close_prefix.size());
+                        if (original_namespace_components.contains(std::string{component}))
+                            continue;
+                    }
+                }
+                normalized_trailer += trailer_line;
+                normalized_trailer.push_back('\n');
+            }
+            source_file_trailer = std::move(normalized_trailer);
         }
         std::map<std::string, std::string, std::less<>> type_block_by_id;
         std::map<std::string, std::string, std::less<>> type_suffix_by_id;

@@ -835,8 +835,13 @@ public:
                 continue;
             const auto marker_index = marker_line->second;
             const auto emitted_name = TypeRendering::source_global_identifier(global.name, global.id);
-            const auto range =
+            auto range =
                 find_token(lines, emitted_name, marker_index + 1U, next_entity_marker(lines, marker_index + 1U));
+            if (!range) {
+                const auto disambiguated_name = TypeRendering::source_global_disambiguated_identifier(global.name, global.id);
+                range = find_token(lines, disambiguated_name, marker_index + 1U,
+                                   next_entity_marker(lines, marker_index + 1U));
+            }
             if (!range)
                 continue;
             if (entries.size() >= context.maximum_entries)
