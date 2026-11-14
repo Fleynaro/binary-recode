@@ -1394,7 +1394,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 [[nodiscard]] task_queue::TaskRequest make_decompile_function_task_request(
     std::string_view function_identity, std::uint64_t requested_revision, DurableTaskOptions options,
     std::int32_t priority, std::optional<std::int64_t> gate_batch_id = std::nullopt,
-    bool restart_if_terminal = false, std::string restart_payload_json = {}, std::string task_name = {}) {
+    bool restart_if_terminal = false, std::string restart_payload_json = {}, std::string task_name = {},
+    std::uint32_t estimated_work_units = 1U) {
     return task_queue::TaskRequest{
         .queue_name = "decompilation",
         .task_kind = "decompile_function",
@@ -1410,7 +1411,18 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         .restart_if_terminal = restart_if_terminal,
         .retry_failed_terminal_only = true,
         .restart_payload_json = std::move(restart_payload_json),
-        .task_name = task_name.empty() ? decompile_function_task_name(function_identity) : std::move(task_name)};
+        .task_name = task_name.empty() ? decompile_function_task_name(function_identity) : std::move(task_name),
+        .estimated_work_units = std::max(1U, estimated_work_units)};
+}
+
+/// Converts a persisted source-line count to a positive queue estimate, preserving large values by saturation.
+[[nodiscard]] std::uint32_t decompile_function_work_units(
+    const std::unordered_map<std::string, std::uint64_t>& source_line_counts, std::string_view function_identity) {
+    const auto found = source_line_counts.find(std::string{function_identity});
+    if (found == source_line_counts.end())
+        return 10U;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        std::max<std::uint64_t>(1U, found->second), std::numeric_limits<std::uint32_t>::max()));
 }
 
 /// Serializes the fixed task parameters that identify one persistent project-wide operation.
@@ -5101,6 +5113,9 @@ private:
             for (const auto& function : state.page_functions)
                 function_identities.push_back(function.function_identity);
             const auto task_names = project_session_detail::decompile_function_task_names(*query, function_identities);
+            const auto source_line_counts = dependency_index_->decompilation_source_line_counts(function_identities);
+            if (!source_line_counts)
+                return std::unexpected(source_line_counts.error());
             for (const auto& function : state.page_functions) {
                 const auto task_name = task_names.find(function.function_identity);
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
@@ -5108,7 +5123,9 @@ private:
                     project_session_detail::DurableTaskOptions{state.force_all}, 100, std::nullopt, true,
                     project_session_detail::serialize_task_options(
                         project_session_detail::DurableTaskOptions{true}),
-                    task_name == task_names.end() ? std::string{} : task_name->second));
+                    task_name == task_names.end() ? std::string{} : task_name->second,
+                    project_session_detail::decompile_function_work_units(*source_line_counts,
+                                                                          function.function_identity)));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -5730,6 +5747,9 @@ private:
                                             ? project_session_detail::decompile_function_task_names(
                                                   *function_query, state.page_functions)
                                             : std::unordered_map<std::string, std::string>{};
+                const auto source_line_counts = dependency_index_->decompilation_source_line_counts(state.page_functions);
+                if (!source_line_counts)
+                    return std::unexpected(source_line_counts.error());
                 std::vector<task_queue::TaskRequest> requests;
                 requests.reserve(state.page_functions.size());
                 for (const auto& function_identity : state.page_functions) {
@@ -5737,7 +5757,9 @@ private:
                     requests.push_back(project_session_detail::make_decompile_function_task_request(
                         function_identity, state.project_revision, state.options, state.priority, std::nullopt,
                         state.restart_existing_tasks, {},
-                        name == task_names.end() ? std::string{} : name->second));
+                        name == task_names.end() ? std::string{} : name->second,
+                        project_session_detail::decompile_function_work_units(*source_line_counts,
+                                                                              function_identity)));
                 }
                 const auto enqueued = task_queue_->enqueue_page(requests);
                 if (!enqueued)
@@ -7826,6 +7848,10 @@ private:
                     "Project query is unavailable while preparing direct function decompilation"));
             const auto names = project_session_detail::decompile_function_task_names(
                 *query_snapshot, impact.direct_function_seeds);
+            const auto source_line_counts = dependency_index_->decompilation_source_line_counts(
+                impact.direct_function_seeds);
+            if (!source_line_counts)
+                return abort_preappend(source_line_counts.error());
             const auto restart = task_options.force_native_decompilation;
             const auto restart_payload = project_session_detail::serialize_task_options(task_options);
             std::vector<task_queue::TaskRequest> requests;
@@ -7835,7 +7861,9 @@ private:
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function_identity, target_revision, task_options, priority, **gate_batch_id, restart,
                     restart ? restart_payload : std::string{},
-                    name == names.end() ? std::string{} : name->second));
+                    name == names.end() ? std::string{} : name->second,
+                    project_session_detail::decompile_function_work_units(*source_line_counts,
+                                                                          function_identity)));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)

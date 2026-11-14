@@ -447,6 +447,8 @@ struct FunctionArtifactEnvelope final {
     std::uint64_t run_id{};
     /// Compact eligible HighSymbol varnodes used by resumable v1 artifact migration; empty means legacy input.
     std::string global_dependency_inputs_json;
+    /// Number of native decompilation source lines saved with this generation.
+    std::uint64_t source_line_count{};
 };
 
 /// Reports whether a decompilation artifact or its task finalization won the function generation fence.
@@ -1076,6 +1078,14 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "An older decompilation run cannot replace a newer artifact",
                 "Let the queued successor finish; the previous artifact and dependency index remain current."));
+        const auto saved_work_metric = connection_->execute_cached(
+            "INSERT INTO function_artifact_work_metrics(project_id,function_identity,source_line_count,updated_at_ms) "
+            "VALUES(?,?,?,?) ON CONFLICT(project_id,function_identity) DO UPDATE SET "
+            "source_line_count=excluded.source_line_count,updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 4>{project_id_, artifact.function_identity,
+                                       std::to_string(artifact.source_line_count), now});
+        if (!saved_work_metric)
+            return std::unexpected(saved_work_metric.error());
         if (const auto removed = delete_function_rows(artifact.function_identity); !removed)
             return std::unexpected(removed.error());
         if (const auto indexed = insert_dependency_rows(dependencies); !indexed)
@@ -3175,6 +3185,51 @@ public:
         return page;
     }
 
+    /// Reads prior decompilation source-line estimates for one bounded task page by primary-key lookup.
+    /// Missing entries identify functions with no recorded completed source output and use the caller's fallback.
+    [[nodiscard]] core::Result<std::unordered_map<std::string, std::uint64_t>>
+    decompilation_source_line_counts(std::span<const std::string> function_identities) const {
+        constexpr std::size_t maximum_function_count{2'000U};
+        if (function_identities.size() > maximum_function_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Decompilation estimate lookup exceeds its bounded page size"));
+        std::unordered_map<std::string, std::uint64_t> estimates;
+        if (function_identities.empty())
+            return estimates;
+        std::string placeholders;
+        placeholders.reserve(function_identities.size() * 2U);
+        std::vector<std::string> values;
+        values.reserve(function_identities.size() + 1U);
+        values.push_back(project_id_);
+        for (const auto& identity : function_identities) {
+            if (identity.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Decompilation estimate lookup contains an empty function ID"));
+            if (!placeholders.empty())
+                placeholders.push_back(',');
+            placeholders.push_back('?');
+            values.push_back(identity);
+        }
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT function_identity,source_line_count FROM function_artifact_work_metrics WHERE project_id=? "
+            "AND function_identity IN (" + placeholders + ") ORDER BY function_identity;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        estimates.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Decompilation work-estimate query returned a malformed row"));
+            const auto line_count = dependency_index_detail::parse_u64(row[1], "decompilation source line count");
+            if (!line_count)
+                return std::unexpected(line_count.error());
+            estimates.emplace(row[0], *line_count);
+        }
+        return estimates;
+    }
+
     /// Recomputes the coverage aggregate from the staged function registry after the queue reaches quiescence.
     /// @param project_revision Current recovered project revision after all relevant durable jobs have published.
     /// @return Updated project coverage, or storage/backfill progress diagnostics.
@@ -3634,6 +3689,9 @@ private:
                 "artifact_json TEXT NOT NULL,cfg_json TEXT NOT NULL,dfg_json TEXT NOT NULL,inferred_prototype_json TEXT "
                 "NOT NULL,digest TEXT NOT NULL,global_dependency_inputs_json TEXT NOT NULL DEFAULT '',"
                 "updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS function_artifact_work_metrics(project_id TEXT NOT NULL,function_identity TEXT "
+                "NOT NULL,source_line_count INTEGER NOT NULL CHECK(source_line_count>=0),updated_at_ms INTEGER NOT NULL,"
+                "PRIMARY KEY(project_id,function_identity));"
                 "CREATE TABLE IF NOT EXISTS dependency_coverage(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
                 "input_fingerprint TEXT NOT NULL,project_revision INTEGER NOT NULL,coverage TEXT NOT NULL CHECK(coverage IN "
                 "('complete','partial','unknown')),PRIMARY KEY(project_id,function_identity));"

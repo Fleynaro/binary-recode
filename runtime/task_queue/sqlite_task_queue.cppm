@@ -204,10 +204,11 @@ struct TaskRequest final {
 enum class TaskClaimStart : std::uint8_t { started, skipped };
 
 /// Returns the work-unit budget for one worker slot and task kind.
-/// Source-file regeneration estimates one work unit per 64 KiB of previous output, with a minimum of one.
+/// Decompilation estimates one work unit per line of the latest completed native source, with a minimum of one.
+/// Source-file regeneration estimates one work unit per 64 KiB of previous output, also with a minimum of one.
 [[nodiscard]] inline constexpr std::uint32_t task_work_unit_budget(std::string_view task_kind) noexcept {
     if (task_kind == "decompile_function")
-        return 1U;
+        return 100U;
     if (task_kind == "regenerate_source_file")
         return 50U;
     return 1U;
@@ -1184,7 +1185,7 @@ public:
         }
 
         // At least one unit is charged per task. Keep both the candidate working set and the eventual claim
-        // explicitly capped at fifty files even if future estimates or task kinds change.
+        // explicitly capped at fifty tasks even if future estimates or task kinds change.
         const auto candidate_query_started = std::chrono::steady_clock::now();
         const std::array<std::string, 2> candidate_values{std::string(queue_name),
                                                           std::to_string(maximum_claim_task_count)};

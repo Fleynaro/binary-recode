@@ -131,7 +131,7 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
     ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
     ASSERT_TRUE((*store)->register_session("session-fifty-regeneration-claim"));
-    EXPECT_EQ(task_queue::task_work_unit_budget("decompile_function"), 1U);
+    EXPECT_EQ(task_queue::task_work_unit_budget("decompile_function"), 100U);
     EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 50U);
 
     std::vector<task_queue::TaskRequest> requests;
@@ -202,7 +202,7 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-fifty-regeneration-claim"));
 }
 
-/// Verifies the single-unit decompilation claim starts atomically without a second queue transaction.
+/// Verifies a single-member decompilation claim starts atomically without a second queue transaction.
 TEST(RuntimeTaskQueue, DecompilationClaimStartsMemberInline) {
     ScopedTaskQueueDirectory directory{"decompilation-inline-start"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");

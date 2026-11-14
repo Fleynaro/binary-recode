@@ -1507,6 +1507,9 @@ public:
         FunctionArtifactEnvelope artifact{function_identity, fingerprint, decompilation.read_revision.value,
                                           std::move(artifact_json), std::move(cfg_json), std::move(dfg_json),
                                           std::move(inferred_prototype), task_id, run_id};
+        const auto newline_count = std::ranges::count(decompilation.c_source, '\n');
+        artifact.source_line_count = static_cast<std::uint64_t>(
+            newline_count + (!decompilation.c_source.empty() && decompilation.c_source.back() != '\n' ? 1 : 0));
         artifact.global_dependency_inputs_json =
             decompilation_snapshot_detail::global_dependency_inputs_json(decompilation);
         dependencies.input_fingerprint = fingerprint;
