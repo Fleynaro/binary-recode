@@ -256,8 +256,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_EQ(*types, source_data_type_count - collapsed_builtin_alias_count)
         << "Five Ghidra primitive aliases must reuse canonical ReCode built-in type identities";
     const auto source_namespace_alias = (*database)->query_text_rows(
-        "SELECT source_path FROM project_namespaces WHERE current_path=?;",
-        std::array<std::string, 1U>{"_GS_HANDLER_DATA::<unnamed-type-u>"});
+        "SELECT source_path FROM project_namespaces WHERE source_path=?;",
+        std::array<std::string, 1U>{"_GS_HANDLER_DATA::_unnamed_type_u"});
     ASSERT_TRUE(source_namespace_alias.has_value())
         << (source_namespace_alias ? "" : source_namespace_alias.error().message);
     ASSERT_EQ(source_namespace_alias->size(), 1U);

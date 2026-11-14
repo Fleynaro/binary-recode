@@ -205,10 +205,10 @@
 | 60 | SymbolStateChanged | symbol | system_calls |
 | 62 | SymbolStateChanged | symbol | update_entity_pointer |
 | 63 | SymbolStateChanged | symbol | update_packet_control_flags |
-| 64 | SymbolStateChanged | symbol | GetTickCount · KERNEL32.dll |
-| 65 | SymbolStateChanged | symbol | ExitProcess · KERNEL32.dll |
-| 66 | SymbolStateChanged | symbol | OutputDebugStringA · KERNEL32.dll |
-| 67 | SymbolStateChanged | symbol | LoadStringW · USER32.dll |
+| 64 | SymbolStateChanged | symbol | GetTickCount · KERNEL32_dll |
+| 65 | SymbolStateChanged | symbol | ExitProcess · KERNEL32_dll |
+| 66 | SymbolStateChanged | symbol | OutputDebugStringA · KERNEL32_dll |
+| 67 | SymbolStateChanged | symbol | LoadStringW · USER32_dll |
 | 68 | ListingChunkPublished | sleigh |  |
 | 69 | FunctionStateChanged | sleigh | fixture_entry |
 | 70 | FunctionStateChanged | sleigh | _add_Calculator_demangle_fixture_QEAAHHH_Z |
@@ -382,10 +382,10 @@
 | ram | 5368714128 | abort_path_two |  | 0 |
 | ram | 5368713440 | callback_add |  | 0 |
 | ram | 5368713472 | callback_mask |  | 0 |
-| ram | 5368717312 | GetTickCount | KERNEL32.dll | 0 |
-| ram | 5368717320 | ExitProcess | KERNEL32.dll | 0 |
-| ram | 5368717328 | OutputDebugStringA | KERNEL32.dll | 0 |
-| ram | 5368717344 | LoadStringW | USER32.dll | 0 |
+| ram | 5368717312 | GetTickCount | KERNEL32_dll | 0 |
+| ram | 5368717320 | ExitProcess | KERNEL32_dll | 0 |
+| ram | 5368717328 | OutputDebugStringA | KERNEL32_dll | 0 |
+| ram | 5368717344 | LoadStringW | USER32_dll | 0 |
 
 ### SQLite Analysis Runs
 
