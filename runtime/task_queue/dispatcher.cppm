@@ -502,6 +502,8 @@ private:
         task_span.attribute("recode.task_queue.batch_id", batch.batch_id);
         task_span.attribute("recode.task_queue.batch_member_index", static_cast<std::int64_t>(member_index));
         task_span.attribute("recode.task_queue.batch_member_count", static_cast<std::int64_t>(batch.tasks.size()));
+        task_span.attribute("recode.task_queue.estimated_member_work_units",
+                            static_cast<std::int64_t>(record.estimated_work_units));
         task_span.attribute("recode.task_queue.batch_work_units", static_cast<std::int64_t>(batch.work_units));
         task_span.attribute("recode.task_queue.batch_work_unit_budget",
                             static_cast<std::int64_t>(batch.work_unit_budget));

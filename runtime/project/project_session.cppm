@@ -1290,6 +1290,8 @@ struct RegenerateSourceFileTask final {
     recode::core::SourceFileIdentity identity;
     /// Coordinator run used only to share immutable source text across this file pair.
     std::uint64_t source_cache_generation_id{};
+    /// Approximate output size in 64 KiB work units, computed from file metadata only.
+    std::uint32_t estimated_work_units{1U};
 };
 
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
@@ -1898,7 +1900,45 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
             .persistent = false,
             .restart_if_terminal = restart_if_terminal,
             .retry_failed_terminal_only = restart_if_terminal,
-            .task_name = "Regenerate source file: " + task.identity.id};
+            .task_name = "Regenerate source file: " + task.identity.id,
+            .estimated_work_units = task.estimated_work_units};
+}
+
+/// Estimates generated-file work from its existing on-disk byte size without reading file contents.
+/// The task queue budget of 50 therefore corresponds to roughly 3.2 MiB per worker claim, with one minimum
+/// unit per file; the queue separately caps a claim at 50 file tasks.
+[[nodiscard]] std::uint32_t estimate_source_file_work_units(const core::SourceFileIdentity& identity,
+                                                            const std::filesystem::path& generated_source_root) {
+    constexpr std::string_view generated_source_prefix{"generated-source:"};
+    constexpr std::string_view global_shard_prefix{"global-shard."};
+    constexpr std::uint64_t bytes_per_work_unit{64U * 1024U};
+    std::filesystem::path relative_path;
+    if (identity.id.starts_with(generated_source_prefix)) {
+        relative_path = std::filesystem::path{identity.id.substr(generated_source_prefix.size())};
+    } else if (identity.id.starts_with(global_shard_prefix)) {
+        const auto shard = std::string_view{identity.id}.substr(global_shard_prefix.size());
+        const bool valid_default_shard = shard == "default";
+        const bool valid_indexed_shard = shard.size() == 12U && shard.starts_with("default_") &&
+                                         std::ranges::all_of(shard.substr(8U), [](const char character) {
+                                             return character >= '0' && character <= '9';
+                                         });
+        if (!valid_default_shard && !valid_indexed_shard)
+            return 1U;
+        relative_path = std::filesystem::path{"globals"} / (std::string{shard} + ".h");
+    } else {
+        return 1U;
+    }
+    if (relative_path.empty() || relative_path.is_absolute() || relative_path.has_root_name() ||
+        relative_path.has_root_directory() || std::ranges::any_of(relative_path, [](const auto& component) {
+            return component == "." || component == "..";
+        }))
+        return 1U;
+    std::error_code error;
+    const auto bytes = std::filesystem::file_size(generated_source_root / relative_path, error);
+    if (error)
+        return 1U;
+    const auto units = std::max<std::uint64_t>(1U, bytes == 0U ? 1U : 1U + (bytes - 1U) / bytes_per_work_unit);
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(units, std::numeric_limits<std::uint32_t>::max()));
 }
 
 /// Creates a process-unique session key that stays distinct across rapid reopen operations.
@@ -5171,7 +5211,9 @@ private:
             requests.reserve(state.page_source_files.size());
             for (const auto& identity : state.page_source_files)
                 requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
-                    {identity}, state.project_revision, 100, std::nullopt, 0U, true,
+                    {identity, 0U, project_session_detail::estimate_source_file_work_units(
+                                    identity, config_.directory.parent_path().parent_path() / "recode")},
+                    state.project_revision, 100, std::nullopt, 0U, true,
                     state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -5403,7 +5445,9 @@ private:
             requests.reserve(state.page_source_files.size());
             for (const auto& identity : state.page_source_files)
                 requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
-                    {identity}, state.project_revision, state.priority, std::nullopt,
+                    {identity, 0U, project_session_detail::estimate_source_file_work_units(
+                                    identity, config_.directory.parent_path().parent_path() / "recode")},
+                    state.project_revision, state.priority, std::nullopt,
                     state.options.source_overlay_revision, true,
                     (state.restart_existing_tasks || state.options.force_native_decompilation)
                         ? state.worklist_run_id
@@ -5524,7 +5568,9 @@ private:
             requests.reserve(state.source_file_seeds.size());
             for (const auto& identity : state.source_file_seeds)
                 requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
-                    {identity}, state.project_revision, state.priority, std::nullopt,
+                    {identity, 0U, project_session_detail::estimate_source_file_work_units(
+                                    identity, config_.directory.parent_path().parent_path() / "recode")},
+                    state.project_revision, state.priority, std::nullopt,
                     state.options.source_overlay_revision, true, cache_generation, state.worklist_run_id));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)

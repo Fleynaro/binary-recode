@@ -203,8 +203,8 @@ struct TaskRequest final {
 /// Result of checking whether a reserved batch member may begin handler execution.
 enum class TaskClaimStart : std::uint8_t { started, skipped };
 
-/// Returns the hardcoded work-unit budget for one worker slot and task kind.
-/// Every task kind currently uses one unit except source-file regeneration, which uses fifty.
+/// Returns the work-unit budget for one worker slot and task kind.
+/// Source-file regeneration estimates one work unit per 64 KiB of previous output, with a minimum of one.
 [[nodiscard]] inline constexpr std::uint32_t task_work_unit_budget(std::string_view task_kind) noexcept {
     if (task_kind == "decompile_function")
         return 1U;
@@ -1100,6 +1100,7 @@ public:
                 "Queue, session, lease owner, and positive lease duration are required for a task batch"));
         const auto claim_started = std::chrono::steady_clock::now();
         constexpr std::uint32_t maximum_claim_work_units = 50U;
+        constexpr std::uint32_t maximum_claim_task_count = 50U;
         const auto mutex_wait_started = std::chrono::steady_clock::now();
         std::scoped_lock lock{mutex_};
         const auto mutex_acquired = std::chrono::steady_clock::now();
@@ -1182,10 +1183,11 @@ public:
             return std::optional<TaskClaimBatch>{};
         }
 
-        // At least one unit is charged per task, so fifty candidates are sufficient for every current budget.
+        // At least one unit is charged per task. Keep both the candidate working set and the eventual claim
+        // explicitly capped at fifty files even if future estimates or task kinds change.
         const auto candidate_query_started = std::chrono::steady_clock::now();
         const std::array<std::string, 2> candidate_values{std::string(queue_name),
-                                                          std::to_string(maximum_claim_work_units)};
+                                                          std::to_string(maximum_claim_task_count)};
         const auto candidates = connection_->query_text_rows(
             "SELECT t.task_id,t.task_kind,COALESCE(r.estimated_work_units,1),t.current_run_id "
             "FROM runtime_tasks t LEFT JOIN runtime_task_runs r ON r.run_id=t.current_run_id "
