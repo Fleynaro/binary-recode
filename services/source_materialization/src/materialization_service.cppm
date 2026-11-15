@@ -1622,6 +1622,8 @@ private:
                         first == std::string::npos ? std::string_view{} : std::string_view{line}.substr(first);
                     if (trimmed.starts_with("#pragma once") || trimmed.starts_with("#include"))
                         continue;
+                    if (body.empty() && first == std::string::npos)
+                        continue;
                     body += line + "\n";
                 }
                 auto mapped_function = *function->second;

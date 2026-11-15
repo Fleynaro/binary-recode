@@ -748,6 +748,28 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
 }
 
+TEST(SourceMaterializationService, FunctionDeclarationFollowsItsMarkerWithoutLeadingBlankLines) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.decompilations.front().c_source = "\n\nvoid update(void)\n{\n    return;\n}\n";
+    input.function_artifacts.front().source = input.decompilations.front().c_source;
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& content = output->files.front().content;
+    constexpr std::string_view marker{"// <recode-function id=\"function.main\">"};
+    const auto marker_position = content.find(marker);
+    ASSERT_NE(marker_position, std::string::npos) << content;
+    constexpr std::string_view declaration{"void update(void);"};
+    const auto declaration_position = content.find(declaration, marker_position + marker.size());
+    ASSERT_NE(declaration_position, std::string::npos) << content;
+    EXPECT_EQ(content.substr(marker_position + marker.size(), declaration_position - marker_position - marker.size()),
+              "\n")
+        << content;
+}
+
 TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactWithoutDecompilationInput) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
