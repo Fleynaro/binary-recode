@@ -21,6 +21,195 @@ struct ShortFallthroughOutputStatus final {
     bool has_out_of_bounds_warning{};
 };
 
+/// Summarizes source and stack-store evidence from one readonly stack-initializer p-code scan.
+struct ReadonlyStackInitializerScanStatistics final {
+    /// Direct p-code LOAD/COPY reads examined as possible immutable memory sources.
+    std::size_t memory_source_count{};
+    /// P-code source reads fully contained in the request's immutable ranges.
+    std::size_t immutable_source_count{};
+    /// STORE operations whose destination is derived from a stack-base register.
+    std::size_t stack_store_count{};
+    /// Stack stores whose value is traced to an immutable source read.
+    std::size_t initialized_stack_store_count{};
+};
+
+/// Selects immutable constant-pool reads that are copied into stack-relative memory by this function.
+/// The native readonly-propagation rule can turn untouched data sections into false writes when enabled broadly,
+/// so this request-local scan admits only values with a direct stack initializer use.
+/// @param instructions Address-ordered p-code snapshots belonging to one function body.
+/// @param readonly_ranges Immutable memory ranges already filtered for dynamic control-flow cells.
+/// @param architecture Register storage and address-space metadata for the current native request.
+/// @param statistics Optional counters that localize misses without recording addresses or binary contents.
+/// @return Exact immutable source byte ranges that feed a stack-relative STORE.
+[[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_stack_initializer_ranges(
+    std::span<const recode::core::Instruction> instructions,
+    std::span<const recode::decompiler::MemoryRangeDescription> readonly_ranges,
+    const recode::decompiler::ArchitectureDescription& architecture,
+    ReadonlyStackInitializerScanStatistics* statistics = nullptr) {
+    if (statistics != nullptr)
+        *statistics = {};
+    if (instructions.empty() || readonly_ranges.empty())
+        return {};
+    struct StorageIdentity final {
+        std::string_view space;
+        std::uint64_t offset{};
+        std::uint32_t size{};
+        bool operator==(const StorageIdentity&) const = default;
+    };
+    struct StorageIdentityHash final {
+        [[nodiscard]] std::size_t operator()(const StorageIdentity& value) const noexcept {
+            std::size_t result = std::hash<std::string_view>{}(value.space);
+            result ^= std::hash<std::uint64_t>{}(value.offset) + 0x9e3779b9U + (result << 6U) + (result >> 2U);
+            result ^= std::hash<std::uint32_t>{}(value.size) + 0x9e3779b9U + (result << 6U) + (result >> 2U);
+            return result;
+        }
+    };
+
+    const auto identity_of = [](const recode::core::StorageLocation& storage) {
+        return StorageIdentity{storage.space.name(), storage.offset, storage.size};
+    };
+    const auto range_covers = [](const recode::decompiler::MemoryRangeDescription& range,
+                                 const recode::decompiler::MemoryRangeDescription& read) {
+        if (range.space != read.space || range.size == 0U || read.size == 0U ||
+            range.first > std::numeric_limits<std::uint64_t>::max() - range.size ||
+            read.first > std::numeric_limits<std::uint64_t>::max() - read.size)
+            return false;
+        return read.first >= range.first && read.first + read.size <= range.first + range.size;
+    };
+    const auto immutable_read = [&](std::string_view space, std::uint64_t first,
+                                    std::uint32_t size) -> std::optional<recode::decompiler::MemoryRangeDescription> {
+        if (size == 0U)
+            return std::nullopt;
+        recode::decompiler::MemoryRangeDescription read{std::string{space}, first, size};
+        if (std::ranges::any_of(readonly_ranges, [&](const auto& range) { return range_covers(range, read); }))
+            return read;
+        return std::nullopt;
+    };
+
+    std::vector<StorageIdentity> stack_registers;
+    for (const auto& reg : architecture.registers) {
+        const bool stack_base = reg.name == architecture.stack_register || reg.name == "RSP" || reg.name == "ESP" ||
+                                reg.name == "SP" || reg.name == "RBP" || reg.name == "EBP" || reg.name == "BP";
+        if (stack_base && reg.location.size != 0U)
+            stack_registers.push_back(identity_of(reg.location));
+    }
+    if (stack_registers.empty())
+        return {};
+    const auto is_stack_address = [&](const StorageIdentity& value,
+                                      const auto& propagated_stack_addresses) {
+        if (propagated_stack_addresses.contains(value))
+            return true;
+        return std::ranges::any_of(stack_registers, [&](const StorageIdentity& base) {
+            return value.space == base.space && value.offset == base.offset && value.size != 0U &&
+                   value.size <= base.size;
+        });
+    };
+
+    std::unordered_map<StorageIdentity, recode::decompiler::MemoryRangeDescription, StorageIdentityHash> tainted_values;
+    std::unordered_set<StorageIdentity, StorageIdentityHash> stack_addresses;
+    std::vector<recode::decompiler::MemoryRangeDescription> selected_ranges;
+    for (const auto& instruction : instructions) {
+        // Native unique-space varnodes are scoped to one machine instruction; architectural registers carry values
+        // between instructions and remain in the maps.
+        std::erase_if(tainted_values, [](const auto& value) { return value.first.space == "unique"; });
+        std::erase_if(stack_addresses, [](const StorageIdentity& value) { return value.space == "unique"; });
+        for (const auto& operation : instruction.pcode.operations) {
+            const bool has_store_operands = operation.opcode == recode::core::PcodeOpcode::store &&
+                                            operation.inputs.size() >= 2U;
+            const std::size_t store_address_index = operation.inputs.size() >= 3U ? 1U : 0U;
+            const std::size_t store_value_index = operation.inputs.size() >= 3U ? 2U : 1U;
+            const bool stack_relative_store =
+                has_store_operands && is_stack_address(identity_of(operation.inputs[store_address_index]), stack_addresses);
+            if (stack_relative_store) {
+                if (statistics != nullptr)
+                    ++statistics->stack_store_count;
+                const auto value = identity_of(operation.inputs[store_value_index]);
+                if (const auto found = tainted_values.find(value); found != tainted_values.end()) {
+                    selected_ranges.push_back(found->second);
+                    if (statistics != nullptr)
+                        ++statistics->initialized_stack_store_count;
+                } else if (const auto direct_read = immutable_read(operation.inputs[store_value_index].space.name(),
+                                                                   operation.inputs[store_value_index].offset,
+                                                                   operation.inputs[store_value_index].size)) {
+                    selected_ranges.push_back(*direct_read);
+                    if (statistics != nullptr)
+                        ++statistics->initialized_stack_store_count;
+                }
+            }
+
+            std::optional<recode::decompiler::MemoryRangeDescription> value_source;
+            if (operation.opcode == recode::core::PcodeOpcode::copy && operation.inputs.size() == 1U) {
+                const auto& input = operation.inputs.front();
+                if (statistics != nullptr && input.space == "ram")
+                    ++statistics->memory_source_count;
+                value_source = immutable_read(input.space.name(), input.offset, input.size);
+                if (statistics != nullptr && value_source)
+                    ++statistics->immutable_source_count;
+                if (!value_source) {
+                    const auto found = tainted_values.find(identity_of(input));
+                    if (found != tainted_values.end())
+                        value_source = found->second;
+                }
+            } else if (operation.opcode == recode::core::PcodeOpcode::load && !operation.inputs.empty() &&
+                       operation.memory_space && operation.output) {
+                const std::size_t address_index = operation.inputs.size() >= 2U ? 1U : 0U;
+                if (statistics != nullptr)
+                    ++statistics->memory_source_count;
+                if (operation.inputs[address_index].space == "const")
+                    value_source = immutable_read(operation.memory_space->name(),
+                                                  operation.inputs[address_index].offset,
+                                                  operation.output->size);
+                if (statistics != nullptr && value_source)
+                    ++statistics->immutable_source_count;
+            }
+
+            if (operation.output) {
+                const auto output = identity_of(*operation.output);
+                if (value_source)
+                    tainted_values.insert_or_assign(output, *value_source);
+                else
+                    tainted_values.erase(output);
+
+                const bool derives_stack_address =
+                    operation.opcode == recode::core::PcodeOpcode::copy && operation.inputs.size() == 1U &&
+                    is_stack_address(identity_of(operation.inputs.front()), stack_addresses);
+                const bool computes_stack_address =
+                    (operation.opcode == recode::core::PcodeOpcode::int_add ||
+                     operation.opcode == recode::core::PcodeOpcode::int_sub ||
+                     operation.opcode == recode::core::PcodeOpcode::ptradd ||
+                     operation.opcode == recode::core::PcodeOpcode::ptrsub) &&
+                    std::ranges::any_of(operation.inputs, [&](const auto& input) {
+                        return is_stack_address(identity_of(input), stack_addresses);
+                    });
+                if (derives_stack_address || computes_stack_address)
+                    stack_addresses.insert(output);
+                else
+                    stack_addresses.erase(output);
+            }
+        }
+    }
+
+    std::ranges::sort(selected_ranges, [](const auto& left, const auto& right) {
+        if (left.space != right.space)
+            return left.space < right.space;
+        if (left.first != right.first)
+            return left.first < right.first;
+        return left.size < right.size;
+    });
+    std::vector<recode::decompiler::MemoryRangeDescription> normalized;
+    for (auto& range : selected_ranges) {
+        if (!normalized.empty() && normalized.back().space == range.space &&
+            normalized.back().first <= std::numeric_limits<std::uint64_t>::max() - normalized.back().size &&
+            range.first <= normalized.back().first + normalized.back().size) {
+            const auto merged_end = std::max(normalized.back().first + normalized.back().size, range.first + range.size);
+            normalized.back().size = merged_end - normalized.back().first;
+        } else {
+            normalized.push_back(std::move(range));
+        }
+    }
+    return normalized;
+}
+
 /// Recognizes missing-halt and out-of-bounds markers emitted for truncated short functions.
 /// @param source Native generated source to inspect.
 /// @return Marker classification used by the bounded short-fallthrough recovery path.
@@ -909,6 +1098,12 @@ public:
                                      dynamic_pointer_slots_.end());
     }
 
+    /// Limits native constant folding without hiding other immutable bytes from symbol and string analysis.
+    void set_readonly_propagation_ranges_override(
+        std::vector<recode::decompiler::MemoryRangeDescription> ranges) {
+        readonly_propagation_ranges_override_ = std::move(ranges);
+    }
+
     /// Reads a native ram range through the canonical provider.
     [[nodiscard]] std::expected<std::vector<std::uint8_t>, recode::decompiler::ProviderError>
     read(std::uint64_t address, std::size_t size) const override {
@@ -986,6 +1181,12 @@ public:
         return result;
     }
 
+    /// Returns the request-local subset eligible for native constant propagation.
+    [[nodiscard]] std::optional<std::vector<recode::decompiler::MemoryRangeDescription>>
+    readonly_propagation_ranges() const override {
+        return readonly_propagation_ranges_override_;
+    }
+
     /// Copies request and volatile-range counters for one completed native pass.
     /// @return Aggregate immutable memory work without any requested bytes or contents.
     [[nodiscard]] MemoryProviderStatistics statistics() const noexcept {
@@ -1020,6 +1221,8 @@ private:
     std::uint32_t pointer_size_{};
     /// Whether all listing ranges were read before this provider exposed immutable memory to native analysis.
     bool dynamic_branch_slots_complete_{true};
+    /// Optional request-local subset eligible for native propagation; the complete immutable ranges remain visible.
+    std::optional<std::vector<recode::decompiler::MemoryRangeDescription>> readonly_propagation_ranges_override_;
     /// Aggregate immutable memory reads observed during this request.
     mutable std::atomic<std::uint64_t> read_count_{};
     /// Requested bytes are counted without inspecting or exporting their values.
@@ -7342,14 +7545,34 @@ public:
                                                    hex_offset(request.function.key.entry.offset));
             exception_stage = "imported_tail_call_provider_setup";
             auto readonly_ranges = legacy_memory->readonly_ranges();
-            // Ghidra leaves its `readonly` constant-propagation option disabled by default. Keep
-            // immutable ranges available to symbol and alias analysis, but do not fold their
-            // contents into values that heritage can later mistake for writes to unchanged globals.
-            const bool readonly_propagate = false;
+            std::size_t readonly_initializer_pcode_enriched_instruction_count{};
+            // Listing chunks intentionally omit p-code. For a small function, ask the same request-scoped provider
+            // the native engine uses to fill those snapshots; its bounded fallback cache then serves the native pass
+            // without repeating decoder work. Skip this prepass when a body could exceed that cache's 512 entries.
+            constexpr std::size_t maximum_readonly_initializer_scan_instructions{512U};
+            if (!readonly_ranges.empty() && scoped_instructions.size() <= maximum_readonly_initializer_scan_instructions) {
+                for (auto& instruction : scoped_instructions) {
+                    if (!instruction.pcode.operations.empty())
+                        continue;
+                    const auto decoded = legacy_pcode->decode(instruction.key.address.offset);
+                    if (!decoded || decoded->pcode.empty())
+                        continue;
+                    instruction.pcode.instruction = instruction.key.address;
+                    instruction.pcode.operations = decoded->pcode;
+                    ++readonly_initializer_pcode_enriched_instruction_count;
+                }
+            }
+            detail::ReadonlyStackInitializerScanStatistics readonly_initializer_scan_statistics;
+            const auto stack_initializer_ranges = detail::readonly_stack_initializer_ranges(
+                scoped_instructions, readonly_ranges, architecture, &readonly_initializer_scan_statistics);
+            // Broad readonly propagation creates false writes for immutable dispatch tables. Fold only constants
+            // whose p-code dataflow proves that they initialize a stack-relative destination.
+            const bool readonly_propagate = !stack_initializer_ranges.empty();
             const std::size_t readonly_range_count = readonly_ranges.size();
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
-                exception_stage, instruction_snapshot_cache, project_types, std::move(readonly_ranges));
+                exception_stage, instruction_snapshot_cache, project_types, readonly_ranges);
+            legacy_memory->set_readonly_propagation_ranges_override(stack_initializer_ranges);
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -7402,6 +7625,18 @@ public:
             native_context.memory = legacy_memory;
             native_context.analysis_options.readonly_propagate = readonly_propagate;
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_range_count));
+            span.attribute("recode.decompiler.readonly_initializer_pcode_enriched_instruction_count",
+                           static_cast<std::int64_t>(readonly_initializer_pcode_enriched_instruction_count));
+            span.attribute("recode.decompiler.readonly_stack_initializer_range_count",
+                           static_cast<std::int64_t>(stack_initializer_ranges.size()));
+            span.attribute("recode.decompiler.readonly_initializer_memory_source_count",
+                           static_cast<std::int64_t>(readonly_initializer_scan_statistics.memory_source_count));
+            span.attribute("recode.decompiler.readonly_initializer_immutable_source_count",
+                           static_cast<std::int64_t>(readonly_initializer_scan_statistics.immutable_source_count));
+            span.attribute("recode.decompiler.readonly_initializer_stack_store_count",
+                           static_cast<std::int64_t>(readonly_initializer_scan_statistics.stack_store_count));
+            span.attribute("recode.decompiler.readonly_initializer_stack_store_hit_count",
+                           static_cast<std::int64_t>(readonly_initializer_scan_statistics.initialized_stack_store_count));
             span.attribute("recode.decompiler.readonly_propagate", readonly_propagate);
             native_context.symbols = imported_tail_calls;
                 native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,

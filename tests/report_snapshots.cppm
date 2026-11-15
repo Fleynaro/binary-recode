@@ -18,7 +18,7 @@ using SnapshotTextNormalizer = std::string (*)(std::string_view);
 struct SnapshotResult {
     /// True when comparison succeeded, the initial baseline was created, or rewrite mode updated the baseline.
     bool success{};
-    /// True when the helper created or replaced the checked-in snapshot during this call.
+    /// True when the helper created or changed the checked-in snapshot during this call.
     bool snapshot_written{};
     /// Empty for an unchanged match; otherwise explains a write, mismatch, or filesystem failure.
     std::string message;
@@ -29,7 +29,8 @@ struct SnapshotResult {
 /// @param snapshot_path Source-tree location of the reviewed Markdown baseline.
 /// @param generated_text Complete UTF-8 Markdown artifact to persist and compare.
 /// @param normalizer Optional canonicalizer for known output spellings that do not affect the compared behavior.
-/// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode replaces it.
+/// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode writes
+///         only when the normalized contents differ or the snapshot is missing.
 /// @errors Reports directory creation, file I/O, and snapshot comparison failures through the returned message.
 [[nodiscard]] SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
                                                const std::filesystem::path& snapshot_path,
@@ -64,6 +65,15 @@ namespace {
         text.erase(0U, 3U);
     std::erase(text, '\r');
     return text;
+}
+
+/// Normalizes generated text to the same BOM-free, LF-only representation used when reading snapshots.
+[[nodiscard]] std::string normalize_text(std::string_view text) {
+    std::string normalized{text};
+    if (normalized.starts_with("\xef\xbb\xbf"))
+        normalized.erase(0U, 3U);
+    std::erase(normalized, '\r');
+    return normalized;
 }
 
 /// Writes one complete report while returning filesystem failures instead of throwing through a test assertion.
@@ -107,7 +117,8 @@ namespace {
 /// @param snapshot_path Source-tree location of the reviewed Markdown baseline.
 /// @param generated_text Complete UTF-8 Markdown artifact to persist and compare.
 /// @param normalizer Optional canonicalizer for known output spellings that do not affect the compared behavior.
-/// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode replaces it.
+/// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode writes
+///         only when the normalized contents differ or the snapshot is missing.
 /// @errors Reports directory creation, file I/O, and snapshot comparison failures through the returned message.
 SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
                                 const std::filesystem::path& snapshot_path, std::string_view generated_text,
@@ -118,6 +129,20 @@ SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
                                                                   : normalizer(generated_text);
 
 #if RECODE_TEST_SNAPSHOT_MODE_REWRITE
+    std::error_code exists_error;
+    const bool snapshot_exists = std::filesystem::exists(snapshot_path, exists_error);
+    if (exists_error)
+        return SnapshotResult{false, false,
+                              "Unable to inspect snapshot " + snapshot_path.string() + ": " + exists_error.message()};
+    if (snapshot_exists) {
+        const auto expected = read_normalized_text(snapshot_path);
+        if (!expected)
+            return SnapshotResult{false, false, expected.error()};
+        const std::string normalized_expected =
+            normalize_text(normalizer == nullptr ? *expected : normalizer(*expected));
+        if (normalized_expected == normalize_text(canonical_generated))
+            return SnapshotResult{true, false, {}};
+    }
     if (const auto write_error = write_text_file(snapshot_path, canonical_generated); write_error.has_value())
         return SnapshotResult{false, false, *write_error};
     return SnapshotResult{true, true, "Rewrote snapshot: " + snapshot_path.string()};
@@ -136,11 +161,8 @@ SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
     const auto expected = read_normalized_text(snapshot_path);
     if (!expected)
         return SnapshotResult{false, false, expected.error()};
-    std::string normalized_expected = normalizer == nullptr ? *expected : normalizer(*expected);
-    std::string normalized_generated = canonical_generated;
-    if (normalized_generated.starts_with("\xef\xbb\xbf"))
-        normalized_generated.erase(0U, 3U);
-    std::erase(normalized_generated, '\r');
+    const std::string normalized_expected = normalize_text(normalizer == nullptr ? *expected : normalizer(*expected));
+    const std::string normalized_generated = normalize_text(canonical_generated);
     if (normalized_expected == normalized_generated)
         return SnapshotResult{true, false, {}};
 

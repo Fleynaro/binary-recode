@@ -11,6 +11,7 @@ import std;
 import recode.core;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
+import recode.decompiler;
 import recode.observability.telemetry;
 import recode.runtime.event_store.log;
 import recode.runtime.event_bus;
@@ -1318,6 +1319,48 @@ TEST(DecompilerServiceProvider, RootDecodeSkipsLargeGapsBetweenBodyRanges) {
     EXPECT_EQ(std::ranges::find(decoder->requested_addresses, 0x1001U), decoder->requested_addresses.end());
     EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1000U), decoder->requested_addresses.end());
     EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1002U), decoder->requested_addresses.end());
+}
+
+/// Keeps readonly vector constants eligible for stack-array recovery without folding unrelated dispatch tables.
+TEST(DecompilerServiceMemoryProvider, SelectsReadonlyVectorCopiedIntoStackStorage) {
+    auto architecture = recode::decompiler::make_x86_64_architecture();
+    const auto stack_pointer = std::ranges::find(architecture.registers, "RSP", &recode::decompiler::RegisterDescription::name);
+    const auto data_pointer = std::ranges::find(architecture.registers, "RDX", &recode::decompiler::RegisterDescription::name);
+    ASSERT_NE(stack_pointer, architecture.registers.end());
+    ASSERT_NE(data_pointer, architecture.registers.end());
+
+    const core::StorageLocation vector_value{"register", 0x200U, 16U};
+    const core::StorageLocation unrelated_value{"register", 0x220U, 8U};
+    const core::StorageLocation stack_address{"unique", 0x100U, 8U};
+    std::vector<core::Instruction> instructions(3U);
+    instructions[0].pcode.operations.push_back(
+        core::PcodeOp{core::PcodeOpcode::copy, vector_value, {core::StorageLocation{"ram", 0x4000U, 16U}}});
+    instructions[1].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_add, stack_address,
+        {stack_pointer->location, core::StorageLocation{"const", 0xFFFFFFFFFFFFFFC0ULL, 8U}}});
+    instructions[1].pcode.operations.push_back(
+        core::PcodeOp{core::PcodeOpcode::store, std::nullopt, {stack_address, vector_value},
+                      core::AddressSpaceId{"ram"}});
+    instructions[2].pcode.operations.push_back(
+        core::PcodeOp{core::PcodeOpcode::copy, unrelated_value, {core::StorageLocation{"ram", 0x5000U, 8U}}});
+    instructions[2].pcode.operations.push_back(
+        core::PcodeOp{core::PcodeOpcode::store, std::nullopt, {data_pointer->location, unrelated_value},
+                      core::AddressSpaceId{"ram"}});
+
+    const std::array readonly_ranges{recode::decompiler::MemoryRangeDescription{"ram", 0x4000U, 16U},
+                                     recode::decompiler::MemoryRangeDescription{"ram", 0x5000U, 8U}};
+    recode::services::decompiler::detail::ReadonlyStackInitializerScanStatistics statistics;
+    const auto selected = recode::services::decompiler::detail::readonly_stack_initializer_ranges(
+        instructions, readonly_ranges, architecture, &statistics);
+
+    ASSERT_EQ(selected.size(), 1U);
+    EXPECT_EQ(selected.front().space, "ram");
+    EXPECT_EQ(selected.front().first, 0x4000U);
+    EXPECT_EQ(selected.front().size, 16U);
+    EXPECT_EQ(statistics.memory_source_count, 2U);
+    EXPECT_EQ(statistics.immutable_source_count, 2U);
+    EXPECT_EQ(statistics.stack_store_count, 1U);
+    EXPECT_EQ(statistics.initialized_stack_store_count, 1U);
 }
 
 /// Detects either native warning form when a small body may have truncated sequential flow.

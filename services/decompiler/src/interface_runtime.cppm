@@ -4171,6 +4171,13 @@ public:
     /// Write the given message to a registered stream.
     /// \param message is the error message
     virtual void printWarning(const string& message) const = 0;
+    /// Applies an optional provider allow-list before folding an immutable Varnode to a constant.
+    /// The default retains native behavior when the provider does not restrict constant propagation.
+    virtual bool isReadOnlyPropagationAllowed(const Address& address, int4 size) const {
+        static_cast<void>(address);
+        static_cast<void>(size);
+        return true;
+    }
     virtual void encode(Encoder& encoder) const;     ///< Encode \b this architecture to a stream
     virtual void restoreXml(DocumentStorage& store); ///< Restore the Architecture state from XML documents
     virtual void nameFunction(const Address& addr, string& name) const; ///< Pick a default name for a function
@@ -19111,10 +19118,10 @@ bool Funcdata::fillinReadOnly(Varnode* vn) {
         return false; // No change was made
     }
 
-    if (vn->getSize() > sizeof(uintb))
-        return false; // Constant will exceed precision
+    constexpr std::size_t maximum_readonly_value_size{32U};
+    if (vn->getSize() <= 0 || static_cast<std::size_t>(vn->getSize()) > maximum_readonly_value_size)
+        return false; // Larger constants are outside the native fixed-width byte buffer.
 
-    uintb res;
     uint1 bytes[32];
     try {
         glb->loader->loadFill(bytes, vn->getSize(), vn->getAddr());
@@ -19123,19 +19130,79 @@ bool Funcdata::fillinReadOnly(Varnode* vn) {
         return true;
     }
 
-    if (vn->getSpace()->isBigEndian()) { // Big endian
-        res = 0;
-        for (int4 i = 0; i < vn->getSize(); ++i) {
-            res <<= 8;
-            res |= bytes[i];
+    const bool big_endian = vn->getSpace()->isBigEndian();
+    const auto decode_constant = [&](std::size_t first, std::size_t size) {
+        uintb value{};
+        if (big_endian) {
+            for (std::size_t index = 0; index < size; ++index) {
+                value <<= 8U;
+                value |= bytes[first + index];
+            }
+        } else {
+            for (std::size_t index = size; index > 0U; --index) {
+                value <<= 8U;
+                value |= bytes[first + index - 1U];
+            }
         }
-    } else {
-        res = 0;
-        for (int4 i = vn->getSize() - 1; i >= 0; --i) {
-            res <<= 8;
-            res |= bytes[i];
+        return value;
+    };
+
+    if (vn->getSize() > static_cast<int4>(sizeof(uintb))) {
+        // A scalar Varnode constant cannot hold a vector-sized value. Preserve its exact bit pattern as a PIECE tree
+        // of bounded constants instead; later SUBPIECE/stack-store simplification can then recover scalar elements.
+        Datatype* locktype = vn->isTypeLock() ? vn->getType() : static_cast<Datatype*>(nullptr);
+        const auto build_piece_tree = [&](auto&& self, std::size_t first, std::size_t size,
+                                          PcodeOp* consumer) -> Varnode* {
+            if (size <= sizeof(uintb))
+                return newConstant(static_cast<int4>(size), decode_constant(first, size));
+
+            const std::size_t bounded_size = sizeof(uintb);
+            const std::size_t high_size = big_endian ? std::min(bounded_size, size) : size - bounded_size;
+            const std::size_t low_size = size - high_size;
+            Varnode* high = nullptr;
+            Varnode* low = nullptr;
+            if (big_endian) {
+                high = self(self, first, high_size, consumer);
+                low = self(self, first + high_size, low_size, consumer);
+            } else {
+                low = self(self, first, low_size, consumer);
+                high = self(self, first + low_size, high_size, consumer);
+            }
+
+            PcodeOp* piece = newOp(2, consumer->getAddr());
+            Varnode* output = newUniqueOut(static_cast<int4>(size), piece);
+            opSetOpcode(piece, CPUI_PIECE);
+            opSetInput(piece, high, 0);
+            opSetInput(piece, low, 1);
+            opInsertBefore(piece, consumer);
+            return output;
+        };
+
+        bool changemade = false;
+        list<PcodeOp*>::const_iterator iter = vn->beginDescend();
+        while (iter != vn->endDescend()) {
+            PcodeOp* op = *iter++;
+            const int4 slot = op->getSlot(vn);
+            if (op->isMarker()) {
+                if ((op->code() != CPUI_INDIRECT) || (slot != 0))
+                    continue;
+                Varnode* outvn = op->getOut();
+                if (outvn->getAddr() == vn->getAddr())
+                    continue; // Ignore indirect to itself
+                opRemoveInput(op, 1);
+                opSetOpcode(op, CPUI_COPY);
+            }
+            Varnode* value = build_piece_tree(build_piece_tree, 0U, static_cast<std::size_t>(vn->getSize()), op);
+            if (locktype != nullptr)
+                value->updateType(locktype, true, true);
+            opSetInput(op, value, slot);
+            changemade = true;
         }
+        return changemade;
     }
+
+    const uintb res = decode_constant(0U, static_cast<std::size_t>(vn->getSize()));
+
     // Replace all references to vn
     bool changemade = false;
     list<PcodeOp*>::const_iterator iter;

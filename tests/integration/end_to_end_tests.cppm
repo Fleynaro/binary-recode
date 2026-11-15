@@ -645,6 +645,38 @@ TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNo
               "other_call((int8)param_6)");
 }
 
+TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
+    const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-report-snapshot-rewrite-" + std::to_string(unique_suffix));
+    const auto generated_path = root / "generated" / "report.md";
+    const auto snapshot_path = root / "snapshot" / "report.md";
+    std::filesystem::create_directories(snapshot_path.parent_path());
+    constexpr std::string_view original_snapshot{"\xef\xbb\xbf" "alpha\r\nbeta\r\n"};
+    {
+        std::ofstream output{snapshot_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output.is_open());
+        output.write(original_snapshot.data(), static_cast<std::streamsize>(original_snapshot.size()));
+        ASSERT_TRUE(output.good());
+    }
+
+    const auto result = recode::tests::report_snapshots::verify_or_rewrite(
+        generated_path, snapshot_path, "alpha\nbeta\n");
+    EXPECT_TRUE(result.success) << result.message;
+    EXPECT_FALSE(result.snapshot_written);
+
+    {
+        std::ifstream input{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(input.is_open());
+        const std::string preserved{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(preserved, original_snapshot);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeConsistently) {
     constexpr std::string_view pointer_result{
         "  void_t * pvVar2;\n\n"
@@ -892,6 +924,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::optional<JsonValue> function_cursor;
     std::optional<std::string> previous_function_cursor;
     std::set<std::string, std::less<>> enumerated_function_ids;
+    std::size_t console_output_string_report_count{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -921,6 +954,14 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         for (const auto& report : page.at("reports").array()) {
             EXPECT_TRUE(enumerated_function_ids.emplace(report.at("functionId").string()).second)
                 << "The keyset cursor returned one function more than once";
+            const auto& function_name = report.at("name").string();
+            if (function_name == "__dcrt_lowio_ensure_console_output_initialized" ||
+                function_name == "__dcrt_write_console") {
+                const std::string_view markdown = report.at("markdown").string();
+                EXPECT_NE(markdown.find("CreateFileW(L\"CONOUT$\""), std::string_view::npos) << markdown;
+                EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
+                ++console_output_string_report_count;
+            }
             all_function_reports.push_back(report);
         }
         if (!page.at("hasMore").boolean())
@@ -933,6 +974,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         function_cursor = page.at("nextCursor");
     }
     const auto average_function_report_page_duration = function_report_page_duration / function_report_page_count;
+    EXPECT_EQ(console_output_string_report_count, 2U)
+        << "Both console-output paths should render their read-only address as L\"CONOUT$\"";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},
@@ -1196,6 +1239,22 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 type_section, decompiled_section - type_section);
             EXPECT_EQ(type_usage_text.find("Type ID"), std::string_view::npos) << filename;
             EXPECT_EQ(type_usage_text.find(") `type."), std::string_view::npos) << filename;
+        }
+        if (filename == "FUN_140001C30.md") {
+            const auto code_begin = markdown.find("```c\n", decompiled_section);
+            ASSERT_NE(code_begin, std::string::npos) << markdown;
+            const auto code_content_begin = code_begin + std::string_view{"```c\n"}.size();
+            const auto code_end = markdown.find("\n```", code_content_begin);
+            ASSERT_NE(code_end, std::string::npos) << markdown;
+            const std::regex array_initialization{
+                R"(([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*0\s*\]\s*=\s*(?:0x0*29|41)\s*;\s*\1\s*\[\s*1\s*\]\s*=\s*7\s*;\s*\1\s*\[\s*2\s*\]\s*=\s*(?:0x0*17|23)\s*;\s*\1\s*\[\s*3\s*\]\s*=\s*9\s*;\s*\1\s*\[\s*4\s*\]\s*=\s*(?:0x0*12|18)\s*;)",
+                std::regex_constants::icase};
+            EXPECT_TRUE(std::regex_search(markdown.begin() + static_cast<std::ptrdiff_t>(code_content_begin),
+                                          markdown.begin() + static_cast<std::ptrdiff_t>(code_end),
+                                          array_initialization))
+                << "fixture_entry must recover array element assignments for 0x29, 7, 0x17, 9, and 0x12; "
+                   "local variable spelling is intentionally unconstrained:\n"
+                << markdown.substr(code_content_begin, code_end - code_content_begin);
         }
         constexpr std::string_view function_type_link_start{"](types/"};
         for (auto link = markdown.find(function_type_link_start); link != std::string::npos;

@@ -3298,7 +3298,8 @@ public:
                          std::shared_ptr<MemoryProvider> memory, std::shared_ptr<InjectionProvider> injections,
                          AnalysisOptions analysis_options)
         : description_(description), provider_(std::move(provider)), memory_(std::move(memory)),
-          injections_(std::move(injections)), analysis_options_(analysis_options) {
+          injections_(std::move(injections)), analysis_options_(analysis_options),
+          readonly_propagation_ranges_(memory_ ? memory_->readonly_propagation_ranges() : std::nullopt) {
         ghidra::forcePrintCLanguageRegistration();
         if (description_.pointer_size == 0) {
             throw std::invalid_argument("Architecture pointer size must be greater than zero");
@@ -3386,6 +3387,22 @@ public:
     /// @return Aggregate warning count, used on function and rendering spans.
     [[nodiscard]] std::uint64_t warningCount() const noexcept {
         return warning_count_;
+    }
+
+    /// Keeps immutable source annotations available while permitting folds only from the provider allow-list.
+    [[nodiscard]] bool isReadOnlyPropagationAllowed(const ghidra::Address& address, ghidra::int4 size) const override {
+        if (!readonly_propagation_ranges_)
+            return true;
+        if (size <= 0 || address.getSpace() == nullptr)
+            return false;
+
+        const std::string_view space{address.getSpace()->getName()};
+        const std::uint64_t offset = address.getOffset();
+        const std::uint64_t requested_size = static_cast<std::uint64_t>(size);
+        return std::ranges::any_of(*readonly_propagation_ranges_, [&](const MemoryRangeDescription& range) {
+            return range.space == space && range.size >= requested_size && offset >= range.first &&
+                   offset - range.first <= range.size - requested_size;
+        });
     }
 
 private:
@@ -3907,6 +3924,8 @@ private:
     std::shared_ptr<MemoryProvider> memory_;
     std::shared_ptr<InjectionProvider> injections_;
     AnalysisOptions analysis_options_;
+    /// Optional value-folding allow-list; absent means every immutable range remains eligible.
+    std::optional<std::vector<MemoryRangeDescription>> readonly_propagation_ranges_;
     /// Counts native architecture warning callbacks for this request-owned engine instance.
     mutable std::uint64_t warning_count_{};
     mutable std::ostringstream warnings_;

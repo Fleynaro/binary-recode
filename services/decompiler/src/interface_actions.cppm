@@ -28549,7 +28549,8 @@ int4 ActionVarnodeProps::apply(Funcdata& data) {
             }
         } else if (vn->hasActionProperty()) {
             if (cachereadonly && vn->isReadOnly()) {
-                if (data.fillinReadOnly(vn)) // Try to replace vn with its lookup in LoadImage
+                if (glb->isReadOnlyPropagationAllowed(vn->getAddr(), vn->getSize()) &&
+                    data.fillinReadOnly(vn)) // Try to replace vn with its lookup in LoadImage
                     count += 1;
             } else if (vn->isVolatile())
                 if (data.replaceVolatile(vn))

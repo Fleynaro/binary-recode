@@ -1688,6 +1688,43 @@ TEST(DecompilerDatatests, PortedReadonlyMemoryLoad) {
     expect_contains(result.c_source, "return");
 }
 
+/// Folds a readonly 128-bit vector copied to the stack into scalar constants before the buffer escapes to a call.
+/// Original fixture shape: the MOVDQA/MOVDQU initializer used by fixture_entry in the native report corpus.
+TEST(DecompilerDatatests, ReadonlyVectorStackInitializerPropagatesScalarLanes) {
+    constexpr std::uint64_t entry = 0x500000U;
+    constexpr std::uint64_t vector_address = entry + 0x40U;
+    constexpr std::uint64_t consumer_address = entry + 0x100U;
+    const std::vector<std::uint8_t> code =
+        bytes_from_hex("0f2805390000000f11442420c744243012000000488d4c2420ba0500000041b802000000e8d7000000c3");
+    std::vector<std::uint8_t> image(0x101U, 0U);
+    std::ranges::copy(code, image.begin());
+    const std::array vector_bytes{0x29U, 0U, 0U, 0U, 7U, 0U, 0U, 0U, 0x17U, 0U, 0U, 0U, 9U, 0U, 0U, 0U};
+    std::ranges::copy(vector_bytes, image.begin() + static_cast<std::ptrdiff_t>(vector_address - entry));
+    image[consumer_address - entry] = 0xC3U;
+
+    const PrototypeDescription root_prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription consumer_prototype = make_prototype(
+        "__cdecl", "void", std::nullopt,
+        {PrototypeParameterDescription{"values", "int4 *", Storage{"register", 8U, 8U}},
+         PrototypeParameterDescription{"count", "uint4", Storage{"register", 0x10U, 4U}},
+         PrototypeParameterDescription{"width", "uint4", Storage{"register", 0x80U, 4U}}});
+    ProviderContext metadata = make_metadata(
+        {{entry, "readonly_vector_stack_initializer", ""},
+         {consumer_address, "consume_stack_array", "", SymbolKind::function}},
+        {integer_type("int4", 4U, true), integer_type("uint4", 4U, false), pointer_type("int4 *", "int4")},
+        {{entry, root_prototype}, {consumer_address, consumer_prototype}});
+    metadata.analysis_options.readonly_propagate = true;
+
+    const DecompilationResult result = decompile_embedded_at(
+        entry, entry, std::move(image), code.size(), "readonly_vector_stack_initializer", std::move(metadata),
+        make_x86_64_extended_architecture(), {MemoryRangeDescription{"ram", vector_address, vector_bytes.size()}});
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "consume_stack_array");
+    EXPECT_FALSE(std::regex_search(result.c_source, std::regex{"\\bDAT_[A-Fa-f0-9]+\\b"}))
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+}
+
 /// Exercises an enumerated read-only data symbol and verifies that its type and
 /// name are installed before the RIP-relative load is analyzed.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/readvolatile.xml`.
