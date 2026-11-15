@@ -1284,6 +1284,7 @@ public:
         const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(function_name_query);
         const bool query_all = request.query.empty();
         const bool use_trigram_index = !query_all && fts_match.has_value();
+        const std::string external_predicate = request.exclude_external ? " AND n.external=0" : "";
         const std::string qualified_direct_predicate = !qualified_query
             ? std::string{}
             : !qualified_name_fragment
@@ -1352,9 +1353,9 @@ public:
             cte += (function_prefix_namespace ? ", " : "WITH ");
             cte += "function_matches(event_id,entity_id,created_key) AS ("
                 "SELECT c.event_id,n.entity_id,c.created_key" + named_from + "WHERE n.project_id=? AND "
-                "n.name<>''" + direct_name_predicate + " AND event_history_fts_v2 MATCH ? UNION "
+                "n.name<>''" + external_predicate + direct_name_predicate + " AND event_history_fts_v2 MATCH ? UNION "
                 "SELECT c.event_id,n.entity_id,c.created_key" + unnamed_from + "WHERE n.project_id=? AND "
-                "n.name=''" + direct_name_predicate;
+                "n.name=''" + external_predicate + direct_name_predicate;
             if (qualified_query && function_prefix_namespace) {
                 // A query can end at a namespace name, so include the indexed functions declared inside that namespace.
                 const std::string prefix_from =
@@ -1363,7 +1364,7 @@ public:
                     "JOIN current_entity_events c ON c.project_id=n.project_id AND "
                     "c.aggregate_kind='function' AND c.entity_id=n.entity_id AND c.event_id=n.event_id ";
                 cte += " UNION SELECT c.event_id,n.entity_id,c.created_key" + prefix_from +
-                       "WHERE n.project_id=? AND n.namespace_id<>'' AND "
+                       "WHERE n.project_id=? AND n.namespace_id<>''" + external_predicate + " AND "
                        "n.namespace_id=qualified_namespace.namespace_id";
             }
             cte += ")";
@@ -1393,7 +1394,8 @@ public:
         };
         // Non-trigram qualified fallbacks stay bounded to namespace IDs through the namespace-first index.
         const std::string from = query_all
-                                     ? " FROM current_entity_events c "
+                                 ? " FROM current_entity_events c JOIN function_current_by_name n ON "
+                                   "n.project_id=c.project_id AND n.entity_id=c.entity_id "
                                      : use_trigram_index
                                            ? " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
                                              "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c "
@@ -1407,10 +1409,12 @@ public:
                                            : " FROM function_current_by_name n JOIN current_entity_events c ON "
                                              "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
                                              "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
-        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
+        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'" + external_predicate
                                           : " WHERE n.project_id=?";
-        if (!query_all)
+        if (!query_all) {
             predicate += exact_name_predicate;
+            predicate += external_predicate;
+        }
         const auto count_sql = use_trigram_index
                                    ? function_matches_cte() + "SELECT COUNT(*) FROM function_matches;"
                                    : namespace_subtree_cte() + "SELECT COUNT(*)" + from + predicate + ";";
@@ -1632,6 +1636,16 @@ public:
             "JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
             "AND c.entity_id=s.entity_id ";
         const std::string from = is_qualified_query ? qualified_from : use_trigram_index ? indexed_from : direct_from;
+        // Resolve import display rows to their concrete external FunctionSnapshot when one exists. The correlated
+        // lookup uses the qualified-name/external index and returns at most one function for this bounded symbol row.
+        const std::string page_from = from +
+            "LEFT JOIN function_current_by_name imported_function ON imported_function.project_id=c.project_id AND "
+            "imported_function.entity_id=(SELECT MIN(candidate_function.entity_id) "
+            "FROM function_current_by_name candidate_function INDEXED BY function_current_by_namespace_name "
+            "WHERE candidate_function.project_id=c.project_id AND "
+            "candidate_function.namespace_id=s.namespace_id AND candidate_function.name=s.name AND "
+            "candidate_function.external=1) "
+            "LEFT JOIN functions imported_snapshot ON imported_snapshot.entity_id=imported_function.entity_id ";
         // `symbols` and its FTS index are current-state projections. Exact category totals do not need one lookup
         // into current_entity_events per symbol; keep that join only on bounded result pages that need timestamps.
         const std::string count_indexed_from = " FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid ";
@@ -1818,7 +1832,9 @@ public:
             if (is_qualified_query)
                 values.push_back(project_.value());
             std::string page_sql = "SELECT s.entity_id,s.name,s.namespace,s.namespace_id,s.comment,s.space,"
-                                   "CAST(s.address AS TEXT)," + category_expression + ",c.created_key" + from;
+                                   "CAST(s.address AS TEXT)," + category_expression + ",c.created_key,"
+                                   "COALESCE(imported_function.entity_id,''),COALESCE(imported_snapshot.space,''),"
+                                   "COALESCE(CAST(imported_snapshot.entry_address AS TEXT),'')" + page_from;
             if (use_trigram_index) {
                 page_sql += global_group ? "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\'"
                                 : "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'";
@@ -1851,7 +1867,7 @@ public:
                 return std::unexpected(error);
             }
             for (const auto& row : *rows) {
-                if (row.size() != 9U || row[0].empty() || row[7].empty() || row[8].empty()) {
+                if (row.size() != 12U || row[0].empty() || row[7].empty() || row[8].empty()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite symbol-search page contains an incomplete result row");
                     span.fail(error, "validate_symbol_text_search_row");
@@ -1885,11 +1901,33 @@ public:
                     }
                     address.emplace(core::Address{core::AddressSpaceId{row[5]}, offset});
                 }
+                std::optional<std::string> function_entity_id;
+                std::optional<core::Address> function_address;
+                if (!row[9].empty()) {
+                    if (row[10].empty() || row[11].empty()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "SQLite import function result has no entry address");
+                        span.fail(error, "validate_symbol_import_function");
+                        return std::unexpected(error);
+                    }
+                    std::uint64_t function_offset{};
+                    const auto [function_end, function_error] =
+                        std::from_chars(row[11].data(), row[11].data() + row[11].size(), function_offset);
+                    if (function_error != std::errc{} || function_end != row[11].data() + row[11].size()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "SQLite import function entry address is malformed");
+                        span.fail(error, "parse_symbol_import_function_address");
+                        return std::unexpected(error);
+                    }
+                    function_entity_id = row[9];
+                    function_address.emplace(core::Address{core::AddressSpaceId{row[10]}, function_offset});
+                }
                 // Older projection checkpoints may still carry the pre-canonical SQL spelling. Normalize the
                 // selected row at the query boundary; this stays bounded by the requested page and avoids a
                 // project-wide migration on the interactive open path.
                 result.rows.push_back({row[0], core::source_symbol_identifier(row[1]), row[2], row[3], row[4],
-                                       std::move(address), row[7], group, timestamp});
+                                       std::move(address), row[7], std::move(function_entity_id),
+                                       std::move(function_address), group, timestamp});
             }
         }
 

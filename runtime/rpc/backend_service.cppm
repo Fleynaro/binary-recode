@@ -2050,6 +2050,7 @@ private:
                                 : function.name},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"returnType", std::move(return_type)},
+            {"isImport", function.external},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},

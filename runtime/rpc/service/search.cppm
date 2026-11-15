@@ -423,6 +423,9 @@ public:
             core::contracts::ProjectModelFunctionTextSearchRequest request;
             request.query = indexed_query;
             request.limit = static_cast<std::size_t>(page_size);
+            // Imports are surfaced by the symbol category below, where matching rows are canonicalized to their
+            // FunctionSnapshot identity; keeping them out of this stream prevents a second result tile.
+            request.exclude_external = true;
             const auto function_bucket = filter == "functions" ? std::string_view{"internal"}
                                                                  : std::string_view{"functions"};
             // The RPC cursor is scoped to one result group; pass it to SQLite only when that group is internal code.
@@ -577,15 +580,19 @@ public:
                     add_result(std::move(result), {}, {}, false);
                     continue;
                 }
-                const auto address = match.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0U});
+                const auto address = match.function_address.value_or(
+                    match.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0U}));
                 const bool imported = match.category == "import";
-                auto result = object({{"id", match.entity_id},
+                const auto& result_entity_id = match.function_entity_id.value_or(match.entity_id);
+                auto result = object({{"id", result_entity_id},
                                    {"kind", "functions"},
                                    {"entityKind", "functions"},
                                    {"category", match.category},
                                       {"name", display_qualified_name(core::NamespaceId{match.namespace_id},
                                                                       match.namespace_name, match.name)},
-                                   {"detail", imported ? "external symbol" : "exported symbol"},
+                                   {"detail", imported && match.function_entity_id
+                                                  ? "imported function at " + context_.address_string(address)
+                                                  : imported ? "external symbol" : "exported symbol"},
                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                    {"navigation", object({{"kind", "listing"},
                                                           {"imageId", context_.image_id},

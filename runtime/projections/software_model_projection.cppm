@@ -523,8 +523,10 @@ public:
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis", nullptr,
                              telemetry::detailed_span_enabled("projection.query_snapshot", "analysis")};
-        constexpr std::size_t maximum_revision_attempts{2U};
-        constexpr std::size_t maximum_durable_checkpoint_attempts{3U};
+        constexpr std::size_t maximum_revision_attempts{64U};
+        constexpr std::size_t maximum_durable_checkpoint_attempts{64U};
+        constexpr auto durable_checkpoint_retry_delay{std::chrono::milliseconds{5}};
+        constexpr auto maximum_durable_checkpoint_retry_time{std::chrono::milliseconds{320}};
         for (std::size_t attempt = 0U; attempt < maximum_revision_attempts; ++attempt) {
             auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
             {
@@ -567,8 +569,12 @@ public:
                     // reducer or copying the complete model into RAM. If another commit races this read, retry at
                     // the newly published checkpoint; each attempt reads only checkpoint metadata and opens the
                     // existing indexed entity/reference/listing providers.
+                    const auto retry_deadline =
+                        std::chrono::steady_clock::now() + maximum_durable_checkpoint_retry_time;
                     for (std::size_t durable_attempt = 0U;
-                         durable_attempt < maximum_durable_checkpoint_attempts; ++durable_attempt) {
+                         durable_attempt < maximum_durable_checkpoint_attempts &&
+                         std::chrono::steady_clock::now() < retry_deadline;
+                         ++durable_attempt) {
                         const auto checkpoint = reference_store_->checkpoint(project_);
                         if (!checkpoint) {
                             snapshot->reference_query_error_ = checkpoint.error();
@@ -582,8 +588,13 @@ public:
                         if (!durable_snapshot) {
                             snapshot->reference_query_error_ = durable_snapshot.error();
                             snapshot->listing_query_error_ = durable_snapshot.error();
-                            if (durable_snapshot.error().message.find("different revisions") != std::string::npos)
+                            if (durable_snapshot.error().message.find("different revisions") != std::string::npos) {
+                                // Projection commits precede the matching model publication. A brief bounded wait
+                                // lets that handoff settle before reopening indexed SQL readers; this avoids turning
+                                // a transient one-event race into a user-visible query failure under test/load.
+                                std::this_thread::sleep_for(durable_checkpoint_retry_delay);
                                 continue;
+                            }
                             break;
                         }
                         if (!durable_snapshot->entities)
@@ -4890,13 +4901,19 @@ public:
         if (!reference_store_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project query has no SQLite entity projection"));
-        const auto snapshot = reference_store_->query_snapshot(current_revision());
-        if (!snapshot)
-            return std::unexpected(snapshot.error());
-        if (!snapshot->entities)
+        // A live model revision may briefly lag the projection checkpoint while a commit is being published. Reuse
+        // the same bounded pin/retry path as other query consumers instead of opening one exact-revision reader here.
+        const auto snapshot = pinned_snapshot();
+        const auto* projection = dynamic_cast<const SoftwareModelProjection*>(snapshot.get());
+        if (projection == nullptr)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Unable to pin the SQLite entity projection snapshot"));
+        if (projection->reference_query_error_)
+            return std::unexpected(*projection->reference_query_error_);
+        if (!projection->pinned_entity_query_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project query has no authoritative event reader"));
-        return snapshot->entities;
+        return projection->pinned_entity_query_;
     }
 
     /// Returns the pinned listing reader or opens one for this projection's exact current revision.
@@ -4963,7 +4980,7 @@ public:
         };
 
         std::vector<AddressRow> instructions;
-        std::vector<std::uint64_t> function_entries;
+        std::vector<AddressRow> function_entries;
         std::vector<AddressRow> symbols;
         instructions.reserve(facts->size());
         function_entries.reserve(facts->size());
@@ -4991,8 +5008,9 @@ public:
                 if (!chunked_instructions && (!has_mapped_regions || executable_address(address)))
                     instructions.push_back(fact);
             } else if (fact.kind == AddressRow::Kind::function_entry) {
-                if (has_mapped_regions && executable_address(address))
-                    function_entries.push_back(fact.address);
+                if (has_mapped_regions &&
+                    (executable_address(address) || (fact.imported_external && region_for_address(address) != nullptr)))
+                    function_entries.push_back(fact);
             } else if (has_mapped_regions || !fact.imported_external) {
                 symbols.push_back(fact);
             }
@@ -5006,7 +5024,7 @@ public:
                 return !executable_address(
                     core::Address{core::AddressSpaceId{std::string{address_space}}, instruction.address});
             });
-        std::ranges::sort(function_entries);
+        std::ranges::sort(function_entries, {}, [](const AddressRow& entry) { return entry.address; });
 
         struct AddressInterval final {
             std::uint64_t start{};
@@ -5047,9 +5065,9 @@ public:
             return found != merged_instruction_coverage.begin() && std::prev(found)->start <= address &&
                    address <= std::prev(found)->end;
         };
-        for (const auto address : function_entries)
+        for (const auto& function : function_entries)
             rows.push_back(Row{Kind::function_header,
-                               core::Address{core::AddressSpaceId{std::string{address_space}}, address},
+                               core::Address{core::AddressSpaceId{std::string{address_space}}, function.address},
                                0U, std::monostate{}});
         for (std::size_t index{}; index < symbols.size();) {
             auto end = index + 1U;
@@ -5059,8 +5077,13 @@ public:
             const bool has_imported_external = std::ranges::any_of(
                 std::span<const AddressRow>{symbols}.subspan(index, end - index),
                 [](const auto& symbol) { return symbol.imported_external; });
+            const auto function_entry = std::ranges::lower_bound(
+                function_entries, address, {}, [](const AddressRow& entry) { return entry.address; });
+            const bool has_function_entry = function_entry != function_entries.end() &&
+                                            function_entry->address == address;
+            const bool imported_function_entry = has_function_entry && function_entry->imported_external;
             if (!instruction_covers(address) &&
-                (!std::ranges::binary_search(function_entries, address) || has_imported_external))
+                (!has_function_entry || has_imported_external || imported_function_entry))
                 rows.push_back(Row{Kind::data_symbol,
                                    core::Address{core::AddressSpaceId{std::string{address_space}}, address},
                                    1U, std::monostate{}});
@@ -5351,7 +5374,8 @@ public:
                 return !executable_address(record.instruction.key.address);
             });
             std::erase_if(functions, [&](const core::FunctionSnapshot& function) {
-                return !executable_address(function.key.entry);
+                return !executable_address(function.key.entry) &&
+                       (!function.external || region_for_address(function.key.entry) == nullptr);
             });
         } else {
             // Address-only function declarations in unmapped spaces have no bytes or executable Listing location.
@@ -5367,12 +5391,17 @@ public:
             rows.push_back(Row{Kind::instruction, record.instruction.key.address, record.instruction.length,
                                std::move(record)});
         std::vector<core::Address> function_entry_addresses;
+        std::vector<core::Address> imported_function_entry_addresses;
         function_entry_addresses.reserve(functions.size());
+        imported_function_entry_addresses.reserve(functions.size());
         for (auto& function : functions) {
             function_entry_addresses.push_back(function.key.entry);
+            if (function.external)
+                imported_function_entry_addresses.push_back(function.key.entry);
             rows.push_back(Row{Kind::function_header, function.key.entry, 0U, std::move(function)});
         }
         std::ranges::sort(function_entry_addresses);
+        std::ranges::sort(imported_function_entry_addresses);
 
         const auto imported_external = [](const core::Symbol& symbol) {
             return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
@@ -5436,10 +5465,12 @@ public:
             if (symbol.address && !instruction_covers(*symbol.address)) {
                 const bool function_entry =
                     std::ranges::binary_search(function_entry_addresses, *symbol.address);
+                const bool imported_function_entry =
+                    std::ranges::binary_search(imported_function_entry_addresses, *symbol.address);
                 const bool has_imported_external = std::ranges::any_of(
                     symbols.begin() + static_cast<std::ptrdiff_t>(index),
                     symbols.begin() + static_cast<std::ptrdiff_t>(end), imported_external);
-                if (!function_entry || has_imported_external)
+                if (!function_entry || has_imported_external || imported_function_entry)
                     rows.push_back(Row{Kind::data_symbol, *symbol.address, 1U, symbol});
             }
             index = end;

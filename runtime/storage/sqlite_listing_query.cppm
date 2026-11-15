@@ -434,10 +434,12 @@ public:
                 return std::unexpected(appended.error());
         }
         const auto functions = connection_->query_text_rows(
-            "SELECT c.entry_key FROM function_current_by_entry c WHERE c.project_id=? AND c.space=? "
-            "AND c.entry_key BETWEEN ? AND ? ORDER BY c.entry_key;",
+            "SELECT c.entry_key,CASE WHEN n.external=1 THEN '1' ELSE '0' END "
+            "FROM function_current_by_entry c JOIN function_current_by_name n ON n.project_id=c.project_id "
+            "AND n.entity_id=c.entity_id WHERE c.project_id=? AND c.space=? "
+            "AND c.entry_key BETWEEN ? AND ? ORDER BY c.entry_key,c.entity_id;",
             address_parameters);
-        if (const auto appended = append_rows(functions, ListingScopeAddressRow::Kind::function_entry, false, false);
+        if (const auto appended = append_rows(functions, ListingScopeAddressRow::Kind::function_entry, false, true);
             !appended)
             return std::unexpected(appended.error());
         const std::vector<std::string> symbol_parameters{

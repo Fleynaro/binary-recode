@@ -21,7 +21,7 @@ inline constexpr std::uint16_t object_pack_minor{0U};
 /// Codec record revision understood by the current pack reader.
 inline constexpr std::uint8_t object_codec_revision{1U};
 /// Active disposable SQLite table/index schema written to PRAGMA user_version.
-inline constexpr std::uint32_t sqlite_projection_schema{22U};
+inline constexpr std::uint32_t sqlite_projection_schema{24U};
 /// Active reducers whose outputs are represented by current SQLite materializations.
 inline constexpr std::uint32_t sqlite_projection_resolver{14U};
 /// Active immutable instruction-chunk payload schema; version two uses smaller logical listing scopes.

@@ -1344,10 +1344,11 @@ public:
         extraction_tables.reserve(catalog->size());
         for (const auto& table : *catalog)
             extraction_tables.push_back(&table);
-        // Defined-data rows provide the saved type identities for named global symbols, so they must be normalized
-        // before those symbols are emitted even when a Ghidra MasterTable catalog lists Symbols first.
+        // Data supplies typed global symbols; Symbols supplies import-slot identities; FROM REFS links IAT slots to
+        // external targets. Function Data must follow all three so its canonical external entry can be the IAT slot.
         const auto extraction_rank = [](const GzfTableDescriptor* table) {
-            return table->name == "Data" ? 0U : table->name == "Symbols" ? 2U : 1U;
+            return table->name == "Data" ? 0U : table->name == "Symbols" ? 2U :
+                   table->name == "FROM REFS" ? 3U : table->name == "Function Data" ? 4U : 1U;
         };
         std::ranges::stable_sort(extraction_tables, {}, extraction_rank);
         std::unique_ptr<SourceRecordTransformWorkers<Json>> data_type_workers;
@@ -1875,6 +1876,11 @@ public:
                     "migration.ghidra.gzf.reference_import", telemetry::current_operation_id(),
                     telemetry::SpanKind::internal, "project"};
                 const auto reference_started = std::chrono::steady_clock::now();
+                if (const auto begun = source_index.begin_external_iat_mapping_writes(); !begun) {
+                    reference_span.fail(begun.error(), "begin_external_iat_mapping_index");
+                    extraction_span.fail(begun.error(), "begin_external_iat_mapping_index");
+                    return std::unexpected(begun.error());
+                }
                 const auto requested_workers = recommended_reference_worker_count(saved_reference_count);
                 const auto requested_record_decode_workers = recommended_reference_worker_count(saved_reference_count);
                 const auto* address_decoder_ptr = &*address_decoder;
@@ -1935,6 +1941,17 @@ public:
                         std::chrono::steady_clock::now() - transform_started).count();
                     if (!transformed)
                         return std::unexpected(transformed.error());
+                    // Use the already-decoded reference result to identify external targets, avoiding a second
+                    // address-map decode for every fact. Only external references proceed to the indexed IAT test.
+                    for (std::size_t index{}; index < reference_batch.size(); ++index) {
+                        if (!(*transformed)[index].external)
+                            continue;
+                        const auto& fact = reference_batch[index];
+                        const auto inserted = source_index.insert_external_iat_mapping(
+                            std::to_string(fact.target_key), std::to_string(fact.source_key));
+                        if (!inserted)
+                            return inserted;
+                    }
                     MigrationEntity entity{
                         "reference", "ghidra-reference-batch:" + std::to_string(reference_batch_sequence++), {},
                         std::move(*transformed)};
@@ -1992,6 +2009,11 @@ public:
                     reference_span.fail(flushed.error(), "transform_source_references");
                     extraction_span.fail(flushed.error(), "transform_source_references");
                     return std::unexpected(flushed.error());
+                }
+                if (const auto committed = source_index.finish_external_iat_mapping_writes(); !committed) {
+                    reference_span.fail(committed.error(), "commit_external_iat_mapping_index");
+                    extraction_span.fail(committed.error(), "commit_external_iat_mapping_index");
+                    return std::unexpected(committed.error());
                 }
                 table_progress.finish(table_rows_scanned);
                 reference_span.attribute("recode.migration.reference_rows_completed",
@@ -3138,6 +3160,9 @@ private:
               source_row_insert_(std::exchange(other.source_row_insert_, nullptr)),
               named_data_symbol_address_insert_(std::exchange(other.named_data_symbol_address_insert_, nullptr)),
               named_data_symbol_lookup_(std::exchange(other.named_data_symbol_lookup_, nullptr)),
+              import_iat_slot_insert_(std::exchange(other.import_iat_slot_insert_, nullptr)),
+              external_iat_mapping_insert_(std::exchange(other.external_iat_mapping_insert_, nullptr)),
+              external_iat_mapping_lookup_(std::exchange(other.external_iat_mapping_lookup_, nullptr)),
               named_symbol_data_type_insert_(std::exchange(other.named_symbol_data_type_insert_, nullptr)),
               named_symbol_data_type_lookup_(std::exchange(other.named_symbol_data_type_lookup_, nullptr)),
               function_range_insert_(std::exchange(other.function_range_insert_, nullptr)),
@@ -3430,8 +3455,114 @@ private:
                     }
                 }
             }
+            if (table_name == "Symbols") {
+                const auto name = field_value(row.fields_json, "Name");
+                const auto address = unsigned_value(field_value(row.fields_json, "Address"));
+                if (name.is_string() && name.get_ref<const std::string&>().starts_with("__imp_") && address) {
+                    if (const auto inserted = insert_import_iat_slot(std::to_string(*address)); !inserted) {
+                        reset_statement(source_row_insert_);
+                        return inserted;
+                    }
+                }
+            }
             reset_statement(source_row_insert_);
             return {};
+        }
+
+        /// Stores an IAT slot key while the GZF Symbols table is staged.
+        /// @param address_key Unsigned AddressMapDB key of a symbol named `__imp_*`.
+        /// @return Success after the slot enters the disk-backed address index.
+        [[nodiscard]] core::Result<void> insert_import_iat_slot(std::string_view address_key) {
+            constexpr std::string_view sql{"INSERT OR IGNORE INTO import_iat_slots(address_key) VALUES(?);"};
+            if (!prepare_cached(import_iat_slot_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF import IAT slot", database_));
+            reset_statement(import_iat_slot_insert_);
+            if (!bind_text(import_iat_slot_insert_, 1, address_key) ||
+                sqlite3_step(import_iat_slot_insert_) != SQLITE_DONE) {
+                const auto error = storage_error("Unable to index a GZF import IAT slot", database_);
+                reset_statement(import_iat_slot_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(import_iat_slot_insert_);
+            return {};
+        }
+
+        /// Begins disk-backed collection of external-address to IAT-slot links from FROM REFS.
+        [[nodiscard]] core::Result<void> begin_external_iat_mapping_writes() {
+            if (write_transaction_open_ || !source_indexes_created_)
+                return std::unexpected(storage_error(
+                    "GZF import IAT mappings require a committed source-row index", database_));
+            const auto begun = execute("BEGIN IMMEDIATE;");
+            if (!begun)
+                return begun;
+            write_transaction_open_ = true;
+            return {};
+        }
+
+        /// Adds one external target to the IAT slot that references it, ignoring unrelated references.
+        /// @param external_key AddressMapDB key of the external reference target.
+        /// @param source_key AddressMapDB key of the source slot.
+        /// @return Success after a matching `__imp_*` source is indexed, or a SQLite diagnostic.
+        [[nodiscard]] core::Result<void> insert_external_iat_mapping(
+            std::string_view external_key, std::string_view source_key) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("GZF import IAT mapping index is not writable", database_));
+            constexpr std::string_view sql{
+                "INSERT OR IGNORE INTO external_iat_mappings(external_key,iat_key) "
+                "SELECT ?,? WHERE EXISTS(SELECT 1 FROM import_iat_slots WHERE address_key=?);"};
+            if (!prepare_cached(external_iat_mapping_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF external IAT mapping", database_));
+            reset_statement(external_iat_mapping_insert_);
+            if (!bind_text(external_iat_mapping_insert_, 1, external_key) ||
+                !bind_text(external_iat_mapping_insert_, 2, source_key) ||
+                !bind_text(external_iat_mapping_insert_, 3, source_key) ||
+                sqlite3_step(external_iat_mapping_insert_) != SQLITE_DONE) {
+                const auto error = storage_error("Unable to store a GZF external IAT mapping", database_);
+                reset_statement(external_iat_mapping_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(external_iat_mapping_insert_);
+            return {};
+        }
+
+        /// Commits IAT links before Function Data rows are transformed by the bounded worker pool.
+        [[nodiscard]] core::Result<void> finish_external_iat_mapping_writes() {
+            if (!write_transaction_open_)
+                return {};
+            const auto committed = execute("COMMIT;");
+            if (!committed)
+                return committed;
+            write_transaction_open_ = false;
+            return {};
+        }
+
+        /// Resolves one imported external address to its corresponding `__imp_*` slot.
+        /// @param external_key Unsigned AddressMapDB key carried by Function Data's primary symbol.
+        /// @return IAT slot key, or no value when this external function has no known IAT reference.
+        [[nodiscard]] core::Result<std::optional<std::string>> external_iat_address(std::string_view external_key) {
+            constexpr std::string_view sql{"SELECT iat_key FROM external_iat_mappings WHERE external_key=?;"};
+            if (!prepare_cached(external_iat_mapping_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF external IAT lookup", database_));
+            reset_statement(external_iat_mapping_lookup_);
+            if (!bind_text(external_iat_mapping_lookup_, 1, external_key)) {
+                reset_statement(external_iat_mapping_lookup_);
+                return std::unexpected(storage_error("A GZF external IAT lookup key is too large"));
+            }
+            const auto step = sqlite3_step(external_iat_mapping_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(external_iat_mapping_lookup_);
+                return std::optional<std::string>{};
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a GZF external IAT mapping", database_);
+                reset_statement(external_iat_mapping_lookup_);
+                return std::unexpected(error);
+            }
+            const auto address = column_text(external_iat_mapping_lookup_, 0);
+            reset_statement(external_iat_mapping_lookup_);
+            if (!address)
+                return std::unexpected(storage_error("A GZF external IAT mapping has no slot address"));
+            return std::optional<std::string>{*address};
         }
 
         /// Marks only named LABEL and GLOBAL_VAR addresses for a later bounded Data-row join.
@@ -4390,6 +4521,8 @@ private:
                 "CREATE TABLE source_rows(row_id INTEGER PRIMARY KEY,table_name TEXT NOT NULL,source_key TEXT NOT NULL,"
                 "fields_json TEXT NOT NULL,parent_id TEXT NOT NULL DEFAULT '',record_type INTEGER); "
                 "CREATE TABLE named_data_symbol_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
+                "CREATE TABLE import_iat_slots(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
+                "CREATE TABLE external_iat_mappings(external_key TEXT PRIMARY KEY,iat_key TEXT NOT NULL) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_types(address_key TEXT PRIMARY KEY,type_identity TEXT NOT NULL) "
                 "WITHOUT ROWID; "
                 "CREATE TABLE receiver_class_types(category_path TEXT NOT NULL,class_name TEXT NOT NULL,"
@@ -4435,6 +4568,7 @@ private:
         void finalize_statements() {
                 for (auto* statement : {source_row_insert_, named_data_symbol_address_insert_,
                                      named_data_symbol_lookup_, named_symbol_data_type_insert_,
+                                     import_iat_slot_insert_, external_iat_mapping_insert_, external_iat_mapping_lookup_,
                                      named_symbol_data_type_lookup_, function_range_insert_, source_scan_, nested_source_scan_,
                                      receiver_class_insert_, receiver_pointer_insert_, receiver_class_lookup_,
                                      receiver_pointer_lookup_,
@@ -4565,6 +4699,12 @@ private:
         sqlite3_stmt* named_data_symbol_address_insert_{};
         /// Reused address membership query while the streamed Data table is normalized.
         sqlite3_stmt* named_data_symbol_lookup_{};
+        /// Reused insert for staged `__imp_*` IAT addresses.
+        sqlite3_stmt* import_iat_slot_insert_{};
+        /// Reused insert for one FROM REFS external-address to IAT-slot relationship.
+        sqlite3_stmt* external_iat_mapping_insert_{};
+        /// Reused lookup for one external function's IAT slot.
+        sqlite3_stmt* external_iat_mapping_lookup_{};
         /// Reused insert statement for canonical data-type links discovered during the Data pass.
         sqlite3_stmt* named_symbol_data_type_insert_{};
         /// Reused lookup statement attaching one staged Data type to its later Symbols payload.
@@ -8203,12 +8343,29 @@ private:
         if (!address)
             return std::unexpected(record_error(
                 "A GZF function has no usable Symbol entry address", "Function Data", function.key));
-        const auto entry = address_decoder.decode(*address);
+        const auto source_entry = address_decoder.decode(*address);
+        const bool external_function = !source_entry.starts_with("0x");
+        auto entry = source_entry;
+        if (external_function) {
+            const auto iat_key = source_index.external_iat_address(std::to_string(*address));
+            if (!iat_key)
+                return std::unexpected(iat_key.error());
+            if (*iat_key) {
+                std::uint64_t iat_address{};
+                const auto& key_text = **iat_key;
+                const auto [end, error] =
+                    std::from_chars(key_text.data(), key_text.data() + key_text.size(), iat_address);
+                if (error != std::errc{} || end != key_text.data() + key_text.size())
+                    return std::unexpected(record_error(
+                        "A GZF external function maps to an invalid IAT address", "Function Data", function.key));
+                entry = address_decoder.decode(iat_address);
+            }
+        }
         auto function_name = name.is_string() ? name.get<std::string>() : std::string{};
         if (function_name.empty()) {
             // A few saved FUNCTION symbols have no serialized name but a valid entry address. Preserve them with
             // Ghidra's conventional analysis-name pattern rather than aborting an otherwise valid project import.
-            function_name = entry.starts_with("0x") ? "FUN_" + entry.substr(2U) : "FUN_" + function.key;
+            function_name = external_function ? "FUN_" + function.key : "FUN_" + entry.substr(2U);
         }
         const auto namespace_id = unsigned_value(namespace_value);
         const auto function_namespace = namespace_id
@@ -8262,6 +8419,21 @@ private:
                 return std::unexpected(record_error(
                     "A GZF thunk target function has no usable entry address", "Thunk Functions", function.key));
             thunk_target_entry = address_decoder.decode(*target_address);
+            if (!thunk_target_entry->starts_with("0x")) {
+                const auto iat_key = source_index.external_iat_address(std::to_string(*target_address));
+                if (!iat_key)
+                    return std::unexpected(iat_key.error());
+                if (*iat_key) {
+                    std::uint64_t iat_address{};
+                    const auto& key_text = **iat_key;
+                    const auto [end, error] =
+                        std::from_chars(key_text.data(), key_text.data() + key_text.size(), iat_address);
+                    if (error != std::errc{} || end != key_text.data() + key_text.size())
+                        return std::unexpected(record_error(
+                            "A GZF external thunk target maps to an invalid IAT address", "Function Data", function.key));
+                    thunk_target_entry = address_decoder.decode(iat_address);
+                }
+            }
         }
         /// Holds signature values directly so normalization does not allocate one JSON map per parameter.
         struct ImportedParameter final {
@@ -8449,7 +8621,7 @@ private:
         payload_json.append(",\"body_ranges\":");
         payload_json.append(range_values);
         payload_json.append(",\"external\":");
-        payload_json.append(entry.starts_with("0x") ? "false" : "true");
+        payload_json.append(external_function ? "true" : "false");
         payload_json.append(",\"no_return\":");
         payload_json.append((function_flags & 0x04U) != 0U ? "true" : "false");
         payload_json.append(",\"this_call\":");

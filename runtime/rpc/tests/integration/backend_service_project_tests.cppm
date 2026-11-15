@@ -386,7 +386,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
         << "The fixture must place the normal interactive listing admission above its retained-cache share";
     const auto workspace = migration_service.handle("workspace/load", object({}));
     const auto external_functions = (*database)->scalar_u64(
-        "SELECT COUNT(*) FROM functions WHERE space='ghidra-external';");
+        "SELECT COUNT(*) FROM functions f JOIN function_current_by_name n ON n.entity_id=f.entity_id "
+        "WHERE n.external=1;");
     ASSERT_TRUE(external_functions.has_value()) << (external_functions ? "" : external_functions.error().message);
     ASSERT_GT(*external_functions, 0U) << "The GZF fixture must exercise imported external function addresses";
     const auto listing_start = migration_service.handle(
@@ -1772,6 +1773,76 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return result.at("id").string() == first_function_result->at("id").string() &&
                result.at("name").string() == first_function_result->at("name").string();
     }));
+
+    // Imported functions have one canonical search identity: the concrete FunctionSnapshot at the IAT slot.
+    const auto write_file_search = checked_migration_rpc(
+        "WriteFile import search", "search/global",
+        object({{"query", "WriteFile"}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{10}}, {"requestId", "migration-write-file-import-search"}}));
+    ASSERT_EQ(write_file_search.at("totalCount").integer(), 1) << write_file_search.stringify();
+    ASSERT_EQ(write_file_search.at("results").array().size(), 1U) << write_file_search.stringify();
+    const auto& write_file_result = write_file_search.at("results").array().front();
+    EXPECT_EQ(write_file_result.at("category").string(), "import") << write_file_result.stringify();
+    const auto write_file_id = write_file_result.at("id").string();
+    const auto write_file_address = write_file_result.at("navigation").at("address").string();
+    EXPECT_EQ(write_file_address, "0x14000C1A0") << write_file_result.stringify();
+    const auto write_file_snapshot = (*database)->query_text_rows(
+        "SELECT f.space,CAST(f.entry_address AS TEXT),n.external FROM functions f "
+        "JOIN function_current_by_name n ON n.entity_id=f.entity_id "
+        "WHERE n.project_id=? AND n.entity_id=?;",
+        std::array<std::string, 2U>{project_id.front(), write_file_id});
+    ASSERT_TRUE(write_file_snapshot.has_value())
+        << (write_file_snapshot ? "" : write_file_snapshot.error().message);
+    ASSERT_EQ(write_file_snapshot->size(), 1U) << write_file_result.stringify();
+    ASSERT_EQ(write_file_snapshot->front().size(), 3U);
+    EXPECT_EQ(write_file_snapshot->front()[0], "ram") << write_file_result.stringify();
+    EXPECT_EQ(write_file_snapshot->front()[1], "5368758688")
+        << "FunctionSnapshot entry_address must be the IAT slot (0x14000c1a0), never a synthetic address";
+    EXPECT_EQ(write_file_snapshot->front()[2], "1") << write_file_result.stringify();
+    const auto write_file_position = checked_migration_rpc(
+        "WriteFile IAT listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", write_file_address}}));
+    const auto write_file_listing = checked_migration_rpc(
+        "WriteFile IAT listing rows", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", std::max<std::int64_t>(0, write_file_position.at("position").integer() - 1)},
+                {"count", std::int64_t{4}}}));
+    const auto write_file_header = std::ranges::find_if(
+        write_file_listing.at("entries").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "function-header" &&
+                   entry.at("address").string() == write_file_address &&
+                   entry.at("function").at("functionId").string() == write_file_id;
+        });
+    ASSERT_NE(write_file_header, write_file_listing.at("entries").array().end())
+        << write_file_listing.stringify();
+    EXPECT_TRUE(write_file_header->at("function").at("isImport").boolean()) << write_file_header->stringify();
+    const auto write_file_iat_row = std::ranges::find_if(
+        write_file_listing.at("entries").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "data" && entry.at("address").string() == write_file_address &&
+                   entry.at("value").string() == "__imp_WriteFile";
+        });
+    ASSERT_NE(write_file_iat_row, write_file_listing.at("entries").array().end())
+        << write_file_listing.stringify();
+    EXPECT_LT(write_file_header->at("position").integer(), write_file_iat_row->at("position").integer())
+        << write_file_listing.stringify();
+
+    // Header source maps must map imported inline declarations directly from their stored prototype. This enables
+    // the normal function CodeLens actions without asking the decompiler to generate a nonexistent import body.
+    const auto write_file_source_map = checked_migration_rpc(
+        "WriteFile import declaration source map", "source/map",
+        object({{"documentPath", (project_root / "recode" / "types" / "kernel32.h").string()},
+                {"functionIds", JsonValue::Array{write_file_id}}, {"includeGlobalEntries", false}}));
+    const auto write_file_prototype_map = std::ranges::find_if(
+        write_file_source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "function" && entry.at("entityId").string() == write_file_id &&
+                   entry.at("editTarget").string() == "prototype";
+        });
+    ASSERT_NE(write_file_prototype_map, write_file_source_map.at("entries").array().end())
+        << write_file_source_map.stringify();
+    EXPECT_GT(write_file_prototype_map->at("range").at("endCharacter").integer(),
+              write_file_prototype_map->at("range").at("startCharacter").integer())
+        << write_file_source_map.stringify();
+
     // The imported function must enter the native decompiler through canonical function and listing-chunk state.
     // A focused nested capture avoids the archive and type-catalog queries exhausting the telemetry test buffer.
     auto migration_queue_status = checked_migration_rpc("initial queue status", "taskQueue/status", object({}));
@@ -1829,6 +1900,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         FAIL() << diagnostics;
     }
     expect_no_function_decompilation_tasks();
+
+    // This caller exercises both imported calls in the screenshot: the source uses normal library names, and the
+    // reverse dependency index resolves the WriteFile FunctionSnapshot at its actual IAT address.
+    const auto write_file_caller = std::ranges::find_if(
+        workspace.at("functions").array(), [](const auto& function) {
+            return function.at("entry").string() == "0x14000A1BC";
+        });
+    ASSERT_NE(write_file_caller, workspace.at("functions").array().end()) << workspace.stringify();
+    const auto write_file_caller_id = write_file_caller->at("id").string();
+    const auto write_file_caller_source = decompiler_get_when_ready(migration_service, write_file_caller_id);
+    ASSERT_TRUE(write_file_caller_source.at("source").is_string()) << write_file_caller_source.stringify();
+    EXPECT_NE(write_file_caller_source.at("source").string().find("WriteFile("), std::string::npos)
+        << write_file_caller_source.stringify();
+    EXPECT_NE(write_file_caller_source.at("source").string().find("GetLastError("), std::string::npos)
+        << write_file_caller_source.stringify();
+    EXPECT_EQ(write_file_caller_source.at("source").string().find("__imp_WriteFile"), std::string::npos)
+        << write_file_caller_source.stringify();
+    const auto write_file_dependents = checked_migration_rpc(
+        "WriteFile function dependents", "function/dependents",
+        object({{"entityKind", "function"}, {"entityId", write_file_id}, {"limit", std::int64_t{500}}}));
+    EXPECT_TRUE(std::ranges::any_of(write_file_dependents.at("functions").array(), [&](const auto& dependent) {
+        return dependent.string() == write_file_caller_id;
+    })) << write_file_dependents.stringify();
 
     // Keep migration's no-automatic-decompilation invariant above this explicit source request. The imported receiver's
     // generated source name is collision-safe (`Ped_`), while its canonical parameter retains a stable Ghidra pointer

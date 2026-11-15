@@ -746,6 +746,8 @@ struct ProjectModelFunctionTextSearchRequest final {
     std::string cursor_entity_id;
     /// Maximum number of matching functions to return, capped by the shared page size.
     std::size_t limit{};
+    /// Excludes external/imported snapshots when the caller renders imports through the symbol category.
+    bool exclude_external{};
 };
 
 /// Pairs one matching current function with the timestamp used to rank and continue its search page.
@@ -798,6 +800,10 @@ struct ProjectModelSymbolTextSearchMatch final {
     std::optional<Address> address;
     /// Result category: `global`, `import`, or `export`.
     std::string category;
+    /// Canonical imported FunctionSnapshot identity when this symbol has a matching external function snapshot.
+    std::optional<std::string> function_entity_id;
+    /// Canonical imported FunctionSnapshot entry address, normally the matching `__imp_*` IAT slot.
+    std::optional<Address> function_address;
     /// Result group used to limit and continue this search page.
     std::string page_category;
     /// Latest persisted event timestamp used for stable ordering and cursors.

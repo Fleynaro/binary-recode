@@ -99,6 +99,18 @@ void BackendSourceRpcService::remap_source_map_ranges(JsonValue::Array& values, 
     const core::FunctionSnapshot& function, std::string_view path, bool include_high_pcode_source_nodes,
     bool include_namespace_entries, const core::GeneratedSourceFile* indexed_file_layout,
     bool include_instruction_mappings) const {
+    if (function.external) {
+        // Imported declarations have no native body to decompile. Their stable FunctionSnapshot signature is
+        // sufficient to map the inline stub in the generated library header and must not enqueue fake source work.
+        auto declaration_artifact = std::make_shared<source::GeneratedFunctionArtifact>();
+        declaration_artifact->signature = function.signature;
+        auto response = generated_function_source_map(
+            function, path, source::GeneratedArtifactHandle{std::move(declaration_artifact)},
+            include_high_pcode_source_nodes, indexed_file_layout, include_instruction_mappings);
+        if (include_namespace_entries && std::filesystem::path{path}.extension() == ".h")
+            append_grouped_function_namespace_source_map_entries(response, function, path);
+        return response;
+    }
     auto response = generated_function_source_map(function, path, generated_function_artifact(function),
                                                   include_high_pcode_source_nodes, indexed_file_layout,
                                                   include_instruction_mappings);

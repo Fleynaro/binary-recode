@@ -812,13 +812,16 @@ public:
             "CREATE INDEX IF NOT EXISTS current_type_references_by_target ON "
             "current_type_references(project_id,type_id,owner_kind,owner_id);"
             "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
-            "name TEXT NOT NULL,namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "name TEXT NOT NULL,namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,external INTEGER NOT NULL,"
+            "event_id TEXT NOT NULL,"
             "sequence_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,entity_id));"
             "CREATE INDEX IF NOT EXISTS function_current_by_name_namespace ON function_current_by_name(project_id,"
             "name,namespace_id,entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_namespace_name ON function_current_by_name(project_id,"
-            "namespace_id,name,entity_id) WHERE namespace_id<>'';"
+            "namespace_id,name,external,entity_id);"
+            "CREATE INDEX IF NOT EXISTS function_current_by_external ON function_current_by_name(project_id,external,"
+            "entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_event ON function_current_by_name(project_id,event_id,"
             "entity_id);"
             "CREATE TABLE IF NOT EXISTS instruction_current_by_address(project_id TEXT NOT NULL,space TEXT NOT NULL,"
@@ -3070,8 +3073,10 @@ private:
 
         const auto functions = append_grouped_rows(
             result.functions, [](std::size_t limit) {
-                return "SELECT CAST(t.target_index AS TEXT),CAST(f.entry_address AS TEXT),CAST(COUNT(*) AS TEXT) "
+                return "SELECT CAST(t.target_index AS TEXT),CAST(f.entry_address AS TEXT),CAST(COUNT(*) AS TEXT),"
+                       "CAST(SUM(CASE WHEN n.external=1 THEN 1 ELSE 0 END) AS TEXT) "
                        "FROM targets t JOIN functions f ON f.space=t.space "
+                       "JOIN function_current_by_name n ON n.entity_id=f.entity_id "
                        "AND f.entry_address>=t.scope_start AND f.entry_address<=t.scope_end "
                        "GROUP BY t.target_index,f.entry_address "
                        "ORDER BY CAST(t.target_index AS INTEGER),f.entry_address LIMIT " +
@@ -3229,6 +3234,7 @@ private:
                 "DROP INDEX IF EXISTS data_type_search_page_by_recent;"
                 "DROP INDEX IF EXISTS generated_source_files_by_path;"
                 "DROP INDEX IF EXISTS function_current_by_namespace_name;"
+                "DROP INDEX IF EXISTS function_current_by_external;"
                 // Do not perform one dirty-scope B-tree lookup per imported function and symbol. Finalization
                 // derives the distinct affected scopes with set-based scans, then restores these runtime triggers.
                 "DROP TRIGGER IF EXISTS listing_rank_function_insert;"
@@ -3336,7 +3342,9 @@ private:
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_field_type ON "
                 "data_type_search_documents(project_id,field_type_id) WHERE category='field';"
                 "CREATE INDEX IF NOT EXISTS function_current_by_namespace_name ON function_current_by_name(project_id,"
-                "namespace_id,name,entity_id) WHERE namespace_id<>'';"
+                "namespace_id,name,external,entity_id);"
+                "CREATE INDEX IF NOT EXISTS function_current_by_external ON function_current_by_name(project_id,external,"
+                "entity_id);"
                 "CREATE INDEX IF NOT EXISTS project_namespaces_by_search_path ON "
                 "project_namespaces(project_id,current_path COLLATE NOCASE,namespace_id);"
                 "CREATE INDEX IF NOT EXISTS project_namespaces_by_leaf_name ON "
@@ -4131,25 +4139,36 @@ private:
             const std::vector<std::string> function_values{std::string{address_space}, scope_start_text,
                                                            std::to_string(scope_end)};
             const auto selected = connection_->query_text_rows(
-                "SELECT CAST(entry_address AS TEXT),COUNT(*) FROM functions WHERE space=? AND entry_address BETWEEN ? AND ? "
-                "GROUP BY entry_address ORDER BY entry_address;",
+                "SELECT CAST(f.entry_address AS TEXT),COUNT(*),SUM(CASE WHEN n.external=1 THEN 1 ELSE 0 END) "
+                "FROM functions f JOIN function_current_by_name n ON n.entity_id=f.entity_id "
+                "WHERE f.space=? AND f.entry_address BETWEEN ? AND ? GROUP BY f.entry_address ORDER BY f.entry_address;",
                 function_values);
             if (!selected)
                 return query_failure(selected.error());
             owned_function_rows = std::move(*selected);
             function_rows = &owned_function_rows;
         }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> function_entries;
+        struct FunctionAddressFact final {
+            std::uint64_t address{};
+            std::uint64_t count{};
+            std::uint64_t external_count{};
+        };
+        std::vector<FunctionAddressFact> function_entries;
         function_entries.reserve(function_rows->size());
         for (const auto& row : *function_rows) {
-            if (row.size() != 2U)
+            if (row.size() != 3U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Listing rank function query returned a malformed row"));
             const auto address = parse_value(row[0], "function entry");
             const auto count = parse_value(row[1], "function entry count");
-            if (!address || !count)
-                return std::unexpected(!address ? address.error() : count.error());
-            function_entries.emplace_back(*address, *count);
+            const auto external_count = parse_value(row[2], "external function entry count");
+            if (!address || !count || !external_count || *external_count > *count)
+                return std::unexpected(!address ? address.error() : !count ? count.error()
+                                                      : !external_count ? external_count.error()
+                                                                        : core::Error::make(
+                                                                              core::DiagnosticCode::event_corrupt,
+                                                                              "External function count exceeds its address total"));
+            function_entries.push_back(FunctionAddressFact{*address, *count, *external_count});
         }
 
         std::vector<std::vector<std::string>> owned_symbol_rows;
@@ -4198,6 +4217,11 @@ private:
                 return region.executable && region.start <= address && address <= region.end;
             });
         };
+        const auto mapped_address = [&](std::uint64_t address) {
+            return std::ranges::any_of(regions, [&](const Region& region) {
+                return region.start <= address && address <= region.end;
+            });
+        };
         // Instructions can be imported without a memory map, but function declarations require a mapped executable
         // address to represent code in the Listing. Unmapped imported declarations remain searchable as symbols.
         std::erase_if(instruction_intervals, [&](const AddressInterval& interval) {
@@ -4208,9 +4232,14 @@ private:
             if (executable_address(interval.start))
                 ++instruction_rows_count;
         std::uint64_t function_header_rows{};
-        for (const auto& [address, count] : function_entries)
-            if (has_mapped_regions && executable_address(address))
-                function_header_rows += count;
+        for (const auto& function : function_entries) {
+            if (!has_mapped_regions)
+                continue;
+            if (executable_address(function.address))
+                function_header_rows += function.count;
+            else if (mapped_address(function.address))
+                function_header_rows += function.external_count;
+        }
 
         std::ranges::sort(instruction_intervals, [](const AddressInterval& left, const AddressInterval& right) {
             return std::tie(left.start, left.end) < std::tie(right.start, right.end);
@@ -4245,9 +4274,9 @@ private:
                 continue;
             symbol_coverage.push_back(address);
             const auto entry = std::ranges::lower_bound(
-                function_entries, address, {}, [](const auto& value) { return value.first; });
+                function_entries, address, {}, [](const auto& value) { return value.address; });
             // Keep data-row suppression aligned with the visible function-header rule for this scope.
-            const bool function_entry = has_mapped_regions && entry != function_entries.end() && entry->first == address &&
+            const bool function_entry = has_mapped_regions && entry != function_entries.end() && entry->address == address &&
                                         executable_address(address);
             if ((!function_entry || has_imported_external) && !instruction_covers(address))
                 ++data_rows;
@@ -6284,6 +6313,7 @@ private:
             std::string name;
             std::string name_space;
             std::string namespace_id;
+            bool external{};
             std::string status;
             std::string source_service;
             std::string event_id;
@@ -6331,6 +6361,8 @@ private:
             row.name = core::source_symbol_identifier(source_name);
             row.name_space = field("namespace");
             row.namespace_id = field("namespace_id");
+            const auto external = field("external");
+            row.external = external == "1";
             row.status = field("status");
             row.source_service = event->source_service;
             row.event_id = event->event_id.value();
@@ -6340,6 +6372,7 @@ private:
             row.signature_id = field("signature_id");
             if (row.entity_id.empty() || row.entity_id != event->aggregate_id || row.space.empty() || row.name.empty() ||
                 row.name_space.empty() != row.namespace_id.empty() ||
+                (external != "0" && external != "1") ||
                 !entry || !end || !range_count || *range_count > fields.size() ||
                 (has_signature == "1" ? row.signature_id.size() != 64U
                                        : has_signature != "0" || !row.signature_id.empty()))
@@ -6474,7 +6507,7 @@ private:
         std::vector<SqliteParameter> ranges;
         functions.reserve(rows.size() * 7U);
         current_events.reserve(rows.size() * 6U);
-        names.reserve(rows.size() * 7U);
+        names.reserve(rows.size() * 8U);
         entries.reserve(rows.size() * 7U);
         prototypes.reserve(rows.size() * 5U);
         for (const auto& row : rows) {
@@ -6488,7 +6521,8 @@ private:
                                      SqliteTextView{row.created_key});
             detail::append_sqlite_parameters(names, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
                                      SqliteTextView{row.name}, SqliteTextView{row.name_space},
-                                     SqliteTextView{row.namespace_id}, SqliteTextView{row.event_id},
+                                     SqliteTextView{row.namespace_id}, static_cast<std::int64_t>(row.external),
+                                     SqliteTextView{row.event_id},
                                      SqliteTextView{row.sequence_key});
             detail::append_sqlite_parameters(entries, SqliteTextView{project_->value()}, SqliteTextView{row.space},
                                      padded_decimal(row.entry), padded_decimal(row.end),
@@ -6521,10 +6555,10 @@ private:
             !written)
             return written;
         if (const auto written = execute_rows(
-                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,event_id,sequence_key) VALUES ",
+                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,event_id,sequence_key) VALUES ",
                 " ON CONFLICT(project_id,entity_id) DO UPDATE SET name=excluded.name,namespace=excluded.namespace,"
-                "namespace_id=excluded.namespace_id,"
-                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 7U, names);
+                "namespace_id=excluded.namespace_id,external=excluded.external,"
+                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 8U, names);
             !written)
             return written;
         if (const auto written = execute_rows(
@@ -7545,6 +7579,7 @@ private:
         if (event.event_type == "FunctionStateChanged" || event.event_type == "SymbolStateChanged" ||
             event.event_type == "TypeStateChanged") {
             const auto namespace_id = field("namespace_id");
+            const auto external = field("external");
             const auto namespace_path = field("namespace");
             if (namespace_id.size() > 256U || namespace_path.size() > 4096U ||
                 namespace_id.empty() != namespace_path.empty())
@@ -8587,11 +8622,12 @@ private:
             const auto name = field("name");
             const auto name_space = field("namespace");
             const auto namespace_id = field("namespace_id");
+            const auto external = field("external");
             const auto has_signature = field("has_signature");
             const auto signature_id = field("signature_id");
             const auto entry = parse_offset(field("entry"));
             const auto end = parse_offset(field("end"));
-            if (space.empty() || name.empty() || !entry || !end ||
+            if (space.empty() || name.empty() || !entry || !end || (external != "0" && external != "1") ||
                 name_space.empty() != namespace_id.empty())
                 return std::unexpected(!entry ? entry.error()
                                              : !end ? end.error()
@@ -8629,9 +8665,9 @@ private:
                 !removed)
                 return removed;
             if (const auto named = execute(
-                    "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,event_id,sequence_key) "
-                    "VALUES(?,?,?,?,?,?,?);",
-                    {project_->value(), entity_id, name, name_space, namespace_id, event.event_id.value(),
+                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,event_id,sequence_key) "
+                "VALUES(?,?,?,?,?,?,?,?);",
+                {project_->value(), entity_id, name, name_space, namespace_id, external, event.event_id.value(),
                      padded_decimal(event.global_sequence)});
                 !named)
                 return named;
