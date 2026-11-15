@@ -4255,7 +4255,10 @@ public:
                                           ? std::numeric_limits<std::uint64_t>::max()
                                           : normalized_record_count + batch_records;
         }
-        for (const auto& entity : extraction_entities) {
+        // Extraction providers may add derived rows after the initial source-table plan. Their progress reader is the
+        // authoritative final denominator for exact stream accounting, just as it is for live progress reporting.
+        const auto final_extraction_entities = current_extraction_entities();
+        for (const auto& entity : final_extraction_entities) {
             const auto found = observed_entity_counts.find(entity.kind);
             const auto observed = found == observed_entity_counts.end() ? 0U : found->second;
             if (observed != entity.total) {
@@ -4271,8 +4274,8 @@ public:
             if (observed == 0U)
                 continue;
             const auto planned = std::ranges::find(
-                extraction_entities, kind, &core::contracts::MigrationEntityProgress::kind);
-            if (planned == extraction_entities.end()) {
+                final_extraction_entities, kind, &core::contracts::MigrationEntityProgress::kind);
+            if (planned == final_extraction_entities.end()) {
                 const auto error = core::Error::make(
                     core::DiagnosticCode::resource_mismatch,
                     "The entity stream contains a family that is missing from the extraction plan");

@@ -3343,7 +3343,13 @@ private:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
                         "The final migration manifest does not match the inspected source identity"));
-                for (const auto& expected : extraction_entities) {
+                // Some providers discover synthesized entities after the initial table-derived plan. Compare against
+                // the latest streamed progress plan so those derived entities are accepted only when both the live
+                // denominator and final manifest account for them.
+                auto expected_entities = extraction_pipe->latest_entities();
+                if (expected_entities.empty())
+                    expected_entities = extraction_entities;
+                for (const auto& expected : expected_entities) {
                     const auto actual = std::ranges::find(
                         result->entities, expected.kind, &core::contracts::MigrationEntityProgress::kind);
                     if (actual == result->entities.end() || actual->total != expected.total ||
@@ -3352,7 +3358,7 @@ private:
                             core::DiagnosticCode::resource_mismatch,
                             "The final migration manifest disagrees with streamed entity counts"));
                 }
-                if (result->entities.size() != extraction_entities.size())
+                if (result->entities.size() != expected_entities.size())
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
                         "The final migration manifest contains unplanned entity families"));

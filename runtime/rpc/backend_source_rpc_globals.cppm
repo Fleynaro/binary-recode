@@ -783,10 +783,21 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     enqueue_type(parameter.type.value());
             }
             if (function.external) {
-                if (!function.signature)
-                    throw RpcError{-32001, "Imported function " + function.name +
-                                               " has no recovered prototype for its library header."};
                 const auto native_name = TypeRendering::source_function_identifier(function.name);
+                if (!function.signature) {
+                    // A GZF external FUNCTION symbol can lack Function Data, so no ABI prototype is available.
+                    // Keep it discoverable and compilable through the same generated library header; the variadic
+                    // stub is deliberately type-agnostic and can later be replaced by the SDK header.
+                    input.function_artifacts.push_back({
+                        function.key.entity.value(),
+                        "void " + native_name + "(...) { throw \"No implementation for imported function: " +
+                            native_name + "\"; }",
+                        std::nullopt,
+                        {},
+                        {},
+                        {}});
+                    continue;
+                }
                 input.function_artifacts.push_back({function.key.entity.value(),
                                                     "void " + native_name + "(void) {}",
                                                     function.signature,

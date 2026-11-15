@@ -872,7 +872,7 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                 !valid)
                 return std::unexpected(valid.error());
             for (const auto& function : function_page->functions) {
-                if (!function.external || !function.signature)
+                if (!function.external)
                     continue;
                 const auto library_path = source::GeneratedSourceRepository::imported_library_header_relative_path(
                     function);

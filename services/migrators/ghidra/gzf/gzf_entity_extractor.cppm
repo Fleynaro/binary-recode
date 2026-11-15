@@ -2519,6 +2519,76 @@ public:
             table_progress.finish(table_rows_scanned);
         }
 
+        // External FUNCTION and LABEL symbols are not guaranteed to have a Function Data row. In particular,
+        // Ghidra may preserve a PE import as an external LABEL with its library namespace but no Function object.
+        // Such rows
+        // were previously emitted only as Symbols, so ReCode had no canonical imported FunctionSnapshot to bind to
+        // the IAT slot or place in the per-library header. Synthesize a signature-less imported snapshot only when
+        // there is no saved Function Data row; saved prototypes always remain authoritative.
+        const auto synthesized_imports = source_index.for_each_record(
+            "Symbols", [&](const GzfDatabaseRecord& symbol) -> core::Result<void> {
+                const auto symbol_type = unsigned_value(field_value(symbol.fields_json, "Symbol Type"));
+                // Ghidra represents function imports either as FUNCTION symbols (5) or external LABEL symbols (0).
+                // Requiring the external namespace and a matching IAT slot below prevents ordinary labels/data from
+                // being promoted to callable imports.
+                if (!symbol_type || (*symbol_type != ghidra_function_symbol_type && *symbol_type != 0U))
+                    return {};
+                const auto address = unsigned_value(field_value(symbol.fields_json, "Address"));
+                if (!address || address_decoder->decode(*address).starts_with("0x"))
+                    return {};
+                const auto saved_function = source_index.find_record("Function Data", symbol.key);
+                if (!saved_function)
+                    return std::unexpected(saved_function.error());
+                if (*saved_function)
+                    return {};
+                const auto iat_key = source_index.external_iat_address(std::to_string(*address));
+                if (!iat_key)
+                    return std::unexpected(iat_key.error());
+                if (!*iat_key)
+                    return {};
+                std::uint64_t iat_address{};
+                const auto& key_text = **iat_key;
+                const auto [end, error] =
+                    std::from_chars(key_text.data(), key_text.data() + key_text.size(), iat_address);
+                if (error != std::errc{} || end != key_text.data() + key_text.size())
+                    return std::unexpected(record_error(
+                        "A GZF external function maps to an invalid IAT address", "Symbols", symbol.key));
+
+                const auto name_value = field_value(symbol.fields_json, "Name");
+                const auto name = name_value.is_string() ? name_value.get<std::string>() : std::string{};
+                if (name.empty())
+                    return {};
+                const auto namespace_id = unsigned_value(field_value(symbol.fields_json, "Namespace"));
+                const auto function_namespace = namespace_id
+                                                    ? resolve_namespace_path(source_index, *namespace_id)
+                                                    : core::Result<std::string>{std::string{}};
+                if (!function_namespace)
+                    return std::unexpected(function_namespace.error());
+                if (function_namespace->empty())
+                    return {};
+
+                Json payload{{"schema_version", 1},
+                             {"name", name},
+                             {"entry", address_decoder->decode(iat_address)},
+                             {"namespace", *function_namespace},
+                             {"body_ranges", Json::array()},
+                             {"external", true},
+                             {"no_return", false},
+                             {"this_call", false},
+                             {"variadic", false},
+                             {"inline_hint", false},
+                             {"parameters", Json::array()},
+                             {"source_function_id", "ghidra.symbol." + symbol.key},
+                             {"source", "ghidra-import-symbol-without-prototype"}};
+                progress.extend_total("function");
+                const auto entity = emit(MigrationEntity{
+                    "function", "function:" + address_decoder->decode(iat_address) + ":symbol:" + symbol.key,
+                    payload.dump()}, accept, progress);
+                return entity;
+            });
+        if (!synthesized_imports)
+            return std::unexpected(synthesized_imports.error());
+
         std::vector<core::GeneratedSourceFile> generated_source_files;
         generated_source_files.reserve(imported_generated_source_files.size());
         std::vector<core::GeneratedTypeFunctionOwner> function_signature_owners;
@@ -5330,6 +5400,21 @@ private:
             if (previous_completed == 0U || family.complete ||
                 previous_completed / 1024U != family.completed / 1024U)
                 publish("extraction", family.display_name + " extracted", kind);
+        }
+
+        /// Extends a family denominator for a derived entity discovered after source-table totals were planned.
+        /// @param kind Stable entity family whose source contains derived records.
+        /// @param count Number of additional records about to be emitted.
+        void extend_total(std::string_view kind, std::uint64_t count = 1U) {
+            if (count == 0U)
+                return;
+            auto& family = ensure(kind);
+            family.total = count > std::numeric_limits<std::uint64_t>::max() - family.total
+                               ? std::numeric_limits<std::uint64_t>::max()
+                               : family.total + count;
+            totals_.insert_or_assign(family.kind, family.total);
+            family.complete = false;
+            publish("extraction", family.display_name + " extraction plan extended", family.kind);
         }
 
         /// Returns stable family storage before its entity is moved into the caller-owned snapshot sink.

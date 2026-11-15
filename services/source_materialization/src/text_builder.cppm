@@ -1577,7 +1577,9 @@ public:
                       "template <typename Return, typename... Parameters>\n"
                       "struct function_pointer_traits<Return (__vectorcall *)(Parameters...)> {\n"
                       "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (__vectorcall *)(...);\n"
+                      // MSVC does not permit variadic functions with __vectorcall; x64 uses the platform's
+                      // default variadic calling convention for the argument-count recovery shim.
+                      "    using variadic_pointer = Return (__cdecl *)(...);\n"
                       "};\n"
                       "#else\n"
                       "template <typename Return, typename... Parameters>\n"
@@ -2581,7 +2583,7 @@ public:
                         : (signature ? function_comment_text(*signature) : std::string{}) +
                               (header_declaration.empty() ? "void " + declaration_name + "();\n"
                                                           : header_declaration + ";\n");
-        if (function.external && signature && !header_declaration.empty() && !platform_declares_function) {
+        if (function.external && !header_declaration.empty() && !platform_declares_function) {
             const auto escape_literal = [](std::string_view value) {
                 std::string escaped;
                 escaped.reserve(value.size());

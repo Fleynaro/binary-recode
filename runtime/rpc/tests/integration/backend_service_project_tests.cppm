@@ -223,7 +223,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
         << "Migration must not run the primary PE load-and-seed path";
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     const auto& counts = imported.at("manifest").at("entityCounts");
-    EXPECT_EQ(counts.at("function").integer(), 408);
+    EXPECT_EQ(counts.at("function").integer(), 414)
+        << "The six external import symbols without Function Data must become canonical import snapshots";
     EXPECT_EQ(counts.at("data_type").integer(), 4'837);
     EXPECT_EQ(counts.at("instruction").integer(), 11'178);
     EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0)
@@ -843,7 +844,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(imported.at("manifest").at("sourceName").string(), "test_analyzers_integration.exe");
     const auto& counts = imported.at("manifest").at("entityCounts");
     EXPECT_EQ(counts.at("program").integer(), 1);
-    EXPECT_EQ(counts.at("function").integer(), 408);
+    EXPECT_EQ(counts.at("function").integer(), 414)
+        << "Six external import symbols without Function Data must become canonical import snapshots";
     EXPECT_EQ(counts.at("symbol").integer(), 4828);
     EXPECT_EQ(counts.at("data_type").integer(), 4837);
     EXPECT_GT(counts.at("generated_source_file").integer(), 0);
@@ -1786,6 +1788,24 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto write_file_id = write_file_result.at("id").string();
     const auto write_file_address = write_file_result.at("navigation").at("address").string();
     EXPECT_EQ(write_file_address, "0x14000C1A0") << write_file_result.stringify();
+    const auto enter_critical_section_search = checked_migration_rpc(
+        "EnterCriticalSection import search", "search/global",
+        object({{"query", "EnterCriticalSection"}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{10}}, {"requestId", "migration-enter-critical-section-import-search"}}));
+    ASSERT_EQ(enter_critical_section_search.at("totalCount").integer(), 1)
+        << enter_critical_section_search.stringify();
+    ASSERT_EQ(enter_critical_section_search.at("results").array().size(), 1U)
+        << enter_critical_section_search.stringify();
+    const auto& enter_critical_section_result = enter_critical_section_search.at("results").array().front();
+    EXPECT_EQ(enter_critical_section_result.at("category").string(), "import");
+    EXPECT_EQ(enter_critical_section_result.at("navigation").at("address").string(), "0x14000C0C0");
+    const auto kernel32_header_path = project_root / "recode" / "types" / "libs" / "kernel32.h";
+    std::ifstream kernel32_header_file{kernel32_header_path, std::ios::binary};
+    ASSERT_TRUE(kernel32_header_file.is_open()) << kernel32_header_path.string();
+    const std::string kernel32_header_content{std::istreambuf_iterator<char>{kernel32_header_file},
+                                              std::istreambuf_iterator<char>{}};
+    EXPECT_NE(kernel32_header_content.find("EnterCriticalSection(...)"), std::string::npos)
+        << kernel32_header_content;
     const auto write_file_snapshot = (*database)->query_text_rows(
         "SELECT f.space,CAST(f.entry_address AS TEXT),n.external FROM functions f "
         "JOIN function_current_by_name n ON n.entity_id=f.entity_id "
@@ -1819,7 +1839,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto write_file_iat_row = std::ranges::find_if(
         write_file_listing.at("entries").array(), [&](const auto& entry) {
             return entry.at("kind").string() == "data" && entry.at("address").string() == write_file_address &&
-                   entry.at("value").string() == "__imp_WriteFile";
+                   entry.at("symbolName").string() == "__imp_WriteFile";
         });
     ASSERT_NE(write_file_iat_row, write_file_listing.at("entries").array().end())
         << write_file_listing.stringify();

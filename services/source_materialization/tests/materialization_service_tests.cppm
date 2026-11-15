@@ -767,6 +767,51 @@ TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactW
     EXPECT_EQ(output->files.front().source_map.front().entity_id, "function.main");
 }
 
+TEST(SourceMaterializationService, EmitsCompilableThrowingStubForImportedSymbolWithoutPrototype) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto function = input.functions.front();
+    function.name = "EnterCriticalSection";
+    function.namespace_name = "KERNEL32_DLL";
+    function.external = true;
+    function.signature.reset();
+    input.functions = {function};
+    input.file.members = {{core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                           core::GeneratedSourceEntityRole::declaration}};
+    input.decompilations.clear();
+    input.function_artifacts = {
+        {function.key.entity.value(), "void EnterCriticalSection(...)\n{\n    return;\n}\n", std::nullopt},
+    };
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "inline void EnterCriticalSection(...) { throw \"No implementation for imported API "
+                  "KERNEL32_DLL::EnterCriticalSection\"; }"),
+              std::string::npos)
+        << output->files.front().content;
+}
+
+TEST(SourceMaterializationService, UsesValidVariadicCallingConventionForVectorcallAdapter) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    input.file.id = "types.primitives";
+    input.file.relative_path = "types/builtins.h";
+    input.file.members = {{core::GeneratedSourceEntityKind::data_type, "type.i32",
+                           core::GeneratedSourceEntityRole::declaration}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "using variadic_pointer = Return (__cdecl *)(...);"), std::string::npos);
+    EXPECT_EQ(output->files.front().content.find(
+                  "using variadic_pointer = Return (__vectorcall *)(...);"), std::string::npos);
+}
+
 TEST(SourceMaterializationService, AdaptsRecoveredCStringReturnToTheCanonicalWritableBytePointer) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);

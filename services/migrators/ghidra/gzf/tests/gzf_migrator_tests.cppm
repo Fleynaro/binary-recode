@@ -659,8 +659,14 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         manifest->entities, "function", &recode::core::contracts::MigrationEntityProgress::kind);
     ASSERT_NE(planned_functions, progress.front().entities.end());
     ASSERT_NE(manifest_functions, manifest->entities.end());
-    EXPECT_EQ(planned_functions->total, manifest_functions->total);
+    EXPECT_LE(planned_functions->total, manifest_functions->total)
+        << "External imports without Function Data are discovered after source-table totals are planned";
     EXPECT_EQ(planned_functions->completed, 0U);
+    const auto completed_function_progress = std::ranges::find(
+        progress.back().entities, "function", &recode::core::contracts::MigrationEntityProgress::kind);
+    ASSERT_NE(completed_function_progress, progress.back().entities.end());
+    EXPECT_EQ(completed_function_progress->total, manifest_functions->total);
+    EXPECT_EQ(completed_function_progress->completed, manifest_functions->total);
 
     // The reference-count scan overlaps source indexing, while the later edge-transform pool reports its own bounded
     // worker and batch metrics after the snapshot sink accepts every relationship in source order.
@@ -1077,6 +1083,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool typed_instruction_batch_seen{};
     std::optional<recode::core::Address> previous_migrated_instruction_address;
     std::size_t named_function_count{};
+    std::size_t synthesized_import_count{};
+    bool enter_critical_section_import_found{};
     std::size_t decoded_instruction_count{};
     std::size_t decoded_string_count{};
     bool known_fixture_string_found{};
@@ -1100,6 +1108,19 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 one_byte_ret_body_range_found = true;
             }
             const auto source_id = payload.value("source_function_id", std::string{});
+            if (source_id.starts_with("ghidra.symbol.")) {
+                ++synthesized_import_count;
+                if (payload.value("name", std::string{}) == "EnterCriticalSection") {
+                    EXPECT_EQ(payload.value("entry", std::string{}), "0x14000c0c0");
+                    EXPECT_EQ(payload.value("namespace", std::string{}), "KERNEL32.DLL");
+                    EXPECT_TRUE(payload.value("external", false));
+                    EXPECT_FALSE(payload.contains("return_type_id"));
+                    EXPECT_TRUE(payload.at("parameters").empty());
+                    enter_critical_section_import_found = true;
+                }
+                named_function_count += !payload.value("name", std::string{}).empty() ? 1U : 0U;
+                continue;
+            }
             const auto source_function_fields = source_function_fields_by_id.find(source_id);
             const auto source_symbol_fields = source_symbol_fields_by_id.find(source_id);
             ASSERT_NE(source_function_fields, source_function_fields_by_id.end()) << entity.source_id;
@@ -1350,7 +1371,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
 
     EXPECT_EQ(manifest->format_id, "ghidra.gzf");
     EXPECT_EQ(counts["program"], 1U);
-    EXPECT_EQ(counts["function"], 408U);
+    EXPECT_EQ(counts["function"], 408U + synthesized_import_count);
     EXPECT_EQ(counts["symbol"], 4'828U);
     EXPECT_EQ(counts["data_type"], 4'837U);
     EXPECT_LT(counts["generated_source_file"], data_type_ids.size());
@@ -1586,7 +1607,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(source_file_header_bytes_found);
     EXPECT_TRUE(function_names.contains("recursive_score"));
     EXPECT_TRUE(function_names.contains("mutual_alpha"));
-    EXPECT_EQ(named_function_count, 408U);
+    EXPECT_EQ(named_function_count, 408U + synthesized_import_count);
+    EXPECT_GT(synthesized_import_count, 0U);
+    EXPECT_TRUE(enter_critical_section_import_found);
     EXPECT_GE(function_names.size(), 356U);
     ASSERT_FALSE(program_payload.empty());
     const auto program = parse_json_with_context(program_payload, "Program entity payload");
