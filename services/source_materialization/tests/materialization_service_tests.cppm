@@ -977,8 +977,8 @@ TEST(SourceMaterializationService, EmitsDirectCallsAndPerLibraryIncludesForVerif
         "function.main",
         "void update(void)\n{\n    __imp_WriteFile(file, buffer, count, written, nullptr);\n}\n",
         std::nullopt,
-        {{"WriteFile", "WriteFile", "KERNEL32.DLL", "types/kernel32.h"}},
-        {"types/kernel32.h"},
+        {{"WriteFile", "WriteFile", "KERNEL32.DLL", "types/libs/kernel32.h"}},
+        {"types/libs/kernel32.h"},
         {}}};
 
     const auto result = renderer.materialize(input, {});
@@ -986,7 +986,7 @@ TEST(SourceMaterializationService, EmitsDirectCallsAndPerLibraryIncludesForVerif
     ASSERT_TRUE(result) << result.error().message;
     ASSERT_EQ(result->files.size(), 1U);
     const auto& source = result->files.front().content;
-    EXPECT_NE(source.find("#include \"types/kernel32.h\""), std::string::npos) << source;
+    EXPECT_NE(source.find("#include \"types/libs/kernel32.h\""), std::string::npos) << source;
     EXPECT_NE(source.find("WriteFile(file, buffer, count, written, nullptr);"), std::string::npos) << source;
     EXPECT_EQ(source.find("recode_materialized_import_detail::function(__imp_WriteFile)"), std::string::npos)
         << source;

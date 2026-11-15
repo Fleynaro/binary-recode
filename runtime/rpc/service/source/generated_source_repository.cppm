@@ -412,7 +412,7 @@ public:
 
     /// Returns the shared generated include path for one Ghidra imported-function library namespace.
     /// @param function External function whose namespace begins with its Ghidra library component.
-    /// @return One stable `types/<library>.h` path, or an empty path when the function has no library namespace.
+    /// @return One stable `types/libs/<library>.h` path, or an empty path when the function has no library namespace.
     [[nodiscard]] static std::filesystem::path
     imported_library_header_relative_path(const recode::core::FunctionSnapshot& function) {
         if (!function.external || function.namespace_name.empty())
@@ -432,7 +432,7 @@ public:
             library.resize(library.size() - sanitized_dll_suffix.size());
         if (library.empty())
             return {};
-        return std::filesystem::path{"types"} /
+        return std::filesystem::path{"types"} / "libs" /
                (recode::core::generated_source_path_component(library) + ".h");
     }
 

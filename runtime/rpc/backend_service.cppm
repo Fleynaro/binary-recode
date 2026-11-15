@@ -1569,6 +1569,7 @@ private:
         telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
         auto result = function_summary(function).object();
+        result.insert_or_assign("isImport", function.external);
         auto signature = function.signature;
         bool recovery_failed = false;
         if (!signature) {
@@ -4992,6 +4993,12 @@ private:
             std::string data_type_kind;
             if (type) {
                 effective_data_size = type->size;
+                if (effective_data_size == 0U && type->kind == core::DataTypeKind::pointer) {
+                    // Imported GZF pointer descriptors can omit their storage size even though the target
+                    // architecture supplies it. Keep IAT pointer rows contiguous with their full native width.
+                    effective_data_size =
+                        project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U;
+                }
                 if (effective_data_size == 0U && type->kind == core::DataTypeKind::array &&
                     !type->element_type.empty() && type->element_count > 0U) {
                     const auto element_type = type_query->data_type(type->element_type);

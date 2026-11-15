@@ -55,8 +55,8 @@ TEST(SourceMaterializationTextRewrite, RewritesVerifiedImportCallsToDirectFuncti
         "(*__imp_ReadFile)(file, buffer, count, read, nullptr); "
         "// __imp_WriteFile(fake); const char* s = \"__imp_WriteFile(fake)\"; }\n";
     const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
-        {"WriteFile", "WriteFile", "KERNEL32.DLL", "types/kernel32.h"},
-        {"ReadFile", "ReadFile", "KERNEL32.DLL", "types/kernel32.h"}};
+        {"WriteFile", "WriteFile", "KERNEL32.DLL", "types/libs/kernel32.h"},
+        {"ReadFile", "ReadFile", "KERNEL32.DLL", "types/libs/kernel32.h"}};
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
     EXPECT_NE(text.find("WriteFile(file, buffer, count, written, nullptr);"), std::string::npos) << text;
@@ -103,7 +103,7 @@ TEST(SourceMaterializationTextRewrite, CastsVerifiedImportArgumentsToMigratedPro
     std::string text =
         "void f() { __imp_WriteFile((void_t*)file, make(buffer, size), count, (void_t*)written, 0); }";
     const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
-        {"WriteFile", "KERNEL32_DLL::WriteFile", "KERNEL32.DLL", "types/kernel32.h",
+        {"WriteFile", "KERNEL32_DLL::WriteFile", "KERNEL32.DLL", "types/libs/kernel32.h",
          {"HANDLE", "LPCVOID", "DWORD", "LPDWORD", "LPOVERLAPPED"}}};
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));

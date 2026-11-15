@@ -1806,7 +1806,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         "WriteFile IAT listing rows", "listing/range",
         object({{"imageId", workspace.at("image").at("imageId")},
                 {"startPosition", std::max<std::int64_t>(0, write_file_position.at("position").integer() - 1)},
-                {"count", std::int64_t{4}}}));
+                {"count", std::int64_t{10}}}));
     const auto write_file_header = std::ranges::find_if(
         write_file_listing.at("entries").array(), [&](const auto& entry) {
             return entry.at("kind").string() == "function-header" &&
@@ -1823,6 +1823,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         });
     ASSERT_NE(write_file_iat_row, write_file_listing.at("entries").array().end())
         << write_file_listing.stringify();
+    EXPECT_EQ(write_file_iat_row->at("byteLength").integer(), 8) << write_file_iat_row->stringify();
+    for (const std::string_view covered_address : {"0x14000C1A1", "0x14000C1A2", "0x14000C1A3", "0x14000C1A4",
+                                                   "0x14000C1A5", "0x14000C1A6", "0x14000C1A7"}) {
+        const auto covered_byte = std::ranges::find_if(
+            write_file_listing.at("entries").array(), [covered_address](const auto& entry) {
+                return entry.at("address").string() == covered_address;
+            });
+        ASSERT_NE(covered_byte, write_file_listing.at("entries").array().end()) << write_file_listing.stringify();
+        EXPECT_TRUE(covered_byte->at("coveredByDataType").boolean()) << covered_byte->stringify();
+    }
     EXPECT_LT(write_file_header->at("position").integer(), write_file_iat_row->at("position").integer())
         << write_file_listing.stringify();
 
@@ -1830,7 +1840,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // the normal function CodeLens actions without asking the decompiler to generate a nonexistent import body.
     const auto write_file_source_map = checked_migration_rpc(
         "WriteFile import declaration source map", "source/map",
-        object({{"documentPath", (project_root / "recode" / "types" / "kernel32.h").string()},
+        object({{"documentPath", (project_root / "recode" / "types" / "libs" / "kernel32.h").string()},
                 {"functionIds", JsonValue::Array{write_file_id}}, {"includeGlobalEntries", false}}));
     const auto write_file_prototype_map = std::ranges::find_if(
         write_file_source_map.at("entries").array(), [&](const auto& entry) {
