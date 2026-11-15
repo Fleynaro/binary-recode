@@ -143,6 +143,13 @@ public:
     [[nodiscard]] virtual std::vector<MemoryRangeDescription> readonly_ranges() const {
         return {};
     }
+
+    /// Optionally restricts which immutable ranges may be folded into constants when readonly propagation is enabled.
+    /// An unset value preserves the default behavior where every range from `readonly_ranges()` is eligible.
+    /// @return An additional allow-list for value propagation, or no restriction.
+    [[nodiscard]] virtual std::optional<std::vector<MemoryRangeDescription>> readonly_propagation_ranges() const {
+        return std::nullopt;
+    }
 };
 
 /// Classifies a provider symbol so data objects are not mistaken for functions.

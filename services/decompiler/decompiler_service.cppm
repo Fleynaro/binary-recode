@@ -1098,9 +1098,10 @@ public:
                                      dynamic_pointer_slots_.end());
     }
 
-    /// Limits native immutable-memory propagation to ranges proven to initialize stack-relative storage.
-    void set_readonly_ranges_override(std::vector<recode::decompiler::MemoryRangeDescription> ranges) {
-        readonly_ranges_override_ = std::move(ranges);
+    /// Limits native constant folding without hiding other immutable bytes from symbol and string analysis.
+    void set_readonly_propagation_ranges_override(
+        std::vector<recode::decompiler::MemoryRangeDescription> ranges) {
+        readonly_propagation_ranges_override_ = std::move(ranges);
     }
 
     /// Reads a native ram range through the canonical provider.
@@ -1139,8 +1140,6 @@ public:
     /// Promotes mapped non-writable regions into the native immutable-memory contract.
     /// @return Read-only mapped ranges with exact dynamic control-flow pointer cells excluded.
     [[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_ranges() const override {
-        if (readonly_ranges_override_)
-            return *readonly_ranges_override_;
         std::vector<recode::decompiler::MemoryRangeDescription> result;
         // Unknown branch cells make readonly propagation unsafe, so skip the optional fold when listing admission fails.
         if (!dynamic_branch_slots_complete_)
@@ -1182,6 +1181,12 @@ public:
         return result;
     }
 
+    /// Returns the request-local subset eligible for native constant propagation.
+    [[nodiscard]] std::optional<std::vector<recode::decompiler::MemoryRangeDescription>>
+    readonly_propagation_ranges() const override {
+        return readonly_propagation_ranges_override_;
+    }
+
     /// Copies request and volatile-range counters for one completed native pass.
     /// @return Aggregate immutable memory work without any requested bytes or contents.
     [[nodiscard]] MemoryProviderStatistics statistics() const noexcept {
@@ -1216,8 +1221,8 @@ private:
     std::uint32_t pointer_size_{};
     /// Whether all listing ranges were read before this provider exposed immutable memory to native analysis.
     bool dynamic_branch_slots_complete_{true};
-    /// Optional request-local subset exposed to native propagation after symbol analysis captures the full set.
-    std::optional<std::vector<recode::decompiler::MemoryRangeDescription>> readonly_ranges_override_;
+    /// Optional request-local subset eligible for native propagation; the complete immutable ranges remain visible.
+    std::optional<std::vector<recode::decompiler::MemoryRangeDescription>> readonly_propagation_ranges_override_;
     /// Aggregate immutable memory reads observed during this request.
     mutable std::atomic<std::uint64_t> read_count_{};
     /// Requested bytes are counted without inspecting or exporting their values.
@@ -7567,7 +7572,7 @@ public:
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
                 exception_stage, instruction_snapshot_cache, project_types, readonly_ranges);
-            legacy_memory->set_readonly_ranges_override(stack_initializer_ranges);
+            legacy_memory->set_readonly_propagation_ranges_override(stack_initializer_ranges);
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));

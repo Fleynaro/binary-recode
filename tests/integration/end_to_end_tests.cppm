@@ -924,6 +924,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::optional<JsonValue> function_cursor;
     std::optional<std::string> previous_function_cursor;
     std::set<std::string, std::less<>> enumerated_function_ids;
+    std::size_t console_output_string_report_count{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -953,6 +954,14 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         for (const auto& report : page.at("reports").array()) {
             EXPECT_TRUE(enumerated_function_ids.emplace(report.at("functionId").string()).second)
                 << "The keyset cursor returned one function more than once";
+            const auto& function_name = report.at("name").string();
+            if (function_name == "__dcrt_lowio_ensure_console_output_initialized" ||
+                function_name == "__dcrt_write_console") {
+                const std::string_view markdown = report.at("markdown").string();
+                EXPECT_NE(markdown.find("CreateFileW(L\"CONOUT$\""), std::string_view::npos) << markdown;
+                EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
+                ++console_output_string_report_count;
+            }
             all_function_reports.push_back(report);
         }
         if (!page.at("hasMore").boolean())
@@ -965,6 +974,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         function_cursor = page.at("nextCursor");
     }
     const auto average_function_report_page_duration = function_report_page_duration / function_report_page_count;
+    EXPECT_EQ(console_output_string_report_count, 2U)
+        << "Both console-output paths should render their read-only address as L\"CONOUT$\"";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},

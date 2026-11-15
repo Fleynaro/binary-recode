@@ -4171,6 +4171,13 @@ public:
     /// Write the given message to a registered stream.
     /// \param message is the error message
     virtual void printWarning(const string& message) const = 0;
+    /// Applies an optional provider allow-list before folding an immutable Varnode to a constant.
+    /// The default retains native behavior when the provider does not restrict constant propagation.
+    virtual bool isReadOnlyPropagationAllowed(const Address& address, int4 size) const {
+        static_cast<void>(address);
+        static_cast<void>(size);
+        return true;
+    }
     virtual void encode(Encoder& encoder) const;     ///< Encode \b this architecture to a stream
     virtual void restoreXml(DocumentStorage& store); ///< Restore the Architecture state from XML documents
     virtual void nameFunction(const Address& addr, string& name) const; ///< Pick a default name for a function
