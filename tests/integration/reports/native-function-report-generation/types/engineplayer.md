@@ -33,9 +33,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct EnginePlayer;
 
-#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::Player; EnginePlayer avoids colliding with the sample Player type.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.player">
 #ifndef RECODE_TYPE_DECL_3e825e55dba14e38
 #define RECODE_TYPE_DECL_3e825e55dba14e38

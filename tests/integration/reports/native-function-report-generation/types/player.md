@@ -34,6 +34,7 @@ namespace engine {
 struct Player_;
 } // namespace engine
 
+
 #include "types/builtins.h"
 
 namespace engine {
@@ -103,6 +104,7 @@ static_assert(offsetof(Player_, selected_weapon) == 32, "ReCode field offset mis
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Player;
 enum class PlayerKind : ::std::uint32_t;
+
 
 #include "types/builtins.h"
 #include "types/player.h"

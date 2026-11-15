@@ -34,6 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class __MIDL_IUri_0002 : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.398f240a2d2790188674fc491654979259a95e932df0430f1ba610f9e2b7bd88">

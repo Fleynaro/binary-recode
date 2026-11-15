@@ -48,9 +48,9 @@ struct __crt_locale_data_public_;
 struct __crt_locale_refcount;
 struct lconv;
 
+
 #include "types/builtins.h"
-#include "types/pdb/__crt_locale_data_public_2e19cc635dcc.h"
-#include "types/pdb/__crt_locale_refcount_fcb5fb193fd8.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.75b23715e2cffa1a2c32fa11472c000410e15e79499b8405a26040a96cd9ecb0">
 #ifndef RECODE_TYPE_DECL_3d8c84b842deeb2d

@@ -42,6 +42,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagDOMNodeType : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a4b0bfbced3d631cef00b354266a330c10058c59765ea976b44f422448e6e052">

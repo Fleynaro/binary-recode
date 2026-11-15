@@ -37,8 +37,9 @@
 struct _UNWIND_HISTORY_TABLE;
 struct _UNWIND_HISTORY_TABLE_ENTRY;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_UNWIND_HISTORY_TABLE_ENTRY_6ca255393b1b.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.49f218b6b015e7ad0628af5c8cb5215ef3684a68d0d61148b5ef60e5938253a1">
 #ifndef RECODE_TYPE_DECL_bffc4d2c44bd1655

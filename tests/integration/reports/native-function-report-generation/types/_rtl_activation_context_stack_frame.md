@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.eef4e95b513de09a2ad17dcdd47534391369cfb44913d2cf0af3c9e417077b2e">

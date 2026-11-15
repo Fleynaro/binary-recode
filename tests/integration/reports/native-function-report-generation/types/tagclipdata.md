@@ -31,6 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagCLIPDATA;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b22fffa2c6dc4a2e1fde4a4a44af695acedbb2c470cff7705f0993c94b683916">

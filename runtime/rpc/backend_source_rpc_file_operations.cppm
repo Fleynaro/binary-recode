@@ -229,7 +229,10 @@ struct GeneratedSourceMemberMove final {
 [[nodiscard]] JsonValue BackendSourceRpcService::generated_source_file_get(const JsonValue& params) const {
     if (!context_.project_state.facade)
         throw RpcError{-32001, "No project is open"};
-    const auto query = context_.project_state.facade->query();
+    const auto live_query = context_.project_state.facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin a consistent generated-source layout snapshot"};
     std::optional<core::GeneratedSourceFile> resolved;
     if (const auto* id = params.find("fileId"); id != nullptr) {
         if (!id->is_string() || id->string().empty())

@@ -32,7 +32,8 @@ namespace std_ {
 struct bad_alloc;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.b0f42ad4a5256ef307f355091b0ec42f9ae471987a53c151ea12c51886621811">

@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagCAL;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.87b7c4c40d6b9d15f003f5c2b2701d79b0ac70784bc22c482aa4a3dc88c02f8c">

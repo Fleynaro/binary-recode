@@ -50,11 +50,9 @@ struct tagTYPEATTR;
 struct tagTYPEDESC;
 enum class tagTYPEKIND : ::std::int32_t;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_GUID_a1a02711df3e.h"
-#include "types/pdb/tagIDLDESC_61207558b86d.h"
-#include "types/pdb/tagTYPEDESC_dbce8d08d5d1.h"
-#include "types/pdb/tagTYPEKIND_bd39a7f8bcb4.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.4268e03aff71f52c299df47046c4efa357a9ad5ddc559d90e22d5b09f44b48d4">
 #ifndef RECODE_TYPE_DECL_ed4f911cecb6c390

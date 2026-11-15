@@ -35,6 +35,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct EHExceptionRecord_;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.node.7582">

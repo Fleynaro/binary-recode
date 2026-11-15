@@ -35,6 +35,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_multibyte_data;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.469a18fe7223b89c0ced0c8425ca7da993f70b8861401a6e0803d832c2ae9c4c">

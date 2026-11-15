@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct HWND__;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.c6339fcec9fa3199728817d3d9c5b5bc1bf62e5b291158e517bf1ead3234cb6b">

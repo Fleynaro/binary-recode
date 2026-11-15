@@ -544,7 +544,7 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeHeadersFollowNamespacesAndLocalizePrivat
     recode::analyzer::PdbTypeRecord callback;
     callback.type_index = 0x1700U;
     callback.name = "vfunction1";
-    callback.namespace_name = "ClassDataTypes::VehicleTask::Callbacks";
+    callback.namespace_name = "ClassDataTypes::VehicleTask";
     callback.kind = "procedure";
     callback.return_type_index = 0x0074U;
 

@@ -39,6 +39,7 @@ namespace __crt_stdio_output {
 enum class FLAG : ::std::uint32_t;
 } // namespace __crt_stdio_output
 
+
 #include "types/builtins.h"
 
 namespace __crt_stdio_output {

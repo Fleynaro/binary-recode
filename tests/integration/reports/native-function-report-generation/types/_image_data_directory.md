@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _IMAGE_DATA_DIRECTORY;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.1568ef4bcac6fb241510685d54a11c2202594feb974c9bdff5490a4b4a9fa1c7">

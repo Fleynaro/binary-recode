@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagCABSTR;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b6a895331293ebeb43c1099b8239aa5183bcae6a9b92574f0646b5c63be764e7">

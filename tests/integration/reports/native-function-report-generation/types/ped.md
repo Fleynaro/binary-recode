@@ -32,9 +32,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Ped;
 
-#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::Ped with engine::Entity fields at their inherited offsets.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.ped">
 #ifndef RECODE_TYPE_DECL_9a0c04297551fab6
 #define RECODE_TYPE_DECL_9a0c04297551fab6
@@ -100,6 +101,7 @@ static_assert(offsetof(Ped, health) == 24, "ReCode field offset mismatch: health
 namespace engine {
 struct Ped_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

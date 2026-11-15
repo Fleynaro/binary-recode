@@ -30,15 +30,18 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _EXCEPTION_REGISTRATION_RECORD;
 
-#include "types/pdb/PdbFunctionType_4459_937330365cde.h"
 
 // <recode-type id="type.pdb.named.6786a9868d8d2f764a8dfeccd82fbe86b3837af7cab37ae336b96e9934d3796b">
 #ifndef RECODE_TYPE_DECL_793efc47e5983534
 #define RECODE_TYPE_DECL_793efc47e5983534
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1, ::std::uint8_t param_2, ::std::uint8_t param_3, ::std::uint8_t param_4);
+
 #pragma pack(push, 1)
 struct alignas(1) _EXCEPTION_REGISTRATION_RECORD {
     _EXCEPTION_REGISTRATION_RECORD *Next; // offset 0 | No comment
-    PdbFunctionType_4459 Handler; // offset 8 | No comment
+    // Prototype: PdbFunctionType_4459 *Handler
+    recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 Handler; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

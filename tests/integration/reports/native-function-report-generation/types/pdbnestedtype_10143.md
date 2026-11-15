@@ -30,9 +30,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_10143;
 
-#include "types/builtins.h"
 
 // PDB nested declaration: _GS_HANDLER_DATA::<unnamed-type-u>
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.e2410a85c9d5742e735ea83bd791b85b9880be4910d23e87f8df6eec80c5af6d">
 #ifndef RECODE_TYPE_DECL_59ab6b8306918a72
 #define RECODE_TYPE_DECL_59ab6b8306918a72

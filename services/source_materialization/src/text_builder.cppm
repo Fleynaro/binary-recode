@@ -78,6 +78,18 @@ public:
         return paths;
     }
 
+    /// Returns whether a structure is a vtable whose virtual-function signatures should stay beside its fields.
+    /// @param type Candidate structure from a generated type catalog.
+    [[nodiscard]] static bool is_vtable_structure(const core::DataTypeDescriptor& type) {
+        if (type.kind != core::DataTypeKind::structure)
+            return false;
+        if (type.name.ends_with("_vftable"))
+            return true;
+        return std::ranges::any_of(type.fields, [](const auto& field) {
+            return field.name.starts_with("vfunction") || field.comment.find("virtual function") != std::string::npos;
+        });
+    }
+
     /// Finds a deterministic subset of real cross-header edges to omit so every generated type include graph is a DAG.
     /// Only selected edges inside cyclic components are omitted; fields that require their definitions are rendered as
     /// layout-preserving byte storage. The plan retains O(headers + dependency edges) data, including for large cycles.
@@ -194,10 +206,12 @@ public:
                                                  ? function_prototype_type(field.type_id)
                                                  : nullptr;
                     const auto prototype_path = prototype ? paths_by_id.find(prototype->id) : paths_by_id.end();
-                    const bool external_prototype =
-                        prototype_path != paths_by_id.end() &&
-                        std::filesystem::path{prototype_path->second}.generic_string() != owner_key;
-                    if (!external_prototype) {
+                    const bool local_prototype =
+                        prototype &&
+                        (is_vtable_structure(type) || type.namespace_name != prototype->namespace_name ||
+                         (prototype_path != paths_by_id.end() &&
+                          std::filesystem::path{prototype_path->second}.generic_string() != owner_key));
+                    if (!local_prototype) {
                         add_dependency(field.type_id, true);
                         continue;
                     }
@@ -381,9 +395,40 @@ public:
         const auto prototype_needs_local_alias = [&](const core::DataTypeDescriptor& owner,
                                                       const core::DataTypeDescriptor& prototype) {
             const auto prototype_path = type_source_path(context, prototype.id);
-            return (prototype_path &&
+            return is_vtable_structure(owner) ||
+                   (prototype_path &&
                     std::filesystem::path{*prototype_path}.generic_string() != current_path) ||
                    source_namespace(owner.namespace_name) != source_namespace(prototype.namespace_name);
+        };
+        const auto local_prototype_declaration = [&](const core::DataTypeDescriptor& prototype) {
+            if (!prototype.function_signature ||
+                (prototype.source_archive && *prototype.source_archive == "ghidra.gzf"))
+                return context.source_type_declaration(prototype.id, "*");
+
+            // Non-GZF function-definition descriptors are emitted as named aliases by the ordinary type renderer.
+            // Inline their signature here so a same-header vtable does not merely wrap that shared alias again.
+            const auto& signature = *prototype.function_signature;
+            std::string declaration =
+                context.source_type_spelling(resolve_imported_signature_typedef(signature.return_type)) + "(*) (";
+            for (std::size_t index{}; index < signature.parameters.size(); ++index) {
+                if (index != 0U)
+                    declaration += ", ";
+                const auto& parameter = signature.parameters[index];
+                if (!parameter.name.empty())
+                    declaration += context.source_type_declaration(
+                        resolve_imported_signature_typedef(parameter.type_id),
+                        TypeRendering::source_identifier(parameter.name));
+                else
+                    declaration += context.source_type_spelling(
+                        resolve_imported_signature_typedef(parameter.type_id));
+            }
+            if (signature.variadic) {
+                if (!signature.parameters.empty())
+                    declaration += ", ";
+                declaration += "...";
+            }
+            declaration += ")";
+            return declaration;
         };
         /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
         /// Typedefs and function aliases still need their headers even when reached through a pointer wrapper.
@@ -424,7 +469,11 @@ public:
             }
         };
         for (const auto& type : types) {
-            if (!type.element_type.empty())
+            // Pointer and array descriptors have no standalone declaration in the generated header. Their target
+            // dependencies are collected from actual use sites (fields and signatures) by add_dependency(); treating
+            // every top-level pointer wrapper as a by-value declaration creates spurious cross-header includes.
+            if (type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array &&
+                !type.element_type.empty())
                 add_dependency(type.element_type, true);
             for (const auto& field : type.fields) {
                 const auto* prototype = type.kind == core::DataTypeKind::structure
@@ -831,10 +880,8 @@ public:
                         local_prototype_aliases.emplace_back(alias_name, prototype);
                     }
                     for (const auto& [alias_name, prototype] : local_prototype_aliases) {
-                        result += "// Local signature alias for this structure; the shared prototype is declared "
-                                  "in another generated header.\n";
-                        result += "using " + alias_name + " = " +
-                                  context.source_type_declaration(prototype->id, "*") + ";\n";
+                        result += "// Local signature alias for this structure keeps its vtable layout self-contained.\n";
+                        result += "using " + alias_name + " = " + local_prototype_declaration(*prototype) + ";\n";
                     }
                     if (!local_prototype_aliases.empty())
                         result += "\n";
@@ -1612,9 +1659,15 @@ public:
     /// Makes standard-library type references independent of recovered namespaces named `std`.
     /// @param text Generated header text that may place declarations inside namespaces such as `ClassDataTypes::std`.
     static void qualify_standard_namespace(std::string& text) {
+        const auto is_identifier_character = [](unsigned char character) {
+            return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                   (character >= '0' && character <= '9') || character == '_';
+        };
         std::size_t cursor{};
         while ((cursor = text.find("std::", cursor)) != std::string::npos) {
-            if (cursor == 0U || text[cursor - 1U] != ':') {
+            const bool follows_identifier = cursor != 0U &&
+                                            is_identifier_character(static_cast<unsigned char>(text[cursor - 1U]));
+            if (!follows_identifier && (cursor == 0U || text[cursor - 1U] != ':')) {
                 text.insert(cursor, "::");
                 cursor += 7U;
             } else {

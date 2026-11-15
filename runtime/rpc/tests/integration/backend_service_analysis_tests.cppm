@@ -187,7 +187,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << ped_type->stringify();
     const auto ped_file = pdb_service.handle(
         "source/file/get", object({{"fileId", ped_type->at("sourceFile").at("fileId")}}));
-    EXPECT_TRUE(ped_file.at("relativePath").string().starts_with("types/pdb/engine/Ped_"))
+    EXPECT_EQ(ped_file.at("relativePath").string(), "types/pdb/engine/engine.h")
         << ped_file.stringify();
     const auto missing_imported_path = pdb_service.handle(
         "source/file/search", object({{"pathPrefix", "types/pdb_imported.h"}, {"kind", "header"}}));
@@ -213,7 +213,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_TRUE(crt_type->at("sourceFile").is_object()) << crt_type->stringify();
     const auto crt_source_layout = pdb_service.handle(
         "source/file/get", object({{"fileId", crt_type->at("sourceFile").at("fileId")}}));
-    EXPECT_TRUE(crt_source_layout.at("relativePath").string().starts_with("types/pdb/__crt_cached_ptd_host_"))
+    EXPECT_EQ(crt_source_layout.at("relativePath").string(), "types/pdb/_global/_global.h")
         << crt_source_layout.stringify();
     const auto crt_detail = pdb_service.handle("type/get", object({{"typeId", crt_type->at("id")}}));
     ASSERT_EQ(crt_detail.at("fields").array().size(), 7U) << crt_detail.stringify();
@@ -240,7 +240,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_TRUE(iobuf_type->at("sourceFile").is_object()) << iobuf_type->stringify();
     const auto iobuf_file = pdb_service.handle(
         "source/file/get", object({{"fileId", iobuf_type->at("sourceFile").at("fileId")}}));
-    EXPECT_TRUE(iobuf_file.at("relativePath").string().starts_with("types/pdb/_iobuf_")) << iobuf_file.stringify();
+    EXPECT_EQ(iobuf_file.at("relativePath").string(), "types/pdb/_global/_global.h") << iobuf_file.stringify();
     const auto iobuf_detail = pdb_service.handle("type/get", object({{"typeId", iobuf_type->at("id")}}));
     EXPECT_TRUE(std::ranges::any_of(iobuf_detail.at("fields").array(), [](const JsonValue& field) {
         return field.at("name").string() == "_Placeholder";
@@ -251,7 +251,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_TRUE(exception_list_type->at("sourceFile").is_object()) << exception_list_type->stringify();
     const auto exception_list_file = pdb_service.handle(
         "source/file/get", object({{"fileId", exception_list_type->at("sourceFile").at("fileId")}}));
-    EXPECT_TRUE(exception_list_file.at("relativePath").string().starts_with("types/pdb/_s_ESTypeList_"))
+    EXPECT_EQ(exception_list_file.at("relativePath").string(), "types/pdb/_global/_global.h")
         << exception_list_file.stringify();
     const auto exception_list_detail =
         pdb_service.handle("type/get", object({{"typeId", exception_list_type->at("id")}}));
@@ -392,9 +392,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const std::string fclose_header_source((std::istreambuf_iterator<char>(fclose_header_file)),
                                            std::istreambuf_iterator<char>());
     fclose_header_file.close();
-    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/__crt_cached_ptd_host_"), std::string::npos)
+    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/_global/_global.h\""), std::string::npos)
         << fclose_header_source;
-    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/_iobuf_"), std::string::npos) << fclose_header_source;
 
     // Read each generated PDB header to ensure the shared file record points at a materialized definition for F12.
     const auto iobuf_header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
@@ -449,7 +448,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const std::string exception_spec_header_source((std::istreambuf_iterator<char>(exception_spec_header_file)),
                                                    std::istreambuf_iterator<char>());
     exception_spec_header_file.close();
-    EXPECT_NE(exception_spec_header_source.find("#include \"types/pdb/_s_ESTypeList_"), std::string::npos)
+    EXPECT_NE(exception_spec_header_source.find("#include \"types/pdb/_global/_global.h\""), std::string::npos)
         << exception_spec_header_source;
 
     // Search navigation must use the owned generated paths, never the legacy synthetic `types/<name>.h` fallback.

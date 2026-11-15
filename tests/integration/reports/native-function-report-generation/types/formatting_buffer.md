@@ -32,6 +32,7 @@ namespace __crt_stdio_output {
 struct formatting_buffer;
 } // namespace __crt_stdio_output
 
+
 #include "types/builtins.h"
 
 namespace __crt_stdio_output {

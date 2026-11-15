@@ -31,16 +31,21 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _onexit_table_t;
 
-#include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
 
 // <recode-type id="type.pdb.named.debf85a72e21f92e59281e33bea19af93ad40f892338d1112c07c076496f8211">
 #ifndef RECODE_TYPE_DECL_ad8f8abc25ee04bb
 #define RECODE_TYPE_DECL_ad8f8abc25ee04bb
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode__onexit_table_t_prototype_1 = ::std::uint8_t(*) ();
+
 #pragma pack(push, 1)
 struct alignas(1) _onexit_table_t {
-    PdbFunctionType_4196 *_first; // offset 0 | No comment
-    PdbFunctionType_4196 *_last; // offset 8 | No comment
-    PdbFunctionType_4196 *_end; // offset 16 | No comment
+    // Prototype: PdbFunctionType_4196 *_first
+    recode__onexit_table_t_prototype_1 _first; // offset 0 | No comment
+    // Prototype: PdbFunctionType_4196 *_last
+    recode__onexit_table_t_prototype_1 _last; // offset 8 | No comment
+    // Prototype: PdbFunctionType_4196 *_end
+    recode__onexit_table_t_prototype_1 _end; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

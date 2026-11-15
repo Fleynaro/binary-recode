@@ -40,9 +40,9 @@ struct _RTL_CRITICAL_SECTION;
 struct __crt_lowio_handle_data;
 enum class __crt_lowio_text_mode : ::std::int8_t;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_RTL_CRITICAL_SECTION_b63d36123b23.h"
-#include "types/pdb/__crt_lowio_text_mode_4e4ab5b76e68.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.8ae9fc7f22326532e451858581ca3bd91a8ecb781281571a3e6ed4ef1e539013">
 #ifndef RECODE_TYPE_DECL_34766916bcd7429c

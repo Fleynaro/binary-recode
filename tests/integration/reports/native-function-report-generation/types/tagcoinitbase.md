@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagCOINITBASE : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e3d530ada28ec7099026b27ae7883fddc739b9de092f5d99677b0483fdd9c52d">

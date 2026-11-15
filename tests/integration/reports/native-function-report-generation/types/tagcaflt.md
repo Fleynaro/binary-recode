@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagCAFLT;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.f8d325cc481ef19186b3f77a2de89373950c10d274de063a24425e717ddbae61">

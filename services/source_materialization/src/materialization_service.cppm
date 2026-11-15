@@ -703,7 +703,11 @@ public:
             if (const auto problem = core::validate_generated_source_file(header))
                 return invalid("Invalid generated source file in type dependency input: " + *problem);
         }
-        const auto type_source_paths = GeneratedSourceTextBuilder::index_type_source_paths(generated_source_files);
+        auto type_source_paths = GeneratedSourceTextBuilder::index_type_source_paths(generated_source_files);
+        for (auto& [type_id, path] : type_source_paths) {
+            static_cast<void>(type_id);
+            path = std::filesystem::path{path}.generic_string();
+        }
         // Function headers can contain native pointer spellings whose type ID was not recovered (for example,
         // `_EXCEPTION_POINTERS*`). Build a compact name index from this materialization's bounded type closure so
         // the header can include the declaring file without querying or scanning project state per function.
@@ -734,32 +738,57 @@ public:
             TypeRendering::index_source_type_names(input.types));
         for (const auto& [type_id, source_name] : input.source_type_names_by_id)
             source_type_names->insert_or_assign(type_id, source_name);
-        const TypeRendering::SourceTypeNameRenderer render_type_name =
-            [source_type_names](const core::DataTypeDescriptor& type) {
-                const auto found = source_type_names->find(type.id);
-                return found == source_type_names->end() ? TypeRendering::source_name(type) : found->second;
-            };
         std::set<std::pair<std::string, std::uint64_t>> string_addresses;
         for (const auto& address : input.string_data_addresses)
             string_addresses.emplace(address.space, address.offset);
         std::map<std::string, std::string, std::less<>> spelling_cache;
         auto omitted_header_dependencies = dependency_plan.omitted_dependencies;
         for (const auto& [owner_path, omitted_paths] : input.omitted_header_dependencies) {
-            auto& merged = omitted_header_dependencies[owner_path];
-            merged.insert(omitted_paths.begin(), omitted_paths.end());
+            auto& merged = omitted_header_dependencies[std::filesystem::path{owner_path}.generic_string()];
+            for (const auto& omitted_path : omitted_paths)
+                merged.emplace(std::filesystem::path{omitted_path}.generic_string());
         }
-        const auto omitted_alias_target = [&find_type, &type_source_paths, &input,
-                                           &omitted_header_dependencies](std::string_view id)
+        GeneratedSourceTextContext render_context{
+            .generated_source_files = generated_source_files,
+            .target_pointer_size = input.target_pointer_size,
+            .target_wchar_size = input.target_wchar_size,
+            .type_source_paths_by_id = type_source_paths,
+            .omitted_header_dependencies = std::move(omitted_header_dependencies),
+            .source_namespace_name = render_namespace,
+            .find_type = find_type,
+            .find_type_source_path = find_type_source_path,
+        };
+        const auto current_path = std::filesystem::path{input.file.relative_path}.generic_string();
+        const auto is_omitted_type_header = [&type_source_paths, &render_context,
+                                             &current_path](const core::DataTypeDescriptor& type) {
+            const auto path = type_source_paths.find(type.id);
+            if (path == type_source_paths.end())
+                return false;
+            const auto owner = render_context.omitted_header_dependencies.find(current_path);
+            return owner != render_context.omitted_header_dependencies.end() && owner->second.contains(path->second);
+        };
+        const TypeRendering::SourceTypeNameRenderer render_type_name =
+            [source_type_names, &is_omitted_type_header](const core::DataTypeDescriptor& type) {
+                if (type.kind == core::DataTypeKind::unknown && is_omitted_type_header(type)) {
+                    // Unknown imported scalars use unsigned fixed-width aliases in their owner header. Reuse the
+                    // same underlying representation when cycle breaking removes that header's include edge.
+                    const auto byte_width = std::clamp<std::uint64_t>(type.size, 1U, 8U);
+                    return "::std::uint" + std::to_string(byte_width * 8U) + "_t";
+                }
+                const auto found = source_type_names->find(type.id);
+                return found == source_type_names->end() ? TypeRendering::source_name(type) : found->second;
+            };
+        const auto omitted_alias_target = [&find_type, &type_source_paths, &render_context,
+                                           &current_path](std::string_view id)
             -> std::optional<std::string> {
             const auto* type = find_type(id);
             if (!type || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty())
                 return std::nullopt;
             const auto path = type_source_paths.find(type->id);
-            const auto current_path = std::filesystem::path{input.file.relative_path}.generic_string();
-            const auto omitted_owner = omitted_header_dependencies.find(current_path);
+            const auto omitted_owner = render_context.omitted_header_dependencies.find(current_path);
             const bool omitted_dependency =
                 path == type_source_paths.end() ||
-                (omitted_owner != omitted_header_dependencies.end() &&
+                (omitted_owner != render_context.omitted_header_dependencies.end() &&
                  omitted_owner->second.contains(path->second));
             if (!omitted_dependency)
                 return std::nullopt;
@@ -776,30 +805,24 @@ public:
             }
             return resolved;
         };
-        const GeneratedSourceTextContext render_context{
-            .generated_source_files = generated_source_files,
-            .target_pointer_size = input.target_pointer_size,
-            .target_wchar_size = input.target_wchar_size,
-            .type_source_paths_by_id = type_source_paths,
-            .omitted_header_dependencies = std::move(omitted_header_dependencies),
-            .source_namespace_name = render_namespace,
-            .source_type_name = render_type_name,
-            .find_type = find_type,
-            .source_type_spelling =
-                [&find_type, &spelling_cache, render_namespace, render_type_name,
-                 &resolve_omitted_aliases](std::string_view id) {
-                    return TypeRendering::source_spelling(resolve_omitted_aliases(id), find_type, spelling_cache, render_namespace,
-                                                          render_type_name);
-                },
-            .source_type_declaration =
-                [&find_type, render_namespace, render_type_name,
-                 &resolve_omitted_aliases](std::string_view id, std::string declarator) {
-                    return TypeRendering::source_declaration(resolve_omitted_aliases(id), std::move(declarator), find_type, render_namespace,
-                                                             render_type_name);
-                },
-            .find_type_source_path = find_type_source_path,
-            .find_type_source_path_by_source_name = [&source_name_types, &type_source_paths](std::string_view spelling)
-                -> std::optional<std::string> {
+        const auto find_rendered_type = [&find_type, &resolve_omitted_aliases](std::string_view id) {
+            return find_type(resolve_omitted_aliases(id));
+        };
+        render_context.source_type_name = render_type_name;
+        render_context.source_type_spelling =
+            [&find_rendered_type, &spelling_cache, render_namespace, render_type_name,
+             &resolve_omitted_aliases](std::string_view id) {
+                return TypeRendering::source_spelling(id, find_rendered_type, spelling_cache,
+                                                      render_namespace, render_type_name);
+            };
+        render_context.source_type_declaration =
+            [&find_rendered_type, render_namespace, render_type_name,
+             &resolve_omitted_aliases](std::string_view id, std::string declarator) {
+                return TypeRendering::source_declaration(id, std::move(declarator), find_rendered_type,
+                                                         render_namespace, render_type_name);
+            };
+        render_context.find_type_source_path_by_source_name =
+            [&source_name_types, &type_source_paths](std::string_view spelling) -> std::optional<std::string> {
                 const auto separator = spelling.rfind("::");
                 const auto name_space = separator == std::string_view::npos ? std::string_view{}
                                                                             : spelling.substr(0U, separator);
@@ -838,11 +861,10 @@ public:
                     return std::nullopt;
                 const auto path = type_source_paths.find((*by_name)->id);
                 return path == type_source_paths.end() ? std::nullopt : std::optional<std::string>{path->second};
-            },
-            .is_string_data_at_address =
-                [&string_addresses](std::string_view space, std::uint64_t address) {
-                    return string_addresses.contains(std::pair{std::string{space}, address});
-                },
+            };
+        render_context.is_string_data_at_address = [&string_addresses](std::string_view space,
+                                                                       std::uint64_t address) {
+            return string_addresses.contains(std::pair{std::string{space}, address});
         };
 
         core::SourceMaterializedFile output_file;
@@ -1427,6 +1449,27 @@ private:
         std::string rendered = selected_types.empty()
                                    ? "// Generated by ReCode C++23 source projection.\n#pragma once\n\n"
                                    : type_source.substr(0U, first_type_marker);
+        std::string extra_includes;
+        const auto remove_include_directives = [&collect_includes](std::string& source_text,
+                                                                    std::string& destination) {
+            std::istringstream lines{source_text};
+            std::string line;
+            std::string filtered;
+            while (std::getline(lines, line)) {
+                const auto first = line.find_first_not_of(" \t");
+                if (first != std::string::npos && std::string_view{line}.substr(first).starts_with("#include \"")) {
+                    collect_includes(line, destination);
+                    continue;
+                }
+                filtered += line;
+                filtered.push_back('\n');
+            }
+            source_text = std::move(filtered);
+        };
+        // The first namespace opener can precede forward declarations in the extracted renderer prelude. Move quoted
+        // project includes out before the composer attaches that leading text to the first declaration block; keep
+        // angle-bracket standard headers at the front so forward enum declarations can use std::uintN_t.
+        remove_include_directives(rendered, extra_includes);
         std::string first_type_prefix;
         if (rendered.empty())
             rendered = "// Generated by ReCode C++23 source projection.\n#pragma once\n\n";
@@ -1460,7 +1503,6 @@ private:
             if (first != std::string::npos && std::string_view{prefix_line}.substr(first).starts_with("#include"))
                 existing_includes.insert(prefix_line.substr(first));
         }
-        std::string extra_includes;
         collect_includes(global_source, extra_includes);
 
         std::unordered_map<std::string, const core::DataTypeDescriptor*, TransparentStringHash, TransparentStringEqual>

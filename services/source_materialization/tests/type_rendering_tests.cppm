@@ -182,6 +182,142 @@ TEST(SourceMaterializationTypeRendering, RendersResolvedAndRecursiveTypeGraphs) 
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
 }
 
+/// Verifies pointers to aggregate typedefs use a forward-declarable aggregate spelling before the alias appears.
+TEST(SourceMaterializationTypeRendering, UsesForwardDeclaredAggregateForPointersToTypedefs) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace("aggregate", core::DataTypeDescriptor{.id = "aggregate",
+                                                        .name = "tagVARIANT",
+                                                        .namespace_name = "oaidl_h",
+                                                        .kind = core::DataTypeKind::structure});
+    types.emplace("variant_alias", core::DataTypeDescriptor{.id = "variant_alias",
+                                                            .name = "VARIANT",
+                                                            .namespace_name = "oaidl_h",
+                                                            .kind = core::DataTypeKind::typedef_type,
+                                                            .element_type = "aggregate"});
+    types.emplace("variant_pointer", core::DataTypeDescriptor{.id = "variant_pointer",
+                                                               .name = "PVARIANT",
+                                                               .namespace_name = "oaidl_h",
+                                                               .kind = core::DataTypeKind::pointer,
+                                                               .element_type = "variant_alias"});
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto type = types.find(id);
+        return type == types.end() ? std::nullopt : std::optional{type->second};
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_spelling("variant_pointer", resolve), "oaidl_h::tagVARIANT*");
+    EXPECT_EQ(source::TypeRendering::source_declaration("variant_pointer", "pvarVal", resolve),
+              "oaidl_h::tagVARIANT *pvarVal");
+}
+
+/// Verifies imported function-pointer returns keep the target's complete sanitized namespace path.
+TEST(SourceMaterializationTypeRendering, PreservesNestedGzfNamespaceForPointerReturnTypes) {
+    constexpr std::string_view target_namespace =
+        "ClassDataTypes::std::_Func_impl_std::_Callable_fun_void____ptr64____cdecl_const_rage::"
+        "fwGrassInstanceListDef____ptr64_0_std::allocator_std::_Func_class_void____ptr64_rage::"
+        "fwGrassInstanceListDef____ptr64_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil___void____ptr64_rage::"
+        "fwGrassInstanceListDef____ptr64_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil";
+    core::DataTypeDescriptor target{.id = "ghidra.type.72057594037932304",
+                                    .name = "_Func_impl_std__Callable_fun_void____ptr64____cdecl_const_rage_fwGrassInstanceListDef____ptr64_0_std_allocator_std__Func_class_void____ptr64_rage_fwGrassInstanceListDef____ptr64_std__Nil_std__Nil_std__Nil_std__Nil_std__Nil_std__Nil___void____ptr64_rage_fwGrassInstanceListDef____ptr64_std__Nil_std__Nil_std__Nil_std__Nil_std__Nil_std__Nil",
+                                    .namespace_name = std::string{target_namespace},
+                                    .kind = core::DataTypeKind::structure,
+                                    .size = 8U,
+                                    .alignment = 8U,
+                                    .source_archive = "ghidra.gzf"};
+    core::DataTypeDescriptor target_pointer{.id = "ghidra.type.288230376151719566",
+                                            .name = "ghidra_type_288230376151719566",
+                                            .namespace_name = std::string{target_namespace},
+                                            .kind = core::DataTypeKind::pointer,
+                                            .element_type = target.id,
+                                            .source_archive = "ghidra.gzf"};
+    core::DataTypeDescriptor this_pointer{.id = "ghidra.type.288230376151711753",
+                                          .name = "ghidra_type_288230376151711753",
+                                          .kind = core::DataTypeKind::pointer,
+                                          .element_type = "type.void",
+                                          .source_archive = "ghidra.gzf"};
+    core::DataTypeDescriptor void_type{.id = "type.void",
+                                       .name = "void",
+                                       .kind = core::DataTypeKind::void_type,
+                                       .source_archive = "ghidra.gzf"};
+    constexpr std::string_view owner_namespace =
+        "ClassDataTypes::std::_Func_impl_std::_Callable_fun_void____cdecl_const_rage::"
+        "strLocalIndex_rage::rmcDrawable____ptr64_0_std::allocator_std::_Func_class_void_rage::"
+        "strLocalIndex_rage::rmcDrawable____ptr64_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil___void_rage::"
+        "strLocalIndex_rage::rmcDrawable____ptr64_std::_Nil_std::_Nil_std::_Nil_std::_Nil_std::_Nil";
+    core::DataTypeDescriptor function;
+    function.id = "ghidra.type.432345564227571954";
+    function.name = "vfunction7";
+    function.namespace_name = owner_namespace;
+    function.kind = core::DataTypeKind::function_definition;
+    function.source_archive = "ghidra.gzf";
+    function.function_signature = core::DataTypeFunctionSignature{
+        .return_type = target_pointer.id,
+        .parameters = {core::DataTypeParameter{
+            .id = "ghidra.parameter.504403158265501191", .name = "this", .type_id = this_pointer.id}},
+        .calling_convention = "__thiscall"};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {target.id, target}, {target_pointer.id, target_pointer}, {this_pointer.id, this_pointer},
+        {void_type.id, void_type}, {function.id, function}};
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional{found->second};
+    };
+
+    std::vector<core::DataTypeDescriptor> source_name_input;
+    source_name_input.reserve(types.size());
+    for (const auto& [id, descriptor] : types) {
+        static_cast<void>(id);
+        source_name_input.push_back(descriptor);
+    }
+    const auto source_names = source::TypeRendering::index_source_type_names(source_name_input);
+    const source::TypeRendering::SourceNamespaceNameRenderer render_namespace =
+        [](std::string_view name_space) { return source::TypeRendering::source_namespace_name(name_space); };
+    const source::TypeRendering::SourceTypeNameRenderer render_type_name = [&source_names](const auto& type) {
+        const auto found = source_names.find(type.id);
+        return found == source_names.end() ? source::TypeRendering::source_name(type) : found->second;
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_spelling(target_pointer.id, resolve, render_namespace, render_type_name),
+              std::string{target_namespace} + "::" + target.name + "*");
+    EXPECT_EQ(source::TypeRendering::source_declaration(function.id, "*", resolve, render_namespace,
+                                                        render_type_name),
+              std::string{target_namespace} + "::" + target.name + "* (__thiscall *)(void_t *this_)");
+
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto source_type_spelling = [&resolve, &render_namespace, &render_type_name](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve, render_namespace, render_type_name);
+    };
+    const auto source_type_declaration = [&resolve, &render_namespace, &render_type_name](std::string_view id,
+                                                                                          std::string declarator) {
+        return source::TypeRendering::source_declaration(id, std::move(declarator), resolve, render_namespace,
+                                                         render_type_name);
+    };
+    EXPECT_EQ(source_type_declaration(function.id, "*"),
+              std::string{target_namespace} + "::" + target.name + "* (__thiscall *)(void_t *this_)");
+    const source::GeneratedSourceTextContext context{
+        .source_namespace_name = render_namespace,
+        .source_type_name = render_type_name,
+        .find_type = find_type,
+        .source_type_spelling = source_type_spelling,
+        .source_type_declaration = source_type_declaration};
+    std::vector<core::DataTypeDescriptor> declarations;
+    declarations.reserve(types.size());
+    for (const auto& [id, descriptor] : types) {
+        static_cast<void>(id);
+        declarations.push_back(descriptor);
+    }
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/nested_fixture.h", context);
+    EXPECT_NE(header.find("using vfunction7 = " + std::string{target_namespace} + "::" + target.name +
+                          "* (__thiscall *)(void_t *this_);"),
+              std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("ClassDataTypes::std::_Func_impl_::std::_Callable"), std::string::npos) << header;
+}
+
 /// Verifies GZF function aliases with function-pointer parameters and returns use legal abstract declarators.
 TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
     core::DataTypeDescriptor integer{
@@ -867,7 +1003,7 @@ TEST(SourceMaterializationTypeRendering, MemoizesSharedSourceSpellingsWithinOneB
     const auto scalar_resolutions_after_pointer = resolution_counts.at("scalar");
     EXPECT_EQ(source::TypeRendering::source_spelling("array", resolve, spellings), "int4[8]");
     EXPECT_EQ(resolution_counts.at("scalar"), scalar_resolutions_after_pointer);
-    EXPECT_EQ(scalar_resolutions_after_pointer, 2U);
+    EXPECT_EQ(scalar_resolutions_after_pointer, 1U);
     EXPECT_EQ(spellings.size(), 3U);
 }
 
@@ -1767,22 +1903,36 @@ TEST(SourceMaterializationTypeRendering, ExpandsOmittedTypedefInFunctionSignatur
     callback.function_signature = core::DataTypeFunctionSignature{
         .return_type = result_alias.id, .calling_convention = "cdecl"};
 
+    // This second definition makes the function-type and typedef headers depend on each other even though a
+    // single-use callback in the holder is now localized beside that holder.
+    core::DataTypeDescriptor aggregate_anchor;
+    aggregate_anchor.id = "type.cycle.aggregate-anchor";
+    aggregate_anchor.name = "AggregateAnchor";
+    aggregate_anchor.kind = core::DataTypeKind::structure;
+    aggregate_anchor.size = 1U;
+    aggregate_anchor.alignment = 1U;
+
     core::DataTypeDescriptor holder;
     holder.id = "type.cycle.holder";
     holder.name = "CallbackHolder";
     holder.kind = core::DataTypeKind::structure;
-    holder.size = 8U;
+    holder.size = 16U;
     holder.alignment = 8U;
     holder.fields = {core::DataTypeField{.id = "field.cycle.callback",
                                          .name = "callback",
                                          .type_id = callback.id,
                                          .offset = 0U,
-                                         .length = 8U}};
+                                         .length = 8U},
+                     core::DataTypeField{.id = "field.cycle.aggregate-anchor",
+                                         .name = "anchor",
+                                         .type_id = aggregate_anchor.id,
+                                         .offset = 8U,
+                                         .length = 1U}};
 
-    const std::vector<core::DataTypeDescriptor> types{uint4, result_alias, callback, holder};
+    const std::vector<core::DataTypeDescriptor> types{uint4, result_alias, callback, aggregate_anchor, holder};
     const std::vector<core::GeneratedSourceFile> bindings{
         type_source_file("source-file.builtins", "types/builtins.h", {uint4.id}, 0U),
-        type_source_file("source-file.functions", "types/a_functions.h", {callback.id}, 0U),
+        type_source_file("source-file.functions", "types/a_functions.h", {callback.id, aggregate_anchor.id}, 0U),
         type_source_file("source-file.typedefs", "types/z_typedefs.h", {result_alias.id, holder.id}, 0U),
     };
     const auto plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, types);
@@ -2180,7 +2330,8 @@ TEST(SourceMaterializationTypeRendering, LocalizesCrossHeaderPrototypeBesideStru
     const std::vector<core::GeneratedSourceFile> bindings{
         type_source_file("generated-source:types/primitives.h", "types/primitives.h", {int4.id}),
         type_source_file("generated-source:types/callbacks.h", "types/callbacks.h", {callback.id}),
-        type_source_file("generated-source:types/structures.h", "types/structures.h", {callback_holder.id}),
+        type_source_file("generated-source:types/structures.h", "types/structures.h",
+                         {callback_pointer.id, callback_holder.id}),
     };
     const std::array all_types{int4, callback, callback_pointer, callback_holder};
     const auto dependency_plan =
@@ -2199,7 +2350,7 @@ TEST(SourceMaterializationTypeRendering, LocalizesCrossHeaderPrototypeBesideStru
             return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
         },
     };
-    const std::array declarations{callback_holder};
+    const std::array declarations{callback_pointer, callback_holder};
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/structures.h", context);
 
@@ -2214,6 +2365,86 @@ TEST(SourceMaterializationTypeRendering, LocalizesCrossHeaderPrototypeBesideStru
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("std::uint8_t callback[8]"), std::string::npos) << header;
+}
+
+/// Verifies vtable callback aliases stay beside their owner even when the shared signature is in the same header.
+TEST(SourceMaterializationTypeRendering, LocalizesSameHeaderPrototypeBesideVtableFields) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.vtable-int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.vtable-callback";
+    callback.name = "vfunction1";
+    callback.namespace_name = "ClassDataTypes::VehicleTask";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = int4.id,
+        .parameters = {core::DataTypeParameter{.id = "parameter.vtable-callback.value",
+                                                .name = "value",
+                                                .type_id = int4.id}},
+        .calling_convention = "cdecl"};
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "type.vtable-callback-pointer";
+    callback_pointer.name = "vfunction1_pointer";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.element_type = callback.id;
+
+    core::DataTypeDescriptor vtable;
+    vtable.id = "type.vehicle-task-vftable";
+    vtable.name = "VehicleTask_vftable";
+    vtable.namespace_name = callback.namespace_name;
+    vtable.kind = core::DataTypeKind::structure;
+    vtable.size = 8U;
+    vtable.alignment = 8U;
+    vtable.fields = {core::DataTypeField{.id = "field.vehicle-task-vfunction1",
+                                         .name = "vfunction1",
+                                         .type_id = callback_pointer.id,
+                                         .offset = 0U,
+                                         .length = 8U,
+                                         .comment = "virtual function #1"}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {int4.id, int4}, {callback.id, callback}, {callback_pointer.id, callback_pointer}, {vtable.id, vtable}};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto header_path = "types/vehicle/VehicleTask.h";
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("generated-source:types/builtins.h", "types/builtins.h", {int4.id}),
+        type_source_file("source-file.vehicle-task", header_path, {callback.id, callback_pointer.id, vtable.id}),
+    };
+    const std::array all_types{int4, callback, callback_pointer, vtable};
+    const auto dependency_plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, all_types);
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .target_pointer_size = 8U,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .omitted_header_dependencies = dependency_plan.omitted_dependencies,
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array declarations{callback, callback_pointer, vtable};
+    const auto header =
+        source::GeneratedSourceTextBuilder::render_type_declarations(declarations, header_path, context);
+
+    const auto alias = "using recode_VehicleTask_vftable_prototype_1 = int4(*) (int4 value);";
+    const auto alias_position = header.find(alias);
+    const auto vtable_position = header.find("struct alignas(8) VehicleTask_vftable {");
+    ASSERT_NE(alias_position, std::string::npos) << header;
+    ASSERT_NE(vtable_position, std::string::npos) << header;
+    EXPECT_LT(alias_position, vtable_position) << header;
+    EXPECT_NE(header.find("recode_VehicleTask_vftable_prototype_1 vfunction1;"), std::string::npos) << header;
 }
 
 /// Verifies duplicate member names are resolved in the stored descriptor and rendered without materializer suffixes.

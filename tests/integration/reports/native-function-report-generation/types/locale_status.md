@@ -34,6 +34,7 @@ namespace crt_cached_ptd_host_ns {
 enum class locale_status : ::std::uint8_t;
 } // namespace crt_cached_ptd_host_ns
 
+
 #include "types/builtins.h"
 
 namespace crt_cached_ptd_host_ns {

@@ -32,6 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class TrustLevel : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.415b31b987775d4876a1653b9aa256c459e11176bb3ac22680d23b63c8919b45">

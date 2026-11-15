@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _s_UnwindMapEntry;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.79fc8ea70480695e9f0564d23366cbff8ae6d6a6066abc90d97f12b214cc8991">

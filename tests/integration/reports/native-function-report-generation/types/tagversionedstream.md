@@ -32,7 +32,8 @@ struct IStream;
 struct _GUID;
 struct tagVersionedStream;
 
-#include "types/pdb/_GUID_a1a02711df3e.h"
+
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.b8d3a0db5e91d1df9b725b3dff77f00343eca72d2ea01a630f2b8b3c212010c7">
 #ifndef RECODE_TYPE_DECL_139049943c74b652

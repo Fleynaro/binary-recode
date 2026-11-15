@@ -32,9 +32,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct TextureAsset;
 
-#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::TextureAsset with engine::Asset fields at their inherited offsets.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.texture_asset">
 #ifndef RECODE_TYPE_DECL_2ed4c7d5cfafcd57
 #define RECODE_TYPE_DECL_2ed4c7d5cfafcd57
@@ -99,6 +100,7 @@ static_assert(offsetof(TextureAsset, height) == 20, "ReCode field offset mismatc
 namespace engine {
 struct TextureAsset_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

@@ -264,6 +264,193 @@ TEST(SourceMaterializationService, RendersTypeDeclarationsInGenericFileWithStabl
     EXPECT_EQ(field->referenced_type_id, "type.i32");
 }
 
+/// Keeps imported unknown scalar parameters valid when cycle breaking omits their owning type header.
+TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenItsHeaderIsOmitted) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    void_type.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor wchar16;
+    wchar16.id = "type.wchar16";
+    wchar16.name = "wchar16";
+    wchar16.kind = core::DataTypeKind::unknown;
+    wchar16.size = 2U;
+    wchar16.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.callback";
+    callback.name = "_func___cdecl_void_wchar16";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = void_type.id,
+        .parameters = {{"parameter.callback.wchar16", "value", wchar16.id, 0U, {}, {}}},
+        .calling_convention = "cdecl"};
+
+    core::DataTypeDescriptor callback_alias;
+    callback_alias.id = "type.callback.alias";
+    callback_alias.name = "CallbackAlias";
+    callback_alias.kind = core::DataTypeKind::typedef_type;
+    callback_alias.element_type = callback.id;
+    callback_alias.source_archive = "ghidra.gzf";
+
+    const std::array callback_ids{callback.id};
+    const std::array scalar_ids{wchar16.id, callback_alias.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.unknown-scalar-cycle";
+    input.project_revision = 3U;
+    input.file_generation = 1U;
+    input.file = type_source_file("types.callback", "types/a_callback.h", callback_ids);
+    input.types = {void_type, wchar16, callback, callback_alias};
+    input.generated_source_files = {
+        type_source_file("types.builtins", "types/builtins.h", std::array{void_type.id}),
+        input.file,
+        type_source_file("types.scalars", "types/z_scalars.h", scalar_ids),
+    };
+    // Cycle planning is covered by GeneratedSourceTextBuilder tests. Pin its omission result here so this test
+    // focuses on the materializer's recovery spelling for a known missing owner header.
+    input.omitted_header_dependencies["types/a_callback.h"].emplace("types/z_scalars.h");
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
+    EXPECT_EQ(header.find("#include \"types/z_scalars.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("::std::uint16_t value"), std::string::npos) << header;
+    EXPECT_EQ(header.find("wchar16 value"), std::string::npos) << header;
+}
+
+/// Resolves an omitted typedef even when a pointer descriptor hides it behind a recursive type edge.
+TEST(SourceMaterializationService, ExpandsOmittedTypedefBehindPointerDescriptors) {
+    core::DataTypeDescriptor target;
+    target.id = "type.pointer-cycle.target";
+    target.name = "Target";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+    target.alignment = 8U;
+
+    core::DataTypeDescriptor target_pointer;
+    target_pointer.id = "type.pointer-cycle.target-pointer";
+    target_pointer.name = "TargetPointer";
+    target_pointer.kind = core::DataTypeKind::pointer;
+    target_pointer.element_type = target.id;
+    target_pointer.size = 8U;
+    target_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor omitted_alias;
+    omitted_alias.id = "type.pointer-cycle.omitted-alias";
+    omitted_alias.name = "OmittedTargetPointer";
+    omitted_alias.kind = core::DataTypeKind::typedef_type;
+    omitted_alias.element_type = target_pointer.id;
+    omitted_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor pointer_to_omitted_alias;
+    pointer_to_omitted_alias.id = "type.pointer-cycle.pointer-to-alias";
+    pointer_to_omitted_alias.name = "PointerToOmittedAlias";
+    pointer_to_omitted_alias.kind = core::DataTypeKind::pointer;
+    pointer_to_omitted_alias.element_type = omitted_alias.id;
+    pointer_to_omitted_alias.size = 8U;
+    pointer_to_omitted_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor visible_alias;
+    visible_alias.id = "type.pointer-cycle.visible-alias";
+    visible_alias.name = "VisiblePointerAlias";
+    visible_alias.kind = core::DataTypeKind::typedef_type;
+    visible_alias.element_type = pointer_to_omitted_alias.id;
+    visible_alias.source_archive = "ghidra.gzf";
+
+    const std::array visible_alias_ids{visible_alias.id};
+    const std::array omitted_alias_ids{target.id, target_pointer.id, omitted_alias.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.omitted-typedef-pointer-cycle";
+    input.project_revision = 4U;
+    input.file_generation = 1U;
+    input.file = type_source_file("types.visible-alias", "types/a_alias.h", visible_alias_ids);
+    input.types = {target, target_pointer, omitted_alias, pointer_to_omitted_alias, visible_alias};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.omitted-alias", "types/z_target.h", omitted_alias_ids),
+    };
+    input.omitted_header_dependencies["types/a_alias.h"].emplace("types/z_target.h");
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_EQ(header.find("#include \"types/z_target.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("using VisiblePointerAlias = Target**;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("OmittedTargetPointer"), std::string::npos) << header;
+}
+
+/// Keeps dependency includes at file scope when namespace-grouped declaration prefixes are composed into blocks.
+TEST(SourceMaterializationService, EmitsIncludesOutsideRecoveredNamespaces) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.namespace-include.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+    uint4.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor metadata_array;
+    metadata_array.id = "type.namespace-include.metadata-array";
+    metadata_array.name = "ArrayMetadata";
+    metadata_array.namespace_name = "engine";
+    metadata_array.kind = core::DataTypeKind::array;
+    metadata_array.element_type = uint4.id;
+    metadata_array.element_count = 4U;
+    metadata_array.size = 16U;
+    metadata_array.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor entity;
+    entity.id = "type.namespace-include.entity";
+    entity.name = "Entity";
+    entity.namespace_name = "engine";
+    entity.kind = core::DataTypeKind::structure;
+    entity.size = 4U;
+    entity.alignment = 4U;
+    entity.fields = {core::DataTypeField{.id = "field.namespace-include.value",
+                                         .name = "value",
+                                         .type_id = uint4.id,
+                                         .offset = 0U,
+                                         .length = 4U,
+                                         .ordinal = 0U}};
+
+    const std::array engine_type_ids{metadata_array.id, entity.id};
+    const std::array primitive_type_ids{uint4.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.namespace-include";
+    input.project_revision = 5U;
+    input.file_generation = 1U;
+    input.file = type_source_file("types.engine", "types/engine.h", engine_type_ids);
+    input.file.group_by_namespace = true;
+    input.types = {metadata_array, entity, uint4};
+    input.generated_source_files = {
+        type_source_file("types.primitives", "types/primitives.h", primitive_type_ids), input.file};
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    const auto include = header.find("#include \"types/primitives.h\"");
+    const auto standard_include = header.find("#include <cstdint>");
+    const auto recovered_namespace = header.find("namespace engine {");
+    ASSERT_NE(include, std::string::npos) << header;
+    ASSERT_NE(standard_include, std::string::npos) << header;
+    ASSERT_NE(recovered_namespace, std::string::npos) << header;
+    EXPECT_LT(standard_include, recovered_namespace) << header;
+    EXPECT_LT(include, recovered_namespace) << header;
+}
+
 /// A bounded render input preserves the namespace spelling after creation-time normalization renamed its type owner.
 TEST(SourceMaterializationService, PreservesNamespaceSpellingFromNormalizedTypeOwner) {
     const service::SourceMaterializationService renderer;

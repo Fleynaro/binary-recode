@@ -257,9 +257,11 @@ private:
 
     /// Routes a durable file task to the existing canonical renderer selected by its current member mix.
     /// @param file Current projected file layout loaded by typed owner identity.
+    /// @param metadata Optional prepared project metadata used to render a header with its project-wide type plan.
     /// @return Success after the complete current source file and dependency snapshot have been published.
     void publish_current_generated_source_file(const core::GeneratedSourceFile& file,
-                                               bool queue_missing_function_artifacts = true) const;
+                                               bool queue_missing_function_artifacts = true,
+                                               const SourceProjectMetadata* metadata = nullptr) const;
 
     /// Resolves one function's current output paths and complete file layouts with bounded batched ownership and
     /// identity reads. The caller pins the project query and fences layout revisions before publication.
@@ -448,7 +450,8 @@ public:
     [[nodiscard]] ArtifactChangeSet publish_generated_source_header_file_layout(
         const core::GeneratedSourceFile& file,
         std::optional<core::GeneratedSourceFileMember> replacement_member = std::nullopt,
-        std::string_view replacement_text = {}, bool queue_missing_function_artifacts = true) const;
+        std::string_view replacement_text = {}, bool queue_missing_function_artifacts = true,
+        const SourceProjectMetadata* metadata = nullptr) const;
     [[nodiscard]] ArtifactChangeSet publish_generated_source_file(std::string_view file_id) const;
     [[nodiscard]] JsonValue::Array generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols, std::shared_ptr<const core::contracts::IProjectQuery> query, std::shared_ptr<const SourceProjectMetadata> metadata, const core::GeneratedSourceFile* file_layout = nullptr, std::string_view source_override = {}) const;
 

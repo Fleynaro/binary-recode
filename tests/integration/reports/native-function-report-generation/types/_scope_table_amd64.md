@@ -31,8 +31,9 @@
 struct PdbNestedType_7673;
 struct _SCOPE_TABLE_AMD64;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbNestedType_7673_679768a0c654.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.12e5042dda01a1a38a84a27b93006e18cfbec5c67d6eb803a221823bea3dba36">
 #ifndef RECODE_TYPE_DECL_04e8fc2eff490b30

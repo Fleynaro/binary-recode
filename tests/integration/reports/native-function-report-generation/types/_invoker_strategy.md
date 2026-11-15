@@ -38,6 +38,7 @@ namespace std_ {
 enum class _Invoker_strategy : ::std::int32_t;
 } // namespace std_
 
+
 #include "types/builtins.h"
 
 namespace std_ {

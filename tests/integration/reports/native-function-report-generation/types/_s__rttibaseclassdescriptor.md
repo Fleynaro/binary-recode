@@ -36,8 +36,9 @@ struct _TypeDescriptor_;
 struct _s__RTTIBaseClassDescriptor_;
 struct _s__RTTIClassHierarchyDescriptor_;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_PMD_a82b5c2ebdd4.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.a12ab21829aafe70e23b0f5b320e4d09f72d97e2ba4b75577be24d3fb3fad8e7">
 #ifndef RECODE_TYPE_DECL_b5cee15a37fed831

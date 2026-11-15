@@ -31,6 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagShutdownType : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.1411e6324b57ad05788005ae278aff61b2b9775df5776114bb9c03355f8d57c4">

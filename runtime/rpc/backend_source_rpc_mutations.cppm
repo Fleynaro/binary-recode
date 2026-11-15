@@ -432,7 +432,7 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
         throw RpcError{-32001, "Unable to resolve namespace identity: " + selected_path.error().message};
     if (!selected_path->has_value())
         throw RpcError{-32602, "The selected namespace identity is no longer current"};
-    const auto& namespace_path = **selected_path;
+    const auto namespace_path = **selected_path;
 
     const auto relative_path = GeneratedSourceRepository::generated_source_relative_path(
         document_path, context_.project_state.descriptor.rootPath);
@@ -490,14 +490,48 @@ BackendSourceRpcService::signature_from_durable_artifact(const decompilation_ind
                        {"invalidatedFiles", JsonValue::Array{}},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())}});
 
-    const auto expected_revision = query->current_revision();
+    const auto selected_file_id = selected_file.id;
+    auto expected_revision = query->current_revision();
     // The namespace path and selected-file evidence are now copied into local values. Release the shared-cache
-    // reader before committing the rename, then let the facade reject any intervening project revision change.
+    // reader before committing. Background source publishers may advance unrelated project revisions while this
+    // request is in flight, so retry only that optimistic conflict after confirming the namespace and selected
+    // generated header still have the same identities.
     query.reset();
-    const auto committed = context_.project_state.facade->rename_namespace(
-        namespace_id, namespace_path, new_path, expected_revision, std::move(source_file_seed));
-    if (!committed)
-        throw RpcError{-32001, "Namespace rename was not committed: " + committed.error().message};
+    constexpr std::size_t maximum_revision_retries{32U};
+    const auto retry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    std::size_t revision_retries{};
+    std::optional<core::Revision> committed_revision;
+    while (true) {
+        const auto committed = context_.project_state.facade->rename_namespace(
+            namespace_id, namespace_path, new_path, expected_revision, source_file_seed);
+        if (committed) {
+            committed_revision = *committed;
+            break;
+        }
+        const auto& error = committed.error();
+        if (error.code != core::DiagnosticCode::conflict ||
+            error.message.find("Project revision changed before commit") == std::string::npos ||
+            revision_retries >= maximum_revision_retries || std::chrono::steady_clock::now() >= retry_deadline)
+            throw RpcError{-32001, "Namespace rename was not committed: " + error.message};
+
+        const auto current_query_owner = context_.project_state.facade->query();
+        auto current_query = current_query_owner ? current_query_owner->pinned_snapshot() : nullptr;
+        if (!current_query)
+            throw RpcError{-32001, "Namespace rename lost its project snapshot while retrying a revision conflict"};
+        const auto current_path = current_query->namespace_path_by_id_checked(namespace_id);
+        if (!current_path || !current_path->has_value() || **current_path != namespace_path)
+            throw RpcError{-32001, "Namespace path changed before this rename could be committed"};
+        const auto current_file = current_query->generated_source_file_by_path(*relative_path);
+        if (!current_file || !current_file->has_value() || current_file->value().id != selected_file_id ||
+            current_file->value().kind != core::GeneratedSourceFileKind::header)
+            throw RpcError{-32001, "The selected generated header changed before namespace rename could be committed"};
+        expected_revision = current_query->current_revision();
+        current_query.reset();
+        ++revision_retries;
+        span.attribute("recode.source.namespace.revision_retries", static_cast<std::int64_t>(revision_retries));
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    static_cast<void>(committed_revision);
 
     auto result = object({{"entityId", namespace_id.value()},
                           {"changedFiles", JsonValue::Array{}},

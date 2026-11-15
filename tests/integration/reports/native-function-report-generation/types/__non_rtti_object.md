@@ -32,7 +32,8 @@ namespace std_ {
 struct __non_rtti_object;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.fa6d04eb0696212a832affe4150112f97cc762e14a81b009564ea58fa9eab52c">

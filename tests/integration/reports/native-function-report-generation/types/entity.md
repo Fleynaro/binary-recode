@@ -31,9 +31,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Entity;
 
-#include "types/builtins.h"
 
 // MSVC x64 layout of engine::Entity, including its virtual method table pointer.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.entity">
 #ifndef RECODE_TYPE_DECL_2ef4b9688f8605e2
 #define RECODE_TYPE_DECL_2ef4b9688f8605e2
@@ -95,6 +96,7 @@ static_assert(offsetof(Entity, name) == 16, "ReCode field offset mismatch: name"
 namespace engine {
 struct Entity_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

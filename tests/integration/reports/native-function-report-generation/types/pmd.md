@@ -31,6 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PMD;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.43395d5dc722ad937b194644679c17488cb2797d7ba8c8e17d1a2611969782ca">

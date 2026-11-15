@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct HINSTANCE__;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.4c0908fcb2fb00f5317ad60ba4b7f6ecc88e8f12af91a2ae0f14675eb311dbec">

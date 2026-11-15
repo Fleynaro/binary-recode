@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _s__CatchableTypeArray_;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d69fb2e34c068c6384e96e42baa3e7e973591789764ce42cc7308e30d9b8c545">

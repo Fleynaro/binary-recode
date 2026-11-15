@@ -143,36 +143,9 @@ union tagPROPVARIANT;
 struct tagSAFEARRAY;
 struct tagVersionedStream;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_FILETIME_e7da6f86ad81.h"
-#include "types/pdb/_LARGE_INTEGER_81481823ada3.h"
-#include "types/pdb/_ULARGE_INTEGER_1a29f6e2d990.h"
-#include "types/pdb/tagBLOB_2a15a2909d90.h"
-#include "types/pdb/tagBSTRBLOB_00ba14ade6f3.h"
-#include "types/pdb/tagCABOOL_91b931b56eea.h"
-#include "types/pdb/tagCABSTRBLOB_c55c56c0b9e9.h"
-#include "types/pdb/tagCABSTR_e752456a5bbe.h"
-#include "types/pdb/tagCACLIPDATA_512d2c2a9c04.h"
-#include "types/pdb/tagCACLSID_e441532a0e3e.h"
-#include "types/pdb/tagCACY_2e443f870e5f.h"
-#include "types/pdb/tagCAC_672c5ce88f00.h"
-#include "types/pdb/tagCADATE_a8017716f0d8.h"
-#include "types/pdb/tagCADBL_f55e8e41f7a5.h"
-#include "types/pdb/tagCAFILETIME_098b7ce0c6e9.h"
-#include "types/pdb/tagCAFLT_b75ff6da9f4a.h"
-#include "types/pdb/tagCAH_b7a58746df23.h"
-#include "types/pdb/tagCAI_2d7319be1ec9.h"
-#include "types/pdb/tagCALPSTR_edcf27d26ef0.h"
-#include "types/pdb/tagCALPWSTR_b31abf64a2d0.h"
-#include "types/pdb/tagCAL_4100239b9e99.h"
-#include "types/pdb/tagCAPROPVARIANT_54f10351b40a.h"
-#include "types/pdb/tagCASCODE_e3c7e1d338b9.h"
-#include "types/pdb/tagCAUB_7431954839b0.h"
-#include "types/pdb/tagCAUH_ee7ec74d8b67.h"
-#include "types/pdb/tagCAUI_740fec51d390.h"
-#include "types/pdb/tagCAUL_6f10ccda39e2.h"
-#include "types/pdb/tagCY_f4e9b2190d04.h"
-#include "types/pdb/tagDEC_de8a64ef33ed.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.bf9c49bcca3aff0318f072c3f146a3834e4530baf4560ba4b79a7ab52146c2a5">
 #ifndef RECODE_TYPE_DECL_4c57d511b210fbbf

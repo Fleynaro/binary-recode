@@ -38,6 +38,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _VRF_TRIAGE_CONTEXT : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.70b96294e47a0fa90af84786d22ab1fa468035ac5270e9cc9f6d7c84e3c53388">

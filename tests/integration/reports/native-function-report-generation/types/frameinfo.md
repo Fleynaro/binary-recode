@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct FrameInfo;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.fd8abbc62dfc8371000e75c145c69367641a05b305835b647019eee343c6201b">

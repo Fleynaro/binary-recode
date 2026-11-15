@@ -39,6 +39,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _POWER_LIMIT_TYPES : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.f35c9367f63026a549a4830d1688b0874f8e0af494bfe8e194bfca9de474d2ce">

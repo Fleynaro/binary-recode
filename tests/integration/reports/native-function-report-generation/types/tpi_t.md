@@ -34,6 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 union TPI_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b5445579a75a7acdb206d56f31dc44d159cf0c3f5a21d0db394c76e641865aca">

@@ -32,7 +32,8 @@ namespace std_ {
 struct bad_typeid;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.4394edb6ec21c2716d5104ae2cb2a821bce85b79fbcf45d3e3f0493730493c76">

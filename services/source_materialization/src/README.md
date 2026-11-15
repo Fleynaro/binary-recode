@@ -28,6 +28,8 @@ This directory owns source-language algorithms that operate on core domain value
 - [source_materialization.cppm](source_materialization.cppm) is the public aggregate module and re-exports the core contract.
 - [../tests](../tests/README.md) contains renderer unit coverage.
 
+When composing namespace-grouped declarations, include directives from the extracted type prelude are hoisted to file scope before member namespaces are emitted. When cycle breaking removes an include to an unknown imported scalar's owning header, the materializer spells that use as the matching `::std::uintN_t` representation so the standalone header remains valid. Omitted typedefs are also resolved at every recursive pointer/array type edge, so an alias hidden behind a pointer does not leave a reference to a missing declaration.
+
 ## Dependencies and build
 
 The renderer modules depend on [core domain](../../../core/domain/domain.cppm), including data types, generated-file layout, decompilation provenance, and typed High-Pcode projection values. They use the C++23 standard module and standard library. They have no dependency on runtime RPC, SQLite, or physical project storage.

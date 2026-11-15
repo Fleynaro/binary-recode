@@ -29,17 +29,18 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _LocaleUpdate_;
+struct _LocaleUpdate__;
 struct __acrt_ptd;
 struct __crt_locale_pointers_;
 
-#include "types/pdb/__crt_locale_pointers_bffd217d7736.h"
+
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.7192084118c84b72b98cf2872c6bbe68df7ccbdccff757f8acab49b31ad18a0e">
 #ifndef RECODE_TYPE_DECL_c044bba3526418b2
 #define RECODE_TYPE_DECL_c044bba3526418b2
 #pragma pack(push, 1)
-struct alignas(8) _LocaleUpdate_ {
+struct alignas(8) _LocaleUpdate__ {
     __acrt_ptd *_ptd; // offset 0 | No comment
     __crt_locale_pointers_ _locale_pointers; // offset 8 | No comment
     bool _updated; // offset 24 | No comment
@@ -47,11 +48,11 @@ struct alignas(8) _LocaleUpdate_ {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_LocaleUpdate_) == 32, "ReCode type size mismatch: _LocaleUpdate_");
-static_assert(alignof(_LocaleUpdate_) == 8, "ReCode type alignment mismatch: _LocaleUpdate_");
-static_assert(offsetof(_LocaleUpdate_, _ptd) == 0, "ReCode field offset mismatch: _ptd");
-static_assert(offsetof(_LocaleUpdate_, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
-static_assert(offsetof(_LocaleUpdate_, _updated) == 24, "ReCode field offset mismatch: _updated");
+static_assert(sizeof(_LocaleUpdate__) == 32, "ReCode type size mismatch: _LocaleUpdate__");
+static_assert(alignof(_LocaleUpdate__) == 8, "ReCode type alignment mismatch: _LocaleUpdate__");
+static_assert(offsetof(_LocaleUpdate__, _ptd) == 0, "ReCode field offset mismatch: _ptd");
+static_assert(offsetof(_LocaleUpdate__, _locale_pointers) == 8, "ReCode field offset mismatch: _locale_pointers");
+static_assert(offsetof(_LocaleUpdate__, _updated) == 24, "ReCode field offset mismatch: _updated");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

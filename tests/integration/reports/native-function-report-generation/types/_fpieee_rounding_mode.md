@@ -33,6 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _FPIEEE_ROUNDING_MODE : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.3fcd1963c8a91776f3715356eb3444427117bf3d0f69f2cc42384a4b9cc5a26b">

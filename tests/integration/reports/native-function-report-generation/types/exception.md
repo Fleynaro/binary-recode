@@ -32,7 +32,8 @@ namespace std_ {
 struct exception_;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.00207a78163e2bbc0607eb060b0a45e948b15656b2ed328d9863a138d2f67dc7">

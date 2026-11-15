@@ -32,16 +32,20 @@
 struct _s__CatchableTypeArray_;
 struct _s__ThrowInfo_;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 
 // <recode-type id="type.pdb.named.f4b9775eb4f9fbaa0675a8f5151d389b6ae1217bf0b656ac5f2e9b216cda819f">
 #ifndef RECODE_TYPE_DECL_c2ec7ed0602b5ea9
 #define RECODE_TYPE_DECL_c2ec7ed0602b5ea9
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode__s__ThrowInfo__prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1);
+
 #pragma pack(push, 1)
 struct alignas(4) _s__ThrowInfo_ {
     uint4 attributes; // offset 0 | No comment
-    PdbFunctionType_4722 pmfnUnwind; // offset 4 | No comment
+    // Prototype: PdbFunctionType_4722 *pmfnUnwind
+    recode__s__ThrowInfo__prototype_1 pmfnUnwind; // offset 4 | No comment
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     _s__CatchableTypeArray_ *pCatchableTypeArray; // offset 20 | No comment
 };

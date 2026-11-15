@@ -31,9 +31,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct ScriptAsset;
 
-#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::ScriptAsset with engine::Asset fields at their inherited offsets.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.script_asset">
 #ifndef RECODE_TYPE_DECL_79f6076f92edfc21
 #define RECODE_TYPE_DECL_79f6076f92edfc21
@@ -96,6 +97,7 @@ static_assert(offsetof(ScriptAsset, bytes) == 16, "ReCode field offset mismatch:
 namespace engine {
 struct ScriptAsset_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

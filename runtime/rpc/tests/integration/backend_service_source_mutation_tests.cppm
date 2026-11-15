@@ -1079,8 +1079,8 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     });
     ASSERT_NE(updated_global_type, updated_global_map.at("entries").array().end());
     EXPECT_EQ(updated_global_type->at("typeId").string(), "type.uint8");
-    const auto updated_function_map =
-        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto updated_function_map = source_map_when_ready(
+        service(), object({{"documentPath", function_file->at("absolutePath")}}), function_id);
     const auto updated_function_global_type =
         std::ranges::find_if(updated_function_map.at("entries").array(), [&](const auto& entry) {
             return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;

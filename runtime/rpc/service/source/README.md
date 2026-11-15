@@ -152,8 +152,12 @@ affected physical file. `decompile_function` itself never publishes generated
 artifact to rebuild missing or updated outputs without repeating native
 decompilation. Presentation schema upgrades also rebuild from retained native
 input, so updated source rendering takes effect without rerunning native
-decompilation. The status bar and Task Queue UI expose coordinator progress and
-lifecycle.
+decompilation. Header tasks obtain the shared project type metadata snapshot
+before rendering so their include-cycle plan covers headers beyond the selected
+file's local dependency closure. The snapshot is built or reused in the durable
+worker lane and cached by project revision; user-facing RPC requests still only
+admit bounded queue work. The status bar and Task Queue UI expose coordinator
+progress and lifecycle.
 GZF migration publishes the shared type and global headers before its RPC
 completes, creates the stable `types`, `functions`, and `globals` roots, and
 stages the project-local Patch SDK. It does not enable or queue function

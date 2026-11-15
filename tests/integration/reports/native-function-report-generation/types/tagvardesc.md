@@ -38,9 +38,9 @@ struct tagVARDESC;
 struct tagVARIANT;
 enum class tagVARKIND : ::std::int32_t;
 
+
 #include "types/builtins.h"
-#include "types/pdb/tagELEMDESC_be00501d9c05.h"
-#include "types/pdb/tagVARKIND_d3c21f273a31.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.8fa4fcabbfa9a11c13d2e217d0779d4f5eca94d0003f608bbe0eab102a686b47">
 #ifndef RECODE_TYPE_DECL_15f26dd2cfab17df

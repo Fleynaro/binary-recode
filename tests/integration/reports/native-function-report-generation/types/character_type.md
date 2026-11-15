@@ -40,6 +40,7 @@ namespace __crt_stdio_output {
 enum class character_type : ::std::uint8_t;
 } // namespace __crt_stdio_output
 
+
 #include "types/builtins.h"
 
 namespace __crt_stdio_output {

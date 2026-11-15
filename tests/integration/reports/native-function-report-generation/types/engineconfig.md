@@ -32,9 +32,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct EngineConfig;
 
-#include "types/builtins.h"
 
 // MSVC x64 layout of the analyzer integration fixture's EngineConfig.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.engine_config">
 #ifndef RECODE_TYPE_DECL_8a006d68f89b33d2
 #define RECODE_TYPE_DECL_8a006d68f89b33d2
@@ -99,6 +100,7 @@ static_assert(offsetof(EngineConfig, difficulty_count) == 24, "ReCode field offs
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct EngineConfig_;
+
 
 #include "types/builtins.h"
 

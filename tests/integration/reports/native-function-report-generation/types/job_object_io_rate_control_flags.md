@@ -34,6 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class JOB_OBJECT_IO_RATE_CONTROL_FLAGS : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.335a484237a2828b538bd7a16c5c137c884ac39a841e363a0d01bf7c591041da">

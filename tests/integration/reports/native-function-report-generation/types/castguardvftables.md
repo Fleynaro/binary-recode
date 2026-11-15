@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct CastGuardVftables;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.afe7197459faed01af9b267390cd2533ed7510a368b2ea39dced78465d476a0c">

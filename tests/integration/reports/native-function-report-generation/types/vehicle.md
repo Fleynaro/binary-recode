@@ -32,9 +32,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Vehicle;
 
-#include "types/builtins.h"
 
 // Flattened MSVC x64 layout of engine::Vehicle with engine::Entity fields at their inherited offsets.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.vehicle">
 #ifndef RECODE_TYPE_DECL_8351fe764bdd8047
 #define RECODE_TYPE_DECL_8351fe764bdd8047
@@ -100,6 +101,7 @@ static_assert(offsetof(Vehicle, fuel) == 24, "ReCode field offset mismatch: fuel
 namespace engine {
 struct Vehicle_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _SETJMP_FLOAT128;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.f2f61c5d16ab6e9e9f5db225abe94c1138aa56475a546d967e7224c11b14a318">

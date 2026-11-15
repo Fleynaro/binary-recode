@@ -31,6 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PacketControlFlags;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.packet_control_flags">
@@ -92,6 +93,7 @@ static_assert(alignof(PacketControlFlags) == 4, "ReCode type alignment mismatch:
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PacketControlFlags_;
+
 
 #include "types/builtins.h"
 

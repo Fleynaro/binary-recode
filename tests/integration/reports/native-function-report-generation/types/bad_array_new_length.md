@@ -32,7 +32,8 @@ namespace std_ {
 struct bad_array_new_length;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede">

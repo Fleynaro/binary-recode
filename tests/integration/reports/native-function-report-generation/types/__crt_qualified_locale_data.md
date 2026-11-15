@@ -40,8 +40,9 @@
 struct __crt_ctype_compatibility_data;
 struct __crt_qualified_locale_data;
 
+
 #include "types/builtins.h"
-#include "types/pdb/__crt_ctype_compatibility_data_66f8c1a8e1dd.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.b0dd175ba13215744663863191d834ffa26067e847616e0ada9f384787abf3b6">
 #ifndef RECODE_TYPE_DECL_7c8a3020c028c2a3

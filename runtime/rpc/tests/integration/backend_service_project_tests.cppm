@@ -561,17 +561,25 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
 
     constexpr std::string_view function_id{"FUN_140001FD0"};
-    static_cast<void>(migration_service.handle(
-        "source/refreshEntity", object({{"entityId", std::string{function_id}}})));
-    const auto tree = wait_for_function_source_files(migration_service, function_id);
-    const auto& files = tree.at("files").array();
-    const auto source_file = std::ranges::find_if(files, [&](const auto& file) {
-        return file.at("kind").string() == "implementation" &&
-               source_file_has_member(file, "function", function_id, "definition");
-    });
-    ASSERT_NE(source_file, files.end()) << tree.stringify();
-    std::ifstream input(source_file->at("absolutePath").string(), std::ios::binary);
-    ASSERT_TRUE(input) << source_file->at("absolutePath").string();
+    const auto refresh_requested_at_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count();
+    const auto refresh_request = migration_service.handle(
+        "source/refreshEntity", object({{"entityId", std::string{function_id}}}));
+    EXPECT_EQ(refresh_request.at("entityId").string(), function_id);
+    ASSERT_EQ(refresh_request.at("invalidatedFiles").array().size(), 2U) << refresh_request.stringify();
+    const auto source_relative_path = refresh_request.at("invalidatedFiles").array().front().string();
+    const auto header_relative_path = refresh_request.at("invalidatedFiles").array().back().string();
+    const auto source_file = wait_for_generated_source_file_layout(migration_service, source_relative_path);
+    const auto header_file = wait_for_generated_source_file_layout(migration_service, header_relative_path);
+    static_cast<void>(wait_for_source_file_regeneration(
+        migration_service, source_file.at("fileId").string(), refresh_requested_at_unix_ms,
+        std::chrono::seconds{180}));
+    static_cast<void>(wait_for_source_file_regeneration(
+        migration_service, header_file.at("fileId").string(), refresh_requested_at_unix_ms,
+        std::chrono::seconds{180}));
+    std::ifstream input(source_file.at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(input) << source_file.at("absolutePath").string();
     const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
     const auto assignment = source.find("*(undefined8 *)this_ = 0x14000c378;");
     ASSERT_NE(assignment, std::string::npos) << source;
@@ -579,7 +587,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
         std::string_view{source}.substr(0U, assignment), '\n'));
 
     const auto source_map = source_map_when_ready(
-        migration_service, object({{"documentPath", source_file->at("absolutePath")}}), function_id);
+        migration_service, object({{"documentPath", source_file.at("absolutePath")}}), function_id);
     const auto& mappings = source_map.at("instructionMappings").array();
     const auto mov_mapping = std::ranges::find_if(mappings, [](const auto& mapping) {
         return std::ranges::any_of(mapping.at("addresses").array(), [](const auto& address) {
@@ -609,10 +617,11 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
                                    {"projectName", "GZF namespace rename integration"}}));
 
     constexpr std::string_view relative_path =
-        "types/ghidra/__acrt_enumsystemlocalesex/__acrt_enumsystemlocalesex.h";
+        "types/ghidra/__acrt_EnumSystemLocalesEx/__l2/__l2.h";
     constexpr std::string_view namespace_path = "__acrt_EnumSystemLocalesEx::__l2";
     constexpr std::string_view renamed_namespace_path = "__acrt_EnumSystemLocalesEx::NamespaceRenamed";
     const auto document_path = (project_root / "recode" / relative_path).string();
+    const auto selected_file = wait_for_generated_source_file_layout(migration_service, relative_path);
     const auto source_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
     const auto namespace_entry = std::ranges::find_if(source_map.at("entries").array(), [=](const auto& entry) {
         const auto* path = entry.find("namespacePath");
@@ -645,12 +654,17 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
         EXPECT_GT(*generic_type_member_count, 0U);
     }
 
+    const auto rename_requested_at_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::system_clock::now().time_since_epoch())
+                                                 .count();
     const auto renamed = migration_service.handle(
         "source/renameNamespace", object({{"namespaceId", namespace_entry->at("namespaceId").string()},
                                            {"newName", "NamespaceRenamed"},
                                            {"documentPath", document_path}}));
     EXPECT_EQ(renamed.at("entityId").string(), namespace_entry->at("namespaceId").string());
-    static_cast<void>(wait_for_latest_source_refresh(migration_service));
+    static_cast<void>(wait_for_source_file_regeneration(
+        migration_service, selected_file.at("fileId").string(), rename_requested_at_unix_ms,
+        std::chrono::seconds{180}));
 
     const auto refreshed_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
     EXPECT_TRUE(std::ranges::any_of(refreshed_map.at("entries").array(), [=](const auto& entry) {

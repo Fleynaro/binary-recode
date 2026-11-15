@@ -33,6 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class DNameStatus : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.9915c485013c5148e6324a960b99fc6cd193940b9c64d3c961592243dc8ceb26">

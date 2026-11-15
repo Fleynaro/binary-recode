@@ -59,6 +59,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagCLSCTX : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.c0981ff5d9b7d1d5cef2822dc1a9cf8a468132ca79d7b0e67d0209506442a31b">

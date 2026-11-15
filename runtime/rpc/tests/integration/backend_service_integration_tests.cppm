@@ -431,6 +431,35 @@ protected:
                                  last_page.stringify());
     }
 
+    /// Waits for one path-indexed source layout to be registered by a queued function/header preparation stage.
+    /// @param backend Backend whose generated source file should become queryable.
+    /// @param relative_path Stable project-relative generated-source path.
+    /// @param timeout Maximum time allowed for its owning queue stage to commit the layout.
+    /// @return The generic generated-file layout, including its stable file ID and absolute path.
+    /// @throws std::runtime_error If the path remains absent past the bounded wait.
+    [[nodiscard]] static JsonValue wait_for_generated_source_file_layout(
+        BackendService& backend, std::string_view relative_path,
+        std::chrono::seconds timeout = std::chrono::seconds{180}) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::string last_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/file/get", object({{"relativePath", std::string{relative_path}}}));
+            } catch (const std::exception& error) {
+                last_error = error.what();
+                const bool layout_not_registered = last_error.find("Unknown generated source file") != std::string::npos;
+                const bool snapshot_temporarily_unavailable =
+                    last_error.find("Unable to pin a consistent generated-source layout snapshot") !=
+                    std::string::npos;
+                if (!layout_not_registered && !snapshot_temporarily_unavailable)
+                    throw;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for generated source layout " + std::string{relative_path} +
+                                 ": " + last_error);
+    }
+
     /// Waits until the impact coordinator has completed its function-artifact phase and regenerated the owning files.
     /// @param function_id Stable identity of the function whose source output must become current.
     /// @return A source-tree snapshot reporting the selected function source as materialized.
@@ -454,6 +483,19 @@ protected:
         JsonValue last_file_task_page;
         JsonValue last_matching_coordinator{nullptr};
         JsonValue last_coordinator_page;
+        std::int64_t tracked_coordinator_id{};
+        const auto initial_coordinator_page = backend.handle(
+            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                      {"limit", std::int64_t{100}}}));
+        for (const auto& task : initial_coordinator_page.at("tasks").array()) {
+            const auto status = task.at("status").string();
+            if (task.at("taskName").string() == "Refresh changed source dependencies" &&
+                (status == "pending" || status == "running" || status == "retry_wait")) {
+                const auto task_id = task.at("taskId").integer();
+                if (task_id > tracked_coordinator_id)
+                    tracked_coordinator_id = task_id;
+            }
+        }
         while (std::chrono::steady_clock::now() < deadline) {
             last_task_page = backend.handle(
                 "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
@@ -478,12 +520,18 @@ protected:
             }
             // The unified coordinator may reuse already current function artifacts and never create a new function
             // task row, so coordinator progress must be observed independently of function-task history.
-            last_coordinator_page = backend.handle(
-                "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
-                                          {"limit", std::int64_t{100}}}));
+            last_coordinator_page = tracked_coordinator_id == 0
+                                        ? initial_coordinator_page
+                                        : backend.handle("taskQueue/list",
+                                                         object({{"taskKind", "source_refresh"},
+                                                                 {"status", "all"},
+                                                                 {"afterTaskId", tracked_coordinator_id + 1},
+                                                                 {"limit", std::int64_t{100}}}));
             const JsonValue* matching_coordinator = nullptr;
             for (const auto& task : last_coordinator_page.at("tasks").array()) {
                 if (task.at("taskName").string() != "Refresh changed source dependencies")
+                    continue;
+                if (tracked_coordinator_id != 0 && task.at("taskId").integer() != tracked_coordinator_id)
                     continue;
                 if (matching_coordinator == nullptr ||
                     task.at("taskId").integer() > matching_coordinator->at("taskId").integer())
@@ -507,8 +555,13 @@ protected:
                 return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
             });
             if (source_file == last_tree.at("files").array().end())
-                throw std::runtime_error("Generated source inventory does not contain function " +
-                                         std::string{function_id});
+                throw std::runtime_error(
+                    "Generated source inventory does not contain function " + std::string{function_id} +
+                    "; indexed files=" + std::to_string(last_tree.at("files").array().size()) +
+                    "; function task page=" + last_task_page.stringify() +
+                    "; latest source coordinator=" + last_matching_coordinator.stringify() +
+                    "; source tree status=" + backend.handle("source/tree/status", object({})).stringify() +
+                    "; queue counts=" + backend.handle("taskQueue/status", object({})).at("counts").stringify());
             const auto header_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
                 return file.at("kind").string() == "header" && source_file_has_member(file, "function", function_id, "declaration");
             });

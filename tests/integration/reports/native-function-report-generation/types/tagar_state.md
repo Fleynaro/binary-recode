@@ -38,6 +38,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagAR_STATE : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.db3072cdf33b59c53424f8fa594adff1acdf775633dc3b914eaf1e9bbf457e12">

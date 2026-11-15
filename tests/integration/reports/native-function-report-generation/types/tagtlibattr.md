@@ -36,9 +36,9 @@ struct _GUID;
 enum class tagSYSKIND : ::std::int32_t;
 struct tagTLIBATTR;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_GUID_a1a02711df3e.h"
-#include "types/pdb/tagSYSKIND_63c0404ec94a.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.2828ca2ebe8867e7f7590340d354560c2ee5198513574b1f3d048472410ce0a6">
 #ifndef RECODE_TYPE_DECL_d9812903844ff1dc

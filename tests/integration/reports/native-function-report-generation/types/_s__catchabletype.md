@@ -35,20 +35,24 @@ struct _PMD_;
 struct _TypeDescriptor_;
 struct _s__CatchableType_;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
-#include "types/pdb/_PMD_a82b5c2ebdd4.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.f581a32368e60e49a605d8061694fc2277f9754db2955c567a43dd88664602c0">
 #ifndef RECODE_TYPE_DECL_6f44b4e3615bc8ff
 #define RECODE_TYPE_DECL_6f44b4e3615bc8ff
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode__s__CatchableType__prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1);
+
 #pragma pack(push, 1)
 struct alignas(8) _s__CatchableType_ {
     uint4 properties; // offset 0 | No comment
     _TypeDescriptor_ *pType; // offset 4 | No comment
     _PMD_ thisDisplacement; // offset 12 | No comment
     int4 sizeOrOffset; // offset 24 | No comment
-    PdbFunctionType_4722 copyFunction; // offset 28 | No comment
+    // Prototype: PdbFunctionType_4722 *copyFunction
+    recode__s__CatchableType__prototype_1 copyFunction; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

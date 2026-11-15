@@ -37,6 +37,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct CsFrame;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.a09e4db3609778821b185dd283bb6676170c728300cb62af871eb4ae0bb6ddad">

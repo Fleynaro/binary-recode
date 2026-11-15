@@ -35,6 +35,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _RTL_SCP_CFG_PAGE_TYPE : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.6d9fac0b952eaec301f6f1dc9c4e1d81900989106e2bb0f4050778a5bb93208f">

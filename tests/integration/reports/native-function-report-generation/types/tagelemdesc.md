@@ -34,9 +34,8 @@ struct tagIDLDESC;
 struct tagPARAMDESC;
 struct tagTYPEDESC;
 
-#include "types/pdb/tagIDLDESC_61207558b86d.h"
-#include "types/pdb/tagPARAMDESC_ed69609c531e.h"
-#include "types/pdb/tagTYPEDESC_dbce8d08d5d1.h"
+
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.f53f61635fce9be7177fb99a46ee15c5cf680429a428868f30af12b73dc55201">
 #ifndef RECODE_TYPE_DECL_92d3be8991b0e4ac

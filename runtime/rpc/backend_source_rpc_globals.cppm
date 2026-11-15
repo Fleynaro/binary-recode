@@ -1490,7 +1490,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
 [[nodiscard]] ArtifactChangeSet BackendSourceRpcService::publish_generated_source_header_file_layout(
     const core::GeneratedSourceFile& file,
     std::optional<core::GeneratedSourceFileMember> replacement_member, std::string_view replacement_text,
-    bool queue_missing_function_artifacts) const {
+    bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata) const {
     if (!context_.project_state.facade)
         throw RpcError{-32001, "A project must be open before publishing a generated source header."};
     const auto live_query = context_.project_state.facade->query();
@@ -1498,11 +1498,12 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     if (!query)
         throw RpcError{-32001, "Unable to pin the generated source header's project query."};
 
-    const auto metadata = cached_source_project_metadata(query);
+    const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
+    const auto* effective_metadata = metadata != nullptr ? metadata : cached_metadata.get();
     core::SourceMaterializedFile materialized;
     static_cast<void>(materialize_generated_source_header_file(file, replacement_member, replacement_text, false,
                                                                std::addressof(materialized),
-                                                               queue_missing_function_artifacts, metadata.get()));
+                                                               queue_missing_function_artifacts, effective_metadata));
     if (file.relative_path == source::GeneratedSourceRepository::global_header_relative_path().generic_string()) {
         std::vector<std::string> later_shards;
         std::vector<core::SourceFileIdentity> included_files;

@@ -32,6 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _crt_app_type : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.00ae0d97a198f79f31879eebac9625e692b88b09e24078ec1b0bd0eb9cf1ba8f">

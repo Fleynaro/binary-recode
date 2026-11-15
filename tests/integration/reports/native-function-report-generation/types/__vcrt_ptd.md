@@ -44,17 +44,21 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __vcrt_ptd;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
 
 // <recode-type id="type.pdb.named.fc32dc8c206e86711c9053b424b8bd89669e91e8e9e10e485de9241fb77ee470">
 #ifndef RECODE_TYPE_DECL_a1937ba843e2aa40
 #define RECODE_TYPE_DECL_a1937ba843e2aa40
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode___vcrt_ptd_prototype_1 = void_t(*) ();
+
 #pragma pack(push, 1)
 struct alignas(8) __vcrt_ptd {
     uint4 _NLG_dwCode; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
-    PdbFunctionType_4196 _unexpected; // offset 8 | No comment
+    // Prototype: PdbFunctionType_4196 *_unexpected
+    recode___vcrt_ptd_prototype_1 _unexpected; // offset 8 | No comment
     void_t *_translator; // offset 16 | No comment
     void_t *_purecall; // offset 24 | No comment
     void_t *_curexception; // offset 32 | No comment

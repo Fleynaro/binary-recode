@@ -29,6 +29,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct charNode;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.09b9235660ae8db52f48452c835645ad114a584ad84c9d7bea3b02e63c980410">

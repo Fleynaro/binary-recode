@@ -38,12 +38,15 @@
 struct WinRTExceptionInfo;
 struct _s_ThrowInfo;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4722_f47ed1828b76.h"
 
 // <recode-type id="type.pdb.named.1bf666f168835f91e0de8fb6b745a1c1e3ee1a134f6e81fbf6bb50869cbf87ea">
 #ifndef RECODE_TYPE_DECL_07ec4718027220a2
 #define RECODE_TYPE_DECL_07ec4718027220a2
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode_WinRTExceptionInfo_prototype_1 = void_t(*) (void_t *param_1);
+
 #pragma pack(push, 1)
 struct alignas(8) WinRTExceptionInfo {
     void_t *description; // offset 0 | No comment
@@ -56,7 +59,8 @@ struct alignas(8) WinRTExceptionInfo {
     _s_ThrowInfo *throwInfo; // offset 48 | No comment
     uint4 size; // offset 56 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    PdbFunctionType_4722 PrepareThrow; // offset 64 | No comment
+    // Prototype: PdbFunctionType_4722 *PrepareThrow
+    recode_WinRTExceptionInfo_prototype_1 PrepareThrow; // offset 64 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

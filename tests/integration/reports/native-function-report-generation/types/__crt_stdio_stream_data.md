@@ -40,9 +40,9 @@ struct _RTL_CRITICAL_SECTION;
 struct __crt_stdio_stream_data;
 struct _iobuf;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_RTL_CRITICAL_SECTION_b63d36123b23.h"
-#include "types/pdb/_iobuf_3b3ffa134cad.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.01efd95ec6a818c2da7460ef59c74b848390ef61b4ecace74aa22910d1568d96">
 #ifndef RECODE_TYPE_DECL_0fc83d9df4828735

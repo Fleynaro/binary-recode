@@ -35,6 +35,7 @@
 struct _RTL_CRITICAL_SECTION;
 struct _RTL_CRITICAL_SECTION_DEBUG;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d263a3913bc6fe6164d1c36a50636536046ccb68bd0db6aa4e31fd90036b63f0">

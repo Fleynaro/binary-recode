@@ -154,16 +154,16 @@ union _SLIST_HEADER;
 union _ULARGE_INTEGER;
 struct _UNICODE_STRING;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
-#include "types/pdb/_LARGE_INTEGER_81481823ada3.h"
-#include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
-#include "types/pdb/_ULARGE_INTEGER_1a29f6e2d990.h"
-#include "types/pdb/_UNICODE_STRING_00d4a26aff45.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.87e9de7ce8fc49cec3ab9e6b2620dc3c627263a62ccd083a168be936dc5a6777">
 #ifndef RECODE_TYPE_DECL_0fa38e58de97621c
 #define RECODE_TYPE_DECL_0fa38e58de97621c
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode__PEB_prototype_1 = void_t(*) ();
+
 #pragma pack(push, 1)
 struct alignas(8) _PEB {
     uint1 InheritedAddressSpace; // offset 0 | No comment
@@ -250,7 +250,8 @@ struct alignas(8) _PEB {
     uint1 Padding4[4]; // offset 308 | No comment
     uint8 ActiveProcessAffinityMask; // offset 312 | No comment
     uint4 GdiHandleBuffer[60]; // offset 320 | No comment
-    PdbFunctionType_4196 PostProcessInitRoutine; // offset 560 | No comment
+    // Prototype: PdbFunctionType_4196 *PostProcessInitRoutine
+    recode__PEB_prototype_1 PostProcessInitRoutine; // offset 560 | No comment
     _RTL_BITMAP *TlsExpansionBitmap; // offset 568 | No comment
     uint4 TlsExpansionBitmapBits[32]; // offset 576 | No comment
     uint4 SessionId; // offset 704 | No comment

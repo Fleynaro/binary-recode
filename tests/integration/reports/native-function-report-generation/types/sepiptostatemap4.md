@@ -36,8 +36,9 @@ struct SepIPtoStateMap4;
 struct SepIPtoStateMapEntry4;
 } // namespace FH4
 
+
 #include "types/builtins.h"
-#include "types/pdb/FH4/SepIPtoStateMapEntry4_345c6df7d345.h"
+#include "types/pdb/FH4/FH4.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.b06452d9b60c2921d36792eee22a7e1f9151d30689475f55ffaddf4b40db4b5d">

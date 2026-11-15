@@ -63,21 +63,26 @@ struct __crt_qualified_locale_data_downlevel;
 struct __crt_signal_action_t;
 struct tm;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4196_091322f1ce2e.h"
-#include "types/pdb/PdbFunctionType_4257_ead58f7d21f0.h"
-#include "types/pdb/__crt_qualified_locale_data_91e0d6c839db.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.1c8d8a3322ceb96d4692ce1c33da7e12ae74bcf8d326ef45e1587ecb185ae098">
 #ifndef RECODE_TYPE_DECL_a426faeeb96f1805
 #define RECODE_TYPE_DECL_a426faeeb96f1805
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode___acrt_ptd_prototype_1 = ::std::uint8_t(*) ();
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode___acrt_ptd_prototype_2 = ::std::uint8_t(*) (::std::uint8_t param_1, ::std::uint8_t param_2, ::std::uint8_t param_3, uint4 param_4, ::std::uint8_t param_5);
+
 #pragma pack(push, 1)
 struct alignas(8) __acrt_ptd {
     __crt_signal_action_t *_pxcptacttab; // offset 0 | No comment
     _EXCEPTION_POINTERS *_tpxcptinfoptrs; // offset 8 | No comment
     int4 _tfpecode; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
-    PdbFunctionType_4196 _terminate; // offset 24 | No comment
+    // Prototype: PdbFunctionType_4196 *_terminate
+    recode___acrt_ptd_prototype_1 _terminate; // offset 24 | No comment
     int4 _terrno; // offset 32 | No comment
     uint4 _tdoserrno; // offset 36 | No comment
     uint4 _rand_state; // offset 40 | No comment
@@ -102,7 +107,8 @@ struct alignas(8) __acrt_ptd {
     ::std::uint8_t recode_padding_2[1]; // layout gap (synthetic)
     uint2 _putch_buffer_used; // offset 946 | No comment
     ::std::uint8_t recode_padding_3[4]; // layout gap (synthetic)
-    PdbFunctionType_4257 _thread_local_iph; // offset 952 | No comment
+    // Prototype: PdbFunctionType_4257 *_thread_local_iph
+    recode___acrt_ptd_prototype_2 _thread_local_iph; // offset 952 | No comment
     __acrt_thread_parameter *_beginthread_context; // offset 960 | No comment
 };
 #pragma pack(pop)

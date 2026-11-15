@@ -39,6 +39,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class ISA_AVAILABILITY : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.c6a4527db77b4628c5fed5a47b5159aa4ea1159f424b3d73f3ed763e97ec9010">

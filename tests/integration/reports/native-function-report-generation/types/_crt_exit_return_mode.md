@@ -31,6 +31,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _crt_exit_return_mode : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.f6ab20aa9cfd87f94c41211de6be54e6535aba898c94a39a97de28b13c5f95ed">

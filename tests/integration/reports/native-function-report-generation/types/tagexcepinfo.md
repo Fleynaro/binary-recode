@@ -37,12 +37,15 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagEXCEPINFO;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_8198_bf1487bc2012.h"
 
 // <recode-type id="type.pdb.named.533039f676f18c5fb3993aaa9e9f0a6588f0575f46844c4a514b3250f9ea7485">
 #ifndef RECODE_TYPE_DECL_1e7149fd34a0858f
 #define RECODE_TYPE_DECL_1e7149fd34a0858f
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode_tagEXCEPINFO_prototype_1 = int4(*) (::std::uint8_t param_1);
+
 #pragma pack(push, 1)
 struct alignas(8) tagEXCEPINFO {
     uint2 wCode; // offset 0 | No comment
@@ -54,7 +57,8 @@ struct alignas(8) tagEXCEPINFO {
     uint4 dwHelpContext; // offset 32 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
     void_t *pvReserved; // offset 40 | No comment
-    PdbFunctionType_8198 pfnDeferredFillIn; // offset 48 | No comment
+    // Prototype: PdbFunctionType_8198 *pfnDeferredFillIn
+    recode_tagEXCEPINFO_prototype_1 pfnDeferredFillIn; // offset 48 | No comment
     int4 scode; // offset 56 | No comment
     ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };

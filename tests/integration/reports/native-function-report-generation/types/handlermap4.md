@@ -37,8 +37,9 @@ struct HandlerMap4;
 struct HandlerType4;
 } // namespace FH4
 
+
 #include "types/builtins.h"
-#include "types/pdb/FH4/HandlerType4_f3bb0dac5d11.h"
+#include "types/pdb/FH4/FH4.h"
 
 namespace FH4 {
 // <recode-type id="type.pdb.named.ca248e345b6877fd942c842d3286c8efa6e28cecbabf91816bb0b6ad6c969387">

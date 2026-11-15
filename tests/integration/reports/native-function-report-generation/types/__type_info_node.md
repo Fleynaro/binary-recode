@@ -30,7 +30,8 @@
 union _SLIST_HEADER;
 struct __type_info_node;
 
-#include "types/pdb/_SLIST_HEADER_b98ffd445a67.h"
+
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.e37ce4b778e97bcc04c5b368bbd953d44b5265e6ff87aebcd36800ced80b71ef">
 #ifndef RECODE_TYPE_DECL_3b008c5a16b21389

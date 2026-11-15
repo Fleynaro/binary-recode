@@ -37,6 +37,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagCHANGEKIND : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.72acfccfbbfc51c9246533f923eebcc19e74968cfca6d7bc987fdd0a74f9c16a">

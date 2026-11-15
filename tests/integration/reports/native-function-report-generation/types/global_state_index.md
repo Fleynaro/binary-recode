@@ -33,6 +33,7 @@ namespace __crt_state_management {
 enum class global_state_index : ::std::uint32_t;
 } // namespace __crt_state_management
 
+
 #include "types/builtins.h"
 
 namespace __crt_state_management {

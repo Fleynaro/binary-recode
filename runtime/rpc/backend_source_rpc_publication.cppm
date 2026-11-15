@@ -679,6 +679,24 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Source-file regeneration was cancelled before rendering"));
+        std::shared_ptr<const SourceProjectMetadata> type_metadata;
+        if (selected->value().kind == core::GeneratedSourceFileKind::header) {
+            // Header regeneration runs as a durable background task. Prepare the bounded shared metadata snapshot
+            // once per project revision so each independently rendered file receives the same project-wide cycle
+            // plan; a file-local dependency closure cannot see every edge in a multi-header include cycle.
+            telemetry::Span metadata_span{"source.file.task_type_catalog", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "source"};
+            type_metadata = source_project_metadata(query, false, false, {}, {}, false, true);
+            if (!type_metadata || !type_metadata->all_data_types_loaded)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Source-file regeneration could not prepare the project-wide type dependency plan"));
+            metadata_span.attribute("recode.source.metadata.type_count",
+                                    static_cast<std::int64_t>(type_metadata->data_types.size()));
+            metadata_span.attribute("recode.source.metadata.generated_file_count",
+                                    static_cast<std::int64_t>(type_metadata->generated_source_files.size()));
+            metadata_span.result("project_type_dependency_plan_ready");
+        }
         std::unique_lock path_publication_lock{
             source_file_publication_lock_for(selected->value().relative_path)};
         if (source_cache_generation_id == 0U &&
@@ -688,7 +706,7 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
             return {};
         }
         const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
-        publish_current_generated_source_file(selected->value(), false);
+        publish_current_generated_source_file(selected->value(), false, type_metadata.get());
         // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
         // Re-mark function members after the file and its dependency snapshot are both current; this also covers
         // shared headers, whose renderer does not set the standalone function-file marker itself.
@@ -1199,7 +1217,9 @@ void BackendSourceRpcService::publish_raw_source_file(const core::GeneratedSourc
     publish_materialized_source_file(raw_source_file_snapshot(layout, content, query));
 }
 
-void BackendSourceRpcService::publish_current_generated_source_file(const core::GeneratedSourceFile& file, bool queue_missing_function_artifacts) const {
+void BackendSourceRpcService::publish_current_generated_source_file(
+    const core::GeneratedSourceFile& file, bool queue_missing_function_artifacts,
+    const SourceProjectMetadata* metadata) const {
     telemetry::Span span{"source.file.regenerate", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     span.attribute("recode.source.file.kind", static_cast<std::int64_t>(file.kind));
@@ -1213,7 +1233,7 @@ void BackendSourceRpcService::publish_current_generated_source_file(const core::
         return;
     }
     static_cast<void>(publish_generated_source_header_file_layout(file, std::nullopt, {},
-                                                                  queue_missing_function_artifacts));
+                                                                  queue_missing_function_artifacts, metadata));
     span.result("header_published");
 }
 

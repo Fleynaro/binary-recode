@@ -175,16 +175,9 @@ struct _TEB;
 struct _TEB_ACTIVE_FRAME;
 struct _UNICODE_STRING;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_ACTIVATION_CONTEXT_STACK_4d34af5be848.h"
-#include "types/pdb/_CLIENT_ID_e17bcea6e257.h"
-#include "types/pdb/_GDI_TEB_BATCH_0899ce9ed0c1.h"
-#include "types/pdb/_GROUP_AFFINITY_9b0379b6d34a.h"
-#include "types/pdb/_GUID_a1a02711df3e.h"
-#include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
-#include "types/pdb/_NT_TIB_8b4720aad92a.h"
-#include "types/pdb/_PROCESSOR_NUMBER_32098c0932bd.h"
-#include "types/pdb/_UNICODE_STRING_00d4a26aff45.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.82d454d76cb9ae3fafd398cd4a0bef4c9704e51a58b74f048654bff4e6ca809c">
 #ifndef RECODE_TYPE_DECL_e9123531b5402222

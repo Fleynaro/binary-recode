@@ -31,9 +31,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_4565;
 
-#include "types/builtins.h"
 
 // PDB nested declaration: __crt_cached_ptd_host::cached<unsigned long>
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.5b6c991c6f733f1760acca3493bb48cef0e4e5a61d67ccc34ce091a164dc5cd4">
 #ifndef RECODE_TYPE_DECL_f7f8eec839b82a03
 #define RECODE_TYPE_DECL_f7f8eec839b82a03

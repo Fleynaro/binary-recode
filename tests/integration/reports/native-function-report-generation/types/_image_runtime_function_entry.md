@@ -32,6 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d05c9f0490ff25177598a997b89ca0e52bd5e07f114a698e8cde0ee553cb754d">

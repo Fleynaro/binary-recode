@@ -30,9 +30,10 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct Asset;
 
-#include "types/builtins.h"
 
 // MSVC x64 layout of engine::Asset, including its virtual method table pointer.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.asset">
 #ifndef RECODE_TYPE_DECL_e9f60c86ced775e3
 #define RECODE_TYPE_DECL_e9f60c86ced775e3
@@ -91,6 +92,7 @@ static_assert(offsetof(Asset, id) == 8, "ReCode field offset mismatch: id");
 namespace engine {
 struct Asset_;
 } // namespace engine
+
 
 #include "types/builtins.h"
 

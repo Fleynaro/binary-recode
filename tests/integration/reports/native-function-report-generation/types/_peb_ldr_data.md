@@ -38,8 +38,9 @@
 struct _LIST_ENTRY;
 struct _PEB_LDR_DATA;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_LIST_ENTRY_9ca12a713b00.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.d438d412323d02bbd716f86f7c1d51655ee5e4f8308f1b3d8d257242196d0582">
 #ifndef RECODE_TYPE_DECL_120c186303bf870d

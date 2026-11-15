@@ -31,17 +31,21 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __crt_signal_action_t;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbFunctionType_4414_569ca5d23305.h"
 
 // <recode-type id="type.pdb.named.0d04815a735c72179956cfdaf2fe3f18f57ff358a3c3d70c79a383974ef888b9">
 #ifndef RECODE_TYPE_DECL_2bc1dc8d8f279319
 #define RECODE_TYPE_DECL_2bc1dc8d8f279319
+// Local signature alias for this structure keeps its vtable layout self-contained.
+using recode___crt_signal_action_t_prototype_1 = ::std::uint8_t(*) (int4 param_1);
+
 #pragma pack(push, 1)
 struct alignas(4) __crt_signal_action_t {
     uint4 _exception_number; // offset 0 | No comment
     int4 _signal_number; // offset 4 | No comment
-    PdbFunctionType_4414 _action; // offset 8 | No comment
+    // Prototype: PdbFunctionType_4414 *_action
+    recode___crt_signal_action_t_prototype_1 _action; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

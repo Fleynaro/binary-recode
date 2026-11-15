@@ -33,8 +33,9 @@
 struct _RTL_DRIVE_LETTER_CURDIR;
 struct _STRING;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_STRING_306179b69f6b.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.401d0cbe8c291f88eea074d7196c22d7d54ba46db78f767d6109d0bc11674842">
 #ifndef RECODE_TYPE_DECL_e879a126953d0bc4

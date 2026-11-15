@@ -32,6 +32,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _bcp47_section_delimiter : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.e0d00817d5914b622875899b905e3cfae0fea410e94b10ec326c92eb7c2f980c">

@@ -375,6 +375,10 @@ public:
         // Anonymous GZF function-signature descriptors use an identity-derived alias that is shared across scopes.
         if (uses_synthetic_ghidra_function_type_name(type))
             return name;
+        // A caller may substitute an absolute standard-library spelling when an include-cycle edge was removed;
+        // such a name must stay rooted instead of being captured by the recovered type's namespace.
+        if (name.starts_with("::"))
+            return name;
         const auto name_space =
             render_namespace ? render_namespace(type.namespace_name) : source_namespace_name(type.namespace_name);
         return name_space.empty() ? name : name_space + "::" + name;
@@ -770,6 +774,28 @@ public:
         return "RECODE_TYPE_DECL_" + stable_identity_suffix(identity);
     }
 
+    /// Resolves a typedef chain to an aggregate type that can safely be named through a forward declaration.
+    /// Pointer declarations use this when a named alias appears later in the same generated header.
+    template <typename Resolver>
+    [[nodiscard]] static std::optional<std::string>
+    forward_declarable_aggregate_target(std::string_view type_id, const Resolver& resolver) {
+        std::set<std::string> visited;
+        auto current_id = std::string{type_id};
+        while (visited.emplace(current_id).second) {
+            const auto type = resolver(current_id);
+            if (!type)
+                return std::nullopt;
+            if (type->kind != core::DataTypeKind::typedef_type)
+                return type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::enumeration
+                           ? std::optional<std::string>{current_id}
+                           : std::nullopt;
+            if (type->element_type.empty())
+                return std::nullopt;
+            current_id = type->element_type;
+        }
+        return std::nullopt;
+    }
+
     /// Resolves an ID to a readable source spelling, expanding GZF scalar aliases and pointer/array wrappers.
     /// @param id Stable type identity to resolve.
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
@@ -798,10 +824,19 @@ public:
                                                      const SourceNamespaceNameRenderer& render_namespace = {},
                                                      const SourceTypeNameRenderer& render_type_name = {}) {
         std::set<std::string> active;
+        using ResolvedType = std::remove_cvref_t<decltype(resolver(std::string_view{}))>;
+        std::map<std::string, ResolvedType, std::less<>> resolved_types;
+        const auto resolve_type = [&resolver, &resolved_types](std::string_view type_id) -> ResolvedType {
+            if (const auto cached = resolved_types.find(type_id); cached != resolved_types.end())
+                return cached->second;
+            auto resolved = resolver(type_id);
+            resolved_types.emplace(std::string{type_id}, resolved);
+            return resolved;
+        };
         const auto spelling = [&](const auto& self, std::string_view current_id) -> std::string {
             if (const auto cached = resolved_spellings.find(current_id); cached != resolved_spellings.end())
                 return cached->second;
-            const auto type = resolver(current_id);
+            const auto type = resolve_type(current_id);
             if (!type && is_ghidra_null_type_identity(current_id))
                 return "void_t";
             if (!type)
@@ -811,20 +846,28 @@ public:
             std::string result;
             if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
                 *type->source_archive == "ghidra.gzf") {
-                auto target = resolver(type->element_type);
+                auto target = resolve_type(type->element_type);
                 if (target && target->kind == core::DataTypeKind::function_definition && target->source_archive &&
                     *target->source_archive == "ghidra.gzf")
                     // The generated GZF function-definition alias is itself a function-pointer alias.
                     result = qualified_name(*target, render_namespace, render_type_name);
+                else if (const auto aggregate_target =
+                             forward_declarable_aggregate_target(type->element_type, resolve_type))
+                    // A pointer can name a forward-declared aggregate directly when its typedef alias appears later.
+                    result = self(self, *aggregate_target) + "*";
                 else
                     result = self(self, type->element_type) + "*";
             } else if (type->kind == core::DataTypeKind::pointer) {
-                const auto target = resolver(type->element_type);
+                const auto target = resolve_type(type->element_type);
                 // Function-definition aliases are emitted as function-pointer aliases. The first pointer wrapper
                 // represents that pointer already; only additional pointer levels need another `*`.
-                result = target && target->kind == core::DataTypeKind::function_definition
-                             ? self(self, type->element_type)
-                             : self(self, type->element_type) + "*";
+                if (target && target->kind == core::DataTypeKind::function_definition)
+                    result = self(self, type->element_type);
+                else if (const auto aggregate_target =
+                             forward_declarable_aggregate_target(type->element_type, resolve_type))
+                    result = self(self, *aggregate_target) + "*";
+                else
+                    result = self(self, type->element_type) + "*";
             } else if (type->kind == core::DataTypeKind::array)
                 result = self(self, type->element_type) +
                          (type->element_count == 0U ? "[]" : "[" + std::to_string(type->element_count) + "]");
@@ -894,7 +937,9 @@ public:
                                              ? "(*" + current_declarator + ")"
                                              : "*" + current_declarator;
                 }
-                result = self(self, type->element_type, std::move(current_declarator));
+                const auto aggregate_target =
+                    forward_declarable_aggregate_target(type->element_type, resolver);
+                result = self(self, aggregate_target.value_or(type->element_type), std::move(current_declarator));
             } else if (type->kind == core::DataTypeKind::array) {
                 current_declarator +=
                     type->element_count == 0U ? "[]" : "[" + std::to_string(type->element_count) + "]";

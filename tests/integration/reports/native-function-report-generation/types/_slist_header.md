@@ -32,8 +32,9 @@
 struct PdbNestedType_7025;
 union _SLIST_HEADER;
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbNestedType_7025_dfa9a6ccea28.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.5be79252e409529ade51348da34e62ea69488db25e09c7feb0629c8478290b85">
 #ifndef RECODE_TYPE_DECL_b3bcbce553f04151

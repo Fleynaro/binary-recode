@@ -48,6 +48,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _tagPARSEACTION : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.9dc33d2c94c53ec00174b5d59febb0d36c51e0a2df0326d2c96ca08f3c60ac70">

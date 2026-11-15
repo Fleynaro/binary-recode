@@ -33,6 +33,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _EXCEPTION_DISPOSITION : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.14383740552caaa45db13b7964cf4d5057bf9641dd7e58359eb6b967a8d7a8a0">

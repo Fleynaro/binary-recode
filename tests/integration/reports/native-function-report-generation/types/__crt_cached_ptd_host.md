@@ -36,22 +36,21 @@
 struct PdbNestedType_4565;
 struct PdbNestedType_4607;
 struct __acrt_ptd;
-struct __crt_cached_ptd_host_;
+struct __crt_cached_ptd_host__;
 struct __crt_locale_pointers_;
 namespace crt_cached_ptd_host_ns {
 enum class locale_status : ::std::uint8_t;
 } // namespace crt_cached_ptd_host_ns
 
+
 #include "types/builtins.h"
-#include "types/pdb/PdbNestedType_4565_a972ea539229.h"
-#include "types/pdb/PdbNestedType_4607_a2a6eaeb5d1f.h"
-#include "types/pdb/__crt_locale_pointers_bffd217d7736.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354">
 #ifndef RECODE_TYPE_DECL_3743bb1ae55e803f
 #define RECODE_TYPE_DECL_3743bb1ae55e803f
 #pragma pack(push, 1)
-struct alignas(8) __crt_cached_ptd_host_ {
+struct alignas(8) __crt_cached_ptd_host__ {
     __acrt_ptd *_ptd; // offset 0 | No comment
     uint8 _current_global_state_index; // offset 8 | No comment
     bool _current_global_state_index_valid; // offset 16 | No comment

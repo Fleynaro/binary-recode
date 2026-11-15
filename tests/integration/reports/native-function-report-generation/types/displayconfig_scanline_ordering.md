@@ -35,6 +35,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class DISPLAYCONFIG_SCANLINE_ORDERING : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.2f442b4332bbe40cc994521528593a49ac0929b39b018312aa0a1242ccb531c7">

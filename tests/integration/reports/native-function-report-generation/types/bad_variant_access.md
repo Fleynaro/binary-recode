@@ -32,7 +32,8 @@ namespace std_ {
 struct bad_variant_access;
 } // namespace std_
 
-#include "types/pdb/__std_exception_data_6fefcd1c4ed4.h"
+
+#include "types/pdb/_global/_global.h"
 
 namespace std_ {
 // <recode-type id="type.pdb.named.b87b82112a7c891da5c80fc662c06676c3fde8afe87a11f0007e4df9af104d17">

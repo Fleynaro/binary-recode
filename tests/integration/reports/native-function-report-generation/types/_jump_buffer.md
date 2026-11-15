@@ -53,8 +53,9 @@
 struct _JUMP_BUFFER;
 struct _SETJMP_FLOAT128;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_SETJMP_FLOAT128_e41d1d9e2e08.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.d4de7eb62c2e1e91fd8d865989002e1d6181a8e640f0618b9ffd6b097fbd8f0c">
 #ifndef RECODE_TYPE_DECL_fe7e7915d21021ab

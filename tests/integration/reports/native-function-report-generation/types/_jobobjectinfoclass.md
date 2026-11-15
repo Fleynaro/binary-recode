@@ -109,6 +109,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class _JOBOBJECTINFOCLASS : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d0a2eafbbe2730a6fb964b3d941b36b9dd858c2f92dc3baf3b253843d79c9ed0">

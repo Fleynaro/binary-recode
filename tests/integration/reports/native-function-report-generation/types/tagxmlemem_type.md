@@ -36,6 +36,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class tagXMLEMEM_TYPE : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.057decd7c15cc84d2487fd8049640ae2af48e1276d402172e72f0a9d23cd5a4f">

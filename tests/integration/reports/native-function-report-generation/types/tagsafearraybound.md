@@ -30,6 +30,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct tagSAFEARRAYBOUND;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.d418f4927283a1e107017198d9120c83db72791cef2755f2adb37e2cd982f53b">

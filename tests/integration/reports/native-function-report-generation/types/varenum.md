@@ -81,6 +81,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class VARENUM : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.b01f5326987f5b13abebd6bc557c83ac5466ce6a56ed3c380b99acb08287a3d3">

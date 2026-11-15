@@ -34,6 +34,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 enum class SE_WS_APPX_SIGNATURE_ORIGIN : ::std::int32_t;
 
+
 #include "types/builtins.h"
 
 // <recode-type id="type.pdb.named.8e80442e870bea0f05820513533aa5b8249d356f132b2cd925ac06f34cab9688">

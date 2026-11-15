@@ -86,9 +86,9 @@ struct tagDEC;
 struct tagSAFEARRAY;
 struct tagVARIANT;
 
+
 #include "types/builtins.h"
-#include "types/pdb/tagCY_f4e9b2190d04.h"
-#include "types/pdb/tagDEC_de8a64ef33ed.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.c84250e745ea7a4d45f2cb463d648019a22652f55fb4f786e2d7121285dadfb5">
 #ifndef RECODE_TYPE_DECL_6273372a495dc896

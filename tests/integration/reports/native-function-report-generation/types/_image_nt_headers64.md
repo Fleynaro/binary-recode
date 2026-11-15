@@ -33,9 +33,9 @@ struct _IMAGE_FILE_HEADER;
 struct _IMAGE_NT_HEADERS64;
 struct _IMAGE_OPTIONAL_HEADER64;
 
+
 #include "types/builtins.h"
-#include "types/pdb/_IMAGE_FILE_HEADER_02b70d4982b6.h"
-#include "types/pdb/_IMAGE_OPTIONAL_HEADER64_1b8e8faa32a2.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.b2950c1a41f8bd6630e61f9c1c21b8527b0bb6396533050b767d333ca2bc8de6">
 #ifndef RECODE_TYPE_DECL_7a1798240dcc3a49
