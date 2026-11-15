@@ -1197,6 +1197,22 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_EQ(type_usage_text.find("Type ID"), std::string_view::npos) << filename;
             EXPECT_EQ(type_usage_text.find(") `type."), std::string_view::npos) << filename;
         }
+        if (filename == "FUN_140001C30.md") {
+            const auto code_begin = markdown.find("```c\n", decompiled_section);
+            ASSERT_NE(code_begin, std::string::npos) << markdown;
+            const auto code_content_begin = code_begin + std::string_view{"```c\n"}.size();
+            const auto code_end = markdown.find("\n```", code_content_begin);
+            ASSERT_NE(code_end, std::string::npos) << markdown;
+            const std::regex array_initialization{
+                R"(([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*0\s*\]\s*=\s*(?:0x0*29|41)\s*;\s*\1\s*\[\s*1\s*\]\s*=\s*7\s*;\s*\1\s*\[\s*2\s*\]\s*=\s*(?:0x0*17|23)\s*;\s*\1\s*\[\s*3\s*\]\s*=\s*9\s*;\s*\1\s*\[\s*4\s*\]\s*=\s*(?:0x0*12|18)\s*;)",
+                std::regex_constants::icase};
+            EXPECT_TRUE(std::regex_search(markdown.begin() + static_cast<std::ptrdiff_t>(code_content_begin),
+                                          markdown.begin() + static_cast<std::ptrdiff_t>(code_end),
+                                          array_initialization))
+                << "fixture_entry must recover array element assignments for 0x29, 7, 0x17, 9, and 0x12; "
+                   "local variable spelling is intentionally unconstrained:\n"
+                << markdown.substr(code_content_begin, code_end - code_content_begin);
+        }
         constexpr std::string_view function_type_link_start{"](types/"};
         for (auto link = markdown.find(function_type_link_start); link != std::string::npos;
              link = markdown.find(function_type_link_start, link + function_type_link_start.size())) {
