@@ -36,22 +36,81 @@ TEST(SourceMaterializationTextRewrite, PreservesCommentsAndAdjacentStringLiteral
         << text;
 }
 
-TEST(SourceMaterializationTextRewrite, RewritesImportedFunctionCallsButPreservesOtherText) {
+TEST(SourceMaterializationTextRewrite, LeavesUnresolvedImportCallsVisibleAndPreservesOtherText) {
     std::string text =
         "void f() { __imp_GetTickCount(); __imp_pointer; // __imp_CommentedOut()\n"
         "const char* text = \"__imp_StringLiteral()\"; (*__imp_GetCurrentProcessId)(); }\n";
 
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text));
-    EXPECT_NE(text.find("::recode_materialized_import_detail::function(__imp_GetTickCount)();"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("::recode_materialized_import_detail::function(__imp_GetCurrentProcessId)();"),
-              std::string::npos)
-        << text;
-    EXPECT_EQ(text.find("(*__imp_GetCurrentProcessId)"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text));
+    EXPECT_NE(text.find("__imp_GetTickCount();"), std::string::npos) << text;
+    EXPECT_NE(text.find("(*__imp_GetCurrentProcessId)();"), std::string::npos) << text;
     EXPECT_NE(text.find("__imp_pointer;"), std::string::npos) << text;
     EXPECT_NE(text.find("// __imp_CommentedOut()"), std::string::npos) << text;
     EXPECT_NE(text.find("\"__imp_StringLiteral()\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RewritesVerifiedImportCallsToDirectFunctionNames) {
+    std::string text =
+        "void f() { __imp_WriteFile(file, buffer, count, written, nullptr); "
+        "(*__imp_ReadFile)(file, buffer, count, read, nullptr); "
+        "// __imp_WriteFile(fake); const char* s = \"__imp_WriteFile(fake)\"; }\n";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"WriteFile", "WriteFile", "KERNEL32.DLL", "types/kernel32.h"},
+        {"ReadFile", "ReadFile", "KERNEL32.DLL", "types/kernel32.h"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("WriteFile(file, buffer, count, written, nullptr);"), std::string::npos) << text;
+    EXPECT_NE(text.find("ReadFile(file, buffer, count, read, nullptr);"), std::string::npos) << text;
+    EXPECT_EQ(text.find("recode_materialized_import_detail"), std::string::npos) << text;
+    EXPECT_NE(text.find("// __imp_WriteFile(fake)"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"__imp_WriteFile(fake)\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, MaterializesHiddenAggregateReturnStorageForValueReturns) {
+    std::string text =
+        "result_type __cdecl build_result(int value) {\n"
+        "  rethidden->error_code = value;\n"
+        "  if (value == 0) return rethidden;\n"
+        "  return rethidden;\n"
+        "}\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::materialize_hidden_return_storage(
+        text, "build_result", "result_type __recode_return_storage"));
+    EXPECT_NE(text.find("result_type __recode_return_storage{};\n  auto* rethidden = &__recode_return_storage;"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("if (value == 0) return *rethidden;"), std::string::npos) << text;
+    EXPECT_NE(text.find("return *rethidden;"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RewritesGhidraByteSubpieceAccessesToPortableExtraction) {
+    std::string text =
+        "void f() { auto value = buffer[0]._1_1_; auto other = word._1_1_; "
+        "// ignored._1_1_\n const char* s = \"text._1_1_\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_byte_subpiece_accesses(text, 4096U));
+    EXPECT_NE(text.find("static_cast<::std::uint8_t>((static_cast<::std::uint64_t>(buffer[0]) >> 8U) & 0xffU)"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("static_cast<::std::uint8_t>((static_cast<::std::uint64_t>(word) >> 8U) & 0xffU)"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// ignored._1_1_"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"text._1_1_\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, CastsVerifiedImportArgumentsToMigratedPrototypeTypes) {
+    std::string text =
+        "void f() { __imp_WriteFile((void_t*)file, make(buffer, size), count, (void_t*)written, 0); }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"WriteFile", "KERNEL32_DLL::WriteFile", "KERNEL32.DLL", "types/kernel32.h",
+         {"HANDLE", "LPCVOID", "DWORD", "LPDWORD", "LPOVERLAPPED"}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("KERNEL32_DLL::WriteFile((HANDLE)((void_t*)file),(LPCVOID)( make(buffer, size)),"
+                        "(DWORD)( count),(LPDWORD)( (void_t*)written),(LPOVERLAPPED)( 0))"),
+              std::string::npos)
+        << text;
 }
 
 TEST(SourceMaterializationTextRewrite, FindsMultidimensionalArrayDeclarationButNotUseSites) {

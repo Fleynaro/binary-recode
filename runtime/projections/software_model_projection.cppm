@@ -2855,6 +2855,55 @@ public:
         return result;
     }
 
+    /// Resolves current function snapshots for one bounded exact-name set in a set-oriented SQLite query.
+    /// @param names Exact function names extracted from the current decompiled source buffer.
+    /// @return Matching snapshots in stable name/identity order, or a bounded storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::FunctionSnapshot>>
+    function_snapshots_by_name(std::span<const std::string> names) const override {
+        telemetry::Span span{"projection.function_snapshots_by_name", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_name_count", static_cast<std::int64_t>(names.size()));
+        if (names.size() > core::contracts::maximum_function_name_lookup_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function name lookup exceeds its 64-name limit");
+            span.fail(error, "validate_name_batch");
+            return std::unexpected(error);
+        }
+        const auto query = entity_query_handle();
+        if (!query) {
+            log_entity_query_failure("function_snapshots_by_name", query.error());
+            span.fail(query.error(), "open_entity_reader");
+            return std::unexpected(query.error());
+        }
+        const auto events = (*query)->functions_by_name(names);
+        if (!events) {
+            log_entity_query_failure("function_snapshots_by_name", events.error());
+            span.fail(events.error(), "select_function_names");
+            return std::unexpected(events.error());
+        }
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(events->size());
+        for (const auto& event : *events) {
+            auto function = decode_function_entity_row(event, false);
+            if (!function) {
+                log_entity_query_failure("function_snapshots_by_name_decode", function.error());
+                span.fail(function.error(), "decode_function_names");
+                return std::unexpected(function.error());
+            }
+            result.push_back(std::move(*function));
+        }
+        if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated) {
+            span.fail(hydrated.error(), "resolve_function_namespace_names");
+            return std::unexpected(hydrated.error());
+        }
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.name, left.key.entity.value()) < std::tie(right.name, right.key.entity.value());
+        });
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result(result.empty() ? "no_matches" : "loaded_batch");
+        return result;
+    }
+
     /// Resolves one bounded set of function navigation metadata from the current entity index.
     /// @param entity_ids Stable function identities selected by the caller's bounded page.
     /// @return Existing functions ordered by identity, or a storage/event integrity diagnostic.

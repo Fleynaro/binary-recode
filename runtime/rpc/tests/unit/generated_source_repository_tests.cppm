@@ -447,6 +447,20 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         (project_root / "outside.h").generic_string(), project_root.generic_string()));
 }
 
+/// Verifies Ghidra's sanitized `KERNEL32_DLL` namespace still maps to the conventional per-library include name.
+TEST(RuntimeRpcGeneratedSourceRepository, UsesDllIdentityAsPerLibraryHeaderName) {
+    core::FunctionSnapshot imported;
+    imported.external = true;
+    imported.name = "WriteFile";
+    imported.namespace_name = "KERNEL32_DLL";
+    EXPECT_EQ(source::GeneratedSourceRepository::imported_library_header_relative_path(imported).generic_string(),
+              "types/kernel32.h");
+
+    imported.namespace_name = "WS2_32_DLL::Nested";
+    EXPECT_EQ(source::GeneratedSourceRepository::imported_library_header_relative_path(imported).generic_string(),
+              "types/ws2_32.h");
+}
+
 /// Verifies default global declarations use stable shard paths and normalized location lookup.
 TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices) {
     EXPECT_EQ(source::GeneratedSourceRepository::default_global_file_member_limit, 1000U);

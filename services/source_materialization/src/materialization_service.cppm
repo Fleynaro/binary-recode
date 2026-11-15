@@ -98,6 +98,7 @@ public:
         constexpr std::size_t maximum_edits = 32768U;
         constexpr std::size_t maximum_edit_text_bytes = 8U * mib;
         constexpr std::size_t maximum_rewrite_work_bytes = 512U * mib;
+        constexpr std::size_t maximum_import_bindings = 4096U;
         if (request.maximum_source_bytes == 0U || request.maximum_output_bytes == 0U || request.maximum_edits == 0U ||
             request.maximum_edit_text_bytes == 0U || request.maximum_rewrite_work_bytes == 0U ||
             request.maximum_source_bytes > maximum_source_bytes ||
@@ -108,7 +109,8 @@ public:
                                                "Function text-rewrite budgets exceed the service hard limits",
                                                {}});
         if (request.source.size() > request.maximum_source_bytes ||
-            request.source.size() > request.maximum_output_bytes || request.edits.size() > request.maximum_edits)
+            request.source.size() > request.maximum_output_bytes || request.edits.size() > request.maximum_edits ||
+            request.imported_function_calls.size() > maximum_import_bindings)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function text-rewrite input exceeds its configured budget",
                                                {}});
@@ -127,6 +129,14 @@ public:
                                                    "Function text-rewrite edit text exceeds its byte budget",
                                                    {}});
         }
+        for (const auto& binding : request.imported_function_calls)
+            if (binding.imported_symbol_name.empty() || binding.call_name.empty() || binding.library_name.empty() ||
+                binding.imported_symbol_name.size() > 4096U || binding.call_name.size() > 4096U ||
+                binding.library_name.size() > 4096U || binding.library_header_path.size() > 4096U ||
+                !add_edit_bytes(binding.imported_symbol_name.size()) || !add_edit_bytes(binding.call_name.size()) ||
+                !add_edit_bytes(binding.library_name.size()) || !add_edit_bytes(binding.library_header_path.size()))
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Imported function binding exceeds the text budget", {}});
 
         auto source = std::move(request.source);
         std::size_t estimated_work_bytes{};
@@ -190,6 +200,14 @@ public:
                                         "Could not find a generated local declaration for " + edit.target,
                                         {}});
                     break;
+                case core::SourceMaterializationFunctionTextEditKind::hidden_return_storage:
+                    if (!add_work(2U))
+                        return work_limit_error();
+                    if (!output_fits_after_single_insertion(edit.replacement.size() + 128U))
+                        return output_limit_error();
+                    static_cast<void>(SourceTextRewriter::materialize_hidden_return_storage(
+                        source, edit.function_name, edit.replacement));
+                    break;
                 case core::SourceMaterializationFunctionTextEditKind::function_declaration:
                     if (!add_work(2U))
                         return work_limit_error();
@@ -249,6 +267,14 @@ public:
                 }
             }
         }
+        if (!request.imported_function_calls.empty()) {
+            if (!add_work(2U))
+                return work_limit_error();
+            static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
+                source, request.imported_function_calls));
+            if (source.size() > request.maximum_output_bytes)
+                return output_limit_error();
+        }
         return core::SourceMaterializationFunctionTextRewrite{std::move(source), has_scoped_msvc_global_names};
     }
 
@@ -275,6 +301,13 @@ public:
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function-source composition input exceeds its configured budget",
                                                {}});
+        if (request.imported_function_calls.size() > 4096U)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function-source imported-call bindings exceed their 4096-entry limit",
+                                               {}});
+        if (!request.imported_function_calls.empty())
+            static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
+                request.source, request.imported_function_calls));
         if (request.signature != nullptr && request.signature->parameters.size() > maximum_signature_parameters)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function signature exceeds the source-comment parameter budget",
@@ -298,7 +331,8 @@ public:
             (!request.own_header_path.empty() &&
              request.function_type_header_paths.size() > request.maximum_include_count) ||
             !add_collection(request.callee_header_paths.size(), request.callee_header_paths) ||
-            !add_collection(request.global_header_paths.size(), request.global_header_paths))
+            !add_collection(request.global_header_paths.size(), request.global_header_paths) ||
+            !add_collection(request.imported_library_header_paths.size(), request.imported_library_header_paths))
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function-source include input exceeds its count or text budget",
                                                {}});
@@ -348,7 +382,8 @@ public:
                 core::Error{core::DiagnosticCode::invalid_argument, "Function-source type header path is invalid", {}});
         }
         if (!append_project_headers(request.callee_header_paths) ||
-            !append_project_headers(request.global_header_paths))
+            !append_project_headers(request.global_header_paths) ||
+            !append_project_headers(request.imported_library_header_paths))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source project header path is invalid", {}});
         includes.push_back('\n');
@@ -2269,6 +2304,17 @@ private:
             const auto source = artifact != artifacts_by_id.end() ? std::string_view{artifact->second->source}
                                                                   : std::string_view{decompilation->second->c_source};
             collect_source_includes(source, input.file.relative_path);
+            if (artifact != artifacts_by_id.end()) {
+                for (const auto& imported_header : artifact->second->imported_library_header_paths) {
+                    const std::filesystem::path path{imported_header};
+                    if (imported_header.empty() || imported_header.find_first_of("\"\r\n") != std::string::npos ||
+                        path.is_absolute() || path.has_root_name() ||
+                        std::ranges::any_of(path, [](const auto& component) { return component == ".."; }))
+                        return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                           "Imported library header path is invalid", {}});
+                    includes.emplace("#include \"" + path.generic_string() + "\"");
+                }
+            }
             auto definition = artifact != artifacts_by_id.end()
                                   ? std::string{source}
                                   : GeneratedSourceTextBuilder::render_function_definition(mapped_function, source,
@@ -2281,7 +2327,14 @@ private:
             }
             definition = remove_source_includes(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
-            static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(definition));
+            constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;
+            static_cast<void>(SourceTextRewriter::rewrite_byte_subpiece_accesses(
+                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
+                definition, artifact != artifacts_by_id.end()
+                                ? std::span<const core::SourceMaterializationImportedFunctionCall>{
+                                      artifact->second->imported_function_calls}
+                                : std::span<const core::SourceMaterializationImportedFunctionCall>{}));
             bool adapted_c_string_returns{};
             if (signature && render_context.find_type && render_context.source_type_spelling) {
                 const auto* return_type = render_context.find_type(signature->return_type.value());

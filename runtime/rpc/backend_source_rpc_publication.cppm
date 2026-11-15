@@ -471,8 +471,9 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
     std::vector<core::GeneratedSourceFileMember> members;
     members.reserve(functions.size() * 2U);
     for (const auto& function : functions) {
-        members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
-                           core::GeneratedSourceEntityRole::definition});
+        if (!function.external)
+            members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                               core::GeneratedSourceEntityRole::definition});
         members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
                            core::GeneratedSourceEntityRole::declaration});
     }
@@ -487,6 +488,7 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
         core::GeneratedSourceFileMember member;
         std::string path;
         core::GeneratedSourceFileKind kind{core::GeneratedSourceFileKind::implementation};
+        bool grouped{};
     };
     std::vector<PendingFile> pending_files;
     pending_files.reserve(functions.size() * 2U);
@@ -498,19 +500,26 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
                                                           function.key.entity.value(),
                                                           core::GeneratedSourceEntityRole::declaration};
         const bool has_definition_owner = owned_members.contains(definition);
-        if (!has_definition_owner) {
+        if (!function.external && !has_definition_owner) {
             pending_files.push_back({definition,
                                      source::GeneratedSourceRepository::function_source_relative_path(
                                          function, ".cpp", context_.query_state.project_function_count)
                                          .generic_string(),
-                                     core::GeneratedSourceFileKind::implementation});
+                                     core::GeneratedSourceFileKind::implementation,
+                                     false});
         }
-        if (!owned_members.contains(declaration) && !has_definition_owner) {
-            pending_files.push_back({declaration,
-                                     source::GeneratedSourceRepository::function_source_relative_path(
-                                         function, ".h", context_.query_state.project_function_count)
-                                         .generic_string(),
-                                     core::GeneratedSourceFileKind::header});
+        if (!owned_members.contains(declaration) && (function.external || !has_definition_owner)) {
+            const auto declaration_path = function.external
+                                              ? source::GeneratedSourceRepository::imported_library_header_relative_path(
+                                                    function)
+                                              : source::GeneratedSourceRepository::function_source_relative_path(
+                                                    function, ".h", context_.query_state.project_function_count);
+            if (declaration_path.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "An external function has no valid Ghidra library namespace for its generated header"));
+            pending_files.push_back({declaration, declaration_path.generic_string(),
+                                     core::GeneratedSourceFileKind::header, function.external});
         }
     }
 
@@ -592,6 +601,7 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
         }
         if (!std::ranges::contains(target.members, pending.member))
             target.members.push_back(pending.member);
+        target.group_by_namespace = target.group_by_namespace || pending.grouped;
         if (const auto invalid = core::validate_generated_source_file(target))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, *invalid));
         files_to_upsert.insert_or_assign(target.id, std::move(target));

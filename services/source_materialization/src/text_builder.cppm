@@ -1553,6 +1553,12 @@ public:
                       "::std::uint32_t low) noexcept {\n"
                       "    return (static_cast<::std::uint64_t>(high) << 32U) | "
                       "static_cast<::std::uint64_t>(low);\n"
+                      "}\n"
+                      "\n// Reconstructs the 16-bit value formed from two 8-bit decompiler operands.\n"
+                      "[[nodiscard]] constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, "
+                      "::std::uint8_t low) noexcept {\n"
+                      "    return static_cast<::std::uint16_t>((static_cast<::std::uint16_t>(high) << 8U) | "
+                      "static_cast<::std::uint16_t>(low));\n"
                       "}\n";
         }
         if (relative_path == "types/builtins.h") {
@@ -1630,27 +1636,6 @@ public:
                       "\n// The AVX non-temporal store userop preserves the transferred vector value.\n"
                       "template <typename T>\n"
                       "[[nodiscard]] inline T vmovntdq_avx(T value) noexcept { return value; }\n";
-            result += "\n// Generic x64 IAT call adapter for read-only materialized sources.\n"
-                      "namespace recode_materialized_import_detail {\n"
-                      "struct result {\n"
-                      "    ::std::uint64_t bits;\n"
-                      "    template <typename T>\n"
-                      "        requires (sizeof(T) <= sizeof(::std::uint64_t) &&\n"
-                      "                  (requires(::std::uint64_t value) { static_cast<T>(value); } ||\n"
-                      "                   requires(::std::uint64_t value) { reinterpret_cast<T>(value); }))\n"
-                      "    constexpr operator T() const noexcept {\n"
-                      "        if constexpr (requires { static_cast<T>(bits); })\n"
-                      "            return static_cast<T>(bits);\n"
-                      "        else\n"
-                      "            return reinterpret_cast<T>(bits);\n"
-                      "    }\n"
-                      "};\n"
-                      "static_assert(sizeof(result) == sizeof(::std::uint64_t));\n"
-                      "using function_type = result(...);\n"
-                      "[[nodiscard]] inline function_type* function(void* slot) noexcept {\n"
-                      "    return reinterpret_cast<function_type*>(slot);\n"
-                      "}\n"
-                      "} // namespace recode_materialized_import_detail\n";
         }
         qualify_standard_namespace(result);
         return result;
@@ -2555,7 +2540,8 @@ public:
             type_includes.emplace_back("types/builtins.h");
             std::ranges::sort(type_includes);
         }
-        std::string header = "#pragma once\n\n";
+        std::string header = "#pragma once\n";
+        header.push_back('\n');
         if (uses_imported_functions)
             header += "#include \"globals/default.h\"\n";
         for (const auto& include_path : type_includes)
@@ -2590,11 +2576,38 @@ public:
                                           : TypeRendering::source_function_declaration_name(
                                                 function.name, function.namespace_name, false,
                                                 context.source_namespace_name);
-        const auto body = platform_declares_function
-                              ? std::string{}
-                              : (signature ? function_comment_text(*signature) : std::string{}) +
-                                    (header_declaration.empty() ? "void " + declaration_name + "();\n"
-                                                                : header_declaration + ";\n");
+        auto body = platform_declares_function
+                        ? std::string{}
+                        : (signature ? function_comment_text(*signature) : std::string{}) +
+                              (header_declaration.empty() ? "void " + declaration_name + "();\n"
+                                                          : header_declaration + ";\n");
+        if (function.external && signature && !header_declaration.empty() && !platform_declares_function) {
+            const auto escape_literal = [](std::string_view value) {
+                std::string escaped;
+                escaped.reserve(value.size());
+                for (const unsigned char character : value) {
+                    if (character == '\\' || character == '"')
+                        escaped.push_back('\\');
+                    if (character == '\r' || character == '\n')
+                        escaped.push_back(' ');
+                    else if (character >= 0x20U)
+                        escaped.push_back(static_cast<char>(character));
+                    else
+                        escaped.push_back('?');
+                }
+                return escaped;
+            };
+            const auto qualified_name = TypeRendering::source_qualified_function_name(
+                function.name, function.namespace_name, context.source_namespace_name);
+            std::string inline_declaration = header_declaration;
+            if (inline_declaration.starts_with("[[noreturn]] "))
+                inline_declaration.insert(std::string_view{"[[noreturn]] "}.size(), "inline ");
+            else
+                inline_declaration.insert(0U, "inline ");
+            body = (signature ? function_comment_text(*signature) : std::string{}) + inline_declaration +
+                   " { throw \"No implementation for imported API " + escape_literal(qualified_name) +
+                   "\"; }\n";
+        }
         auto result = header + TypeRendering::open_source_namespace(function_namespace) + body +
                       TypeRendering::close_source_namespace(function_namespace);
         qualify_standard_namespace(result);

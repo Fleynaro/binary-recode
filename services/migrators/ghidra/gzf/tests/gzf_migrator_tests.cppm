@@ -1060,6 +1060,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::string named_global_payload;
     bool normalized_void_type_found{};
     bool function_signature_link_found{};
+    bool imported_write_file_library_preserved{};
     bool one_byte_ret_body_range_found{};
     std::size_t default_return_sentinel_count{};
     bool generated_source_file_found{};
@@ -1124,6 +1125,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             EXPECT_NE(payload.value("return_type_id", std::string{}), "ghidra.type.0") << payload.dump();
             EXPECT_FALSE(name.empty()) << entity.source_id;
             ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
+            imported_write_file_library_preserved |=
+                name == "WriteFile" && payload.value("external", false) &&
+                payload.value("namespace", std::string{}) == "KERNEL32.DLL";
             ASSERT_TRUE(payload.at("body_ranges").is_array()) << entity.source_id;
             for (const auto& range : payload.at("body_ranges")) {
                 ASSERT_TRUE(range.is_object()) << entity.source_id << ": " << range.dump();
@@ -1378,6 +1382,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(normalized_void_type_found);
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    EXPECT_TRUE(imported_write_file_library_preserved)
+        << "The GZF External Manager library namespace must survive function normalization";
     EXPECT_TRUE(one_byte_ret_body_range_found)
         << "Ghidra's one-byte RET function must retain its authoritative body range in the normalized snapshot";
     EXPECT_GT(default_return_sentinel_count, 0U)

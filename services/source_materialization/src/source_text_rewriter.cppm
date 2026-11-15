@@ -249,6 +249,44 @@ public:
         return true;
     }
 
+    /// Reifies Ghidra's hidden structure-return pointer when the emitted C++ signature returns the structure by value.
+    /// @param source Native function source using `rethidden->field` and `return rethidden;`.
+    /// @param function_name Function whose body owns the hidden return storage.
+    /// @param return_object_declaration Canonical declaration, for example `result_type __recode_return_storage`.
+    /// @return True when the hidden return object was materialized.
+    [[nodiscard]] static bool materialize_hidden_return_storage(std::string& source,
+                                                                std::string_view function_name,
+                                                                std::string_view return_object_declaration) {
+        if (function_name.empty() || return_object_declaration.empty())
+            return false;
+        const auto function_name_offset = source.find(TypeRendering::source_function_identifier(function_name));
+        if (function_name_offset == std::string::npos)
+            return false;
+        const auto body_open = source.find('{', function_name_offset + function_name.size());
+        if (body_open == std::string::npos)
+            return false;
+        const auto body_close = source.rfind('}');
+        if (body_close == std::string::npos || body_close <= body_open)
+            return false;
+        const std::string_view body{source.data() + body_open + 1U, body_close - body_open - 1U};
+        if (body.find("rethidden->") == std::string_view::npos ||
+            body.find("return rethidden;") == std::string_view::npos ||
+            body.find("__recode_return_storage") != std::string_view::npos)
+            return false;
+
+        const std::string insertion = "\n  " + std::string{return_object_declaration} +
+                                      "{};\n  auto* rethidden = &__recode_return_storage;";
+        source.insert(body_open + 1U, insertion);
+        std::size_t cursor = body_open + 1U + insertion.size();
+        constexpr std::string_view old_return{"return rethidden;"};
+        constexpr std::string_view new_return{"return *rethidden;"};
+        while ((cursor = source.find(old_return, cursor)) != std::string::npos && cursor < body_close + insertion.size()) {
+            source.replace(cursor, old_return.size(), new_return);
+            cursor += new_return.size();
+        }
+        return true;
+    }
+
     /// Finds the exact identifier token for a local declaration inside one generated function body.
     /// @param source Generated C++ text that may contain the selected local declaration.
     /// @param function_name Function declaration name used to begin scanning inside its body.
@@ -656,6 +694,89 @@ public:
         return changed;
     }
 
+    /// Rewrites Ghidra's little-endian one-byte subpiece member (`value._1_1_`) into a C++ byte extraction.
+    /// @param source Native C source emitted by the decompiler.
+    /// @param maximum_output_bytes Hard output bound for expanded expressions.
+    /// @return True when one or more code expressions were rewritten.
+    [[nodiscard]] static bool rewrite_byte_subpiece_accesses(std::string& source, std::size_t maximum_output_bytes) {
+        constexpr std::string_view suffix{"._1_1_"};
+        bool changed{};
+        std::size_t cursor{};
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto end = source.find('\n', cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            if (source.compare(cursor, suffix.size(), suffix) != 0) {
+                ++cursor;
+                continue;
+            }
+
+            const auto dot = cursor;
+            auto operand_end = dot;
+            while (operand_end != 0U && std::isspace(static_cast<unsigned char>(source[operand_end - 1U])) != 0)
+                --operand_end;
+            auto operand_start = operand_end;
+            const auto is_identifier_character = [](char value) {
+                return std::isalnum(static_cast<unsigned char>(value)) != 0 || value == '_';
+            };
+            if (operand_start != 0U && source[operand_start - 1U] == ']') {
+                std::size_t depth{};
+                do {
+                    --operand_start;
+                    if (source[operand_start] == ']')
+                        ++depth;
+                    else if (source[operand_start] == '[')
+                        --depth;
+                } while (operand_start != 0U && depth != 0U);
+                if (depth != 0U) {
+                    cursor += suffix.size();
+                    continue;
+                }
+                while (operand_start != 0U && is_identifier_character(source[operand_start - 1U]))
+                    --operand_start;
+            } else {
+                while (operand_start != 0U && is_identifier_character(source[operand_start - 1U]))
+                    --operand_start;
+            }
+            if (operand_start == operand_end ||
+                (operand_start != 0U && is_identifier_character(source[operand_start - 1U]))) {
+                cursor += suffix.size();
+                continue;
+            }
+
+            const auto operand = source.substr(operand_start, operand_end - operand_start);
+            const auto replacement = "static_cast<::std::uint8_t>((static_cast<::std::uint64_t>(" + operand +
+                                     ") >> 8U) & 0xffU)";
+            const auto removed_bytes = operand_end - operand_start + suffix.size();
+            if (source.size() - removed_bytes > maximum_output_bytes ||
+                replacement.size() > maximum_output_bytes - (source.size() - removed_bytes))
+                return false;
+            source.replace(operand_start, removed_bytes, replacement);
+            cursor = operand_start + replacement.size();
+            changed = true;
+        }
+        return changed;
+    }
+
     /// Preserves C string-literal return semantics when recovered C is emitted as C++ with a writable byte pointer.
     /// @param source One generated function definition.
     /// @param pointer_type The canonical C++ spelling of the function's one-byte integer pointer return type.
@@ -775,12 +896,100 @@ public:
     /// Calls an imported function through its generated IAT slot without including Windows SDK declarations in the
     /// recovered type namespace.
     /// @param source One generated decompiler function source.
-    /// @return True when at least one `__imp_Name(...)` call was rewritten to the read-only import adapter.
-    [[nodiscard]] static bool rewrite_imported_function_calls(std::string& source) {
+    /// @param bindings Bounded, verified IAT-to-function bindings; unknown imports keep the generic adapter.
+    /// @return True when at least one imported call expression was rewritten.
+    [[nodiscard]] static bool rewrite_imported_function_calls(
+        std::string& source,
+        std::span<const core::SourceMaterializationImportedFunctionCall> bindings = {}) {
         constexpr std::string_view import_prefix{"__imp_"};
         const auto is_identifier = [](char value) {
             const auto character = static_cast<unsigned char>(value);
             return std::isalnum(character) != 0 || value == '_';
+        };
+        const auto cast_import_call_arguments = [&](std::size_t opening_parenthesis,
+                                                    const std::vector<std::string>& parameter_types) {
+            if (parameter_types.empty() || opening_parenthesis >= source.size() ||
+                source[opening_parenthesis] != '(')
+                return;
+            std::vector<std::pair<std::size_t, std::size_t>> arguments;
+            std::size_t argument_start = opening_parenthesis + 1U;
+            std::size_t parenthesis_depth{1U};
+            std::size_t bracket_depth{};
+            std::size_t brace_depth{};
+            char quote{};
+            auto closing_parenthesis = std::string::npos;
+            for (std::size_t cursor = argument_start; cursor < source.size(); ++cursor) {
+                const char character = source[cursor];
+                if (quote != 0) {
+                    if (character == '\\') {
+                        ++cursor;
+                        continue;
+                    }
+                    if (character == quote)
+                        quote = 0;
+                    continue;
+                }
+                if (character == '"' || character == '\'') {
+                    quote = character;
+                    continue;
+                }
+                if (character == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                    const auto line_end = source.find('\n', cursor + 2U);
+                    cursor = line_end == std::string::npos ? source.size() : line_end;
+                    continue;
+                }
+                if (character == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                    const auto comment_end = source.find("*/", cursor + 2U);
+                    if (comment_end == std::string::npos)
+                        return;
+                    cursor = comment_end + 1U;
+                    continue;
+                }
+                if (character == '(') {
+                    ++parenthesis_depth;
+                } else if (character == ')') {
+                    if (--parenthesis_depth == 0U) {
+                        if (cursor > argument_start || !arguments.empty())
+                            arguments.emplace_back(argument_start, cursor);
+                        closing_parenthesis = cursor;
+                        break;
+                    }
+                } else if (character == '[') {
+                    ++bracket_depth;
+                } else if (character == ']' && bracket_depth != 0U) {
+                    --bracket_depth;
+                } else if (character == '{') {
+                    ++brace_depth;
+                } else if (character == '}' && brace_depth != 0U) {
+                    --brace_depth;
+                } else if (character == ',' && parenthesis_depth == 1U && bracket_depth == 0U && brace_depth == 0U) {
+                    arguments.emplace_back(argument_start, cursor);
+                    argument_start = cursor + 1U;
+                }
+            }
+            if (closing_parenthesis == std::string::npos || arguments.empty() ||
+                arguments.size() < parameter_types.size())
+                return;
+
+            std::string rewritten_arguments;
+            rewritten_arguments.reserve(closing_parenthesis - opening_parenthesis);
+            for (std::size_t index{}; index < arguments.size(); ++index) {
+                if (index != 0U)
+                    rewritten_arguments.push_back(',');
+                const auto [begin, end] = arguments[index];
+                if (index < parameter_types.size() && !parameter_types[index].empty()) {
+                    rewritten_arguments.push_back('(');
+                    rewritten_arguments += parameter_types[index];
+                    rewritten_arguments += ")(";
+                    rewritten_arguments.append(source, begin, end - begin);
+                    rewritten_arguments.push_back(')');
+                } else {
+                    rewritten_arguments.append(source, begin, end - begin);
+                }
+            }
+            source.replace(opening_parenthesis + 1U,
+                           closing_parenthesis - opening_parenthesis - 1U,
+                           rewritten_arguments);
         };
         bool changed{};
         for (std::size_t cursor{}; cursor < source.size();) {
@@ -853,9 +1062,20 @@ public:
                      parenthesized_function_pointer)) {
                     const auto imported_name = std::string_view{source}.substr(
                         cursor + import_prefix.size(), name_end - cursor - import_prefix.size());
-                    std::string replacement{"::recode_materialized_import_detail::function(__imp_"};
-                    replacement.append(imported_name);
-                    replacement.push_back(')');
+                    const auto binding = std::ranges::find(bindings, imported_name,
+                                                           &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
+                    std::string replacement;
+                    if (binding != bindings.end()) {
+                        cast_import_call_arguments(parenthesized_function_pointer ? indirect_call_open : call_start,
+                                                   binding->parameter_type_spellings);
+                        replacement = binding->call_name;
+                    } else {
+                        // An unresolved import must not silently switch to a second, dynamically typed call path.
+                        // Leave it visible so missing GZF identity/prototype data is diagnosed by publication or
+                        // the compiler; verified imports always bind to their ordinary external function entity.
+                        ++cursor;
+                        continue;
+                    }
                     if (parenthesized_function_pointer) {
                         source.replace(expression_start, call_start + 1U - expression_start, replacement);
                         cursor = expression_start + replacement.size();

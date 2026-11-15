@@ -8512,7 +8512,12 @@ private:
             const auto type = field_value((**row).fields_json, "Symbol Type");
             const auto name = field_value((**row).fields_json, "Name");
             const auto parent_id = unsigned_value(field_value((**row).fields_json, "Namespace"));
-            if (!type.is_number_integer() || (type.get<std::int64_t>() != 3 && type.get<std::int64_t>() != 4) ||
+            // Ghidra stores imported functions beneath a Library namespace (SymbolType.LIBRARY, ID 1).
+            // Preserve that component in the canonical namespace path instead of dropping the DLL identity; ordinary
+            // namespaces and classes remain IDs 3 and 4. This lets source generation distinguish same-named exports
+            // from different libraries without joining imports by name alone.
+            if (!type.is_number_integer() || (type.get<std::int64_t>() != 1 && type.get<std::int64_t>() != 3 &&
+                                              type.get<std::int64_t>() != 4) ||
                 !name.is_string() || name.get<std::string>().empty() || !parent_id) {
                 source_index.cache_namespace_path(namespace_id, {});
                 return std::string{};

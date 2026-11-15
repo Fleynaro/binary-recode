@@ -334,6 +334,12 @@ struct ProjectModelEnumeration final {
 // event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
 
+/// Maximum distinct exact function names resolved for one generated source artifact.
+inline constexpr std::size_t maximum_function_name_lookup_batch_size{64U};
+
+/// Maximum full function snapshots returned by one exact-name batch before ambiguity is reported.
+inline constexpr std::size_t maximum_function_name_lookup_result_count{512U};
+
 /// Independently changing project-model family whose stable projection watermark can key derived caches.
 enum class ProjectModelFamily : std::uint8_t { symbols, types };
 
@@ -2391,6 +2397,19 @@ public:
         }
         std::ranges::sort(result, {}, [](const auto& function) { return function.key.entity.value(); });
         return result;
+    }
+
+    /// Resolves a bounded set of exact function names using one set-oriented indexed query.
+    /// @param names Distinct or repeated case-sensitive names extracted from one function's import call sites.
+    /// @return Matching current snapshots in stable name/identity order, or a bounded-query diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>>
+    function_snapshots_by_name(std::span<const std::string> names) const {
+        if (names.size() > maximum_function_name_lookup_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function name lookup exceeds its 64-name limit"));
+        static_cast<void>(names);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot batch exact function names"));
     }
 
     /// Resolves a bounded set of function identities into navigation metadata without retaining function bodies.

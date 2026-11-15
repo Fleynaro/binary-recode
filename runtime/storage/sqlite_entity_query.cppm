@@ -4851,6 +4851,71 @@ public:
         return events;
     }
 
+    /// Selects function snapshots for a bounded exact-name set through the current-name index.
+    /// @param names Exact case-sensitive function names referenced by one source artifact.
+    /// @return Verified function events in stable name/identity order, or a bounded-query diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    functions_by_name(std::span<const std::string> names) const {
+        telemetry::Span span{"storage.sqlite_entity_query.functions_by_name", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.project_query.requested_name_count", static_cast<std::int64_t>(names.size()));
+        if (!connection_ || names.size() > contracts::maximum_function_name_lookup_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function name lookup exceeds its 64-name limit");
+            span.fail(error, "validate_name_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(names.size() + 2U);
+        std::unordered_set<std::string> unique_names;
+        unique_names.reserve(names.size());
+        std::string sql{
+            "SELECT c.event_id,n.entity_id FROM function_current_by_name n "
+            "INDEXED BY function_current_by_name_namespace JOIN current_entity_events c ON "
+            "c.project_id=n.project_id AND c.aggregate_kind='function' AND c.entity_id=n.entity_id "
+            "WHERE n.project_id=? AND n.name IN ("};
+        for (const auto& name : names) {
+            if (name.empty() || name.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function name is outside its supported bounds");
+                span.fail(error, "validate_function_name");
+                return std::unexpected(error);
+            }
+            if (!unique_names.insert(name).second)
+                continue;
+            if (parameters.size() > 1U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(name);
+        }
+        if (unique_names.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+        sql += ") ORDER BY n.name,n.entity_id LIMIT ?;";
+        parameters.push_back(std::to_string(contracts::maximum_function_name_lookup_result_count + 1U));
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_function_names");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > contracts::maximum_function_name_lookup_result_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Exact function names match more than 512 rows");
+            span.fail(error, "validate_name_match_limit");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_function_names");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_matches" : "loaded_batch");
+        return events;
+    }
+
     /// Loads every exact-entry function identity without collapsing distinct active candidates.
     /// @param address Entry address whose active function candidates are requested.
     /// @return Verified events in entity-ID order, or a resource/index/history diagnostic.

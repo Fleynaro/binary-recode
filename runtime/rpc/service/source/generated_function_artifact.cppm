@@ -170,7 +170,7 @@ struct GeneratedFunctionArtifact final {
     // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities; version 11 removes
     // native free-function qualifications that conflict with collision-resolved source namespaces; version 12
     // removes function-local fallback global declarations because globals now live in inline headers.
-    static constexpr std::int64_t presentation_schema_version{12};
+    static constexpr std::int64_t presentation_schema_version{18};
 
     /// Complete generated C source for this function.
     std::string source;

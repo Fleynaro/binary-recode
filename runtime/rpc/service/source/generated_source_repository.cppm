@@ -410,6 +410,32 @@ public:
                (name + std::string(extension));
     }
 
+    /// Returns the shared generated include path for one Ghidra imported-function library namespace.
+    /// @param function External function whose namespace begins with its Ghidra library component.
+    /// @return One stable `types/<library>.h` path, or an empty path when the function has no library namespace.
+    [[nodiscard]] static std::filesystem::path
+    imported_library_header_relative_path(const recode::core::FunctionSnapshot& function) {
+        if (!function.external || function.namespace_name.empty())
+            return {};
+        const auto separator = function.namespace_name.find("::");
+        std::string library = function.namespace_name.substr(0U, separator);
+        if (library.empty())
+            return {};
+        std::ranges::transform(library, library.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        constexpr std::string_view dll_suffix{".dll"};
+        if (library.size() > dll_suffix.size() && std::string_view{library}.ends_with(dll_suffix))
+            library.resize(library.size() - dll_suffix.size());
+        constexpr std::string_view sanitized_dll_suffix{"_dll"};
+        if (library.size() > sanitized_dll_suffix.size() && std::string_view{library}.ends_with(sanitized_dll_suffix))
+            library.resize(library.size() - sanitized_dll_suffix.size());
+        if (library.empty())
+            return {};
+        return std::filesystem::path{"types"} /
+               (recode::core::generated_source_path_component(library) + ".h");
+    }
+
     /// Matches a source or header document path to a function after normalizing Windows separators.
     /// @param path Absolute or root-relative frontend document path.
     /// @param function Canonical function snapshot whose generated path is expected.

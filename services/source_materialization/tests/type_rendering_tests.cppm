@@ -530,6 +530,9 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
 
     EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
     EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, ::std::uint8_t low)"),
+              std::string::npos)
+        << header;
 }
 
 /// Verifies canonical floating built-ins own their aliases without a second fallback declaration.
@@ -1341,6 +1344,27 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     EXPECT_NE(function_header.find("#include \"types/pdb/engine/Ped_engine-ped.h\""), std::string::npos)
         << function_header;
     EXPECT_NE(function_header.find("engine::" + ped_source_name + "* param_1"), std::string::npos) << function_header;
+
+    core::FunctionSnapshot imported_function;
+    imported_function.name = "WriteFile";
+    imported_function.namespace_name = "KERNEL32.DLL";
+    imported_function.external = true;
+    core::FunctionSignature imported_signature;
+    imported_signature.return_type = core::DataTypeId{integer.id};
+    imported_signature.calling_convention = {"__stdcall", "windows"};
+    imported_signature.parameters.push_back(
+        core::FunctionParameter{.name = "hFile", .type = core::DataTypeId{integer.id}, .ordinal = 0U});
+    imported_function.signature = imported_signature;
+    const auto imported_header = source::GeneratedSourceTextBuilder::render_function_header(
+        imported_function, "int4 WriteFile(void) { return 0; }", imported_function.signature, context);
+    EXPECT_EQ(imported_header.find("#include <stdexcept>"), std::string::npos) << imported_header;
+    EXPECT_NE(imported_header.find("inline int4 __stdcall WriteFile(int4 hFile)"), std::string::npos)
+        << imported_header;
+    EXPECT_NE(imported_header.find("throw \"No implementation for imported API"),
+              std::string::npos)
+        << imported_header;
+    EXPECT_NE(imported_header.find("KERNEL32"), std::string::npos) << imported_header;
+    EXPECT_EQ(imported_header.find("using KERNEL32_DLL::WriteFile;"), std::string::npos) << imported_header;
 
     core::FunctionSnapshot invalid_name_function;
     invalid_name_function.name = "$fun";

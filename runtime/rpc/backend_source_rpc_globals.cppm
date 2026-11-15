@@ -782,6 +782,19 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 for (const auto& parameter : function.signature->parameters)
                     enqueue_type(parameter.type.value());
             }
+            if (function.external) {
+                if (!function.signature)
+                    throw RpcError{-32001, "Imported function " + function.name +
+                                               " has no recovered prototype for its library header."};
+                const auto native_name = TypeRendering::source_function_identifier(function.name);
+                input.function_artifacts.push_back({function.key.entity.value(),
+                                                    "void " + native_name + "(void) {}",
+                                                    function.signature,
+                                                    {},
+                                                    {},
+                                                    {}});
+                continue;
+            }
             const auto artifact = generated_function_artifact(function, nullptr, nullptr, query, nullptr,
                                                               queue_missing_function_artifacts, false,
                                                               source::GeneratedFunctionArtifactBuildMode::source_text);

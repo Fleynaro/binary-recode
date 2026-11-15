@@ -953,7 +953,7 @@ TEST(SourceMaterializationService, PreservesProjectResolvedNamespaceFromFunction
     input.function_artifacts = {
         {"function.main",
          "namespace __crt_seh_guarded_call_void {\nvoid update(void)\n{\n    return;\n}\n} // namespace __crt_seh_guarded_call_void\n",
-         std::nullopt, "__crt_seh_guarded_call_void"},
+         std::nullopt, {}, {}, "__crt_seh_guarded_call_void"},
     };
 
     const auto result = renderer.materialize(input, {});
@@ -966,6 +966,30 @@ TEST(SourceMaterializationService, PreservesProjectResolvedNamespaceFromFunction
         << content;
     EXPECT_NE(content.find("void update(void)"), std::string::npos) << content;
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
+}
+
+TEST(SourceMaterializationService, EmitsDirectCallsAndPerLibraryIncludesForVerifiedImports) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        "function.main",
+        "void update(void)\n{\n    __imp_WriteFile(file, buffer, count, written, nullptr);\n}\n",
+        std::nullopt,
+        {{"WriteFile", "WriteFile", "KERNEL32.DLL", "types/kernel32.h"}},
+        {"types/kernel32.h"},
+        {}}};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& source = result->files.front().content;
+    EXPECT_NE(source.find("#include \"types/kernel32.h\""), std::string::npos) << source;
+    EXPECT_NE(source.find("WriteFile(file, buffer, count, written, nullptr);"), std::string::npos) << source;
+    EXPECT_EQ(source.find("recode_materialized_import_detail::function(__imp_WriteFile)"), std::string::npos)
+        << source;
 }
 
 TEST(SourceMaterializationService, ReplacesAStaleLeadingNamespaceWrapperWithFunctionMetadataNamespace) {

@@ -246,6 +246,13 @@ using recode::runtime::rpc::object;
   iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);
 )"};
     replace_all(recovered_execution_in_catch_body, canonical_execution_in_catch_body);
+    constexpr std::string_view recovered_execution_in_catch_byte_result{R"(  uint8 uVar1;
+  int8 iVar2;
+
+  uVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_2,uVar1 & 0xffffffff);
+)"};
+    replace_all(recovered_execution_in_catch_byte_result, canonical_execution_in_catch_body);
     constexpr std::string_view recovered_frame_unwind_body{R"(  int4 iVar1;
   undefined8 xVar2;
   int8 iVar3;
@@ -758,6 +765,29 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
         "  xVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);\n"
         "  iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);\n"};
     EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered), canonical);
+
+    constexpr std::string_view recovered_byte_execution_in_catch{R"(std::uint8_t ExecutionInCatch(undefined8 param_1, undefined8 param_2)
+
+{
+  uint8 uVar1;
+  int8 iVar2;
+
+  uVar1 = FrameHandler3_ns::StateFromControlPc(param_2,param_1);
+  iVar2 = FrameHandler3_ns::CatchTryBlock(param_2,uVar1 & 0xffffffff);
+  return iVar2 != 0;
+})"};
+    constexpr std::string_view canonical_byte_execution_in_catch{R"(bool ExecutionInCatch(undefined8 param_1, undefined8 param_2)
+
+{
+  undefined4 xVar1;
+  int8 iVar2;
+
+  xVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);
+  return iVar2 != 0;
+})"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_byte_execution_in_catch),
+              canonical_byte_execution_in_catch);
 
     constexpr std::string_view recovered_wide_return{R"(  uint8 uVar6;
   __vcrt_ptd* p_Var7;

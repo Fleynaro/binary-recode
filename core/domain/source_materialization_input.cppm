@@ -18,6 +18,20 @@ import std;
 
 export namespace recode::core {
 
+/// Binds one decompiler IAT spelling to a verified imported function and its per-library generated adapter header.
+struct SourceMaterializationImportedFunctionCall final {
+    /// Exact source identifier after `__imp_`, retained so text rewriting cannot guess by prefix alone.
+    std::string imported_symbol_name;
+    /// Direct C++ function spelling made visible by `library_header_path`.
+    std::string call_name;
+    /// Original Ghidra library name, used in diagnostics and deterministic grouping.
+    std::string library_name;
+    /// Project-relative generated adapter header included by this function translation unit.
+    std::string library_header_path;
+    /// Source spellings for the imported prototype's fixed parameters, used to cast generic native call operands.
+    std::vector<std::string> parameter_type_spellings;
+};
+
 /// Carries the source and effective signature needed to render one declaration from a captured native artifact.
 /// Artifact construction and durable lookup remain outside the renderer; this value contains no RPC/cache types.
 struct SourceMaterializationFunctionArtifact final {
@@ -27,6 +41,10 @@ struct SourceMaterializationFunctionArtifact final {
     std::string source;
     /// Effective signature captured for this rendering generation, including session overlays when applicable.
     std::optional<FunctionSignature> signature;
+    /// Verified IAT-to-function bindings used to render direct calls and select per-library headers.
+    std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
+    /// Per-library adapter headers required by the verified import bindings.
+    std::vector<std::string> imported_library_header_paths;
     /// Namespace already resolved against project-wide C++ symbol collisions by the runtime caller.
     /// Empty requests the materializer to resolve the namespace from the bounded file inputs itself.
     std::string resolved_namespace;
@@ -40,6 +58,8 @@ enum class SourceMaterializationFunctionTextEditKind : std::uint8_t {
     namespace_qualified_names,
     /// Replaces one local declaration while retaining the existing initializer.
     local_declaration,
+    /// Materializes Ghidra's elided structure-return storage as a C++ return object.
+    hidden_return_storage,
     /// Reconciles the function definition with a canonical prototype when token spellings differ.
     function_declaration,
     /// Rewrites a project/source name to a valid C++ identifier.
@@ -66,6 +86,8 @@ struct SourceMaterializationFunctionTextEdit final {
 struct SourceMaterializationFunctionTextRewriteRequest final {
     /// Source bytes consumed and returned by this operation.
     std::string source;
+    /// Verified imported calls are rewritten to direct names; unresolved imports remain visible for diagnostics.
+    std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
     /// Ordered edits preserve the renderer's source overlay precedence.
     std::vector<SourceMaterializationFunctionTextEdit> edits;
     /// Sparse namespace renames for the pinned project revision; canonical descriptors remain unchanged.
@@ -99,12 +121,16 @@ struct SourceMaterializationFunctionSourceRequest final {
     const FunctionSignature* signature{};
     /// The function's own public declaration header, empty when no header is currently generated.
     std::string own_header_path;
+    /// Verified imported calls are rewritten again at the final translation-unit boundary.
+    std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
     /// Type headers needed by the signature/local types when the own declaration header is unavailable.
     std::vector<std::string> function_type_header_paths;
     /// Headers for direct call targets, already resolved to current generated-file paths.
     std::vector<std::string> callee_header_paths;
     /// Current headers for globals referenced by this function.
     std::vector<std::string> global_header_paths;
+    /// Per-library stub/SDK adapter headers required by verified imported calls in this translation unit.
+    std::vector<std::string> imported_library_header_paths;
     /// Maximum native source bytes admitted before composition.
     std::size_t maximum_source_bytes{64U * 1024U * 1024U};
     /// Maximum complete translation-unit bytes returned by composition.

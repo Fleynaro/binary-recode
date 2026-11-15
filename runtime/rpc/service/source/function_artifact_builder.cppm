@@ -553,6 +553,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         signature_for_source;
+    /// Resolves only the bounded IAT calls present in one source buffer to verified imports and library headers.
+    std::function<std::vector<core::SourceMaterializationImportedFunctionCall>(const core::FunctionSnapshot&,
+                                                                               std::string_view)>
+        imported_function_calls;
     /// Callback that rebuilds a source declaration from the current signature and canonical type spellings.
     std::function<std::string(const core::FunctionSnapshot&, std::string_view,
                               const std::optional<core::FunctionSignature>&)>
@@ -646,6 +650,9 @@ public:
         GeneratedFunctionArtifact artifact;
         artifact.high_pcode_complete = include_high_pcode_graph;
         artifact.source = result->c_source;
+        std::vector<core::SourceMaterializationImportedFunctionCall> imported_function_calls;
+        if (context.imported_function_calls)
+            imported_function_calls = context.imported_function_calls(function, artifact.source);
         std::vector<core::SourceMaterializationFunctionTextEdit> initial_source_edits;
         // Long native declarators can wrap the address label onto a line the declaration renderer does not inspect.
         // Replace only the exact generated fallback first so the canonical identity survives any line wrapping.
@@ -654,6 +661,17 @@ public:
             initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                             address_fallback, function.name, {}});
         artifact.signature = context.signature_for_source(function, result->c_source);
+        if (artifact.signature && result->c_source.find("rethidden->") != std::string::npos &&
+            result->c_source.find("return rethidden;") != std::string::npos &&
+            artifact.signature->return_type.value() != "type.void") {
+            const auto return_object_declaration = context.materialization_service->render_source_type_declaration(
+                artifact.signature->return_type.value(), "__recode_return_storage",
+                [&context](std::string_view requested_id) { return type_descriptor(context, requested_id); });
+            if (!return_object_declaration.empty())
+                initial_source_edits.push_back(
+                    {core::SourceMaterializationFunctionTextEditKind::hidden_return_storage, {},
+                     return_object_declaration, function.name});
+        }
         if (include_high_pcode_graph)
             artifact.high_pcode = result->high_pcode;
         // Re-key overrides from current native symbols so a size-changed HighSymbol cannot leave both its old and new
@@ -1235,11 +1253,12 @@ public:
 
         bool has_scoped_msvc_global{};
         const auto apply_source_edits = [&](std::vector<core::SourceMaterializationFunctionTextEdit> edits) {
-            if (edits.empty())
+            if (edits.empty() && imported_function_calls.empty())
                 return;
             core::SourceMaterializationFunctionTextRewriteRequest request;
             request.source = std::move(artifact.source);
             request.edits = std::move(edits);
+            request.imported_function_calls = imported_function_calls;
             request.namespace_path_mappings = context.namespace_path_mappings;
             request.render_source_namespace = context.source_namespace_name;
             request.maximum_source_bytes = 64U * 1024U * 1024U;
@@ -1481,6 +1500,18 @@ public:
         const auto function_include_resolution_started_at = Clock::now();
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
+        // Namespace and symbol edits can expose an IAT token only after the first rewrite pass. Resolve once more
+        // against the final body so the composer receives every verified binding and its matching DLL include.
+        if (context.imported_function_calls) {
+            auto final_import_bindings = context.imported_function_calls(function, artifact.source);
+            for (auto& binding : final_import_bindings) {
+                const auto existing = std::ranges::find(
+                    imported_function_calls, binding.imported_symbol_name,
+                    &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
+                if (existing == imported_function_calls.end())
+                    imported_function_calls.push_back(std::move(binding));
+            }
+        }
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
         source_request.function_name = function.name;
@@ -1544,6 +1575,14 @@ public:
         const auto declaration_function_name = context.materialization_service->source_function_declaration_name(
             function.name, function.namespace_name, source_request.member_function);
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;
+        source_request.imported_function_calls = imported_function_calls;
+        for (const auto& binding : imported_function_calls)
+            source_request.imported_library_header_paths.push_back(binding.library_header_path);
+        std::ranges::sort(source_request.imported_library_header_paths);
+        source_request.imported_library_header_paths.erase(
+            std::unique(source_request.imported_library_header_paths.begin(),
+                        source_request.imported_library_header_paths.end()),
+            source_request.imported_library_header_paths.end());
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         if (context.function_source_relative_paths) {

@@ -843,6 +843,187 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
         const auto layouts = prepare_default_global_sources(globals, project_query, metadata, global_aliases, false);
         span.attribute("recode.source.headers.queued.global_layout_count",
                        static_cast<std::int64_t>(layouts.size()));
+
+        // Imported APIs remain ordinary external FunctionSnapshots. Register their declaration memberships in
+        // one grouped generated header per Ghidra library namespace. The inventory is deliberately paged because
+        // migrated projects can have hundreds of thousands of functions; this broad pass runs on the background
+        // source-header queue, never on project open or an interactive function request.
+        std::map<std::string, std::vector<core::GeneratedSourceFileMember>, std::less<>> imported_members_by_path;
+        constexpr std::size_t maximum_imported_function_members{65'536U};
+        std::size_t imported_function_count{};
+        std::optional<core::contracts::ProjectModelFunctionCursor> function_cursor;
+        do {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Imported library header layout preparation was cancelled"));
+            const auto page_query = facade->query();
+            const auto page_snapshot = page_query ? page_query->pinned_snapshot() : nullptr;
+            if (!page_snapshot)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Unable to pin functions while preparing imported headers"));
+            const core::contracts::ProjectModelFunctionCursorPageRequest request{
+                .cursor = function_cursor,
+                .limit = core::contracts::maximum_project_model_enumeration_page_size};
+            const auto function_page = page_snapshot->project_model_function_cursor_page(request);
+            if (!function_page)
+                return std::unexpected(function_page.error());
+            if (const auto valid = core::contracts::validate_project_model_function_cursor_page(*function_page,
+                                                                                                request);
+                !valid)
+                return std::unexpected(valid.error());
+            for (const auto& function : function_page->functions) {
+                if (!function.external || !function.signature)
+                    continue;
+                const auto library_path = source::GeneratedSourceRepository::imported_library_header_relative_path(
+                    function);
+                if (library_path.empty())
+                    continue;
+                auto& library_members = imported_members_by_path[library_path.generic_string()];
+                library_members.push_back({core::GeneratedSourceEntityKind::function,
+                                           function.key.entity.value(),
+                                           core::GeneratedSourceEntityRole::declaration});
+                if (++imported_function_count > maximum_imported_function_members)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Imported library header layout exceeds its 65,536-function working-set bound"));
+            }
+            function_cursor = function_page->next_cursor;
+            if (!function_page->has_more)
+                break;
+        } while (function_cursor.has_value());
+
+        if (!imported_members_by_path.empty()) {
+            std::vector<core::GeneratedSourceFileMember> all_imported_members;
+            all_imported_members.reserve(imported_function_count);
+            for (const auto& [unused_path, members] : imported_members_by_path) {
+                static_cast<void>(unused_path);
+                all_imported_members.insert(all_imported_members.end(), members.begin(), members.end());
+            }
+            std::ranges::sort(all_imported_members);
+            all_imported_members.erase(std::unique(all_imported_members.begin(), all_imported_members.end()),
+                                       all_imported_members.end());
+            std::set<core::GeneratedSourceFileMember> already_owned_members;
+            constexpr std::size_t owner_batch_size =
+                core::contracts::maximum_generated_source_member_owner_batch_size;
+            for (std::size_t offset{}; offset < all_imported_members.size(); offset += owner_batch_size) {
+                const auto current_query = facade->query();
+                const auto current_snapshot = current_query ? current_query->pinned_snapshot() : nullptr;
+                if (!current_snapshot)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Unable to query generated-source ownership for imported functions"));
+                const auto count = std::min(owner_batch_size, all_imported_members.size() - offset);
+                const auto owners = current_snapshot->generated_source_member_owners(
+                    std::span<const core::GeneratedSourceFileMember>{all_imported_members}.subspan(offset, count));
+                if (!owners)
+                    return std::unexpected(owners.error());
+                for (const auto& owner : *owners)
+                    already_owned_members.emplace(owner.member);
+            }
+
+            std::vector<std::string> library_paths;
+            library_paths.reserve(imported_members_by_path.size());
+            for (const auto& [path, unused_members] : imported_members_by_path) {
+                static_cast<void>(unused_members);
+                library_paths.push_back(path);
+            }
+            std::map<std::string, core::contracts::GeneratedSourceFileSummary, std::less<>> summaries_by_path;
+            constexpr std::size_t path_batch_size =
+                core::contracts::maximum_generated_source_file_path_lookup_count;
+            for (std::size_t offset{}; offset < library_paths.size(); offset += path_batch_size) {
+                const auto current_query = facade->query();
+                const auto current_snapshot = current_query ? current_query->pinned_snapshot() : nullptr;
+                if (!current_snapshot)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Unable to query generated library header paths"));
+                const auto count = std::min(path_batch_size, library_paths.size() - offset);
+                const auto summaries = current_snapshot->generated_source_file_summaries_by_path(
+                    std::span<const std::string>{library_paths}.subspan(offset, count));
+                if (!summaries)
+                    return std::unexpected(summaries.error());
+                for (const auto& summary : *summaries)
+                    summaries_by_path.emplace(summary.relative_path, summary);
+            }
+
+            std::vector<std::string> existing_file_ids;
+            existing_file_ids.reserve(summaries_by_path.size());
+            for (const auto& [unused_path, summary] : summaries_by_path) {
+                static_cast<void>(unused_path);
+                existing_file_ids.push_back(summary.id);
+            }
+            std::map<std::string, core::GeneratedSourceFile, std::less<>> existing_files_by_id;
+            for (std::size_t offset{}; offset < existing_file_ids.size(); offset += path_batch_size) {
+                const auto current_query = facade->query();
+                const auto current_snapshot = current_query ? current_query->pinned_snapshot() : nullptr;
+                if (!current_snapshot)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Unable to load existing generated library headers"));
+                const auto count = std::min(path_batch_size, existing_file_ids.size() - offset);
+                const auto files = current_snapshot->generated_source_files_by_identity(
+                    std::span<const std::string>{existing_file_ids}.subspan(offset, count));
+                if (!files)
+                    return std::unexpected(files.error());
+                for (const auto& file : *files)
+                    existing_files_by_id.emplace(file.id, file);
+            }
+
+            std::vector<core::GeneratedSourceFile> pending_upserts;
+            pending_upserts.reserve(imported_members_by_path.size());
+            for (auto& [path, members] : imported_members_by_path) {
+                const auto summary = summaries_by_path.find(path);
+                core::GeneratedSourceFile file;
+                if (summary != summaries_by_path.end()) {
+                    const auto existing = existing_files_by_id.find(summary->second.id);
+                    if (existing == existing_files_by_id.end())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "Generated library-header path points to a missing source file"));
+                    file = existing->second;
+                    if (file.kind != core::GeneratedSourceFileKind::header)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::invalid_argument,
+                            "A generated library-header path is already assigned to an implementation"));
+                } else {
+                    file.id = "generated-source:" + path;
+                    file.relative_path = path;
+                    file.kind = core::GeneratedSourceFileKind::header;
+                }
+                file.group_by_namespace = true;
+                for (const auto& member : members) {
+                    if (already_owned_members.contains(member))
+                        continue;
+                    if (!std::ranges::contains(file.members, member))
+                        file.members.push_back(member);
+                }
+                if (file.members.empty())
+                    continue;
+                std::ranges::sort(file.members);
+                if (const auto invalid = core::validate_generated_source_file(file))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, *invalid));
+                pending_upserts.push_back(std::move(file));
+            }
+            constexpr std::size_t layout_mutation_batch_size{64U};
+            for (std::size_t offset{}; offset < pending_upserts.size(); offset += layout_mutation_batch_size) {
+                const auto current_query = facade->query();
+                if (!current_query)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Unable to query the active project before imported-header layout mutation"));
+                const auto count = std::min(layout_mutation_batch_size, pending_upserts.size() - offset);
+                std::vector<core::GeneratedSourceFile> batch;
+                batch.reserve(count);
+                for (std::size_t index{}; index < count; ++index)
+                    batch.push_back(std::move(pending_upserts[offset + index]));
+                const auto updated = facade->mutate_generated_source_files(
+                    std::move(batch), {}, current_query->current_revision(), false);
+                if (!updated)
+                    return std::unexpected(updated.error());
+            }
+        }
+        span.attribute("recode.source.headers.queued.imported_function_count",
+                       static_cast<std::int64_t>(imported_function_count));
         const auto refreshed = facade->query()->pinned_snapshot();
         if (!refreshed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,

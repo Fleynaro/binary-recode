@@ -2,6 +2,83 @@ module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
 
+namespace {
+
+/// Extracts exact IAT identifiers used by one decompiled source buffer without scanning unrelated project symbols.
+/// The resolver is intentionally bounded to the imports visible in this function and ignores non-code text.
+[[nodiscard]] std::vector<std::string> imported_names_in_source(std::string_view source) {
+    constexpr std::string_view prefix{"__imp_"};
+    constexpr std::size_t maximum_names{64U};
+    const auto is_identifier = [](char value) {
+        const auto character = static_cast<unsigned char>(value);
+        return std::isalnum(character) != 0 || value == '_';
+    };
+    std::set<std::string, std::less<>> names;
+    for (std::size_t cursor{}; cursor < source.size();) {
+        if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+            const auto end = source.find('\n', cursor + 2U);
+            cursor = end == std::string_view::npos ? source.size() : end + 1U;
+            continue;
+        }
+        if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+            const auto end = source.find("*/", cursor + 2U);
+            cursor = end == std::string_view::npos ? source.size() : end + 2U;
+            continue;
+        }
+        if (source.compare(cursor, 2U, "R\"") == 0) {
+            const auto delimiter_end = source.find('(', cursor + 2U);
+            if (delimiter_end != std::string_view::npos && delimiter_end - cursor <= 18U) {
+                const auto delimiter = source.substr(cursor + 2U, delimiter_end - cursor - 2U);
+                const auto terminator = ")" + std::string{delimiter} + "\"";
+                const auto end = source.find(terminator, delimiter_end + 1U);
+                cursor = end == std::string_view::npos ? source.size() : end + terminator.size();
+                continue;
+            }
+        }
+        if (source[cursor] == '"' || source[cursor] == '\'') {
+            const auto quote = source[cursor++];
+            while (cursor < source.size()) {
+                if (source[cursor] == '\\') {
+                    cursor = std::min(source.size(), cursor + 2U);
+                    continue;
+                }
+                if (source[cursor++] == quote)
+                    break;
+            }
+            continue;
+        }
+        if (source.compare(cursor, prefix.size(), prefix) == 0 &&
+            (cursor == 0U || !is_identifier(source[cursor - 1U]))) {
+            auto end = cursor + prefix.size();
+            while (end < source.size() && is_identifier(source[end]))
+                ++end;
+            auto call = end;
+            while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
+                ++call;
+            if (end > cursor + prefix.size()) {
+                bool is_call = call < source.size() && source[call] == '(';
+                if (!is_call && call < source.size() && source[call] == ')') {
+                    ++call;
+                    while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
+                        ++call;
+                    is_call = call < source.size() && source[call] == '(';
+                }
+                if (is_call) {
+                    names.emplace(source.substr(cursor + prefix.size(), end - cursor - prefix.size()));
+                    if (names.size() > maximum_names)
+                        return {};
+                    cursor = end;
+                    continue;
+                }
+            }
+        }
+        ++cursor;
+    }
+    return {names.begin(), names.end()};
+}
+
+} // namespace
+
 namespace recode::runtime::rpc::service {
 
 [[nodiscard]] JsonValue BackendSourceRpcService::source_range(std::uint32_t start_line, std::uint32_t start_character, std::uint32_t end_line, std::uint32_t end_character) {
@@ -837,6 +914,71 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             [this, query, metadata](const auto& target, std::string_view source_text) {
                 return function_signature_for_source(target, source_text, query, metadata.get());
             },
+        .imported_function_calls = [query, &function_source_text_context](
+                                       const core::FunctionSnapshot&, std::string_view source_text) {
+            const auto names = imported_names_in_source(source_text);
+            if (names.empty())
+                return std::vector<core::SourceMaterializationImportedFunctionCall>{};
+            const auto candidates = query->function_snapshots_by_name(names);
+            if (!candidates)
+                return std::vector<core::SourceMaterializationImportedFunctionCall>{};
+
+            std::vector<core::SourceMaterializationImportedFunctionCall> bindings;
+            bindings.reserve(names.size());
+            for (const auto& name : names) {
+                const core::FunctionSnapshot* match{};
+                bool ambiguous{};
+                for (const auto& candidate : *candidates) {
+                    if (!candidate.external || candidate.name != name || !candidate.signature)
+                        continue;
+                    if (match != nullptr) {
+                        ambiguous = true;
+                        break;
+                    }
+                    match = std::addressof(candidate);
+                }
+                if (match == nullptr || ambiguous)
+                    continue;
+                const auto header = GeneratedSourceRepository::imported_library_header_relative_path(*match);
+                const auto function_name = TypeRendering::source_function_identifier(match->name);
+                const auto qualified_name = TypeRendering::source_qualified_function_name(
+                    match->name, match->namespace_name, function_source_text_context.source_namespace_name);
+                const auto separator = qualified_name.rfind("::");
+                const auto function_namespace = separator == std::string::npos
+                                                    ? std::string{}
+                                                    : qualified_name.substr(0U, separator);
+                if (header.empty() || function_name != match->name || function_namespace.empty())
+                    continue;
+                const auto library_end = match->namespace_name.find("::");
+                const auto library_name = match->namespace_name.substr(0U, library_end);
+                std::vector<std::string> parameter_type_spellings;
+                parameter_type_spellings.reserve(match->signature->parameters.size());
+                for (const auto& parameter : match->signature->parameters) {
+                    parameter_type_spellings.push_back(
+                        source::GeneratedSourceTextBuilder::render_signature_type_declaration(
+                            parameter.type.value(), {}, function_source_text_context));
+                }
+                bindings.push_back({name, function_namespace + "::" + function_name, library_name,
+                                    header.generic_string(), std::move(parameter_type_spellings)});
+            }
+            if (!bindings.empty() || !names.empty()) {
+                std::string names_text;
+                for (const auto& name : names) {
+                    if (!names_text.empty())
+                        names_text.push_back(',');
+                    names_text += name;
+                }
+                telemetry::log(
+                    bindings.size() == names.size() ? telemetry::Severity::debug : telemetry::Severity::warning,
+                    "source", "Resolved imported calls in generated function source",
+                    std::array{telemetry::Field{"recode.import.names", std::move(names_text)},
+                               telemetry::Field{"recode.import.candidate_count",
+                                                static_cast<std::int64_t>(candidates->size())},
+                               telemetry::Field{"recode.import.binding_count",
+                                                static_cast<std::int64_t>(bindings.size())}});
+            }
+            return bindings;
+        },
         .render_function_declaration =
             [this, query](const auto& target, std::string_view source_text, const auto& signature) {
                 return source::GeneratedSourceTextBuilder::render_function_declaration(
@@ -1439,6 +1581,8 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                     {member.entity_id,
                      omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies),
                      artifact.signature,
+                     {},
+                     {},
                      resolved_function_namespace(*function->second)});
                 continue;
             }
@@ -1446,6 +1590,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         if (replacement_member && *replacement_member == member && !replacement_text.empty()) {
             input.function_artifacts.push_back(
                 {member.entity_id, std::string{replacement_text}, function->second->signature,
+                 {}, {},
                  resolved_function_namespace(*function->second)});
             continue;
         }
@@ -1457,6 +1602,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         input.function_artifacts.push_back(
             {member.entity_id,
              omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies), artifact->signature,
+             {}, {},
              resolved_function_namespace(*function->second)});
         function_artifact_source_bytes += artifact->source.size();
         for (const auto& callee : artifact->callee_dependencies) {
