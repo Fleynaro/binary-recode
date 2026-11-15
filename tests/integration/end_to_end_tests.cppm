@@ -645,6 +645,38 @@ TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNo
               "other_call((int8)param_6)");
 }
 
+TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
+    const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-report-snapshot-rewrite-" + std::to_string(unique_suffix));
+    const auto generated_path = root / "generated" / "report.md";
+    const auto snapshot_path = root / "snapshot" / "report.md";
+    std::filesystem::create_directories(snapshot_path.parent_path());
+    constexpr std::string_view original_snapshot{"\xef\xbb\xbf" "alpha\r\nbeta\r\n"};
+    {
+        std::ofstream output{snapshot_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output.is_open());
+        output.write(original_snapshot.data(), static_cast<std::streamsize>(original_snapshot.size()));
+        ASSERT_TRUE(output.good());
+    }
+
+    const auto result = recode::tests::report_snapshots::verify_or_rewrite(
+        generated_path, snapshot_path, "alpha\nbeta\n");
+    EXPECT_TRUE(result.success) << result.message;
+    EXPECT_FALSE(result.snapshot_written);
+
+    {
+        std::ifstream input{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(input.is_open());
+        const std::string preserved{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(preserved, original_snapshot);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeConsistently) {
     constexpr std::string_view pointer_result{
         "  void_t * pvVar2;\n\n"
